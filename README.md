@@ -124,6 +124,14 @@ Integer shifts handle counts beyond the machine word width; negative counts
 raise `ValueError`, and left-shift results retain the arithmetic domain limit.
 The source frontend also supports `<<`, `>>`, `<<=`, and `>>=` through the same
 checked IR path.
+Its native subset also includes list/set/dict comprehensions, f-strings with
+literal format specs, generators and `yield from`, generator expressions with
+captured locals, nested functions and lambdas, `nonlocal`, function decorators,
+variadic parameters, starred unpacking, supported method decorators, file context
+managers, exception cleanup and chaining, ordinary slice assignment, assignment
+expressions outside comprehensions, constant tuple repetition, and `global` declarations.
+The source-only coverage audit currently compiles 195 of 205 corpus programs;
+see [the frontend worklist](DESIGN.md#frontends) for remaining gaps.
 `round()` raises the appropriate numeric errors for non-finite integer results
 and decimal rounding overflow, and preserves non-finite floats and signed zero
 when `ndigits` is supplied. See `tests/numeric_edges.py` for the covered cases.

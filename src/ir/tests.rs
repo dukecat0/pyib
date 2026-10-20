@@ -3139,6 +3139,76 @@ fn an_allocation_the_loop_drops_each_iteration_does_not() {
 }
 
 #[test]
+fn a_nested_list_retained_through_block_parameters_outlives_its_loop() {
+    let mut func = Func::new("nested");
+    let entry = func.new_block(0);
+    let body = func.new_block(2);
+    let latch = func.new_block(4);
+    let exit = func.new_block(6);
+    let outer = func.new_value();
+    let inner = func.new_value();
+    let carried = func.new_value();
+    let condition = func.new_value();
+    func.block_mut(entry).insts.push(Inst::BuildSeq {
+        dst: outer,
+        items: vec![],
+        tuple: false,
+    });
+    func.block_mut(entry).term = Terminator::Jump {
+        target: body,
+        args: vec![],
+    };
+    func.block_mut(body).insts.push(Inst::BuildSeq {
+        dst: inner,
+        items: vec![],
+        tuple: false,
+    });
+    func.block_mut(body).term = Terminator::Jump {
+        target: latch,
+        args: vec![inner],
+    };
+    func.block_mut(latch).params.push(carried);
+    func.block_mut(latch).insts.push(Inst::ListAppend {
+        list: outer,
+        value: carried,
+    });
+    func.block_mut(latch).insts.push(Inst::Const {
+        dst: condition,
+        value: Const::Bool(true),
+    });
+    func.block_mut(latch).term = Terminator::Branch {
+        cond: condition,
+        then_block: body,
+        then_args: vec![],
+        else_block: exit,
+        else_args: vec![],
+    };
+    let size = func.new_value();
+    let result = func.new_value();
+    func.block_mut(exit).insts.push(Inst::CallBuiltin {
+        dst: size,
+        builtin: Builtin::Len,
+        args: vec![outer],
+        key: None,
+        reverse: None,
+        sep: None,
+        end: None,
+    });
+    func.block_mut(exit).insts.push(Inst::Const {
+        dst: result,
+        value: Const::None,
+    });
+    func.block_mut(exit).term = Terminator::Return(result);
+    let sites = sites(&func);
+    let inner = sites.iter().find(|site| site.value == inner).unwrap();
+    assert_eq!(inner.escapes_frame, None);
+    assert_eq!(
+        inner.escapes_loop,
+        Some(super::escape::Reason::UsedAfterTheLoop)
+    );
+}
+
+#[test]
 fn a_list_returned_through_a_local_escapes() {
     // The shape the analysis missed until a program was run through it, and the
     // most common one there is: the allocation and the `return` are joined only

@@ -582,6 +582,12 @@ pub(crate) fn transfer_instruction(
                 }
             }
         }
+        "SOURCE_MAKE_GENERATOR" => {
+            for _ in 0..instruction.arg.unwrap_or(0).max(0) {
+                pop_stack(state);
+            }
+            state.stack.push(AbstractType::Generator);
+        }
         "GET_ITER" | "GET_YIELD_FROM_ITER" => {
             let iterable = pop_stack(state);
             state.stack.push(iterable);

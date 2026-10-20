@@ -2215,18 +2215,20 @@ double pyib_complex_str(double packed) {
     #define PYIB_APPEND_PART(out, value)                                            \
         do {                                                                        \
             double v_ = (value);                                                    \
-            if (v_ == floor(v_) && fabs(v_) < 1e18) {                               \
+            if (v_ == 0.0 && signbit(v_)) {                                         \
+                *out++ = '-'; *out++ = '0';                                         \
+            } else if (v_ == floor(v_) && fabs(v_) < 1e18) {                        \
                 out += pyib_format_int(out, v_);                                    \
             } else {                                                                \
                 out += pyib_format_number(out, v_);                                 \
             }                                                                       \
         } while (0)
-    if (re != 0.0) {
+    if (re != 0.0 || signbit(re)) {
         /* `(3+4j)`: the real part shows, and CPython parenthesises whenever it
          * does. */
         *p++ = '(';
         PYIB_APPEND_PART(p, re);
-        *p++ = im >= 0.0 ? '+' : '-';
+        *p++ = (im < 0.0 || (im == 0.0 && signbit(im))) ? '-' : '+';
         PYIB_APPEND_PART(p, fabs(im));
         *p++ = 'j';
         *p++ = ')';

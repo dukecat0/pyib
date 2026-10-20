@@ -1831,8 +1831,9 @@ pub fn infer_tags_full_with_symbols(
                     Inst::CallSuper { dst, .. } => {
                         changed |= widen(&mut values, *dst, Tag::Top)
                     }
-                    Inst::MakeClosure { dst, .. } => {
-                        changed |= widen(&mut values, *dst, Tag::Closure)
+                    Inst::MakeClosure { dst, func: name, .. } => {
+                        changed |= widen(&mut values, *dst, Tag::Closure);
+                        value_callees.insert(*dst, BTreeSet::from([name.clone()]));
                     }
                     // The closure a call arrived through: a list of cells with
                     // the function index in front, which is a tuple as far as
@@ -2011,6 +2012,13 @@ pub fn infer_tags_full_with_symbols(
                             Tag::Class => symbols.dynamic_class_result(),
                             Tag::NumpyDtype => Tag::Array,
                             Tag::ExcClass => Tag::Exception,
+                            Tag::Function | Tag::Closure => value_callees.get(callee)
+                                .filter(|names| !names.is_empty())
+                                .map(|names| names.iter().fold(Tag::Bottom, |tag, name| {
+                                    tag.join(returns.get(&qualify(module, name)).copied().unwrap_or(Tag::Top))
+                                }))
+                                .unwrap_or(Tag::Top),
+                            Tag::Bottom => Tag::Bottom,
                             _ => Tag::Top,
                         };
                         changed |= widen(&mut values, *dst, tag)

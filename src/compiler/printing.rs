@@ -1030,6 +1030,7 @@ pub(crate) fn validate_fstring_spec(spec: &str) -> Result<(), String> {
         index += 1;
     }
     let has_width = index != width_start;
+    let zero_padding = bytes.get(width_start) == Some(&b'0');
     let mut has_grouping = false;
     if index < bytes.len() && bytes[index] == b',' {
         has_grouping = true;
@@ -1073,6 +1074,9 @@ pub(crate) fn validate_fstring_spec(spec: &str) -> Result<(), String> {
     }
     if has_grouping && matches!(kind, Some(b'x' | b'X' | b'o' | b'b')) {
         return Err(format!("unsupported f-string format spec '{spec}'"));
+    }
+    if has_grouping && zero_padding {
+        return Err("zero padding with f-string digit grouping is not supported".to_owned());
     }
     if !has_width && kind.is_none() && !has_grouping && !has_precision {
         return Err(format!("unsupported f-string format spec '{spec}'"));

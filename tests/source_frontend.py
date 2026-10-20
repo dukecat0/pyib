@@ -20,6 +20,8 @@ Run by `run_compare.py` alongside the fuzz harnesses; it reports itself.
 """
 from __future__ import annotations
 
+import argparse
+import json
 import os
 import re
 import subprocess
@@ -68,6 +70,9 @@ def pick_python() -> str:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--json", type=Path, help="write per-program coverage and refusals")
+    args = parser.parse_args()
     tests_dir = Path(__file__).resolve().parent
     project_root = tests_dir.parent
     pyib_bin = project_root / "target" / "release" / "pyib"
@@ -140,6 +145,13 @@ def main() -> int:
     print("\n  refusals, most common first:")
     for reason, count in sorted(reasons.items(), key=lambda item: -item[1]):
         print(f"  {count:4}  {reason}")
+
+    if args.json:
+        args.json.write_text(json.dumps({
+            "total": total, "compiled": compiled,
+            "refused": [{"program": name, "reason": reason} for name, reason in refused],
+            "failures": failures,
+        }, indent=2) + "\n")
 
     if failures:
         print()

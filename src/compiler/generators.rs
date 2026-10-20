@@ -935,6 +935,88 @@ pub(crate) fn emit_drain_generator<'ctx>(
     Ok(RuntimeValue::new(payload, tag_const(state, TAG_LIST)))
 }
 
+/// An iterable whose type is only known at runtime may be a generator.
+/// Generator frames live in generated code, so C's ordinary iterable helper
+/// cannot drive them. Dispatch here before handing the other types to C.
+pub(crate) fn emit_dynamic_iterable_list<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    iterable: RuntimeValue<'ctx>,
+    materialiser: &str,
+) -> Result<FloatValue<'ctx>, String> {
+    let ordinary = |state: &mut CompilerState<'ctx>| -> Result<FloatValue<'ctx>, String> {
+        state
+            .builder
+            .build_call(
+                state.rt.get(materialiser),
+                &[iterable.payload().into(), iterable.tag().into()],
+                "iterable_to_list",
+            )
+            .map_err(builder_error)?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| format!("{materialiser} returned void"))
+            .map(|value| value.into_float_value())
+    };
+    if state.generators.is_empty()
+        || iterable.tag().get_zero_extended_constant().is_some_and(|tag| tag != TAG_GENERATOR)
+    {
+        return ordinary(state);
+    }
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| "missing function while materializing an iterable".to_owned())?;
+    let generator_bb = state
+        .context
+        .append_basic_block(function, "iterable_generator");
+    let ordinary_bb = state
+        .context
+        .append_basic_block(function, "iterable_ordinary");
+    let after_bb = state.context.append_basic_block(function, "iterable_ready");
+    let is_generator = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            iterable.tag(),
+            tag_const(state, TAG_GENERATOR),
+            "iterable_is_generator",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(is_generator, generator_bb, ordinary_bb)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(generator_bb);
+    let generated = emit_drain_generator(state, unit, iterable)?.payload();
+    let generator_end = state
+        .builder
+        .get_insert_block()
+        .ok_or_else(|| "missing generator block".to_owned())?;
+    state
+        .builder
+        .build_unconditional_branch(after_bb)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(ordinary_bb);
+    let materialized = ordinary(state)?;
+    let ordinary_end = state
+        .builder
+        .get_insert_block()
+        .ok_or_else(|| "missing iterable block".to_owned())?;
+    state
+        .builder
+        .build_unconditional_branch(after_bb)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(after_bb);
+    let result = state
+        .builder
+        .build_phi(state.f64_type, "iterable_list")
+        .map_err(builder_error)?;
+    result.add_incoming(&[(&generated, generator_end), (&materialized, ordinary_end)]);
+    Ok(result.as_basic_value().into_float_value())
+}
+
 /// `g.send(x)`, `g.close()`, `g.throw(E)`.
 ///
 /// `send` is a step with a value: the pair `emit_generator_step` writes is what
@@ -1109,7 +1191,10 @@ pub(crate) fn emit_next<'ctx>(
     args: &[StackValueInfo<'ctx>],
 ) -> Result<RuntimeValue<'ctx>, String> {
     if args.is_empty() || args.len() > 2 {
-        return Err(format!("next expected 1 or 2 arguments, got {}", args.len()));
+        return Err(format!(
+            "next expected 1 or 2 arguments, got {}",
+            args.len()
+        ));
     }
     let generator = args[0].runtime;
     let default = if args.len() == 2 { Some(args[1]) } else { None };
@@ -1162,13 +1247,44 @@ pub(crate) fn emit_next<'ctx>(
             .build_unconditional_branch(after_bb)
             .map_err(builder_error)?;
     } else if state.uses_exceptions {
-        crate::compiler::exceptions::emit_raise_builtin(
-            state,
-            unit,
-            instruction,
-            crate::compiler::exceptions::EXC_CODE_STOPITERATION,
-            "",
-        )?;
+        // A generator's return value becomes StopIteration's sole argument;
+        // falling off the end (or stepping it again) has no arguments.
+        let empty_bb = state
+            .context
+            .append_basic_block(function, "next_empty_return");
+        let value_bb = state
+            .context
+            .append_basic_block(function, "next_return_value");
+        let empty = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                stepped.tag(),
+                tag_const(state, TAG_NONE),
+                "next_return_none",
+            )
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_conditional_branch(empty, empty_bb, value_bb)
+            .map_err(builder_error)?;
+        for (block, has_value) in [(empty_bb, false), (value_bb, true)] {
+            state.builder.position_at_end(block);
+            let mut args = Vec::new();
+            if has_value {
+                push_value(state, unit, stepped)?;
+                args.push(pop_value_info(state, unit)?);
+            }
+            let code = state
+                .i32_type
+                .const_int(crate::compiler::exceptions::EXC_CODE_STOPITERATION, false);
+            let exception =
+                crate::compiler::exceptions::emit_construct_exception(state, unit, code, &args)?;
+            push_value(state, unit, exception)?;
+            let exception = pop_value_info(state, unit)?;
+            crate::compiler::exceptions::emit_raise_value(state, unit, exception)?;
+            crate::compiler::exceptions::emit_raise_transfer(state, unit, instruction)?;
+        }
     } else {
         state
             .builder

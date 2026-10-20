@@ -6835,23 +6835,7 @@ fn emit_inst<'ctx>(
                                 })
                             }
                             (Some(TAG_RANGE | TAG_DICT), _) | (_, true) => {
-                                let list = state
-                                    .builder
-                                    .build_call(
-                                        state.rt.get(materialiser),
-                                        &[
-                                            arg.runtime.payload().into(),
-                                            arg.runtime.tag().into(),
-                                        ],
-                                        "iterable_to_list",
-                                    )
-                                    .map_err(builder_error)?
-                                    .try_as_basic_value()
-                                    .basic()
-                                    .ok_or_else(|| {
-                                        format!("{materialiser} returned void")
-                                    })?
-                                    .into_float_value();
+                                let list = emit_dynamic_iterable_list(state, scratch, arg.runtime, materialiser)?;
                                 Ok(StackValueInfo {
                                     runtime: RuntimeValue::new(
                                         list,

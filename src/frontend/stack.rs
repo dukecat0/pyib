@@ -11,6 +11,7 @@ use super::{
 };
 use crate::compiler::CodeUnit;
 use crate::python_bridge::{ExceptionEntry, PyInstruction};
+use ast::visitor::Visitor;
 use ruff_python_ast as ast;
 use ruff_text_size::Ranged;
 use serde_json::{json, Value};
@@ -118,6 +119,7 @@ fn collect_imports(body: &[ast::Stmt], module: &str, package: bool, out: &mut Ve
             }
             ast::Stmt::FunctionDef(s) => collect_imports(&s.body, module, package, out),
             ast::Stmt::ClassDef(s) => collect_imports(&s.body, module, package, out),
+            ast::Stmt::With(s) => collect_imports(&s.body, module, package, out),
             ast::Stmt::If(s) => {
                 collect_imports(&s.body, module, package, out);
                 for c in &s.elif_else_clauses {
@@ -146,10 +148,24 @@ fn collect_imports(body: &[ast::Stmt], module: &str, package: bool, out: &mut Ve
     }
 }
 
+#[derive(Clone)]
 struct Loop {
     head: usize,
-    breaks: Vec<usize>,
-    iterator: bool,
+    cleanups: usize,
+}
+
+#[derive(Clone)]
+enum Cleanup {
+    Region(usize),
+    Loop { iterator: bool },
+    Handler,
+    With(String),
+    Finally(Vec<ast::Stmt>),
+}
+
+struct ProtectedRegion {
+    start: Option<usize>,
+    ranges: Vec<(usize, usize)>,
 }
 struct Emitter<'a> {
     source: &'a Source,
@@ -159,6 +175,19 @@ struct Emitter<'a> {
     loops: Vec<Loop>,
     handlers: usize,
     temp: usize,
+    /// Comprehension targets get private slots rather than borrowing bindings.
+    /// This also preserves outer values if evaluating the body raises.
+    scopes: Vec<HashMap<String, String>>,
+    globals: HashSet<String>,
+    cells: HashSet<String>,
+    /// Generator expression frames own references to their enclosing cells.
+    /// They arrive as hidden parameters, so resuming never reads call globals.
+    capture_params: HashMap<String, String>,
+    comprehension_scope: bool,
+    with_loops: Vec<usize>,
+    cleanups: Vec<Cleanup>,
+    regions: Vec<ProtectedRegion>,
+    breaks: HashMap<usize, Vec<usize>>,
 }
 impl<'a> Emitter<'a> {
     fn new(
@@ -197,6 +226,15 @@ impl<'a> Emitter<'a> {
             loops: Vec::new(),
             handlers: 0,
             temp: 0,
+            scopes: Vec::new(),
+            globals: HashSet::new(),
+            cells: HashSet::new(),
+            capture_params: HashMap::new(),
+            comprehension_scope: false,
+            with_loops: Vec::new(),
+            cleanups: Vec::new(),
+            regions: Vec::new(),
+            breaks: HashMap::new(),
         }
     }
     fn error<T>(&self, node: &impl Ranged, message: impl Into<String>) -> Result<T> {
@@ -240,12 +278,42 @@ impl<'a> Emitter<'a> {
         self.emit("JUMP_BACKWARD", None, json!(head), "");
     }
     fn local(&mut self, name: &str) {
-        if self.function && !self.unit.varnames.iter().any(|n| n == name) {
+        if self.function
+            && !self.globals.contains(name)
+            && !self.unit.freevars.iter().any(|n| n == name)
+            && !self.capture_params.contains_key(name)
+            && !self.unit.varnames.iter().any(|n| n == name)
+        {
             self.unit.varnames.push(name.to_owned());
         }
     }
+    fn scoped_name(&self, name: &str) -> String {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name))
+            .cloned()
+            .unwrap_or_else(|| name.to_owned())
+    }
+    fn load_cell(&mut self, name: &str) {
+        if let Some(param) = self.capture_params.get(name).cloned() {
+            self.emit("LOAD_FAST", None, json!(param), &param);
+        } else {
+            self.emit("LOAD_CLOSURE", None, json!(name), name);
+        }
+    }
     fn load_name(&mut self, name: &str) {
-        let op = if self.function && self.unit.varnames.iter().any(|n| n == name) {
+        let name = self.scoped_name(name);
+        if self.capture_params.contains_key(&name) {
+            self.load_cell(&name);
+            self.constant(json!(0));
+            self.op("BINARY_SUBSCR");
+            return;
+        }
+        let name = name.as_str();
+        let op = if self.cells.contains(name) || self.unit.freevars.iter().any(|n| n == name) {
+            "LOAD_DEREF"
+        } else if self.function && self.unit.varnames.iter().any(|n| n == name) {
             "LOAD_FAST"
         } else if self.function {
             "LOAD_GLOBAL"
@@ -255,9 +323,21 @@ impl<'a> Emitter<'a> {
         self.emit(op, Some(0), json!(name), name);
     }
     fn store_name(&mut self, name: &str) {
+        let name = self.scoped_name(name);
+        if self.capture_params.contains_key(&name) {
+            self.load_cell(&name);
+            self.constant(json!(0));
+            self.op("STORE_SUBSCR");
+            return;
+        }
+        let name = name.as_str();
         self.local(name);
         self.emit(
-            if self.function {
+            if self.globals.contains(name) {
+                "STORE_GLOBAL"
+            } else if self.cells.contains(name) || self.unit.freevars.iter().any(|n| n == name) {
+                "STORE_DEREF"
+            } else if self.function {
                 "STORE_FAST"
             } else {
                 "STORE_NAME"
@@ -279,6 +359,84 @@ impl<'a> Emitter<'a> {
         }
         Ok(())
     }
+
+    fn region_start(&mut self) -> usize {
+        let id = self.regions.len();
+        self.regions.push(ProtectedRegion {
+            start: Some(self.unit.instructions.len()),
+            ranges: Vec::new(),
+        });
+        self.cleanups.push(Cleanup::Region(id));
+        id
+    }
+
+    fn region_close(&mut self, id: usize) {
+        if let Some(start) = self.regions[id].start.take() {
+            let end = self.unit.instructions.len();
+            if start < end {
+                self.regions[id].ranges.push((start, end));
+            }
+        }
+    }
+
+    fn region_leave(&mut self, id: usize) {
+        assert!(matches!(self.cleanups.pop(), Some(Cleanup::Region(found)) if found == id));
+        self.region_close(id);
+    }
+
+    fn region_finish(&mut self, id: usize, target: usize, depth: usize, lasti: bool) {
+        for &(start, end) in &self.regions[id].ranges {
+            self.unit.exception_table.push(ExceptionEntry {
+                start,
+                end,
+                target,
+                depth,
+                lasti,
+            });
+        }
+    }
+
+    /// Emit a nonlocal exit, then restore the lexical state for other paths.
+    /// Closing a region before its finally/with action prevents a cleanup
+    /// failure from entering that same cleanup a second time.
+    fn unwind(&mut self, depth: usize, finish: impl FnOnce(&mut Self)) -> Result<()> {
+        let cleanups = self.cleanups.clone();
+        let loops = self.loops.clone();
+        let handlers = self.handlers;
+        let with_loops = self.with_loops.clone();
+        let active: Vec<_> = self.regions.iter().map(|r| r.start.is_some()).collect();
+        while self.cleanups.len() > depth {
+            match self.cleanups.pop().unwrap() {
+                Cleanup::Region(id) => self.region_close(id),
+                Cleanup::Loop { iterator } => {
+                    self.loops.pop().unwrap();
+                    if iterator {
+                        self.op("POP_TOP");
+                    }
+                }
+                Cleanup::Handler => {
+                    self.op("POP_EXCEPT");
+                    self.handlers -= 1;
+                }
+                Cleanup::With(manager) => {
+                    self.with_loops.pop().unwrap();
+                    self.context_exit(&manager);
+                }
+                Cleanup::Finally(body) => self.body(&body)?,
+            }
+        }
+        finish(self);
+        self.cleanups = cleanups;
+        self.loops = loops;
+        self.handlers = handlers;
+        self.with_loops = with_loops;
+        for (id, was_active) in active.into_iter().enumerate() {
+            if was_active && self.regions[id].start.is_none() {
+                self.regions[id].start = Some(self.unit.instructions.len());
+            }
+        }
+        Ok(())
+    }
     fn bind_target(&mut self, target: &ast::Expr) {
         match target {
             ast::Expr::Name(n) => self.local(n.id.as_str()),
@@ -292,6 +450,7 @@ impl<'a> Emitter<'a> {
                     self.bind_target(e)
                 }
             }
+            ast::Expr::Starred(s) => self.bind_target(&s.value),
             _ => {}
         }
     }
@@ -309,6 +468,14 @@ impl<'a> Emitter<'a> {
                     self.bind_target(&s.target);
                     self.bindings(&s.body);
                     self.bindings(&s.orelse);
+                }
+                ast::Stmt::With(s) => {
+                    for item in &s.items {
+                        if let Some(target) = &item.optional_vars {
+                            self.bind_target(target);
+                        }
+                    }
+                    self.bindings(&s.body);
                 }
                 ast::Stmt::While(s) => {
                     self.bindings(&s.body);
@@ -359,6 +526,7 @@ impl<'a> Emitter<'a> {
     fn stmt(&mut self, stmt: &ast::Stmt) -> Result<()> {
         match stmt {
             ast::Stmt::Pass(_) => {}
+            ast::Stmt::Global(_) | ast::Stmt::Nonlocal(_) => {}
             ast::Stmt::Expr(s) => {
                 self.expr(&s.value)?;
                 self.op("POP_TOP");
@@ -421,22 +589,21 @@ impl<'a> Emitter<'a> {
                 if !self.function {
                     return self.error(s, "return outside function");
                 }
-                if self.handlers > 0 {
-                    return self.error(
-                        s,
-                        "return inside a source exception handler is not supported",
-                    );
-                }
-                if let Some(v) = &s.value {
-                    self.expr(v)?;
+                if let Some(value) = &s.value {
+                    self.expr(value)?;
                 } else {
                     self.constant(Value::Null);
                 }
-                for _ in 0..self.loops.iter().filter(|l| l.iterator).count() {
-                    self.number("SWAP", 2);
-                    self.op("POP_TOP");
+                if self.cleanups.is_empty() {
+                    self.op("RETURN_VALUE");
+                } else {
+                    let saved = self.temporary();
+                    self.store_name(&saved);
+                    self.unwind(0, |this| {
+                        this.load_name(&saved);
+                        this.op("RETURN_VALUE");
+                    })?;
                 }
-                self.op("RETURN_VALUE");
             }
             ast::Stmt::If(s) => {
                 let mut exits = Vec::new();
@@ -468,15 +635,16 @@ impl<'a> Emitter<'a> {
                 let done = self.jump("POP_JUMP_IF_FALSE");
                 self.loops.push(Loop {
                     head,
-                    breaks: Vec::new(),
-                    iterator: false,
+                    cleanups: self.cleanups.len(),
                 });
+                self.cleanups.push(Cleanup::Loop { iterator: false });
                 self.body(&s.body)?;
                 self.back(head);
                 self.patch(done);
+                self.cleanups.pop();
                 let loop_ = self.loops.pop().unwrap();
                 self.body(&s.orelse)?;
-                for j in loop_.breaks {
+                for j in self.breaks.remove(&loop_.head).unwrap_or_default() {
                     self.patch(j);
                 }
             }
@@ -491,48 +659,42 @@ impl<'a> Emitter<'a> {
                 self.store(&s.target)?;
                 self.loops.push(Loop {
                     head,
-                    breaks: Vec::new(),
-                    iterator: true,
+                    cleanups: self.cleanups.len(),
                 });
+                self.cleanups.push(Cleanup::Loop { iterator: true });
                 self.body(&s.body)?;
                 self.back(head);
                 self.patch(done);
                 self.op("END_FOR");
+                self.cleanups.pop();
                 let loop_ = self.loops.pop().unwrap();
                 self.body(&s.orelse)?;
-                for j in loop_.breaks {
+                for j in self.breaks.remove(&loop_.head).unwrap_or_default() {
                     self.patch(j);
                 }
             }
             ast::Stmt::Break(s) => {
-                if self.handlers > 0 {
-                    return self.error(s, "break inside an exception handler is unsupported");
-                }
-                let Some(l) = self.loops.last() else {
+                let Some(loop_) = self.loops.last().cloned() else {
                     return self.error(s, "break outside loop");
                 };
-                if l.iterator {
-                    self.op("POP_TOP");
-                }
-                let j = self.jump("JUMP_FORWARD");
-                self.loops.last_mut().unwrap().breaks.push(j);
+                self.unwind(loop_.cleanups, |this| {
+                    let jump = this.jump("JUMP_FORWARD");
+                    this.breaks.entry(loop_.head).or_default().push(jump);
+                })?;
             }
             ast::Stmt::Continue(s) => {
-                if self.handlers > 0 {
-                    return self.error(s, "continue inside an exception handler is unsupported");
-                }
-                let Some(l) = self.loops.last() else {
+                let Some(loop_) = self.loops.last().cloned() else {
                     return self.error(s, "continue outside loop");
                 };
-                self.back(l.head);
+                self.unwind(loop_.cleanups + 1, |this| this.back(loop_.head))?;
             }
             ast::Stmt::Raise(s) => {
-                if s.cause.is_some() {
-                    return self.error(s, "source raise from is unsupported");
-                }
                 if let Some(e) = &s.exc {
                     self.expr(e)?;
-                    self.number("RAISE_VARARGS", 1);
+                    if let Some(cause) = &s.cause {
+                        self.expr(cause)?;
+                    }
+                    self.number("RAISE_VARARGS", if s.cause.is_some() { 2 } else { 1 });
                 } else {
                     self.number("RAISE_VARARGS", 0);
                 }
@@ -591,6 +753,12 @@ impl<'a> Emitter<'a> {
                 self.op("POP_TOP");
             }
             ast::Stmt::Try(s) => self.try_stmt(s)?,
+            ast::Stmt::With(s) => {
+                if s.is_async {
+                    return self.error(s, "source async with is unsupported");
+                }
+                self.with_items(&s.items, 0, &s.body)?;
+            }
             _ => return self.error(stmt, "this statement is outside the native source subset"),
         }
         Ok(())
@@ -604,40 +772,69 @@ impl<'a> Emitter<'a> {
             }
             ast::Expr::Subscript(s) => {
                 self.expr(&s.value)?;
+                if let ast::Expr::Slice(slice) = &*s.slice {
+                    if slice.step.is_none() {
+                        for bound in [&slice.lower, &slice.upper] {
+                            if let Some(value) = bound {
+                                self.expr(value)?;
+                            } else {
+                                self.constant(Value::Null);
+                            }
+                        }
+                        self.op("STORE_SLICE");
+                        return Ok(());
+                    }
+                }
                 self.expr(&s.slice)?;
                 self.op("STORE_SUBSCR");
             }
             ast::Expr::Tuple(t) => {
-                self.number("UNPACK_SEQUENCE", t.elts.len());
-                for e in &t.elts {
-                    self.store(e)?;
-                }
+                self.unpack(&t.elts)?;
             }
             ast::Expr::List(t) => {
-                self.number("UNPACK_SEQUENCE", t.elts.len());
-                for e in &t.elts {
-                    self.store(e)?;
-                }
+                self.unpack(&t.elts)?;
             }
             _ => return self.error(target, "unsupported assignment target"),
         }
         Ok(())
     }
-    fn function_def(&mut self, s: &ast::StmtFunctionDef) -> Result<()> {
-        if self.function || s.is_async || !s.decorator_list.is_empty() {
-            return self.error(
-                s,
-                "nested, async or decorated source functions are unsupported",
-            );
+    fn unpack(&mut self, targets: &[ast::Expr]) -> Result<()> {
+        let starred: Vec<_> = targets
+            .iter()
+            .enumerate()
+            .filter(|(_, target)| matches!(target, ast::Expr::Starred(_)))
+            .collect();
+        if let Some(&(before, target)) = starred.first() {
+            if starred.len() != 1 || before > 255 {
+                return self.error(target, "unsupported starred assignment shape");
+            }
+            // UNPACK_EX's shared lowering indexes sequence storage. A source
+            // assignment may instead receive a range, string or generator.
+            self.number("BUILD_LIST", 0);
+            self.number("SWAP", 2);
+            self.append_iterated("LIST_APPEND");
+            self.number("UNPACK_EX", before | ((targets.len() - before - 1) << 8));
+        } else {
+            self.number("UNPACK_SEQUENCE", targets.len());
         }
-        if s.parameters.vararg.is_some()
-            || s.parameters.kwarg.is_some()
-            || !s.parameters.kwonlyargs.is_empty()
-        {
-            return self.error(
-                s,
-                "source variadic and keyword-only parameters are unsupported",
-            );
+        for target in targets {
+            match target {
+                ast::Expr::Starred(s) => self.store(&s.value)?,
+                _ => self.store(target)?,
+            }
+        }
+        Ok(())
+    }
+    fn function_def(&mut self, s: &ast::StmtFunctionDef) -> Result<()> {
+        self.emit_function(s, true)
+    }
+
+    fn emit_function(&mut self, s: &ast::StmtFunctionDef, bind: bool) -> Result<()> {
+        if s.is_async {
+            return self.error(s, "source async functions are unsupported");
+        }
+        if !s.parameters.kwonlyargs.is_empty() {
+            return self.error(s, "source keyword-only parameters are unsupported");
         }
         let mut params = Vec::new();
         let mut defaults = Vec::new();
@@ -649,18 +846,54 @@ impl<'a> Emitter<'a> {
         {
             params.push(p.parameter.name.to_string());
             if let Some(d) = &p.default {
-                let Some(v) = literal(d) else {
-                    return self.error(&**d, "source defaults must be constants");
-                };
-                defaults.push(v);
+                defaults.push(d.as_ref());
             }
         }
+        if self.function
+            && defaults
+                .iter()
+                .any(|d| literal(d).is_none_or(|v| v.is_array() || v.is_object()))
+        {
+            return self.error(
+                s,
+                "nested source functions require scalar constant defaults",
+            );
+        }
+        for decorator in &s.decorator_list {
+            let supported = match &decorator.expression {
+                ast::Expr::Name(n) => matches!(
+                    n.id.as_str(),
+                    "property" | "staticmethod" | "classmethod" | "abstractmethod"
+                ),
+                ast::Expr::Attribute(a) => matches!(a.attr.as_str(), "property" | "abstractmethod"),
+                _ => false,
+            };
+            if !self.function && !self.unit.is_module_body && !supported {
+                return self.error(decorator, "this source function decorator is unsupported");
+            }
+            self.expr(&decorator.expression)?;
+        }
         let scope = self.unit.name.split_once(':').unwrap().1;
-        let qual = if scope == "<module>" {
+        let mut qual = if scope == "<module>" {
             s.name.to_string()
+        } else if self.function {
+            format!("{scope}.<locals>.{}", s.name)
         } else {
             format!("{scope}.{}", s.name)
         };
+        let mut code_name = s.name.to_string();
+        if self.function
+            && self
+                .children
+                .iter()
+                .any(|unit| unit.name == format!("{}:{qual}", self.unit.module))
+        {
+            // Both function values can remain live after rebinding the name.
+            // Give repeated nested definitions distinct code units.
+            code_name = format!("<def{}_{}>", self.temp, s.name);
+            self.temp += 1;
+            qual = format!("{scope}.<locals>.{code_name}");
+        }
         let mut child = Self::new(
             self.source,
             &self.unit.module,
@@ -669,20 +902,128 @@ impl<'a> Emitter<'a> {
             true,
             params,
         );
+        child.unit.vararg_name = s.parameters.vararg.as_ref().map(|p| p.name.to_string());
+        child.unit.kwarg_name = s.parameters.kwarg.as_ref().map(|p| p.name.to_string());
+        for name in [
+            child.unit.vararg_name.clone(),
+            child.unit.kwarg_name.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            child.local(&name);
+        }
+        let mut facts = FunctionFacts::default();
+        facts.visit_body(&s.body);
+        let lexical = LexicalFacts::function(s);
+        child.globals = lexical.globals.clone();
+        for name in lexical.free() {
+            if self.scoped_name(&name) != name {
+                return self.error(
+                    s,
+                    "source closures over comprehension targets are unsupported",
+                );
+            }
+            if self.function
+                && (self.unit.varnames.contains(&name)
+                    || self.unit.freevars.contains(&name)
+                    || self.capture_params.contains_key(&name))
+            {
+                child.unit.freevars.push(name);
+            } else if lexical.nonlocals.contains(&name) {
+                return self.error(s, format!("nonlocal '{name}' has no enclosing binding"));
+            }
+        }
+        child.unit.freevars.sort();
+        if facts.generator && !child.unit.freevars.is_empty() {
+            return self.error(
+                s,
+                "source generator functions with captured variables are unsupported",
+            );
+        }
+        let mut bound: Vec<_> = lexical.bound.iter().collect();
+        bound.sort();
+        for name in bound {
+            if !child.globals.contains(name) && !lexical.nonlocals.contains(name) {
+                child.local(name);
+            }
+        }
+        child.cells = lexical
+            .captured
+            .intersection(&lexical.bound)
+            .filter(|name| !lexical.globals.contains(*name) && !lexical.nonlocals.contains(*name))
+            .cloned()
+            .collect();
+        if !child.unit.freevars.is_empty() {
+            child.number("COPY_FREE_VARS", child.unit.freevars.len());
+        }
+        let mut cells: Vec<_> = child.cells.iter().cloned().collect();
+        cells.sort();
+        for name in cells {
+            child.emit("MAKE_CELL", None, json!(name), &name);
+        }
+        child.unit.is_generator = facts.generator;
+        if facts.generator {
+            child.op("RETURN_GENERATOR");
+            child.op("POP_TOP");
+            child.number("RESUME", 0);
+        }
+        let start = child.unit.instructions.len();
         child.bindings(&s.body);
         child.body(&s.body)?;
         child.emit("RETURN_CONST", None, Value::Null, "");
+        if facts.generator {
+            let end = child.unit.instructions.len();
+            child.emit(
+                "CALL_INTRINSIC_1",
+                None,
+                Value::Null,
+                "INTRINSIC_STOPITERATION_ERROR",
+            );
+            child.number("RERAISE", 1);
+            child.unit.exception_table.push(ExceptionEntry {
+                start,
+                end,
+                target: end,
+                depth: 0,
+                lasti: true,
+            });
+        }
+        let captures = child.unit.freevars.clone();
         self.children.push(child.unit);
         self.children.extend(child.children);
-        let flags = if defaults.is_empty() {
+        let mut flags = if defaults.is_empty() {
             0
         } else {
-            self.constant(Value::Array(defaults));
+            if let Some(values) = defaults
+                .iter()
+                .map(|d| literal(d))
+                .collect::<Option<Vec<_>>>()
+            {
+                self.constant(Value::Array(values));
+            } else {
+                for value in &defaults {
+                    self.expr(value)?;
+                }
+                self.number("BUILD_TUPLE", defaults.len());
+            }
             1
         };
-        self.constant(json!(format!("<code object {} at source>", s.name)));
+        if !captures.is_empty() {
+            for name in &captures {
+                self.load_cell(name);
+            }
+            self.number("BUILD_TUPLE", captures.len());
+            flags |= 8;
+        }
+        self.constant(json!(format!("<code object {code_name} at source>")));
         self.number("MAKE_FUNCTION", flags);
-        self.store_name(s.name.as_str());
+        for _ in &s.decorator_list {
+            self.number("CALL", 0);
+        }
+        if bind {
+            self.store_name(s.name.as_str());
+        }
         Ok(())
     }
     fn class_def(&mut self, s: &ast::StmtClassDef) -> Result<()> {
@@ -702,7 +1043,12 @@ impl<'a> Emitter<'a> {
                 ast::Stmt::FunctionDef(_) | ast::Stmt::Pass(_) => {}
                 ast::Stmt::Expr(e) if matches!(&*e.value, ast::Expr::StringLiteral(_)) => {}
                 ast::Stmt::Assign(a)
-                    if literal(&a.value).is_some()
+                    if (literal(&a.value).is_some()
+                        || matches!(&*a.value, ast::Expr::Name(_))
+                        || matches!(&*a.value, ast::Expr::Call(c)
+                            if c.arguments.args.is_empty() && c.arguments.keywords.is_empty()
+                            && (matches!(&*c.func, ast::Expr::Name(n) if n.id.as_str() == "auto")
+                                || matches!(&*c.func, ast::Expr::Attribute(a) if a.attr.as_str() == "auto"))))
                         && a.targets.iter().all(|t| matches!(t, ast::Expr::Name(_))) => {}
                 _ => {
                     return self.error(
@@ -737,6 +1083,28 @@ impl<'a> Emitter<'a> {
         self.store_name(s.name.as_str());
         Ok(())
     }
+    fn compare(&mut self, op: &ast::CmpOp) {
+        match op {
+            ast::CmpOp::Is | ast::CmpOp::IsNot => {
+                self.number("IS_OP", usize::from(*op == ast::CmpOp::IsNot))
+            }
+            ast::CmpOp::In | ast::CmpOp::NotIn => {
+                self.number("CONTAINS_OP", usize::from(*op == ast::CmpOp::NotIn))
+            }
+            _ => {
+                let repr = match op {
+                    ast::CmpOp::Eq => "==",
+                    ast::CmpOp::NotEq => "!=",
+                    ast::CmpOp::Lt => "<",
+                    ast::CmpOp::LtE => "<=",
+                    ast::CmpOp::Gt => ">",
+                    ast::CmpOp::GtE => ">=",
+                    _ => unreachable!(),
+                };
+                self.emit("COMPARE_OP", None, Value::Null, repr);
+            }
+        }
+    }
     fn binary(&mut self, op: ast::Operator, inplace: bool) {
         let op = match op {
             ast::Operator::Add => "+",
@@ -761,7 +1129,7 @@ impl<'a> Emitter<'a> {
         self.emit("BINARY_OP", None, Value::Null, &repr);
     }
     fn sequence(&mut self, items: &[ast::Expr], tuple: bool) -> Result<()> {
-        if items.len() <= 64 {
+        if items.len() <= 64 && !items.iter().any(|e| matches!(e, ast::Expr::Starred(_))) {
             for item in items {
                 self.expr(item)?;
             }
@@ -773,8 +1141,12 @@ impl<'a> Emitter<'a> {
             // Do not put an entire large literal on the bounded scratch stack.
             self.number("BUILD_LIST", 0);
             for item in items {
-                self.expr(item)?;
-                self.number("LIST_APPEND", 1);
+                if let ast::Expr::Starred(s) = item {
+                    self.extend_starred(&s.value, "LIST_APPEND")?;
+                } else {
+                    self.expr(item)?;
+                    self.number("LIST_APPEND", 1);
+                }
             }
             if tuple {
                 self.emit(
@@ -788,12 +1160,402 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
+    fn extend_starred(&mut self, iterable: &ast::Expr, append: &str) -> Result<()> {
+        // The shared bulk-extension instructions assume sequence storage.
+        // A starred display/call accepts any supported iterable instead.
+        self.expr(iterable)?;
+        self.append_iterated(append);
+        Ok(())
+    }
+
+    fn append_iterated(&mut self, append: &str) {
+        self.op("GET_ITER");
+        let head = self.unit.instructions.len();
+        let done = self.jump("FOR_ITER");
+        self.number(append, 2);
+        self.back(head);
+        self.patch(done);
+        self.op("END_FOR");
+    }
+
+    fn comprehension(
+        &mut self,
+        generators: &[ast::Comprehension],
+        element: &ast::Expr,
+        key: Option<&ast::Expr>,
+        kind: &str,
+    ) -> Result<()> {
+        if generators.iter().any(|g| g.is_async) {
+            return self.error(
+                element,
+                "source asynchronous comprehensions are unsupported",
+            );
+        }
+        self.number(
+            match kind {
+                "dict" => "BUILD_MAP",
+                "set" => "BUILD_SET",
+                _ => "BUILD_LIST",
+            },
+            0,
+        );
+        // Python evaluates the outermost iterable in the enclosing scope.
+        self.expr(&generators[0].iter)?;
+        self.op("GET_ITER");
+        let mut names = Vec::new();
+        for generator in generators {
+            comprehension_names(&generator.target, &mut names);
+        }
+        let mut scope = HashMap::new();
+        for name in names {
+            if !scope.contains_key(&name) {
+                scope.insert(name, self.temporary());
+            }
+        }
+        self.scopes.push(scope);
+        self.comprehension_loop(generators, 0, element, key, kind)?;
+        self.scopes.pop();
+        Ok(())
+    }
+
+    fn comprehension_loop(
+        &mut self,
+        generators: &[ast::Comprehension],
+        index: usize,
+        element: &ast::Expr,
+        key: Option<&ast::Expr>,
+        kind: &str,
+    ) -> Result<()> {
+        let generator = &generators[index];
+        if index > 0 {
+            self.expr(&generator.iter)?;
+            self.op("GET_ITER");
+        }
+        let head = self.unit.instructions.len();
+        let done = self.jump("FOR_ITER");
+        self.store(&generator.target)?;
+        for condition in &generator.ifs {
+            self.expr(condition)?;
+            self.emit("POP_JUMP_IF_FALSE", None, json!(head), "");
+        }
+        if index + 1 < generators.len() {
+            self.comprehension_loop(generators, index + 1, element, key, kind)?;
+        } else {
+            if let Some(key) = key {
+                self.expr(key)?;
+            }
+            self.expr(element)?;
+            if kind == "generator" {
+                self.number("YIELD_VALUE", 1);
+                self.number("RESUME", 1);
+                self.op("POP_TOP");
+            } else {
+                self.number(
+                    match kind {
+                        "dict" => "MAP_ADD",
+                        "set" => "SET_ADD",
+                        _ => "LIST_APPEND",
+                    },
+                    generators.len() + 1,
+                );
+            }
+        }
+        self.back(head);
+        self.patch(done);
+        self.op("END_FOR");
+        Ok(())
+    }
+
+    fn generator_expression(&mut self, s: &ast::ExprGenerator) -> Result<()> {
+        if s.generators.iter().any(|g| g.is_async) {
+            return self.error(
+                s,
+                "source asynchronous generator expressions are unsupported",
+            );
+        }
+        let name = format!("<genexpr{}>", self.temp);
+        self.temp += 1;
+        let scope = self.unit.name.split_once(':').unwrap().1;
+        let qual = if scope == "<module>" {
+            name.clone()
+        } else if self.function {
+            format!("{scope}.<locals>.{name}")
+        } else {
+            format!("{scope}.{name}")
+        };
+        let mut child = Self::new(
+            self.source,
+            &self.unit.module,
+            &qual,
+            self.unit.is_package,
+            true,
+            vec![".0".to_owned()],
+        );
+        for generator in &s.generators {
+            child.bind_target(&generator.target);
+        }
+        let mut lexical = LexicalFacts::default();
+        for (index, generator) in s.generators.iter().enumerate() {
+            lexical.visit_expr(&generator.target);
+            if index > 0 {
+                lexical.visit_expr(&generator.iter);
+            }
+            for condition in &generator.ifs {
+                lexical.visit_expr(condition);
+            }
+        }
+        lexical.visit_expr(&s.elt);
+        let mut captures = Vec::new();
+        for name in lexical.free() {
+            if self.scoped_name(&name) != name {
+                return self.error(
+                    s,
+                    "source generator expressions capturing comprehension targets are unsupported",
+                );
+            }
+            if self.function
+                && (self.unit.varnames.contains(&name)
+                    || self.unit.freevars.contains(&name)
+                    || self.capture_params.contains_key(&name))
+            {
+                captures.push(name);
+            }
+        }
+        captures.sort();
+        // Pass the cells, not their present contents: later writes and writes
+        // made after suspension must be visible to this generator.
+        for (index, name) in captures.iter().enumerate() {
+            let param = format!(".capture{index}");
+            child.unit.varnames.insert(index + 1, param.clone());
+            child.capture_params.insert(name.clone(), param);
+        }
+        child.unit.arg_count = 1 + captures.len();
+        child.unit.positional_count = child.unit.arg_count;
+        child.comprehension_scope = true;
+        child.cells = lexical
+            .captured
+            .intersection(&lexical.bound)
+            .cloned()
+            .collect();
+        child.unit.is_generator = true;
+        child.op("RETURN_GENERATOR");
+        child.op("POP_TOP");
+        child.number("RESUME", 0);
+        let mut cells: Vec<_> = child.cells.iter().cloned().collect();
+        cells.sort();
+        for name in cells {
+            child.emit("MAKE_CELL", None, json!(name), &name);
+        }
+        let start = child.unit.instructions.len();
+        child.load_name(".0");
+        child.op("GET_ITER");
+        child.comprehension_loop(&s.generators, 0, &s.elt, None, "generator")?;
+        child.emit("RETURN_CONST", None, Value::Null, "");
+        let end = child.unit.instructions.len();
+        child.emit(
+            "CALL_INTRINSIC_1",
+            None,
+            Value::Null,
+            "INTRINSIC_STOPITERATION_ERROR",
+        );
+        child.number("RERAISE", 1);
+        child.unit.exception_table.push(ExceptionEntry {
+            start,
+            end,
+            target: end,
+            depth: 0,
+            lasti: true,
+        });
+        let qualified = child.unit.name.clone();
+        self.children.push(child.unit);
+        self.children.extend(child.children);
+        self.expr(&s.generators[0].iter)?;
+        self.op("GET_ITER");
+        for name in &captures {
+            self.load_cell(name);
+        }
+        // This normalized source operation builds the existing MakeGenerator
+        // IR directly. Hidden cell arguments become ordinary heap-frame slots;
+        // no ambient current-closure state can change them before first resume.
+        self.emit(
+            "SOURCE_MAKE_GENERATOR",
+            Some((captures.len() + 1) as i64),
+            json!(qualified),
+            "",
+        );
+        Ok(())
+    }
+
+    fn fstring_elements(&mut self, elements: &ast::InterpolatedStringElements) -> Result<usize> {
+        let mut count = 0;
+        for element in elements {
+            match element {
+                ast::InterpolatedStringElement::Literal(literal) => {
+                    self.constant(json!(literal.value.as_ref()));
+                    count += 1;
+                }
+                ast::InterpolatedStringElement::Interpolation(value) => {
+                    if let Some(text) = &value.debug_text {
+                        self.constant(json!(text.as_str()));
+                        count += 1;
+                    }
+                    self.expr(&value.expression)?;
+                    let mut flags = match value.conversion {
+                        ast::ConversionFlag::None
+                            if value.debug_text.is_some() && value.format_spec.is_none() =>
+                        {
+                            2
+                        }
+                        ast::ConversionFlag::None => 0,
+                        ast::ConversionFlag::Str => 1,
+                        ast::ConversionFlag::Repr => 2,
+                        ast::ConversionFlag::Ascii => {
+                            return self.error(value, "f-string !a conversion is not supported")
+                        }
+                    };
+                    if let Some(spec) = &value.format_spec {
+                        // Keep literal specs constant for the shared formatter's
+                        // validation; computed specs still receive a named refusal.
+                        if spec
+                            .elements
+                            .iter()
+                            .all(|e| matches!(e, ast::InterpolatedStringElement::Literal(_)))
+                        {
+                            let mut text = String::new();
+                            for element in &spec.elements {
+                                if let ast::InterpolatedStringElement::Literal(value) = element {
+                                    text.push_str(&value.value);
+                                }
+                            }
+                            self.constant(json!(text));
+                        } else {
+                            return self
+                                .error(value, "computed f-string format spec is not supported");
+                        }
+                        flags |= 4;
+                    }
+                    self.number("FORMAT_VALUE", flags);
+                    count += 1;
+                }
+            }
+        }
+        Ok(count)
+    }
+
+    fn lambda_expression(&mut self, s: &ast::ExprLambda) -> Result<()> {
+        let parameters = s.parameters.clone().unwrap_or_default();
+        // Function values currently identify a unit rather than owning an
+        // independent defaults table. Dynamic defaults would make two lambdas
+        // from the same expression overwrite each other's captured values.
+        if parameters.iter_non_variadic_params().any(|p| {
+            p.default.as_ref().is_some_and(|d| {
+                literal(d).is_none_or(|value| value.is_array() || value.is_object())
+            })
+        }) {
+            return self.error(s, "source lambdas require scalar constant defaults");
+        }
+        let mut facts = FunctionFacts::default();
+        facts.visit_expr(&s.body);
+        if facts.generator {
+            return self.error(s, "source generator lambdas are unsupported");
+        }
+        let name = format!("<lambda{}>", self.temp);
+        self.temp += 1;
+        let function = ast::StmtFunctionDef {
+            node_index: ast::AtomicNodeIndex::NONE,
+            range: s.range,
+            is_async: false,
+            decorator_list: Default::default(),
+            name: ast::Identifier::new(name, s.range),
+            type_params: None,
+            parameters,
+            returns: None,
+            body: vec![ast::Stmt::Return(ast::StmtReturn {
+                node_index: ast::AtomicNodeIndex::NONE,
+                range: s.range,
+                value: Some(s.body.clone()),
+            })]
+            .into_iter()
+            .collect(),
+        };
+        self.emit_function(&function, false)
+    }
+
     fn expr(&mut self, expr: &ast::Expr) -> Result<()> {
         if let Some(v) = literal(expr) {
             self.constant(v);
             return Ok(());
         }
         match expr {
+            ast::Expr::Lambda(s) => self.lambda_expression(s)?,
+            ast::Expr::Generator(s) => self.generator_expression(s)?,
+            ast::Expr::YieldFrom(s) => {
+                if !self.with_loops.is_empty() {
+                    return self.error(s, "source yield inside with is unsupported");
+                }
+                if !self.unit.is_generator {
+                    return self.error(s, "yield from outside a generator function");
+                }
+                self.expr(&s.value)?;
+                self.op("GET_YIELD_FROM_ITER");
+                self.constant(Value::Null);
+                let head = self.unit.instructions.len();
+                let done = self.jump("SEND");
+                self.number("YIELD_VALUE", 2);
+                self.number("RESUME", 2);
+                self.back(head);
+                self.patch(done);
+                self.op("END_SEND");
+            }
+            ast::Expr::Yield(s) => {
+                if !self.with_loops.is_empty() {
+                    return self.error(s, "source yield inside with is unsupported");
+                }
+                if !self.unit.is_generator {
+                    return self.error(s, "yield outside a generator function");
+                }
+                if let Some(value) = &s.value {
+                    self.expr(value)?;
+                } else {
+                    self.constant(Value::Null);
+                }
+                self.number("YIELD_VALUE", 1);
+                self.number("RESUME", 1);
+            }
+            ast::Expr::ListComp(s) => self.comprehension(&s.generators, &s.elt, None, "list")?,
+            ast::Expr::SetComp(s) => self.comprehension(&s.generators, &s.elt, None, "set")?,
+            ast::Expr::DictComp(s) => {
+                let Some(key) = &s.key else {
+                    return self.error(s, "source dictionary unpacking is unsupported");
+                };
+                self.comprehension(&s.generators, &s.value, Some(key), "dict")?;
+            }
+            ast::Expr::FString(s) => {
+                let mut count = 0;
+                for part in s.value.iter() {
+                    match part {
+                        ast::FStringPart::Literal(value) => {
+                            self.constant(json!(value.value.as_ref()));
+                            count += 1;
+                        }
+                        ast::FStringPart::FString(value) => {
+                            count += self.fstring_elements(&value.elements)?;
+                        }
+                    }
+                }
+                self.number("BUILD_STRING", count);
+            }
+            ast::Expr::Named(s) => {
+                if self.comprehension_scope || !self.scopes.is_empty() {
+                    return self.error(
+                        s,
+                        "source assignment expressions inside comprehensions are unsupported",
+                    );
+                }
+                self.expr(&s.value)?;
+                self.number("COPY", 1);
+                self.store(&s.target)?;
+            }
             ast::Expr::Name(n) => self.load_name(n.id.as_str()),
             ast::Expr::Attribute(a) => {
                 self.expr(&a.value)?;
@@ -836,10 +1598,22 @@ impl<'a> Emitter<'a> {
             ast::Expr::List(s) => self.sequence(&s.elts, false)?,
             ast::Expr::Tuple(s) => self.sequence(&s.elts, true)?,
             ast::Expr::Set(s) => {
-                for e in &s.elts {
-                    self.expr(e)?;
+                if !s.elts.iter().any(|e| matches!(e, ast::Expr::Starred(_))) {
+                    for item in &s.elts {
+                        self.expr(item)?;
+                    }
+                    self.number("BUILD_SET", s.elts.len());
+                    return Ok(());
                 }
-                self.number("BUILD_SET", s.elts.len());
+                self.number("BUILD_SET", 0);
+                for item in &s.elts {
+                    if let ast::Expr::Starred(s) = item {
+                        self.extend_starred(&s.value, "SET_ADD")?;
+                    } else {
+                        self.expr(item)?;
+                        self.number("SET_ADD", 1);
+                    }
+                }
             }
             ast::Expr::Dict(s) => {
                 for pair in &s.items {
@@ -854,13 +1628,50 @@ impl<'a> Emitter<'a> {
             ast::Expr::Call(s) => {
                 match &*s.func {
                     ast::Expr::Attribute(a) => {
-                        self.expr(&a.value)?;
-                        self.emit("LOAD_METHOD", Some(1), json!(a.attr.as_str()), "");
+                        let super_call = matches!(&*a.value, ast::Expr::Call(call)
+                            if matches!(&*call.func, ast::Expr::Name(n) if n.id.as_str() == "super")
+                            && call.arguments.args.is_empty() && call.arguments.keywords.is_empty());
+                        if super_call
+                            && self.function
+                            && !self.unit.varnames.iter().any(|n| n == "super")
+                        {
+                            // Use the same explicit receiver shape as CPython's
+                            // zero-argument super(), resolved by the shared MRO.
+                            self.load_name("super");
+                            self.emit("LOAD_DEREF", None, json!("__class__"), "");
+                            let receiver =
+                                self.unit.varnames.first().cloned().ok_or_else(|| {
+                                    self.source.diagnose(
+                                        Span::new(
+                                            s.range().start().to_usize(),
+                                            s.range().end().to_usize(),
+                                        ),
+                                        "super() requires a receiver",
+                                    )
+                                })?;
+                            self.load_name(&receiver);
+                            self.emit("LOAD_SUPER_ATTR", Some(1), json!(a.attr.as_str()), "");
+                        } else {
+                            self.expr(&a.value)?;
+                            self.emit("LOAD_METHOD", Some(1), json!(a.attr.as_str()), "");
+                        }
                     }
                     _ => {
                         self.op("PUSH_NULL");
                         self.expr(&s.func)?;
                     }
+                }
+                if s.arguments
+                    .args
+                    .iter()
+                    .any(|a| matches!(a, ast::Expr::Starred(_)))
+                {
+                    if !s.arguments.keywords.is_empty() {
+                        return self.error(s, "source starred calls with keywords are unsupported");
+                    }
+                    self.sequence(&s.arguments.args, true)?;
+                    self.number("CALL_FUNCTION_EX", 0);
+                    return Ok(());
                 }
                 for a in &s.arguments.args {
                     self.expr(a)?;
@@ -879,6 +1690,13 @@ impl<'a> Emitter<'a> {
                 self.number("CALL", s.arguments.args.len() + s.arguments.keywords.len());
             }
             ast::Expr::Compare(s) => {
+                if s.ops.len() == 1 {
+                    self.expr(&s.left)?;
+                    self.expr(&s.comparators[0])?;
+                    self.compare(&s.ops[0]);
+                    return Ok(());
+                }
+
                 // Spill intermediate operands to evaluate chained comparisons once.
                 self.expr(&s.left)?;
                 let left = self.temporary();
@@ -891,26 +1709,7 @@ impl<'a> Emitter<'a> {
                         self.number("COPY", 1);
                         self.store_name(&left);
                     }
-                    match op {
-                        ast::CmpOp::Is | ast::CmpOp::IsNot => {
-                            self.number("IS_OP", usize::from(*op == ast::CmpOp::IsNot))
-                        }
-                        ast::CmpOp::In | ast::CmpOp::NotIn => {
-                            self.number("CONTAINS_OP", usize::from(*op == ast::CmpOp::NotIn))
-                        }
-                        _ => {
-                            let repr = match op {
-                                ast::CmpOp::Eq => "==",
-                                ast::CmpOp::NotEq => "!=",
-                                ast::CmpOp::Lt => "<",
-                                ast::CmpOp::LtE => "<=",
-                                ast::CmpOp::Gt => ">",
-                                ast::CmpOp::GtE => ">=",
-                                _ => unreachable!(),
-                            };
-                            self.emit("COMPARE_OP", None, Value::Null, repr);
-                        }
-                    }
+                    self.compare(op);
                     if i + 1 < s.ops.len() {
                         self.number("COPY", 1);
                         jumps.push(self.jump("POP_JUMP_IF_FALSE"));
@@ -948,89 +1747,377 @@ impl<'a> Emitter<'a> {
                 self.expr(&s.orelse)?;
                 self.patch(done);
             }
-            _ => return self.error(expr, "this expression is outside the native source subset"),
+            _ => {
+                let feature = match expr {
+                    ast::Expr::Generator(_) => "generator expressions",
+                    ast::Expr::YieldFrom(_) => "yield from",
+                    ast::Expr::Lambda(_) => "lambda expressions",
+                    ast::Expr::Starred(_) => "starred expressions",
+                    ast::Expr::Named(_) => "assignment expressions",
+                    ast::Expr::Await(_) => "await expressions",
+                    ast::Expr::NumberLiteral(_) => "complex or out-of-domain numeric literals",
+                    ast::Expr::BytesLiteral(_) => "bytes literals",
+                    _ => "this expression",
+                };
+                return self.error(
+                    expr,
+                    format!("source {feature} are outside the native source subset"),
+                );
+            }
         }
         Ok(())
     }
-    fn try_stmt(&mut self, s: &ast::StmtTry) -> Result<()> {
-        if !s.finalbody.is_empty() || s.is_star {
-            return self.error(s, "source finally and except* are unsupported");
+    fn context_exit(&mut self, manager: &str) {
+        self.load_name(manager);
+        self.op("BEFORE_WITH");
+        self.op("POP_TOP");
+        for _ in 0..3 {
+            self.constant(Value::Null);
         }
-        let depth = self.loops.iter().filter(|l| l.iterator).count() + self.handlers;
-        let start = self.unit.instructions.len();
+        self.number("CALL", 2);
+        self.op("POP_TOP");
+    }
+
+    fn operand_depth(&self) -> usize {
+        self.cleanups
+            .iter()
+            .filter(|c| matches!(c, Cleanup::Loop { iterator: true } | Cleanup::Handler))
+            .count()
+    }
+
+    fn with_items(
+        &mut self,
+        items: &[ast::WithItem],
+        index: usize,
+        body: &[ast::Stmt],
+    ) -> Result<()> {
+        if index == items.len() {
+            return self.body(body);
+        }
+        let item = &items[index];
+        self.expr(&item.context_expr)?;
+        let manager = self.temporary();
+        self.store_name(&manager);
+        let depth = self.operand_depth();
+        self.cleanups.push(Cleanup::With(manager.clone()));
+        let protected = self.region_start();
+        self.op("NOP");
+        if let Some(target) = &item.optional_vars {
+            self.load_name(&manager);
+            self.store(target)?;
+        }
+        self.with_loops.push(self.loops.len());
+        self.with_items(items, index + 1, body)?;
+        self.with_loops.pop();
+        self.region_leave(protected);
+        self.cleanups.pop();
+        self.context_exit(&manager);
+        let done = self.jump("JUMP_FORWARD");
+        let target = self.unit.instructions.len();
+        self.context_exit(&manager);
+        self.number("RERAISE", 0);
+        self.region_finish(protected, target, depth, false);
+        self.patch(done);
+        Ok(())
+    }
+
+    fn finally_stmt(&mut self, s: &ast::StmtTry) -> Result<()> {
+        let depth = self.operand_depth();
+        self.cleanups.push(Cleanup::Finally(s.finalbody.to_vec()));
+        let protected = self.region_start();
+        self.op("NOP");
+        if s.handlers.is_empty() {
+            self.body(&s.body)?;
+        } else {
+            let mut inner = s.clone();
+            inner.finalbody.clear();
+            self.try_stmt(&inner)?;
+        }
+        self.region_leave(protected);
+        self.cleanups.pop();
+        self.body(&s.finalbody)?;
+        let done = self.jump("JUMP_FORWARD");
+
+        // Keep the original exception in a private slot while user cleanup
+        // runs with it as the active exception (including bare re-raises).
+        let target = self.unit.instructions.len();
+        self.op("PUSH_EXC_INFO");
+        self.handlers += 1;
+        self.cleanups.push(Cleanup::Handler);
+        let saved = self.temporary();
+        self.store_name(&saved);
+        let handler = self.region_start();
+        self.op("NOP");
+        self.body(&s.finalbody)?;
+        self.region_leave(handler);
+        self.cleanups.pop();
+        self.handlers -= 1;
+        self.op("POP_EXCEPT");
+        self.load_name(&saved);
+        self.number("RAISE_VARARGS", 1);
+        let cleanup = self.unit.instructions.len();
+        self.number("COPY", 3);
+        self.op("POP_EXCEPT");
+        self.number("RERAISE", 1);
+        self.region_finish(handler, cleanup, depth + 1, true);
+        self.region_finish(protected, target, depth, false);
+        self.patch(done);
+        Ok(())
+    }
+
+    fn try_stmt(&mut self, s: &ast::StmtTry) -> Result<()> {
+        if s.is_star {
+            return self.error(s, "source except* is unsupported");
+        }
+        if !s.finalbody.is_empty() {
+            return self.finally_stmt(s);
+        }
+        let depth = self.operand_depth();
+        let protected = self.region_start();
         self.op("NOP");
         self.body(&s.body)?;
-        let end = self.unit.instructions.len();
+        self.region_leave(protected);
         self.body(&s.orelse)?;
         let mut exits = vec![self.jump("JUMP_FORWARD")];
         let target = self.unit.instructions.len();
-        self.unit.exception_table.push(ExceptionEntry {
-            start,
-            end,
-            target,
-            depth,
-            lasti: false,
-        });
+        self.region_finish(protected, target, depth, false);
         self.op("PUSH_EXC_INFO");
         self.handlers += 1;
-        let mut cleanup_ranges = Vec::new();
-        let protected_start = target;
+        self.cleanups.push(Cleanup::Handler);
+        let handler_region = self.region_start();
         for handler in &s.handlers {
             let ast::ExceptHandler::ExceptHandler(h) = handler;
-            let mut next = None;
-            if let Some(t) = &h.type_ {
+            let next = if let Some(t) = &h.type_ {
                 self.expr(t)?;
                 self.op("CHECK_EXC_MATCH");
-                next = Some(self.jump("POP_JUMP_IF_FALSE"));
-            }
+                Some(self.jump("POP_JUMP_IF_FALSE"))
+            } else {
+                None
+            };
             if let Some(n) = &h.name {
                 self.store_name(n.as_str());
             } else {
                 self.op("POP_TOP");
             }
             self.body(&h.body)?;
-            let body_end = self.unit.instructions.len();
+            self.region_close(handler_region);
             self.op("POP_EXCEPT");
             exits.push(self.jump("JUMP_FORWARD"));
-            cleanup_ranges.push((protected_start, body_end));
             if let Some(j) = next {
                 self.patch(j);
             }
+            self.regions[handler_region].start = Some(self.unit.instructions.len());
         }
-        self.handlers -= 1;
         self.number("RERAISE", 0);
-        // Restore the enclosing handler on a new error or unmatched clause.
+        self.region_leave(handler_region);
+        self.cleanups.pop();
+        self.handlers -= 1;
         let cleanup = self.unit.instructions.len();
         self.number("COPY", 3);
         self.op("POP_EXCEPT");
         self.number("RERAISE", 1);
-        // Cover handler code, excluding POP_EXCEPT (which already restores it).
-        let mut begin = target;
-        for (_, end) in cleanup_ranges {
-            if begin < end {
-                self.unit.exception_table.push(ExceptionEntry {
-                    start: begin,
-                    end,
-                    target: cleanup,
-                    depth: depth + 1,
-                    lasti: true,
-                });
-            }
-            begin = end + 2;
-        }
-        if begin < cleanup {
-            self.unit.exception_table.push(ExceptionEntry {
-                start: begin,
-                end: cleanup,
-                target: cleanup,
-                depth: depth + 1,
-                lasti: true,
-            });
-        }
+        self.region_finish(handler_region, cleanup, depth + 1, true);
         for j in exits {
             self.patch(j);
         }
         Ok(())
+    }
+}
+
+/// Lexical names for one function, including references forwarded to children.
+/// Comprehension targets belong to a separate scope; defaults and decorators
+/// execute in the defining scope rather than in the new function.
+#[derive(Default)]
+struct LexicalFacts {
+    bound: HashSet<String>,
+    loaded: HashSet<String>,
+    captured: HashSet<String>,
+    globals: HashSet<String>,
+    nonlocals: HashSet<String>,
+}
+impl LexicalFacts {
+    fn parameters(&mut self, params: &ast::Parameters) {
+        self.bound.extend(
+            params
+                .iter_non_variadic_params()
+                .map(|p| p.parameter.name.to_string()),
+        );
+        self.bound
+            .extend(params.vararg.iter().map(|p| p.name.to_string()));
+        self.bound
+            .extend(params.kwarg.iter().map(|p| p.name.to_string()));
+    }
+    fn function(s: &ast::StmtFunctionDef) -> Self {
+        let mut facts = Self::default();
+        facts.parameters(&s.parameters);
+        facts.visit_body(&s.body);
+        facts
+    }
+    fn free(&self) -> HashSet<String> {
+        self.loaded
+            .union(&self.captured)
+            .chain(self.nonlocals.iter())
+            .filter(|n| {
+                (!self.bound.contains(*n) || self.nonlocals.contains(*n))
+                    && !self.globals.contains(*n)
+            })
+            .cloned()
+            .collect()
+    }
+    fn defaults(&mut self, params: &ast::Parameters) {
+        for p in params.iter_non_variadic_params() {
+            if let Some(default) = &p.default {
+                self.visit_expr(default);
+            }
+        }
+    }
+    fn comprehension(
+        &mut self,
+        generators: &[ast::Comprehension],
+        element: &ast::Expr,
+        key: Option<&ast::Expr>,
+        lazy: bool,
+    ) {
+        self.visit_expr(&generators[0].iter);
+        let mut child = Self::default();
+        for (index, generator) in generators.iter().enumerate() {
+            child.visit_expr(&generator.target);
+            if index > 0 {
+                child.visit_expr(&generator.iter);
+            }
+            for condition in &generator.ifs {
+                child.visit_expr(condition);
+            }
+        }
+        if let Some(key) = key {
+            child.visit_expr(key);
+        }
+        child.visit_expr(element);
+        if lazy {
+            self.captured.extend(child.free());
+        } else {
+            self.loaded.extend(child.free());
+            self.captured
+                .extend(child.captured.difference(&child.bound).cloned());
+        }
+    }
+}
+impl<'a> Visitor<'a> for LexicalFacts {
+    fn visit_stmt(&mut self, stmt: &'a ast::Stmt) {
+        match stmt {
+            ast::Stmt::Global(s) => self.globals.extend(s.names.iter().map(ToString::to_string)),
+            ast::Stmt::Nonlocal(s) => self
+                .nonlocals
+                .extend(s.names.iter().map(ToString::to_string)),
+            ast::Stmt::FunctionDef(s) => {
+                self.bound.insert(s.name.to_string());
+                self.defaults(&s.parameters);
+                for decorator in &s.decorator_list {
+                    self.visit_expr(&decorator.expression);
+                }
+                self.captured.extend(Self::function(s).free());
+            }
+            ast::Stmt::ClassDef(s) => {
+                self.bound.insert(s.name.to_string());
+            }
+            ast::Stmt::Import(s) => {
+                for a in &s.names {
+                    self.bound.insert(
+                        a.asname.as_ref().map(|n| n.to_string()).unwrap_or_else(|| {
+                            a.name.as_str().split('.').next().unwrap().to_owned()
+                        }),
+                    );
+                }
+            }
+            ast::Stmt::ImportFrom(s) => {
+                for a in &s.names {
+                    self.bound.insert(
+                        a.asname
+                            .as_ref()
+                            .map(|n| n.to_string())
+                            .unwrap_or_else(|| a.name.to_string()),
+                    );
+                }
+            }
+            ast::Stmt::Try(s) => {
+                for h in &s.handlers {
+                    let ast::ExceptHandler::ExceptHandler(h) = h;
+                    if let Some(name) = &h.name {
+                        self.bound.insert(name.to_string());
+                    }
+                }
+                ast::visitor::walk_stmt(self, stmt);
+            }
+            _ => ast::visitor::walk_stmt(self, stmt),
+        }
+    }
+    fn visit_expr(&mut self, expr: &'a ast::Expr) {
+        match expr {
+            ast::Expr::Name(n) => {
+                if n.ctx == ast::ExprContext::Load {
+                    self.loaded.insert(n.id.to_string());
+                } else {
+                    self.bound.insert(n.id.to_string());
+                }
+            }
+            ast::Expr::Lambda(s) => {
+                let mut child = Self::default();
+                if let Some(params) = &s.parameters {
+                    self.defaults(params);
+                    child.parameters(params);
+                }
+                child.visit_expr(&s.body);
+                self.captured.extend(child.free());
+            }
+            ast::Expr::Generator(s) => self.comprehension(&s.generators, &s.elt, None, true),
+            ast::Expr::ListComp(s) => self.comprehension(&s.generators, &s.elt, None, false),
+            ast::Expr::SetComp(s) => self.comprehension(&s.generators, &s.elt, None, false),
+            ast::Expr::DictComp(s) => {
+                self.comprehension(&s.generators, &s.value, s.key.as_deref(), false)
+            }
+            _ => ast::visitor::walk_expr(self, expr),
+        }
+    }
+}
+
+#[derive(Default)]
+struct FunctionFacts {
+    globals: HashSet<String>,
+    generator: bool,
+}
+
+impl<'a> Visitor<'a> for FunctionFacts {
+    fn visit_stmt(&mut self, stmt: &'a ast::Stmt) {
+        match stmt {
+            ast::Stmt::Global(s) => self.globals.extend(s.names.iter().map(ToString::to_string)),
+            ast::Stmt::FunctionDef(_) | ast::Stmt::ClassDef(_) => {}
+            _ => ast::visitor::walk_stmt(self, stmt),
+        }
+    }
+    fn visit_expr(&mut self, expr: &'a ast::Expr) {
+        match expr {
+            ast::Expr::Yield(_) | ast::Expr::YieldFrom(_) => self.generator = true,
+            ast::Expr::Generator(_) | ast::Expr::Lambda(_) => {}
+            _ => ast::visitor::walk_expr(self, expr),
+        }
+    }
+}
+
+fn comprehension_names(target: &ast::Expr, names: &mut Vec<String>) {
+    match target {
+        ast::Expr::Name(name) => names.push(name.id.to_string()),
+        ast::Expr::Starred(s) => comprehension_names(&s.value, names),
+        ast::Expr::Tuple(value) => {
+            for item in &value.elts {
+                comprehension_names(item, names);
+            }
+        }
+        ast::Expr::List(value) => {
+            for item in &value.elts {
+                comprehension_names(item, names);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1039,13 +2126,50 @@ fn literal(expr: &ast::Expr) -> Option<Value> {
         ast::Expr::NumberLiteral(n) => match &n.value {
             ast::Number::Int(n) => n.as_i64().map(|n| json!(n)),
             ast::Number::Float(n) if n.is_finite() => Some(json!(n)),
+            ast::Number::Complex { real, imag } if real.is_finite() && imag.is_finite() => {
+                Some(json!({"__pyib_complex__": [real, imag]}))
+            }
             _ => None,
         },
         ast::Expr::StringLiteral(s) => Some(json!(s.value.to_str())),
         ast::Expr::BooleanLiteral(s) => Some(json!(s.value)),
         ast::Expr::NoneLiteral(_) => Some(Value::Null),
-        ast::Expr::UnaryOp(s) if s.op == ast::UnaryOp::USub => literal(&s.operand)
-            .and_then(|v| v.as_i64().and_then(|n| n.checked_neg()).map(|n| json!(n))),
+        ast::Expr::BinOp(s) if s.op == ast::Operator::Mult => {
+            let (tuple, count) = match (&*s.left, &*s.right) {
+                (ast::Expr::Tuple(tuple), count) | (count, ast::Expr::Tuple(tuple)) => {
+                    (tuple, count)
+                }
+                _ => return None,
+            };
+            let count = literal(count)?.as_i64()?.max(0) as usize;
+            // Bound constant expansion and leave runtime repetition to the
+            // shared backend. Only scalar constants are duplicated, preserving
+            // evaluation count and avoiding copies of nested object identities.
+            if tuple.elts.len().checked_mul(count)? > 1024 {
+                return None;
+            }
+            let items: Vec<_> = tuple.elts.iter().map(literal).collect::<Option<_>>()?;
+            if items.is_empty() {
+                return Some(Value::Array(Vec::new()));
+            }
+            if items.iter().any(|v| v.is_array() || v.is_object()) {
+                return None;
+            }
+            Some(Value::Array(
+                (0..count).flat_map(|_| items.clone()).collect(),
+            ))
+        }
+        ast::Expr::UnaryOp(s) if s.op == ast::UnaryOp::USub => {
+            if let ast::Expr::NumberLiteral(n) = &*s.operand {
+                if let ast::Number::Int(n) = &n.value {
+                    if n.as_u64() == Some(1u64 << 63) {
+                        return Some(json!(i64::MIN));
+                    }
+                }
+            }
+            literal(&s.operand)
+                .and_then(|v| v.as_i64().and_then(|n| n.checked_neg()).map(|n| json!(n)))
+        }
         _ => None,
     }
 }

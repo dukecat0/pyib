@@ -1084,6 +1084,9 @@ fn escaping_values_seeded(
                         escape(&mut escaping, *value, Reason::OwnedElsewhere);
                     }
                 }
+                // An iterator retained by a generator frame still needs its
+                // source, even when GetIter returns the same runtime handle.
+                Inst::GetIter { dst, iterable } => stored_into.push((*iterable, *dst)),
                 Inst::SetAttr { obj, val, .. } => stored_into.push((*val, *obj)),
                 // A slice store copies the value's *elements* in, so the
                 // conservative edge is the same one an element store takes:
@@ -1097,6 +1100,8 @@ fn escaping_values_seeded(
                     stored_into.push((*value, *container))
                 }
                 Inst::ListAppend { list, value } => stored_into.push((*value, *list)),
+                Inst::SetAdd { set, value } => stored_into.push((*value, *set)),
+                Inst::SetUpdate { set, source } => stored_into.push((*source, *set)),
                 // A closure *holds* its cells, so a closure that escapes takes
                 // them with it -- and each cell holds the captured value, which
                 // the `BuildSeq` arm below already chains. Without this the
@@ -1108,6 +1113,9 @@ fn escaping_values_seeded(
                 Inst::MakeClosure { dst, cells, .. } => stored_into.push((*cells, *dst)),
                 Inst::ListExtend { list, source } => stored_into.push((*source, *list)),
                 Inst::BuildSeq { dst, items, .. } => {
+                    stored_into.extend(items.iter().map(|item| (*item, *dst)));
+                }
+                Inst::BuildSet { dst, items } => {
                     stored_into.extend(items.iter().map(|item| (*item, *dst)));
                 }
                 Inst::BuildConstKeyMap { dst, keys, values } => {
@@ -1199,6 +1207,12 @@ fn escaping_values_seeded(
                             let _ = dst;
                         }
                         _ => {
+                            // Calling a closure can hand out any of its captured
+                            // values, or retain them elsewhere. The callee is
+                            // an implicit argument just as its explicit args
+                            // are: keeping only the result alive cannot recover
+                            // its aliases back into the closure's cells.
+                            escape(&mut escaping, *callee, Reason::PassedTo("a value callee".to_owned()));
                             for arg in args {
                                 escape(
                                     &mut escaping,
@@ -2193,6 +2207,78 @@ fn live_in_locals(func: &Func) -> Vec<BTreeSet<LocalId>> {
 /// which is the ordinary `result = ...` accumulation and the shape that makes a
 /// loop grow.
 fn escapes_body(func: &Func, value: ValueId, body: &BTreeSet<BlockId>) -> bool {
+    let aliases = Aliases::of(func);
+    let mut carriers = BTreeSet::from([aliases.root_of(value)]);
+    // An element lives as long as the container retaining it, including when
+    // either travels through block parameters or local slots. Nested
+    // comprehensions carry their result across precisely those edges.
+    loop {
+        let before = carriers.len();
+        for block in &func.blocks {
+            for inst in &block.insts {
+                let mut retain = |item: ValueId, container: ValueId| {
+                    if carriers.contains(&aliases.root_of(item)) {
+                        carriers.insert(aliases.root_of(container));
+                    }
+                };
+                match inst {
+                    Inst::GetIter { dst, iterable } => retain(*iterable, *dst),
+                    Inst::ListAppend { list, value } => retain(*value, *list),
+                    Inst::SetAdd { set, value } => retain(*value, *set),
+                    Inst::SetUpdate { set, source } => retain(*source, *set),
+                    Inst::ListExtend { list, source } => retain(*source, *list),
+                    Inst::SetAttr { obj, val, .. } => retain(*val, *obj),
+                    Inst::SetSubscript {
+                        container, value, ..
+                    }
+                    | Inst::SetSlice {
+                        container, value, ..
+                    } => retain(*value, *container),
+                    Inst::BuildSeq { dst, items, .. } | Inst::BuildSet { dst, items } => {
+                        for item in items {
+                            retain(*item, *dst);
+                        }
+                    }
+                    Inst::BuildMap { dst, pairs } => {
+                        for (key, value) in pairs {
+                            retain(*key, *dst);
+                            retain(*value, *dst);
+                        }
+                    }
+                    Inst::BuildConstKeyMap { dst, keys, values } => {
+                        retain(*keys, *dst);
+                        for value in values {
+                            retain(*value, *dst);
+                        }
+                    }
+                    Inst::MakeClosure { dst, cells, .. } => retain(*cells, *dst),
+                    Inst::MakeExc { dst, args, cls } => {
+                        retain(*cls, *dst);
+                        for arg in args {
+                            retain(*arg, *dst);
+                        }
+                    }
+                    Inst::SetCause { exc, cause } => retain(*cause, *exc),
+                    Inst::CallMethod {
+                        obj, args, name, ..
+                    } if matches!(
+                        name.as_str(),
+                        "append" | "extend" | "insert" | "add" | "update" | "setdefault"
+                    ) =>
+                    {
+                        for arg in args {
+                            retain(*arg, *obj);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if carriers.len() == before {
+            break;
+        }
+    }
+    let carries = |value: &ValueId| carriers.contains(&aliases.root_of(*value));
     let mut stored_locals: BTreeSet<LocalId> = BTreeSet::new();
 
     for (index, block) in func.blocks.iter().enumerate() {
@@ -2200,15 +2286,15 @@ fn escapes_body(func: &Func, value: ValueId, body: &BTreeSet<BlockId>) -> bool {
         for inst in &block.insts {
             if inside {
                 if let Inst::StoreLocal { local, val } = inst {
-                    if *val == value {
+                    if carries(val) {
                         stored_locals.insert(*local);
                     }
                 }
-            } else if inst.used_values().contains(&value) {
+            } else if inst.used_values().iter().any(&carries) {
                 return true;
             }
         }
-        if !inside && block.term.used_values().contains(&value) {
+        if !inside && block.term.used_values().iter().any(&carries) {
             return true;
         }
     }

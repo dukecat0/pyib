@@ -96,6 +96,80 @@ honors an explicit `PYIB_PYTHON`; both frontends normalize to the same IR.
 Frontend syntax coverage is checked by `tests/source_frontend.py` and the
 versioned compatibility harnesses, rather than inferred from parser support.
 
+The October 16, 2026 source-only audit compiled **195 of 205** single-file
+programs, up from **180** in the preceding audit and **129** before the source
+expansion: **15 fewer refusals in this pass, 66 overall**, with no previously
+supported program lost. The audit's existing 205-file
+denominator includes several harness scripts, so this is a corpus coverage
+measure, not a percentage of Python syntax implemented. All 195 compiled
+programs matched CPython's output and exit status.
+
+The native stack lowerer now handles list, set and dict comprehensions (nested
+loops, filters and private target bindings), f-strings with literal format specs,
+ordinary generator functions, `yield` and `yield from`, lazy generator expressions
+with captured locals, and function-level `global` declarations. It also handles
+complex literals, `*args` and `**kwargs` parameters, starred calls and displays,
+starred assignment, defaults evaluated at definition time, supported method
+decorators (`property`, `staticmethod`, `classmethod`, `abstractmethod`),
+zero-argument `super()` calls, file `with` blocks, `try`/`except`/`else`/`finally`,
+handler returns and exception chaining. Nested functions, captured lambdas,
+`nonlocal` writes, function decorators, ordinary slice assignment, assignment
+expressions outside comprehensions, class method aliases, enum `auto()` members,
+and bounded scalar constant tuple repetition are also supported. Comprehension iterables and dictionary keys
+retain Python's evaluation order. Private slots preserve surrounding names even when evaluation
+raises. Shared fixes keep nested containers alive across loop boundaries,
+retain set elements, apply sign-aware numeric zero padding, and preserve generator
+return arguments when `next()` raises `StopIteration`. Complex formatting also
+preserves signed zero and uses CPython's sign convention for imaginary NaNs.
+
+File context managers close in reverse order on normal completion, exceptions,
+returns and loop exits, including exceptions while evaluating a later manager.
+Protected instruction ranges exclude cleanup that exits their scope, so an error
+raised by `finally` is not sent through the same cleanup twice. A return, break
+or continue in `finally` can override the pending exit. Handler returns and loop
+exits restore the enclosing exception state. Yield inside `with` remains a named
+source refusal, and the existing file API's restrictions still apply. `except*`
+is also unsupported. Generator expressions evaluate their outermost iterable
+at creation and their bodies on demand. Captures share cells, so writes before
+or between resumes remain visible. Hidden generator parameters retain those cells
+in the heap frame rather than relying on the current-closure call global.
+The normalized `SOURCE_MAKE_GENERATOR` operation builds the existing generator
+IR with these explicit frame arguments. Shared fixes retain an escaping
+iterator's source and captured values returned by closure calls, and materialize
+generators whose types are known only at runtime. Starred calls with keywords,
+`**mapping` calls, and keyword-only parameters remain explicit refusals.
+
+Constant tuple repetition expands at most 1,024 scalar elements; empty tuples
+are handled without iterating the repeat count. Runtime tuple repetition keeps
+the shared backend's named refusal. Nested functions and lambdas require scalar
+constant defaults because defaults are currently stored per code unit. A closure
+with defaults remains a shared-backend refusal. Nested generator functions with
+free variables, captures of eager-comprehension target bindings, assignment
+expressions inside comprehensions, and actual stepped slice assignment also
+remain named refusals. Repeated nested definitions receive distinct code units
+so function values saved before rebinding still call their original bodies.
+
+The remaining first refusal per program gives this worklist. A program can
+contain more than one missing feature, so removing a blocker may reveal another.
+
+| First blocker | Programs |
+| --- | ---: |
+| Nested, async or decorated functions | 3 |
+| Generator expressions capturing enclosing locals | 2 |
+| Bytes literals | 2 |
+| Nested/decorated classes | 1 |
+| Assignment expressions | 1 |
+| Stepped slice assignment in the shared backend | 1 |
+| **Total refused** | **10** |
+
+Run `python3.12 tests/source_frontend.py --json /tmp/source-coverage.json` to
+record compiled programs, placed refusal reasons and any output mismatches.
+`tests/fuzz_source_frontend.py` checks AOT and JIT against CPython with the
+bytecode helper disabled for source-only runs, plus named refusals for remaining
+unsupported forms. It also checks shared formatting and generator fixes through
+the bytecode frontend. Computed format specs, `!a`, and zero padding combined
+with digit grouping remain explicit refusals.
+
 ### The IR and analysis contracts
 
 `src/ir/` represents explicit control flow with block parameters and terminators.

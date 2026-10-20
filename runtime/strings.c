@@ -2142,6 +2142,7 @@ typedef struct {
     int32_t width;
     int32_t precision;
     bool grouping;
+    bool zero;
 } pyib_format_spec;
 
 static void format_spec_error(const char *message) {
@@ -2157,8 +2158,11 @@ static bool parse_format_spec(const char *text, int32_t length, pyib_format_spec
     out->width = 0;
     out->precision = -1;
     out->grouping = false;
+    out->zero = false;
+    bool explicit_fill = false;
     if (length >= 2 && (text[1] == '<' || text[1] == '>' || text[1] == '^')) {
         out->fill = text[0];
+        explicit_fill = true;
         out->align = text[1];
         at = 2;
     } else if (length >= 1 && (text[0] == '<' || text[0] == '>' || text[0] == '^')) {
@@ -2167,6 +2171,11 @@ static bool parse_format_spec(const char *text, int32_t length, pyib_format_spec
     }
     if (at < length && (text[at] == '+' || text[at] == '-')) {
         out->sign = text[at++];
+    }
+    if (at < length && text[at] == '0') {
+        out->zero = true;
+        if (!explicit_fill) out->fill = '0';
+        at++;
     }
     while (at < length && text[at] >= '0' && text[at] <= '9') {
         if (out->width > 1000000 / 10) {
@@ -2341,12 +2350,21 @@ double pyib_str_format_value(double value, int32_t tag, const char *spec, int32_
 
     int32_t content_width = rendered_string ? pyib_str_char_count(base_id) : base_len;
     int32_t padding = parsed.width > content_width ? parsed.width - content_width : 0;
-    char align = parsed.align != 0 ? parsed.align : (rendered_string ? '<' : '>');
+    char align = parsed.align != 0 ? parsed.align :
+                 (rendered_string ? '<' : parsed.zero ? '=' : '>');
     int32_t total = base_len + padding;
     char *out = pyib_str_alloc(total + 1);
     int32_t left = align == '^' ? padding / 2 : align == '>' ? padding : 0;
     int32_t right = padding - left;
     int32_t at = 0;
+    if (align == '=') {
+        int32_t sign_offset = (base[0] == '-' || base[0] == '+') ? 1 : 0;
+        if (sign_offset) out[at++] = base[0];
+        for (int32_t i = 0; i < padding; i++) out[at++] = parsed.fill;
+        str_copy(out + at, base + sign_offset, (size_t)(base_len - sign_offset));
+        out[total] = '\0';
+        return pyib_str_adopt(out, total);
+    }
     for (int32_t i = 0; i < left; i++) out[at++] = parsed.fill;
     str_copy(out + at, base, (size_t)base_len);
     at += base_len;

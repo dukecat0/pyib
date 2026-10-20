@@ -906,6 +906,7 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "CALL_FUNCTION"
             | "CALL_METHOD"
             | "MAKE_FUNCTION"
+            | "SOURCE_MAKE_GENERATOR"
             | "LOAD_ATTR"
             | "LOAD_METHOD"
             | "STORE_ATTR"
@@ -2513,7 +2514,9 @@ fn lower_inst(
                 .varnames
                 .iter()
                 .take(lowering.unit.arg_count)
-                .any(|param| *param == name);
+                .any(|param| *param == name)
+                || lowering.unit.vararg_name.as_deref() == Some(&name)
+                || lowering.unit.kwarg_name.as_deref() == Some(&name);
             let local = lowering.func.local(&name);
             let initial = lowering.func.new_value();
             if is_parameter {
@@ -3668,6 +3671,22 @@ fn lower_inst(
             let _super_marker = lowering.pop(instruction)?;
             lowering.push(obj);
             lowering.push_callee(Callee::Super(name));
+        }
+        // Source genexps pass their enclosing cells as hidden frame parameters.
+        "SOURCE_MAKE_GENERATOR" => {
+            let count = instruction.arg.unwrap_or(0).max(0) as usize;
+            let name = name_of(instruction).ok_or_else(|| {
+                lowering.refuse(Some(instruction), "source generator construction requires a unit name")
+            })?;
+            if !lowering.symbols.is_generator(&name) || lowering.stack.len() < count {
+                return Err(lowering.refuse(Some(instruction), "invalid source generator construction"));
+            }
+            let args = lowering.stack.split_off(lowering.stack.len() - count);
+            let dst = lowering.func.new_value();
+            lowering.func.block_mut(block).insts.push(Inst::MakeGenerator {
+                dst, func: name, args, kwnames: Vec::new(),
+            });
+            lowering.push(dst);
         }
         // A `def`. The oparg is a flag set, each bit meaning one more operand
         // was pushed *below* the code object; the two refused here are the two

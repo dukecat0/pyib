@@ -474,6 +474,12 @@ pub(crate) fn infer_unit_return_tag(
 
                 stack.push(result_tag);
             }
+            "SOURCE_MAKE_GENERATOR" => {
+                for _ in 0..instruction.arg.unwrap_or(0).max(0) {
+                    stack.pop();
+                }
+                stack.push(Some(TAG_GENERATOR));
+            }
             "POP_TOP" => {
                 let _ = stack.pop();
             }
