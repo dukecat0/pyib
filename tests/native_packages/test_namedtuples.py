@@ -137,7 +137,6 @@ print(read(a), read(Ordinary()), a.amount)
 
     def test_unsupported_shapes_have_named_diagnostics(self):
         bodies = [
-            "@decorate\nclass C(NamedTuple):\n x: int\n",
             "class C(NamedTuple):\n x: int\n def __str__(self): return 'custom'\n",
             "class C(NamedTuple):\n x: int\n def __len__(self): return 13\n",
             "class C(NamedTuple):\n x: int\n @staticmethod\n def __bool__(): return True\n",
@@ -187,6 +186,50 @@ print(read(a), read(Ordinary()), a.amount)
             script = Path(directory) / "triplet.py"
             script.write_text("from __future__ import annotations\nfrom typing import NamedTuple\n" + ast.unparse(recipe) +
                               "\na=ColorTriplet(23, green=45, blue=67)\nprint(a,a.red,a.green,a.blue,tuple(a),a==(23,45,67))\n", encoding="utf-8")
+            dataclass_tests.Dataclasses.check_native_modes(self, script)
+
+    def test_actual_rich_representation_generators(self):
+        spec = importlib.util.find_spec("rich")
+        if spec is None or not spec.submodule_search_locations:
+            self.skipTest("Rich source is not installed")
+        root = Path(next(iter(spec.submodule_search_locations)))
+        recipes = []
+        for filename, name in (("segment.py", "Segment"), ("color.py", "Color")):
+            recipe = next(n for n in ast.parse((root / filename).read_text(encoding="utf-8")).body
+                          if isinstance(n, ast.ClassDef) and n.name == name)
+            # Exercise the real field recipes and generator bodies independently
+            # of class decorators, caching and runtime class-name metadata.
+            recipe.decorator_list = []
+            recipe.body = [n for n in recipe.body if isinstance(n, ast.AnnAssign) or
+                           isinstance(n, ast.FunctionDef) and n.name == "__rich_repr__"]
+            recipes.append(ast.unparse(recipe))
+        with temporary_directory() as directory:
+            script = Path(directory) / "rich_repr_arguments.py"
+            script.write_text("from __future__ import annotations\nfrom typing import NamedTuple\n" +
+                              "\n".join(recipes) + '''
+def render(value, name, tuple_type=tuple):
+    parts = []
+    for argument in value.__rich_repr__():
+        if isinstance(argument, tuple_type):
+            if len(argument) == 1:
+                parts.append(repr(argument[0]))
+            else:
+                key, item, *default = argument
+                if key is None:
+                    parts.append(repr(item))
+                else:
+                    if default and default[0] == item:
+                        continue
+                    parts.append(f"{key}={item!r}")
+        else:
+            parts.append(repr(argument))
+    return name + "(" + ", ".join(parts) + ")"
+for name, value in [("Segment", Segment("hello")), ("Segment", Segment("hello", "bold")),
+                    ("Segment", Segment("", None, [1,2])), ("Color", Color("red", "standard")),
+                    ("Color", Color("red", "standard", 1)),
+                    ("Color", Color("rgb", "truecolor", triplet=(2,4,6)))]:
+    print(render(value, name), list(value.__rich_repr__()), tuple(value))
+''', encoding="utf-8")
             dataclass_tests.Dataclasses.check_native_modes(self, script)
 
     def test_actual_rich_color_triplet_properties(self):

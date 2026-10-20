@@ -47,6 +47,8 @@ struct ExtractedCodeUnit {
     #[serde(default)]
     method_decorator_global: Option<String>,
     #[serde(default)]
+    runtime_class_bindings: Vec<String>,
+    #[serde(default)]
     vararg_name: Option<String>,
     #[serde(default)]
     kwarg_name: Option<String>,
@@ -395,7 +397,7 @@ def load(module, file_path, is_package):
         scope, error = next(iter(dataclass_errors.items()))
         sys.stderr.write(module + ":" + scope + ": " + error + "\n")
         raise SystemExit(1)
-    tree, method_defaults, method_default_errors, method_decorators = lower_method_defaults(tree)
+    tree, method_defaults, method_default_errors, method_decorators, runtime_classes = lower_method_defaults(tree)
 
     tree = EraseAnnotations().visit(tree)
     ast.fix_missing_locations(tree)
@@ -405,6 +407,7 @@ def load(module, file_path, is_package):
         unit["method_default_globals"] = method_defaults.get(scope, {})
         unit["method_default_error"] = method_default_errors.get(scope)
         unit["method_decorator_global"] = method_decorators.get(scope)
+        unit["runtime_class_bindings"] = runtime_classes if unit["is_module_body"] else []
     units.extend(converted)
 
 
@@ -499,6 +502,7 @@ pub fn extract_code_units(script_path: &Path) -> Result<Vec<CodeUnit>, Box<dyn E
                 method_default_globals: unit.method_default_globals,
                 method_default_error: unit.method_default_error,
                 method_decorator_global: unit.method_decorator_global,
+                runtime_class_bindings: unit.runtime_class_bindings,
                 vararg_name: unit.vararg_name,
                 kwarg_name: unit.kwarg_name,
                 is_generator: unit.is_generator,

@@ -61,7 +61,8 @@ def main():
     if not jit:
         print("note: sanitizer build -- using AOT; JIT and runtime bitcode unavailable")
     checks = 0
-    for fixture in ("architecture_contracts.py", "architecture_analysis.py", "source_dict_literals.py"):
+    for fixture in ("architecture_contracts.py", "architecture_analysis.py", "source_dict_literals.py",
+                    "native_rich/dispatch_architecture.py"):
         script = ROOT / "tests" / fixture
         expected = run([sys.executable, str(script)], env)
         assert expected.returncode == 0, expected.stderr
@@ -133,6 +134,7 @@ print(scalar(2), counts(2), mono())
     records = [json.loads(line.removeprefix(b"pyib-timing ")) for line in actual.stderr.splitlines() if line.startswith(b"pyib-timing ")]
     assert any(r.get("converged") and r.get("unit_caps") == 0 for r in records), records
     assert all(r.get("caps", 0) == 0 for r in records), records
+    assert any(r.get("phase") == "codegen_facts" and r.get("calls") == 1 for r in records), records
     checks += 1
     error_cases = [
         ("uncaught_eq", "class Bomb:\n    def __eq__(self, other):\n        raise ValueError('boom')\nx = Bomb()\ny = Bomb()\nprint(x == y)\nprint('after')\n", b"ValueError"),

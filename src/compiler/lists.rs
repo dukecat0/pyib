@@ -64,6 +64,12 @@ pub(crate) fn emit_build_sequence_value<'ctx>(
     items: &[RuntimeValue<'ctx>],
     tag: u64,
 ) -> Result<RuntimeValue<'ctx>, String> {
+    if tag == TAG_TUPLE && items.is_empty() {
+        let id = state.builder.build_call(state.rt.get("pyib_tuple_empty"), &[], "empty_tuple")
+            .map_err(builder_error)?.try_as_basic_value().basic()
+            .ok_or_else(|| "pyib_tuple_empty returned void".to_owned())?.into_float_value();
+        return Ok(RuntimeValue::new(id, tag_const(state, TAG_TUPLE)));
+    }
     let id = allocate_list_reserved(state, unit, items.len())?;
     let sequence = RuntimeValue::new(id, tag_const(state, tag));
     if items.is_empty() {

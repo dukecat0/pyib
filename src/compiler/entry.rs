@@ -294,7 +294,22 @@ fn compile_units_inner<'ctx>(
         .collect();
     let declarations = super::declarations::Declarations::from_frontend(units, source, &imported_names);
     let mut classes = declarations.classes.clone();
+    let runtime_class_bindings = crate::ir::lower::runtime_class_bindings(units);
+    // Attribute names are static in this frontend. Reserve ordinary namespace
+    // entries for class stores, without treating instance fields as methods in
+    // attribute-type inference. Python protocol slots need separate callbacks.
+    let runtime_method_names: HashSet<String> = units.iter().flat_map(|unit| &unit.instructions)
+        .filter(|instruction| instruction.opname == "STORE_ATTR")
+        .filter_map(extract_name)
+        .filter(|name| !name.starts_with("__") && !name.starts_with("$pyib$"))
+        .collect();
     resolve_class_bases(&mut classes, &aliases, &module_refs);
+    for (name, info) in &classes {
+        if let Some(base) = info.bases.iter().find(|base|
+            runtime_class_bindings.contains(*base) || declarations.globals.contains(*base)) {
+            return Err(format!("class '{name}' inherits from runtime class binding '{base}'; dynamic bases are not supported"));
+        }
+    }
     check_class_mros(&classes)?;
     // After the bases resolve, so a subclass's layout can inherit the
     // attributes its base's `__init__` sets.
@@ -303,6 +318,20 @@ fn compile_units_inner<'ctx>(
     check_builtin_subclassing(units, &mut classes)?;
     check_thread_local_classes(&mut classes)?;
     check_enum_dynamic_hooks(&classes)?;
+    for name in &runtime_class_bindings {
+        let info = &classes[name];
+        if !info.native_str && !info.native_local && info.enum_kind.is_none()
+            && info.bases.iter().any(|base| !classes.contains_key(base) && !base.ends_with(":object")) {
+            return Err(format!("decorated class '{name}' requires statically known native bases"));
+        }
+        if mro_over(&classes, name).iter().any(|base| {
+            let info = &classes[base];
+            ["__new__", "__init_subclass__", "__mro_entries__"].iter().any(|member|
+                info.methods.contains_key(*member) || info.unsupported.contains(*member))
+        }) {
+            return Err(format!("decorated class '{name}' uses unsupported class-creation hooks"));
+        }
+    }
     let uses_environ = units.iter().any(|unit| {
         unit.instructions.iter().any(|instr| {
             matches!(instr.opname.as_str(), "LOAD_ATTR" | "LOAD_METHOD")
@@ -550,6 +579,9 @@ fn compile_units_inner<'ctx>(
     // The class hierarchy is fixed at compile time, so the parent chain
     // `pyib_exc_matches` walks is a constant.
     let exc_classes = collect_exception_classes(&classes)?;
+    if let Some(name) = runtime_class_bindings.iter().find(|name| exc_classes.custom.contains_key(*name)) {
+        return Err(format!("decorators on exception class '{name}' are not supported"));
+    }
     let parents_type = i32_type.array_type(exc_classes.len() as u32);
     let parents_global = module.add_global(parents_type, None, "pyib_exc_parents");
     parents_global.set_linkage(Linkage::External);
@@ -794,6 +826,15 @@ fn compile_units_inner<'ctx>(
     for module in &module_names {
         intern_string(&mut string_ids, &mut string_values, module);
     }
+    for name in &runtime_class_bindings {
+        let bare = name.rsplit(':').next().unwrap_or(name);
+        intern_string(&mut string_ids, &mut string_values, &format!("name '{bare}' is not defined"));
+    }
+    if !runtime_method_names.is_empty() {
+        for message in ["method cannot bind these arguments", "object has no such attribute"] {
+            intern_string(&mut string_ids, &mut string_values, message);
+        }
+    }
     // Reserve stable ids for the strings the runtime `str()`/f-string conversions
     // need for booleans and None.
     let true_string_id = intern_string(&mut string_ids, &mut string_values, "True");
@@ -824,6 +865,9 @@ fn compile_units_inner<'ctx>(
     // exception carries, and other paths want it too.
     intern_string(&mut string_ids, &mut string_values, "");
     intern_string(&mut string_ids, &mut string_values, "unhashable type");
+    if uses_generators {
+        intern_string(&mut string_ids, &mut string_values, "generator raised StopIteration");
+    }
     if classes.values().any(|info| info.native_tuple_fields.is_some()) {
         intern_string(&mut string_ids, &mut string_values, "__repr__ returned non-string");
         intern_string(&mut string_ids, &mut string_values, "__bool__ should return bool");
@@ -1041,6 +1085,10 @@ fn compile_units_inner<'ctx>(
                 let ident = sanitize_ident(&name);
                 let value = internal_global!(&module, f64_type, &format!("pyib_g_{ident}"));
                 let tag = internal_global!(&module, i32_type, &format!("pyib_g_{ident}_tag"));
+                if runtime_class_bindings.contains(&name) {
+                    module.get_global(&format!("pyib_g_{ident}_tag")).unwrap()
+                        .set_initializer(&i32_type.const_int(TAG_UNSET, false));
+                }
                 (name, (value, tag))
             })
             .collect();
@@ -1107,7 +1155,8 @@ fn compile_units_inner<'ctx>(
     )
     .with_enum_members(enum_members)
     .with_opaque_methods(units.iter().filter(|u| u.method_decorator_global.is_some())
-        .filter_map(|u| u.name.rsplit_once('.').map(|(_, name)| name.to_owned())).collect())
+        .filter_map(|u| u.name.rsplit_once('.').map(|(_, name)| name.to_owned()))
+        .chain(runtime_method_names.iter().cloned()).collect())
     // Which names are modules, and what a builtin module's members are. Kept
     // apart from the resolution tables above because they answer a different
     // question, and because the member shapes are derived from the registry
@@ -1139,7 +1188,8 @@ fn compile_units_inner<'ctx>(
             for (member, qualname) in &info.methods {
                 let seen = per_name.entry(member.as_str()).or_insert((0, 0));
                 seen.0 += 1;
-                seen.1 += usize::from(generators.contains_key(qualname) && !function_method_decorators.contains_key(qualname));
+                seen.1 += usize::from(generators.contains_key(qualname) && !function_method_decorators.contains_key(qualname)
+                    && !runtime_method_names.contains(member));
             }
         }
         per_name
@@ -1259,6 +1309,9 @@ fn compile_units_inner<'ctx>(
         default_indices,
         function_method_defaults,
         function_method_decorators,
+        runtime_class_bindings,
+        runtime_method_names,
+        runtime_method_slots: HashMap::new(),
         function_varargs,
         fn_defaults_ptr,
         function_kwargs,
@@ -1333,6 +1386,7 @@ fn compile_units_inner<'ctx>(
         symbols,
     };
 
+    emit_runtime_method_slots(&mut state)?;
     emit_new_exception_function(&mut state)?;
     emit_exc_matches_function(&mut state)?;
     // Emitted here, before `main`, because it *calls* the class methods and so
@@ -1369,6 +1423,7 @@ fn compile_units_inner<'ctx>(
         options.new_optimizations,
     );
     drop(ir_timer);
+    let codegen_facts = CodegenFacts::new(&ir_program);
     state.function_gc = options.new_optimizations
         && ir_program.units().any(|(_, lowered)| {
             matches!(lowered, crate::ir::program::Lowered::Ok { func, tags, .. }
@@ -1408,6 +1463,7 @@ fn compile_units_inner<'ctx>(
     let complex_globals: HashMap<String, PointerValue> =
         crate::compiler::ir_codegen::complex_parts_globals(&state, &ir_program)
             .into_iter()
+            .filter(|key| !state.runtime_class_bindings.contains(key))
             // Method-default reads are made by the argument binder. Keep
             // their globals tagged even when no explicit IR load names them.
             .filter(|key| !state.function_method_defaults.values().any(|defaults| defaults.values().any(|name| name == key)))
@@ -1528,7 +1584,7 @@ fn compile_units_inner<'ctx>(
         // unit that refused -- the lowerer does not understand a construct, or
         // `can_emit` could not back its tags -- carries its reason here and
         // becomes a stub.
-        match try_emit_from_ir(&mut state, unit, &spec, &ir_program)? {
+        match try_emit_from_ir(&mut state, unit, &spec, &ir_program, &codegen_facts)? {
             None => continue,
             Some(reason) => {
                 // A module body is the program's setup, so a failure there is
@@ -1704,7 +1760,7 @@ fn compile_units_inner<'ctx>(
     let mut enum_classes: Vec<String> = state
         .classes
         .iter()
-        .filter(|(_, info)| info.enum_kind.is_some() && !info.enum_members.is_empty())
+        .filter(|(_, info)| info.enum_kind.is_some())
         .map(|(name, _)| name.clone())
         .collect();
     enum_classes.sort();

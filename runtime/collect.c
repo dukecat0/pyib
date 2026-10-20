@@ -660,6 +660,7 @@ static void mark_generator(PyibMarks *marks, double packed) {
 }
 
 static void mark_roots(PyibMarks *marks) {
+    if (pyib_empty_tuple >= 0) mark_value(marks, pyib_empty_tuple, PYIB_TAG_TUPLE);
     for (int32_t i = 0; i < pyib_gc_pin_count; i++) {
         if (pyib_gc_pins[i].live) mark_value(marks, pyib_gc_pins[i].value, pyib_gc_pins[i].tag);
     }

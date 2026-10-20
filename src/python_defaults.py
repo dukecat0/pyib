@@ -1,4 +1,4 @@
-"""Expose method defaults to native module initialization without running Python."""
+"""Expose class-definition evaluation to native module initialization."""
 import ast
 import copy
 
@@ -7,6 +7,7 @@ def lower_method_defaults(tree):
     bindings = {}
     errors = {}
     decorated = {}
+    runtime_classes = set()
     serial = 0
 
     class Lower(ast.NodeTransformer):
@@ -34,6 +35,28 @@ def lower_method_defaults(tree):
 
         def visit_ClassDef(self, node):
             nonlocal serial
+            class_decorators = node.decorator_list
+            class_before, captured_decorators = [], []
+            if class_decorators:
+                name = ".".join((*self.scope, node.name))
+                if (node not in tree.body or node.keywords or getattr(node, "type_params", ()) or
+                        any(not isinstance(base, (ast.Name, ast.Attribute)) for base in node.bases) or
+                        sum(isinstance(s, ast.ClassDef) and s.name == node.name for s in tree.body) != 1):
+                    errors[name] = "class decorators require a single module-level declaration with static bases and no metaclass"
+                    return node
+                # Evaluate expressions before the class body and its captured
+                # defaults; CPython applies these values after class creation.
+                # Keep the final STORE_NAME after all applications so a
+                # decorator still observes the previous binding of the name.
+                for expression in class_decorators:
+                    serial += 1
+                    temporary = "$pyib$class_decorator$" + str(serial)
+                    class_before.append(ast.copy_location(ast.Assign(
+                        targets=[ast.Name(id=temporary, ctx=ast.Store())],
+                        value=expression), expression))
+                    captured_decorators.append(ast.copy_location(ast.Name(id=temporary, ctx=ast.Load()), expression))
+                node.decorator_list = []
+                runtime_classes.add(node.name)
             methods = [s for s in node.body if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef))]
             def structural(d):
                 return (isinstance(d, ast.Name) and d.id in {"staticmethod", "classmethod", "property", "abstractmethod"} or
@@ -45,7 +68,7 @@ def lower_method_defaults(tree):
             # Preserve the existing positional-constant path for classes which
             # need no lowered defaults. Once participating, capture *all*
             # method defaults so their side effects retain definition order.
-            participates = any(m.args.kwonlyargs or getattr(m, "_pyib_dataclass_method", False)
+            participates = bool(class_decorators) or any(m.args.kwonlyargs or getattr(m, "_pyib_dataclass_method", False)
                                or getattr(m, "_pyib_namedtuple_method", False)
                                or getattr(node, "_pyib_native_namedtuple", False)
                                or getattr(m, "_pyib_overload_stub", False)
@@ -54,7 +77,7 @@ def lower_method_defaults(tree):
             if not participates and not has_decorators:
                 selected = []
             has_preludes = any(getattr(s, "_pyib_definition_prelude", ()) for s in node.body)
-            if not selected and not has_preludes and not has_decorators:
+            if not selected and not has_preludes and not has_decorators and not class_decorators:
                 self.depth += 1
                 previous = self.scope
                 self.scope += (node.name,)
@@ -124,6 +147,8 @@ def lower_method_defaults(tree):
                       not reads_method and not any(isinstance(n, forbidden) or
                           isinstance(n, ast.Name) and n.id in namespace_names
                           for value in expressions for n in ast.walk(value)))
+            if class_decorators and not simple:
+                errors[".".join((*self.scope, node.name))] = "class decorators requiring a runtime class namespace are not supported"
             before = []
             namespace = {}
             class Capture(ast.NodeTransformer):
@@ -221,6 +246,7 @@ def lower_method_defaults(tree):
             node = self.generic_visit(node)
             self.scope = previous
             self.depth -= 1
-            return [*before, node]
+            node.decorator_list = captured_decorators
+            return [*class_before, *before, node]
 
-    return Lower().visit(tree), bindings, errors, decorated
+    return Lower().visit(tree), bindings, errors, decorated, sorted(runtime_classes)

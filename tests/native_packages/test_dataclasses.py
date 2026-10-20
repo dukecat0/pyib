@@ -122,7 +122,6 @@ print(A(), B(), A(7) == A(value=7))
             "@dataclass(slots=True)\nclass C:\n x: int = 1\n",
             "@dataclass(unsafe_hash=True)\nclass C:\n x: int = 1\n",
             "@dataclass\nclass C:\n x: list = field(default=[], default_factory=list)\n",
-            "@dataclass\nclass C:\n x: tuple = field(default_factory=tuple)\n",
             "@dataclass\nclass C:\n source = 1\n x: list = field(default_factory=source)\n",
             "list = lambda: []\n@dataclass\nclass C:\n x: list = field(default_factory=list)\n",
             "@dataclass\nclass C:\n x: list = []\n",
@@ -239,7 +238,7 @@ class C:
             actual = subprocess.run([str(PYIB), "--jit", str(script)], env=self.environment(),
                                     capture_output=True, timeout=60)
             self.assertNotEqual(actual.returncode, 0)
-            self.assertIn(b"decorator on a class", actual.stderr)
+            self.assertIn(b"class this program can construct", actual.stderr)
 
     def test_installed_rich_console_options_field_recipe(self):
         spec = importlib.util.find_spec("rich")

@@ -1,5 +1,90 @@
 use super::*;
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiler::testing::{function, instruction as i};
+    use inkwell::values::AnyValue;
+    use serde_json::json;
+
+    #[test]
+    fn unknown_calls_share_one_dynamic_dispatch() {
+        // Compiler options come from the environment. Isolate them in a child
+        // test process rather than racing other tests with set_var.
+        const WORKER: &str = "PYIB_TEST_UNKNOWN_DISPATCH_WORKER";
+        if std::env::var_os(WORKER).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "compiler::objects::tests::unknown_calls_share_one_dynamic_dispatch", "--nocapture"])
+                .env(WORKER, "1")
+                .env("PYIB_NO_OPT", "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}\n{}",
+                String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+
+        for call_count in [1, 2] {
+            let module = function("__main__:<module>", vec![
+                i("LOAD_CONST").val(json!("<code object target at 0x1>")),
+                i("MAKE_FUNCTION").count(0), i("STORE_NAME").val(json!("target")),
+                i("LOAD_CONST").val(json!("<code object invoke at 0x2>")),
+                i("MAKE_FUNCTION").count(0), i("STORE_NAME").val(json!("invoke")),
+                i("PUSH_NULL"), i("LOAD_NAME").val(json!("invoke")),
+                i("LOAD_NAME").val(json!("target")), i("CALL").count(1), i("POP_TOP"),
+                // A second tag keeps the callee unknown to whole-program inference.
+                i("PUSH_NULL"), i("LOAD_NAME").val(json!("invoke")),
+                i("LOAD_CONST").val(json!(0)), i("CALL").count(1), i("POP_TOP"),
+                i("LOAD_CONST"), i("RETURN_VALUE"),
+            ]).as_module_body();
+            let target = function("__main__:target", vec![
+                i("LOAD_CONST").val(json!(42)), i("RETURN_VALUE"),
+            ]);
+            let mut calls = Vec::new();
+            for _ in 0..call_count {
+                calls.extend([i("PUSH_NULL"), i("LOAD_FAST").val(json!("callee")),
+                    i("CALL").count(0), i("POP_TOP")]);
+            }
+            calls.extend([i("LOAD_CONST"), i("RETURN_VALUE")]);
+            let invoke = function("__main__:invoke", calls).with_params(&["callee"]);
+            let context = crate::backend::CompilationContext::new();
+            let compiled = compile(&context, &[module, target, invoke], None,
+                crate::runtime::Linkage::Archive).unwrap();
+            compiled.module().verify().unwrap();
+            let invoke = compiled.module().get_function("py_fn___main___invoke")
+                .expect("invoke must be emitted");
+            let dispatches = invoke.get_basic_blocks().iter().filter(|block| {
+                block.get_name().to_bytes().starts_with(b"func_call_switch")
+            }).count();
+
+            assert_eq!(dispatches, call_count,
+                "each unknown call must emit one function-index dispatch, not one per callable tag");
+            let blocks = invoke.get_basic_blocks();
+            let unknown_calls = blocks.iter().filter(|block| {
+                block.get_name().to_bytes().starts_with(b"value_call_function")
+            }).count();
+            assert_eq!(unknown_calls, call_count, "the fixture must reach unknown-call dispatch");
+            let mut joins = 0;
+            let mut closure_stores = 0;
+            for block in blocks {
+                let is_closure = block.get_name().to_bytes().starts_with(b"value_call_closure");
+                for instruction in block.get_instructions() {
+                    let text = instruction.print_to_string().to_string();
+                    if text.contains("value_call_function_index") && text.contains(" = phi double ") {
+                        joins += 1;
+                    }
+                    if text.trim_start().starts_with("store ") && text.contains("@pyib_current_closure") {
+                        assert!(is_closure, "only closure preparation may replace the current cells");
+                        closure_stores += 1;
+                    }
+                }
+            }
+            assert_eq!(joins, call_count, "each shared dispatch needs a function-index phi");
+            assert_eq!(closure_stores, call_count);
+        }
+    }
+}
+
 // Class instances.
 //
 // An instance is `TAG_OBJECT` whose payload is an object id indexing two
@@ -21,11 +106,10 @@ use super::*;
 // were built at every construction and never read. Constructing an instance was
 // six pool blocks and two hashes; it is two blocks and none.
 //
-// Classes themselves are compile-time only. `LOAD_BUILD_CLASS` is never
-// executed; `collect_classes` scans for it and reads the method table off the
-// class body. A class name resolves to `CallTarget::Class` the same way `print`
-// resolves to `CallTarget::Print`, so classes are not first-class values -- they
-// cannot be stored in a variable, passed to a function, or subclassed yet.
+// Class layouts and method tables are described statically. Class identities
+// are first-class native values, so decorators can receive them at module
+// initialization. A decorated name has rooted global storage for the returned
+// value; later calls dispatch through that binding rather than its raw layout.
 
 /// Method names that belong to `list`. Shared with `str` for `count`/`index`,
 /// which is why those stay on the list path.
@@ -592,6 +676,7 @@ pub(crate) fn emit_class_load_const<'ctx>(
         .and_then(|b| b.get_parent())
         .ok_or_else(|| format!("missing function while loading class const '{name}'"))?;
     let class_id = float_to_i32(state, class_value.payload(), &format!("{name}_class_id"))?;
+    emit_refuse_runtime_method_value(state, class_id, name)?;
     let looked = emit_class_const_lookup(state, class_id, name)?;
     let is_present = state
         .builder
@@ -643,7 +728,10 @@ pub(crate) fn emit_enum_member_tables<'ctx>(
         .ok_or_else(|| format!("enum class '{class_name}' not found"))?;
     let count = info.enum_members.len() as u32;
     if count == 0 {
-        return Err(format!("enum class '{class_name}' has no members"));
+        // Empty enum classes are still iterable. Registration publishes a
+        // zero count, so the runtime never reads these member pointers.
+        let null = state.ptr_type.const_null();
+        return Ok((null, null, null));
     }
     let mut name_ids: Vec<FloatValue<'ctx>> = Vec::with_capacity(count as usize);
     let mut value_payloads: Vec<FloatValue<'ctx>> = Vec::with_capacity(count as usize);
@@ -1791,17 +1879,16 @@ pub(crate) fn emit_call_unknown<'ctx>(
         }
     }
 
-    if let Some(function_bb) = function_bb {
+    if let (Some(function_bb), Some(closure_bb)) = (function_bb, closure_bb) {
+        let dispatch_bb = state
+            .context
+            .append_basic_block(function, "value_call_dispatch");
         state.builder.position_at_end(function_bb);
-        let result = emit_dynamic_function_call(state, unit, instruction, callee, args, kw_names)?;
-        store_call_result(state, value_ptr, tag_ptr, result)?;
         state
             .builder
-            .build_unconditional_branch(after_bb)
+            .build_unconditional_branch(dispatch_bb)
             .map_err(builder_error)?;
-    }
 
-    if let Some(closure_bb) = closure_bb {
         state.builder.position_at_end(closure_bb);
         // The same two steps the `Tag::Closure` arm takes: the cells go into
         // the global the callee reads at entry, and the index the function
@@ -1811,8 +1898,31 @@ pub(crate) fn emit_call_unknown<'ctx>(
             .build_store(state.current_closure_ptr, callee.runtime.payload())
             .map_err(builder_error)?;
         let index = emit_list_load_index(state, unit, callee.runtime, state.i32_type.const_zero())?;
+        // A load helper may introduce blocks: the phi must name the actual
+        // predecessor, not necessarily the closure arm's entry block.
+        let closure_end = state
+            .builder
+            .get_insert_block()
+            .ok_or_else(|| error_at(instruction, "missing closure preparation block"))?;
+        state
+            .builder
+            .build_unconditional_branch(dispatch_bb)
+            .map_err(builder_error)?;
+
+        state.builder.position_at_end(dispatch_bb);
+        let function_index = state
+            .builder
+            .build_phi(state.f64_type, "value_call_function_index")
+            .map_err(builder_error)?;
+        function_index.add_incoming(&[
+            (&callee.runtime.payload(), function_bb),
+            (&index.payload(), closure_end),
+        ]);
         let as_function = StackValueInfo {
-            runtime: RuntimeValue::new(index.payload(), tag_const(state, TAG_FUNCTION)),
+            runtime: RuntimeValue::new(
+                function_index.as_basic_value().into_float_value(),
+                tag_const(state, TAG_FUNCTION),
+            ),
             known_tag: Some(TAG_FUNCTION),
             ..callee
         };
@@ -1959,6 +2069,19 @@ pub(crate) fn emit_property_load<'ctx>(
     receiver: RuntimeValue<'ctx>,
 ) -> Result<(), String> {
     emit_ensure_local_receiver(state, unit, receiver)?;
+    // Class access returns a property descriptor rather than invoking its
+    // getter. Class values now flow through decorators as unknown receivers;
+    // do not let the single-candidate fast path run a getter on such a value.
+    let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
+        .ok_or("missing property dispatch function")?;
+    let class = state.context.append_basic_block(function, "property_class_unsupported");
+    let instance = state.context.append_basic_block(function, "property_instance");
+    let is_class = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+        receiver.tag(), tag_const(state, TAG_CLASS), "property_is_class").map_err(builder_error)?;
+    state.builder.build_conditional_branch(is_class, class, instance).map_err(builder_error)?;
+    state.builder.position_at_end(class);
+    emit_trap(state, "pyib: property descriptor values on class objects are not supported")?;
+    state.builder.position_at_end(instance);
     let candidates = state.member_implementations(name, true);
     let enum_indices: std::collections::HashSet<u64> = state
         .classes
@@ -2267,6 +2390,7 @@ pub(crate) fn emit_object_load_attr<'ctx>(
             .build_unconditional_branch(after_bb)
             .map_err(builder_error)?;
         state.builder.position_at_end(class_const_bb);
+        emit_refuse_runtime_method_value(state, class_id, name)?;
         let captured = emit_class_const_lookup(state, class_id, name)?;
         let cc_payload = captured.payload();
         let cc_tag = captured.tag();
@@ -2297,6 +2421,10 @@ pub(crate) fn emit_object_load_attr<'ctx>(
             .build_unconditional_branch(after_bb)
             .map_err(builder_error)?;
         state.builder.position_at_end(missing_bb);
+        if state.runtime_method_names.contains(name) {
+            let class = emit_object_class(state, unit, object)?;
+            emit_refuse_runtime_method_value(state, class, name)?;
+        }
         emit_missing_object_attribute(state, unit)?;
         state.builder.position_at_end(after_bb);
         let final_value = state
@@ -2346,6 +2474,10 @@ pub(crate) fn emit_object_load_attr<'ctx>(
             .map_err(builder_error)?;
 
         state.builder.position_at_end(missing_bb);
+        if state.runtime_method_names.contains(name) {
+            let class = emit_object_class(state, unit, object)?;
+            emit_refuse_runtime_method_value(state, class, name)?;
+        }
         emit_missing_object_attribute(state, unit)?;
 
         state.builder.position_at_end(found_bb);
@@ -2376,7 +2508,11 @@ pub(crate) fn emit_class_or_object_load_const<'ctx>(
         receiver.tag(), tag_const(state, TAG_CLASS), "attr_is_class").map_err(builder_error)?;
     state.builder.build_conditional_branch(is_class, class_bb, object_bb).map_err(builder_error)?;
     state.builder.position_at_end(class_bb);
-    let class_value = emit_class_load_const(state, receiver, name)?;
+    let class_value = if name == "__name__" {
+        emit_native_class_name(state, receiver)?
+    } else {
+        emit_class_load_const(state, receiver, name)?
+    };
     let class_end = state.builder.get_insert_block().unwrap();
     state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
     state.builder.position_at_end(object_bb);
@@ -2500,6 +2636,27 @@ pub(crate) fn emit_store_attr<'ctx>(
     }
     let object = pop_value_info(state, unit)?;
     let value = pop_value(state, unit)?;
+    if state.runtime_method_names.contains(&name) {
+        if let Some(tag) = object.known_tag.or_else(|| object.runtime.tag().get_zero_extended_constant()) {
+            if tag == TAG_CLASS { return emit_install_runtime_method(state, object.runtime, &name, value); }
+            return emit_store_plain_attr(state, unit, instruction, &name, object, value);
+        }
+        let function = state.builder.get_insert_block().and_then(|block| block.get_parent()).ok_or("method assignment outside function")?;
+        let class = state.context.append_basic_block(function, "attr_store_class_method");
+        let instance = state.context.append_basic_block(function, "attr_store_plain_instance");
+        let after = state.context.append_basic_block(function, "attr_store_complete");
+        let is_class = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+            object.runtime.tag(), tag_const(state, TAG_CLASS), "attr_store_is_class").map_err(builder_error)?;
+        state.builder.build_conditional_branch(is_class, class, instance).map_err(builder_error)?;
+        state.builder.position_at_end(class);
+        emit_install_runtime_method(state, object.runtime, &name, value)?;
+        state.builder.build_unconditional_branch(after).map_err(builder_error)?;
+        state.builder.position_at_end(instance);
+        emit_store_plain_attr(state, unit, instruction, &name, object, value)?;
+        if !block_has_terminator(state) { state.builder.build_unconditional_branch(after).map_err(builder_error)?; }
+        state.builder.position_at_end(after);
+        return Ok(());
+    }
     emit_store_plain_attr(state, unit, instruction, &name, object, value)
 }
 
@@ -2535,6 +2692,19 @@ fn emit_store_plain_attr<'ctx>(
                 format!("cannot set attribute '{name}' on a value with tag {tag}"),
             ));
         }
+    } else {
+        // An unknown receiver may be a class forwarded through a decorator.
+        // Never use its class id as an instance row when mutation is unsupported.
+        let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
+            .ok_or("missing function for attribute assignment")?;
+        let instance = state.context.append_basic_block(function, "attr_store_instance");
+        let unsupported = state.context.append_basic_block(function, "attr_store_unsupported");
+        let is_object = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+            object.runtime.tag(), tag_const(state, TAG_OBJECT), "attr_store_is_instance").map_err(builder_error)?;
+        state.builder.build_conditional_branch(is_object, instance, unsupported).map_err(builder_error)?;
+        state.builder.position_at_end(unsupported);
+        emit_trap(state, "pyib: runtime class mutation and attribute stores on non-instance values are not supported")?;
+        state.builder.position_at_end(instance);
     }
     // The slot already exists -- `pyib_slots_new` laid the whole row out at
     // construction -- so this is a store at a known index, with none of the
@@ -2643,6 +2813,10 @@ pub(crate) fn emit_method_call<'ctx>(
     receiver_class: Option<&str>,
 ) -> Result<(), String> {
     let receiver = pop_value(state, unit)?;
+    if state.runtime_method_names.contains(name) {
+        let result = emit_runtime_method_call(state, unit, instruction, name, receiver, args, kw_names, receiver_class, None)?;
+        return push_value(state, unit, result);
+    }
     // `C.m()` resolves from the class it names rather than dispatching: there
     // is no instance to read a class column from, and two classes defining `m`
     // is not an ambiguity here -- the call said which one.

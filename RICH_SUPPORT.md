@@ -43,7 +43,7 @@ compatibility.
   catchable stream I/O errors remain unfinished.
 - Native `time.monotonic()` and `time.perf_counter()` from `CLOCK_MONOTONIC`.
   No timestamps or terminal attachment results are fabricated at compile time.
-- First-class native `str`, `int`, `float`, and `bool` values: aliases, function
+- First-class native `str`, `int`, `float`, `bool`, and `tuple` values: aliases, function
   arguments and defaults, container elements, dictionary keys, identity and
   equality, representation, and `__name__` / `__qualname__` / `__module__`.
   Their zero- and one-positional-argument constructors use native conversions,
@@ -53,6 +53,16 @@ compatibility.
   it preserves short-circuit behavior and raises TypeError for invalid class
   arguments. Native enum subtype checks and NumPy float64 scalars' Python float
   inheritance are preserved.
+  Tuple construction preserves an exact tuple's identity and copies named-tuple
+  elements into a plain tuple while retaining their identities. Native iterable
+  inputs include generators, Unicode strings, containers, ranges, and enum
+  classes. Zero-argument constructors, empty tuple literals, and empty results
+  materialized from other iterables share one native tuple, rooted through
+  collection and reset during runtime teardown. Existing tuple inputs retain
+  their identity; empty-tuple identity from slicing, concatenation, and other
+  native APIs remains unfinished.
+  Zero-field named tuples retain distinct instance and class identities.
+  Ordinary tuples expose the native `tuple` value through `__class__`.
   Other builtin type values, `type()` / `issubclass()`, runtime generic aliases,
   general builtin inheritance, extended constructor signatures, and conversion hooks
   outside the existing native conversion subset remain unfinished.
@@ -83,15 +93,30 @@ compatibility.
   roots. Class and instance reads share captured data through C3 inheritance;
   instance stores and deletion preserve the class fallback. Computed data
   capture currently requires a class with lowered method defaults, method
-  decorators, or dataclass definition preludes. Scalar constants retain their existing static path.
+  decorators, class decorators, or dataclass definition preludes. Scalar constants retain their existing static path.
   Runtime descriptors/function binding in captured assignments is explicitly
-  refused. Except for the statically lowered dataclasses below, decorated classes,
-  nested classes, class control flow, scope-producing
+  refused. Nested classes, class control flow, scope-producing
   expressions, namespace introspection, computed special members/bases, and defaults on nested or loop-defined
   functions remain explicitly unsupported. Captured closures can take
   required keyword-only parameters; closure defaults need per-function storage.
   Known invalid bindings produce compiler diagnostics. Fully catchable dynamic
   call-binding errors remain unfinished.
+
+- Native application of class decorators on single, straight-line module-level
+  declarations with static native layouts, including supported named tuples.
+  Decorator expressions evaluate from top to bottom before class data and
+  method defaults; applications run from the innermost to the outermost
+  decorator. Decorators receive the actual native class value. The final
+  returned value is kept in a rooted module binding, so later construction and
+  imports use that result, including replacement classes and native callables.
+  The previous binding remains visible until all applications finish; an
+  unbound read uses an explicit IR check that raises `NameError`.
+  Source extraction does not execute decorator code. This path uses the
+  ordinary native callable dispatch and contains no package-name recognition.
+  Runtime bases, metaclasses, repeated/nested declarations, class-creation
+  hooks, exception-class decorators, runtime method installation, and function
+  metadata remain unsupported. Stacked decorators on statically lowered
+  dataclasses still require further lowering support.
 
 - Native custom method decorators in straight-line module-level classes.
   Decorator expressions evaluate before defaults, in source order, and apply
@@ -149,7 +174,8 @@ compatibility.
   the existing native object protocol; general reflected comparison and
   `NotImplemented` dispatch remain unfinished. Factories reading class-local
   names and rebound builtin container names are explicitly refused. Builtin
-  `tuple` factories are also refused until empty tuples have canonical identity.
+  `tuple` factories, including aliases, now share the canonical empty tuple;
+  explicit field values bypass the factory as with other native callables.
   Base recipes reject custom allocation, attribute and subclass hooks,
   descriptors used as field defaults, rebound bases, and computed namespaces.
   Thread-local bases use the native storage and initialization described below.
@@ -211,7 +237,7 @@ compatibility.
   the complete unmodified `rich.text.Span` class, including representation,
   truthiness, and ordinary methods. This does not establish that the Rich modules import.
   Other special methods, method decorators beyond the supported builtin
-  descriptors, writable properties, class decorators, generic or multiple bases, subclasses,
+  descriptors, writable properties, generic or multiple bases, subclasses,
   nested/repeated declarations, defaults reading class-local fields, functional
   named-tuple factories, annotations and runtime metadata APIs remain unfinished.
   Bound method values, calls through field attributes, shadowed tuple methods,
@@ -219,9 +245,21 @@ compatibility.
   binding behavior is implemented.
   Special-method overrides currently require undecorated non-generator methods
   taking exactly one receiver, with no defaults or additional parameters.
-  First-class builtin `tuple` type values and tuple repetition are separate gaps.
+  Application-defined methods, including double-underscore names that are not
+  Python runtime hooks, use ordinary native method binding. Isolated
+  differential tests use the installed `rich.segment.Segment` and
+  `rich.color.Color` field recipes and unchanged `__rich_repr__` bodies,
+  consuming their arguments with native `isinstance(argument, tuple)` checks.
+  Those recipes exclude class decorators and unrelated methods.
+  Runtime tuple repetition remains a separate gap.
   `tests/fuzz_namedtuples.py` verifies metadata ownership, GC, row reuse and
   repeated teardown; `PYIB_SANITIZE=1` enables ASan/UBSan.
+
+- Native class-name lookup: `Class.__name__` and `self.__class__.__name__` read
+  the class name independently of an instance field named `__name__`.
+  Escaping generator exceptions propagate to their caller and close the frame;
+  an escaping `StopIteration` becomes `RuntimeError` with the original cause.
+  These features use the shared runtime and compiler paths for all packages.
 
 These operations are tested against CPython under pipes and pseudo-terminals,
 including output flushed before process exit. Source-package executables are
@@ -290,11 +328,24 @@ runtime linkages with optimization enabled/disabled and GC stress.
 Named-tuple storage, ordinary methods, read-only properties, and native
 representation/truthiness callbacks are implemented. The complete `rich.text.Span`
 class now passes standalone differential tests without removing its special
-methods. The import probe advances to `rich.segment.Segment`, whose `@rich_repr()`
-class decorator requires class mutation and generated representation behavior.
-The `Color` class also needs its `@rich_repr` class decorator, cached methods,
-and further special methods beyond the supported subset.
+methods. Class-decorator application now uses native class values and runtime
+bindings. The `@rich_repr()` decorator on `rich.segment.Segment` still requires
+method installation on class objects, function metadata, and
+the decorator implementation's other Python dependencies. The earlier
+package-specific source replacement has been removed. The fixture in
+`tests/native_rich/representations.py` remains an unsupported acceptance target.
+After decorators, `Segment._split_cells` also needs cached class methods.
+The `Color` class likewise needs its class decorator, cached methods, and
+further special methods beyond the supported subset.
 General runtime class namespaces remain unfinished.
+
+The tuple type-value prerequisite for Rich's representation argument handling is
+implemented, including constructor identity and dataclass tuple factories.
+Runtime method installation and function metadata are the next class-decorator
+prerequisites for the console import.
+Package names and source fingerprints must not select substitute application
+implementations in the compiler. Isolated representation-generator tests do
+not establish that either complete Rich class or module imports.
 
 The earlier first-class `str` failure is resolved for scalar type values.
 Exception subclasses with members also remain
@@ -323,6 +374,8 @@ python3 tests/bytecode_versions.py
 ```
 
 The passing package and terminal regression harnesses are included in `make test`.
+The class-decorator application change has been release-build checked; its
+native regression matrix and the full Rich audit have not been rerun.
 
 With Rich installed in that build-time interpreter, run the separate acceptance
 audit:
@@ -337,13 +390,12 @@ diagnostics to `tests/.pyib_artifacts/rich_native/results.json`. It is an
 unfinished-compatibility audit and is expected to fail today. It is not part of
 the passing regression suite and does not replace Rich's upstream tests.
 
-The latest Rich 13.7.1 audit passed all 23 CPython references in both the system
-and isolated dependency environments, but passed **0 of 46 native checks** in
-each environment. The system report is at the path above; the isolated report
-is saved as `tests/.pyib_artifacts/rich_native/results-core.json`.
-Both reports now stop during source extraction at the explicit refusal of
-the decorated named-tuple declaration `rich.segment.Segment` (`@rich_repr()`). Earlier
-blockers remain behind it: the optional attrs dependency's
+The last isolated Rich 13.7.1 audit passed all 23 CPython references and
+**0 of 46 native checks**. That report used the since-removed decorator
+replacement and stopped at `Segment._split_cells`; it does not describe the
+current compiler. It is saved at the path above and at
+`tests/.pyib_artifacts/rich_native/results-core.json`. The audit has not been
+rerun after removal. Other blockers include the optional attrs dependency's
 `attr._make._CacheHashWrapper` (`int` inheritance), generic inheritance in
 `markdown_it.ruler.Rule`, members on `rich.prompt.InvalidResponse`, and the
 missing native/source implementation of `logging`.

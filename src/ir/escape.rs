@@ -543,8 +543,16 @@ pub fn retains_receiver(func: &Func, tags: &TagInfo) -> bool {
 
 /// Every allocation in one function, in definition order.
 pub fn analyse(func: &Func, tags: &TagInfo, receivers: &Receivers) -> Vec<Site> {
-    let loops = loop_bodies(func);
-    let escaping = escaping_values_seeded(func, tags, receivers, None, &Unseeded::default());
+    let context = StructuralContext::new(func);
+    let loops = context.loops();
+    let escaping = escaping_values_with_aliases(
+        func,
+        tags,
+        receivers,
+        None,
+        &Unseeded::default(),
+        &context.aliases,
+    );
     let mut sites = Vec::new();
 
     for (index, block) in func.blocks.iter().enumerate() {
@@ -563,7 +571,7 @@ pub fn analyse(func: &Func, tags: &TagInfo, receivers: &Receivers) -> Vec<Site> 
                 // frame reason is the more useful one to report.
                 (Some(_), Some(reason)) => Some(reason.clone()),
                 (Some(body), None) => {
-                    escapes_body(func, value, body).then_some(Reason::UsedAfterTheLoop)
+                    escapes_body(&context, value, body).then_some(Reason::UsedAfterTheLoop)
                 }
                 (None, _) => None,
             };
@@ -664,14 +672,18 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
         // A builtin's result is an allocation only when it provably builds a
         // fresh one. `str(n)` of a number always renders a fresh string; of a
         // string it is the value itself, and of an unknown tag it might be
-        // either, so only the number case is one this frame owns. The copy
-        // builtins always build a fresh container. `min`/`max` hand back an
+        // either, so only the number case is one this frame owns. Tuple
+        // construction can return its input; the other copy builtins build
+        // fresh containers. `min`/`max` hand back an
         // element, and every other builtin returns a number or None, so those
         // allocate nothing here.
         Inst::CallBuiltin { builtin, args, .. } => match builtin {
             Builtin::Str => tags.tag(args[0]).is_number().then_some("string"),
             Builtin::List | Builtin::Reversed => Some("list"),
-            Builtin::Tuple => Some("tuple"),
+            // Exact tuple inputs are returned unchanged; an unsettled input
+            // may therefore alias storage owned by another frame.
+            Builtin::Tuple => args.first().is_none_or(|arg|
+                !matches!(tags.tag(*arg), Tag::Tuple | Tag::Top | Tag::Bottom)).then_some("tuple"),
             // The new container builders: `sorted` copies, `enumerate`/`zip`
             // build fresh tuples inside a fresh list, and `divmod` builds a
             // fresh tuple. All four are this frame's allocation, so they get
@@ -833,6 +845,8 @@ pub(crate) struct Aliases {
 
 impl Aliases {
     pub(crate) fn of(func: &Func) -> Aliases {
+        #[cfg(test)]
+        tests::prepared(0);
         let _timer = crate::telemetry::Span::new("aliases");
         fn find(parent: &mut HashMap<ValueId, ValueId>, value: ValueId) -> ValueId {
             let mut root = value;
@@ -938,6 +952,38 @@ impl Aliases {
     }
 }
 
+/// Immutable function structure shared by the queries in one invocation.
+///
+/// This borrows the function, so none of the prepared facts can become stale.
+/// Only structure is cached: each value still gets its own carrier fixpoint
+/// and escape verdict. Loops stay lazy for `deep_owned`'s early returns, and
+/// local liveness is built only if a body query reaches its header check.
+struct StructuralContext<'a> {
+    func: &'a Func,
+    aliases: Aliases,
+    loops: std::cell::OnceCell<Vec<BTreeSet<BlockId>>>,
+    live_in: std::cell::OnceCell<Vec<BTreeSet<LocalId>>>,
+}
+
+impl<'a> StructuralContext<'a> {
+    fn new(func: &'a Func) -> Self {
+        Self {
+            func,
+            aliases: Aliases::of(func),
+            loops: std::cell::OnceCell::new(),
+            live_in: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn loops(&self) -> &[BTreeSet<BlockId>] {
+        self.loops.get_or_init(|| loop_bodies(self.func))
+    }
+
+    fn live_in_locals(&self) -> &[BTreeSet<LocalId>] {
+        self.live_in.get_or_init(|| live_in_locals(self.func))
+    }
+}
+
 /// Values that outlive the function frame, with the first reason found.
 ///
 /// A fixpoint, because escaping is transitive through containers: an element is
@@ -958,6 +1004,18 @@ fn escaping_values_seeded(
     // asks it: `reads_are_ours` names classes, and an instruction names one id
     // of a class.
     let aliases = Aliases::of(func);
+    escaping_values_with_aliases(func, tags, receivers, exempt, ours, &aliases)
+}
+
+/// The same propagation with aliases supplied by an invocation's context.
+fn escaping_values_with_aliases(
+    func: &Func,
+    tags: &TagInfo,
+    receivers: &Receivers,
+    exempt: Option<LocalId>,
+    ours: &Unseeded,
+    aliases: &Aliases,
+) -> BTreeMap<ValueId, Reason> {
     let mut escaping: BTreeMap<ValueId, Reason> = BTreeMap::new();
     // (stored value, the thing it was stored into)
     let mut stored_into: Vec<(ValueId, ValueId)> = Vec::new();
@@ -1331,9 +1389,13 @@ fn escaping_values_seeded(
                 // Builtin results are treated
                 // as owned elsewhere, since `min(xs)` may hand back an element
                 // of `xs` -- except the builtins that provably build a fresh
-                // value here (`str(n)` of a number, `list`/`tuple`/`reversed`),
+                // value here (`str(n)` of a number, `list`/`reversed`, or
+                // `tuple` with a known non-tuple input),
                 // which `allocates` names and which this frame therefore owns.
                 Inst::CallBuiltin { dst, builtin, args, reverse, .. } => {
+                    if *builtin == Builtin::Tuple {
+                        if let Some(source) = args.first() { views.push((*source, *dst)); }
+                    }
                     // Rendering and truthiness may run user methods, even on
                     // immutable tuples and elements nested inside containers.
                     // A callback can retain its receiver in a global.
@@ -1431,7 +1493,7 @@ fn escaping_values_seeded(
         }
     }
 
-    // `aliases` is built at the top of this function, because the walk above
+    // `aliases` is prepared before the walk, because the walk above
     // needs it too -- see `Aliases`, the one definition of "the same
     // container", shared with `deep_owned` so the two cannot drift.
     let same_container = |a: ValueId, b: ValueId| -> bool { aliases.same(a, b) };
@@ -1590,7 +1652,8 @@ pub fn deep_owned(func: &Func, tags: &TagInfo, receivers: &Receivers) -> BTreeSe
         return BTreeSet::new();
     }
 
-    let aliases = Aliases::of(func);
+    let context = StructuralContext::new(func);
+    let aliases = &context.aliases;
     // Condition 2, and every element read out of the containers that pass it.
     // A read is a subscript, or the element a `for` binds — which arrives
     // through a `GetIter` on the container, so the iterator is followed to the
@@ -1611,16 +1674,17 @@ pub fn deep_owned(func: &Func, tags: &TagInfo, receivers: &Receivers) -> BTreeSe
         .iter()
         .map(|(value, _)| aliases.root_of(*value))
         .collect();
-    let escaping = escaping_values_seeded(
+    let escaping = escaping_values_with_aliases(
         func,
         tags,
         receivers,
         None,
         &Unseeded { containers: roots, ..Unseeded::default() },
+        aliases,
     );
     // Innermost-first, the order `analyse` uses, so a container's verdict and
     // the region that will free it are decided by the same loop.
-    let loops = loop_bodies(func);
+    let loops = context.loops();
     let deep: BTreeSet<ValueId> = reading
         .into_iter()
         .filter(|(value, reads)| {
@@ -1630,7 +1694,7 @@ pub fn deep_owned(func: &Func, tags: &TagInfo, receivers: &Receivers) -> BTreeSe
             reads.iter().all(|read| {
                 !escaping.contains_key(read)
                     && match body {
-                        Some(body) => !escapes_body(func, *read, body),
+                        Some(body) => !escapes_body(&context, *read, body),
                         None => true,
                     }
             })
@@ -2132,6 +2196,8 @@ pub fn loop_headers(func: &Func) -> BTreeSet<BlockId> {
 /// CPython: blocks are in offset order (`Func::block_offsets`) and Python has
 /// no `goto`, so a loop is a contiguous range of offsets.
 fn loop_bodies(func: &Func) -> Vec<BTreeSet<BlockId>> {
+    #[cfg(test)]
+    tests::prepared(1);
     let mut bodies: Vec<(u32, u32)> = Vec::new();
     for (index, block) in func.blocks.iter().enumerate() {
         let source = index as u32;
@@ -2160,6 +2226,8 @@ fn loop_bodies(func: &Func) -> Vec<BTreeSet<BlockId>> {
 /// edge. That miscompiled `tests/branch_tag_merge.py` into `[4, 0, 4]`, the 0
 /// being a list freed while a local still named it.
 fn live_in_locals(func: &Func) -> Vec<BTreeSet<LocalId>> {
+    #[cfg(test)]
+    tests::prepared(2);
     let mut live_in: Vec<BTreeSet<LocalId>> = vec![BTreeSet::new(); func.blocks.len()];
     loop {
         let mut changed = false;
@@ -2206,8 +2274,9 @@ fn live_in_locals(func: &Func) -> Vec<BTreeSet<LocalId>> {
 /// Or through a local: the loop stores it into a slot that is read outside,
 /// which is the ordinary `result = ...` accumulation and the shape that makes a
 /// loop grow.
-fn escapes_body(func: &Func, value: ValueId, body: &BTreeSet<BlockId>) -> bool {
-    let aliases = Aliases::of(func);
+fn escapes_body(context: &StructuralContext<'_>, value: ValueId, body: &BTreeSet<BlockId>) -> bool {
+    let func = context.func;
+    let aliases = &context.aliases;
     let mut carriers = BTreeSet::from([aliases.root_of(value)]);
     // An element lives as long as the container retaining it, including when
     // either travels through block parameters or local slots. Nested
@@ -2307,7 +2376,7 @@ fn escapes_body(func: &Func, value: ValueId, body: &BTreeSet<BlockId>) -> bool {
     // value the previous iteration left there is still live. That is a read
     // entirely inside the body, which no boundary check would catch.
     if let Some(header) = body.iter().next() {
-        let live = live_in_locals(func);
+        let live = context.live_in_locals();
         if stored_locals
             .iter()
             .any(|local| live[header.0 as usize].contains(local))
@@ -2333,4 +2402,225 @@ fn escapes_body(func: &Func, value: ValueId, body: &BTreeSet<BlockId>) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    // Count [aliases, loop bodies, local liveness], not elapsed time. Thread-local counters keep
+    // the contract deterministic when the rest of the suite runs in parallel.
+    thread_local! {
+        static PREPARATIONS: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
+    }
+
+    pub(super) fn prepared(kind: usize) {
+        PREPARATIONS.with(|counts| {
+            let mut next = counts.get();
+            next[kind] += 1;
+            counts.set(next);
+        });
+    }
+
+    fn measured<T>(run: impl FnOnce() -> T) -> (T, [usize; 3]) {
+        PREPARATIONS.with(|counts| counts.set([0; 3]));
+        let result = run();
+        (result, PREPARATIONS.with(Cell::get))
+    }
+
+    fn jump(func: &mut Func, from: BlockId, to: BlockId) {
+        func.block_mut(from).term = Terminator::Jump { target: to, args: vec![] };
+    }
+
+    fn branch(func: &mut Func, from: BlockId, back: BlockId, exit: BlockId) {
+        let cond = func.new_value();
+        func.block_mut(from).insts.push(Inst::Const { dst: cond, value: Const::Bool(true) });
+        func.block_mut(from).term = Terminator::Branch {
+            cond, then_block: back, then_args: vec![], else_block: exit, else_args: vec![],
+        };
+    }
+
+    fn finish(func: &mut Func, block: BlockId) {
+        let dst = func.new_value();
+        func.block_mut(block).insts.push(Inst::Const { dst, value: Const::None });
+        func.block_mut(block).term = Terminator::Return(dst);
+    }
+
+    fn list(func: &mut Func, block: BlockId) -> ValueId {
+        let dst = func.new_value();
+        func.block_mut(block).insts.push(Inst::BuildSeq { dst, items: vec![], tuple: false });
+        dst
+    }
+
+    fn load(func: &mut Func, block: BlockId, local: LocalId) {
+        let dst = func.new_value();
+        func.block_mut(block).insts.push(Inst::LoadLocal { dst, local });
+    }
+
+    fn allocating(count: usize, looping: bool) -> Func {
+        let mut func = Func::new("structural_preparations");
+        let entry = func.new_block(0);
+        let body = func.new_block(2);
+        let exit = func.new_block(4);
+        jump(&mut func, entry, body);
+        for index in 0..count {
+            let local = func.local(&format!("slot{index}"));
+            let val = list(&mut func, body);
+            func.block_mut(body).insts.push(Inst::StoreLocal { local, val });
+        }
+        if looping { branch(&mut func, body, body, exit); }
+        else { jump(&mut func, body, exit); }
+        finish(&mut func, exit);
+        func
+    }
+
+    #[test]
+    fn analyse_structural_preparations_are_bounded_per_invocation() {
+        let mut observed = Vec::new();
+        for count in [1, 24] {
+            let func = allocating(count, true);
+            let (sites, counts) = measured(|| analyse(&func, &TagInfo::default(), &Receivers::Unknown));
+            assert_eq!(sites.len(), count);
+            assert!(sites.iter().all(|site| site.in_loop && !site.grows() && site.escapes_frame.is_none()));
+            observed.push(counts);
+        }
+        assert_eq!(observed, vec![[1, 1, 1]; 2], "aliases, loop bodies, local liveness must each be prepared once, regardless of allocation count");
+    }
+
+    #[test]
+    fn analyse_without_loops_does_not_prepare_local_liveness() {
+        let func = allocating(24, false);
+        let (sites, counts) = measured(|| analyse(&func, &TagInfo::default(), &Receivers::Unknown));
+        assert!(sites.iter().all(|site| !site.in_loop && site.escapes_loop.is_none()));
+        assert_eq!(counts, [1, 1, 0]);
+    }
+
+    #[test]
+    fn nested_loops_keep_the_innermost_boundary_for_each_site() {
+        let mut func = Func::new("nested_boundaries");
+        let entry = func.new_block(0);
+        let outer = func.new_block(2);
+        let inner = func.new_block(4);
+        let latch = func.new_block(6);
+        let exit = func.new_block(8);
+        jump(&mut func, entry, outer);
+        let outer_value = list(&mut func, outer);
+        jump(&mut func, outer, inner);
+        let inner_value = list(&mut func, inner);
+        let discarded = list(&mut func, inner);
+        let local = func.local("inner_result");
+        func.block_mut(inner).insts.push(Inst::StoreLocal { local, val: inner_value });
+        branch(&mut func, inner, inner, latch);
+        load(&mut func, latch, local);
+        branch(&mut func, latch, outer, exit);
+        finish(&mut func, exit);
+
+        let sites = analyse(&func, &TagInfo::default(), &Receivers::Unknown);
+        for (value, expected) in [(outer_value, None), (inner_value, Some(Reason::UsedAfterTheLoop)), (discarded, None)] {
+            let site = sites.iter().find(|site| site.value == value).unwrap();
+            assert!(site.in_loop);
+            assert_eq!(site.escapes_frame, None);
+            assert_eq!(site.escapes_loop, expected);
+        }
+    }
+
+    #[test]
+    fn header_read_before_overwrite_keeps_the_previous_iteration_alive() {
+        for read_first in [true, false] {
+            let mut func = allocating(1, true);
+            let body = BlockId(1);
+            let local = LocalId(0);
+            let dst = func.new_value();
+            let at = if read_first { 0 } else { 2 };
+            func.block_mut(body).insts.insert(at, Inst::LoadLocal { dst, local });
+            let sites = analyse(&func, &TagInfo::default(), &Receivers::Unknown);
+            assert_eq!(sites[0].escapes_frame, None);
+            assert_eq!(sites[0].escapes_loop, read_first.then_some(Reason::UsedAfterTheLoop));
+        }
+    }
+
+    fn splitting(count: usize, reads: usize, looping: bool) -> (Func, TagInfo, BTreeSet<ValueId>) {
+        let mut func = Func::new("deep_structural_preparations");
+        let entry = func.new_block(0);
+        let body = func.new_block(2);
+        let exit = func.new_block(4);
+        let text = func.new_value();
+        let index = func.new_value();
+        func.block_mut(entry).insts.push(Inst::Const { dst: text, value: Const::Str("a:b".into()) });
+        func.block_mut(entry).insts.push(Inst::Const { dst: index, value: Const::Int(0) });
+        jump(&mut func, entry, body);
+        let mut tags = TagInfo::default();
+        tags.seed(text, Tag::Str);
+        let mut candidates = BTreeSet::new();
+        for n in 0..count {
+            let dst = func.new_value();
+            candidates.insert(dst);
+            tags.seed(dst, Tag::List);
+            func.block_mut(body).insts.push(Inst::CallMethod {
+                dst, obj: text, name: "split".into(), args: vec![], kwnames: vec![], generator: false,
+            });
+            for r in 0..reads {
+                let val = func.new_value();
+                let local = func.local(&format!("element{n}_{r}"));
+                func.block_mut(body).insts.push(Inst::Subscript { dst: val, container: dst, index });
+                func.block_mut(body).insts.push(Inst::StoreLocal { local, val });
+            }
+        }
+        if looping { branch(&mut func, body, body, exit); }
+        else { jump(&mut func, body, exit); }
+        finish(&mut func, exit);
+        (func, tags, candidates)
+    }
+
+    #[test]
+    fn deep_owned_structural_preparations_are_bounded_per_invocation() {
+        let mut observed = Vec::new();
+        for (count, reads) in [(1, 1), (12, 3)] {
+            let (func, tags, expected) = splitting(count, reads, true);
+            let (deep, counts) = measured(|| deep_owned(&func, &tags, &Receivers::Unknown));
+            assert_eq!(deep, expected);
+            observed.push(counts);
+        }
+        assert_eq!(observed, vec![[1, 1, 1]; 2], "reuse the candidate aliases and lazy liveness for all element reads");
+    }
+
+    #[test]
+    fn deep_owned_preserves_lazy_preparations() {
+        let (func, tags, expected) = splitting(12, 3, false);
+        let (deep, counts) = measured(|| deep_owned(&func, &tags, &Receivers::Unknown));
+        assert_eq!(deep, expected);
+        assert_eq!(counts, [1, 1, 0]);
+
+        let func = allocating(12, true);
+        let (deep, counts) = measured(|| deep_owned(&func, &TagInfo::default(), &Receivers::Unknown));
+        assert!(deep.is_empty());
+        assert_eq!(counts, [0; 3], "no split candidates means no structural work");
+
+        let (mut func, tags, candidates) = splitting(1, 1, true);
+        let container = *candidates.first().unwrap();
+        let item = func.new_value();
+        func.block_mut(BlockId(1)).insts.push(Inst::Const { dst: item, value: Const::Int(0) });
+        func.block_mut(BlockId(1)).insts.push(Inst::ListAppend { list: container, value: item });
+        let (deep, counts) = measured(|| deep_owned(&func, &tags, &Receivers::Unknown));
+        assert!(deep.is_empty());
+        assert_eq!(counts, [1, 0, 0], "rejected candidates need neither loops nor liveness");
+    }
+
+    #[test]
+    fn deep_owned_elements_obey_header_read_before_overwrite() {
+        for read_first in [true, false] {
+            let (mut func, tags, candidates) = splitting(2, 1, true);
+            // The second candidate remains reclaimable either way: the shared
+            // structure must not share the first element's carrier verdict.
+            let dst = func.new_value();
+            let at = if read_first { 0 } else { 3 };
+            func.block_mut(BlockId(1)).insts.insert(at, Inst::LoadLocal { dst, local: LocalId(0) });
+            let mut expected = candidates;
+            if read_first { expected.pop_first(); }
+            let (deep, counts) = measured(|| deep_owned(&func, &tags, &Receivers::Unknown));
+            assert_eq!(deep, expected);
+            assert_eq!(counts, [1, 1, 1]);
+        }
+    }
 }

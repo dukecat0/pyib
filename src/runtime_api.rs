@@ -456,6 +456,9 @@ runtime_api! {
     // which. Handing back a bare index and letting the emitter widen it would
     // put the packing in the one place that must not get it wrong.
     fn pyib_list_new() -> F64;
+    fn pyib_tuple_empty() -> F64;
+    fn pyib_tuple_finish(value: F64) -> F64;
+    fn pyib_tuple_from_iterable(value: F64, tag: I32) -> F64;
     // A list whose buffers are already big enough for `room` elements, still
     // empty. A sequence literal builds through this: `emit_build_sequence_value`
     // stores the elements in place and sets the length itself, which is what
@@ -1533,6 +1536,33 @@ mod tests {
             pyib_slots_free_all();
             pyib_objects_free_all();
             pyib_gc_allocated = 0;
+        }
+    }
+
+    #[test]
+    fn empty_tuples_survive_collection_release_and_repeated_teardown() {
+        let _guard = tables();
+        empty_the_heap();
+        unsafe {
+            for _ in 0..3 {
+                pyib_gc_init(std::ptr::null(), std::ptr::null(), 0);
+                pyib_gc_roots_reset();
+                let empty = pyib_tuple_empty();
+                pyib_list_release(empty);
+                force_collection();
+                pyib_gc_safepoint();
+                assert!(list_is_live(empty));
+                assert_eq!(empty, pyib_tuple_empty());
+                let list = pyib_list_new();
+                assert_ne!(list, empty);
+                assert_eq!(pyib_tuple_finish(list), empty);
+                let name = pyib_str_new(b"Empty".as_ptr(), 5);
+                let record = pyib_tuple_subclass(empty, 0, name);
+                assert_ne!(record, empty);
+                assert_eq!(pyib_tuple_type_id(record), 0);
+                assert_eq!(pyib_tuple_type_id(empty), -1);
+                empty_the_heap();
+            }
         }
     }
 

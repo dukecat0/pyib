@@ -472,6 +472,9 @@ pub struct CodeUnit {
     pub method_default_globals: HashMap<String, String>,
     pub method_default_error: Option<String>,
     pub method_decorator_global: Option<String>,
+    /// Class declarations whose decorated name holds the application result.
+    /// The original class layout remains available under its native class id.
+    pub runtime_class_bindings: Vec<String>,
     /// The `*args` parameter's name, when the function has one. It is not among
     /// the first `arg_count` varnames, so it needs naming separately; the call
     /// site packs whatever positional arguments are left over into a tuple and
@@ -682,6 +685,9 @@ pub(crate) struct CompilerState<'ctx> {
     pub(crate) default_indices: HashMap<String, u64>,
     pub(crate) function_method_defaults: HashMap<String, HashMap<String, String>>,
     pub(crate) function_method_decorators: HashMap<String, String>,
+    pub(crate) runtime_class_bindings: HashSet<String>,
+    pub(crate) runtime_method_names: HashSet<String>,
+    pub(crate) runtime_method_slots: HashMap<(u64, String), (PointerValue<'ctx>, PointerValue<'ctx>)>,
     /// Constant default values per function, aligned to the *last* parameters
     /// (Python fills defaults right to left). Collected from the `MAKE_FUNCTION`
     /// defaults tuple.
@@ -996,7 +1002,7 @@ impl<'ctx> CompilerState<'ctx> {
 
     /// Whether any class resolves `member` as a plain method.
     pub(crate) fn is_method_name(&self, member: &str) -> bool {
-        self.classes
+        self.runtime_method_names.contains(member) || self.classes
             .keys()
             .any(|class_name| self.resolve_member(class_name, member, false).is_some())
     }

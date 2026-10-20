@@ -287,6 +287,7 @@ def main() -> int:
         "bench_jit.py",
         "bench_numpy_matmul.py",
         "bench_frontend.py",
+        "bench_architecture.py",
         "architecture_checks.py",
         "bench_summary.py",
         "bench_compare.py",

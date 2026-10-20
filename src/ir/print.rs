@@ -56,6 +56,7 @@ fn render_inst(func: &Func, inst: &Inst) -> String {
             format!("store {} = {val}", func.local_name(*local))
         }
         Inst::LoadGlobal { dst, name } => format!("{dst} = load global {name}"),
+        Inst::CheckBound { val, name } => format!("check bound {val} ({name})"),
         Inst::GetAttr { dst, obj, name } => format!("{dst} = {obj}.{name}"),
         Inst::GetIter { dst, iterable } => format!("{dst} = getiter {iterable}"),
         Inst::Subscript { dst, container, index } => format!("{dst} = {container}[{index}]"),

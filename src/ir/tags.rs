@@ -1532,11 +1532,16 @@ pub fn infer_tags_full_with_symbols(
                         // instance's are the whole-program join.
                         let tag = match receiver {
                             Tag::Bottom => Tag::Bottom,
+                            Tag::Str | Tag::Int | Tag::Float | Tag::Bool | Tag::Tuple
+                                if name == "__class__" => Tag::Class,
+                            Tag::Object | Tag::Enum | Tag::Top
+                                if name == "__class__" && !symbols.is_class_member(name) => Tag::Class,
                             Tag::Str | Tag::Int | Tag::Float | Tag::Bool | Tag::Object | Tag::Enum | Tag::Top
                                 // Builtin and user class identities share a
                                 // runtime tag but have different result layouts.
                                 if name == "__class__" => Tag::Top,
                             Tag::Class if symbols.is_enum_member(name) => Tag::Enum,
+                            Tag::Class if name == "__name__" => Tag::Str,
                             Tag::BuiltinType if matches!(name.as_str(), "__name__" | "__qualname__" | "__module__") => Tag::Str,
                             Tag::Enum => match name.as_str() {
                                 "name" => Tag::Str,
@@ -2095,7 +2100,8 @@ pub fn infer_tags_full_with_symbols(
                     Inst::SetCause { .. }
                     | Inst::Raise { .. }
                     | Inst::Reraise
-                    | Inst::ExcHandled { .. } => {}
+                    | Inst::ExcHandled { .. }
+                    | Inst::CheckBound { .. } => {}
                 }
 
                 // A callee can mutate a sequence it was handed, and nothing at

@@ -55,6 +55,7 @@ mod generators;
 /// runtime/arrays.c rather than a loop the compiler owns.
 mod numpy_builtins;
 mod objects;
+mod runtime_methods;
 mod ops;
 mod os_builtins;
 mod path_builtins;
@@ -113,6 +114,7 @@ use lists::*;
 use generators::*;
 use numpy_builtins::*;
 use objects::*;
+use runtime_methods::*;
 use ops::*;
 use os_builtins::*;
 use path_builtins::*;

@@ -1982,6 +1982,9 @@ pub(crate) fn exception_class_code(
     module: &str,
     name: &str,
 ) -> Option<u64> {
+    if let Some(builtin) = name.strip_prefix("$builtins:") {
+        return state.exc_classes.builtin_code(builtin);
+    }
     let resolved = state.resolve_symbol(module, name);
     state
         .exc_classes

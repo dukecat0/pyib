@@ -62,6 +62,7 @@ pub(crate) fn function(name: &str, instructions: Vec<PyInstruction>) -> CodeUnit
         method_default_globals: HashMap::new(),
         method_default_error: None,
         method_decorator_global: None,
+        runtime_class_bindings: Vec::new(),
         vararg_name: None,
         kwarg_name: None,
         is_generator: false,

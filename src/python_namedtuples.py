@@ -2,9 +2,29 @@
 import ast
 import copy
 import os
+import types
 
 
 NAMEDTUPLE_LAYOUT = "$pyib$namedtuple_layout$"
+
+# Reject runtime hooks whose dispatch is not implemented for tuple storage.
+# Application-defined method names have ordinary method binding, including
+# names with double underscores. Classify hooks from Python's builtin types
+# rather than granting individual libraries exceptions to the naming rule.
+NAMEDTUPLE_RUNTIME_HOOKS = {
+    name for kind in (object, type, tuple, str, int, float, bool, complex, bytes,
+                      bytearray, list, dict, set, frozenset, types.GeneratorType,
+                      types.CoroutineType, types.AsyncGeneratorType)
+    for name in kind.__dict__ if name.startswith("__")
+} | {
+    "__enter__", "__exit__", "__aenter__", "__aexit__", "__get__", "__set__",
+    "__delete__", "__set_name__", "__mro_entries__", "__fspath__", "__buffer__",
+    "__release_buffer__", "__trunc__", "__floor__", "__ceil__", "__getinitargs__",
+    "__getnewargs_ex__", "__setstate__", "__missing__", "__length_hint__",
+    "__getattr__", "__matmul__", "__rmatmul__", "__iadd__", "__isub__",
+    "__imul__", "__imatmul__", "__itruediv__", "__ifloordiv__", "__imod__",
+    "__ipow__", "__ilshift__", "__irshift__", "__iand__", "__ixor__", "__ior__",
+}
 
 
 def lower_namedtuples(tree, resolve_module=None):
@@ -70,9 +90,9 @@ def lower_namedtuples(tree, resolve_module=None):
             nonlocal serial
             if not any(intrinsic(b.value if isinstance(b, ast.Subscript) else b) for b in node.bases):
                 return self.generic_visit(node)
-            if (node not in tree.body or node.decorator_list or node.keywords or len(node.bases) != 1
+            if (node not in tree.body or node.keywords or len(node.bases) != 1
                     or not intrinsic(node.bases[0]) or getattr(node, "type_params", ())):
-                fail("decorated, nested, generic, or multiple-base declarations")
+                fail("nested, generic, or multiple-base declarations")
             if sum(isinstance(n, ast.ClassDef) and n.name == node.name for n in tree.body) != 1:
                 fail("repeated declarations")
             fields, defaults, body, namespace = [], [], [], {}
@@ -117,7 +137,7 @@ def lower_namedtuples(tree, resolve_module=None):
                     if isinstance(statement, ast.AsyncFunctionDef) or statement.name in seen_methods:
                         fail("async or repeated method declarations")
                     protocol = statement.name in {"__repr__", "__bool__"}
-                    if (statement.name.startswith("__") and not protocol or
+                    if (statement.name in NAMEDTUPLE_RUNTIME_HOOKS and not protocol or
                             statement.name in {"count", "index", "_make", "_replace", "_asdict", "_fields", "_field_defaults", "_source"}):
                         fail("custom special or tuple method " + node.name + "." + statement.name)
                     if protocol and (statement.decorator_list or statement.args.defaults or
@@ -128,7 +148,7 @@ def lower_namedtuples(tree, resolve_module=None):
                     if len(statement.decorator_list) > 1 or any(not isinstance(d, ast.Name) or
                             d.id not in {"property", "staticmethod", "classmethod"} or d.id in invalid
                             for d in statement.decorator_list):
-                        fail("custom, rebound, or writable method descriptors")
+                        fail("custom, rebound, or writable method descriptors on " + node.name + "." + statement.name)
                     if any(isinstance(n, ast.Name) and n.id in {"super", "__class__"} for n in ast.walk(statement)):
                         fail("tuple base or lexical class-cell access")
                     seen_methods.add(statement.name)

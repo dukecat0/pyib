@@ -72,6 +72,7 @@ int32_t pyib_dict_table_capacity = 0;
  * and starts tracking its retention. */
 static int32_t pyib_list_free_head = -1;
 static int32_t pyib_dict_free_head = -1;
+double pyib_empty_tuple = -1.0;
 
 /* The lookup side of a dict, and the reason `d[k]` is not a scan.
  *
@@ -192,6 +193,26 @@ double pyib_list_new(void) {
     return pyib_list_new_reserved(0);
 }
 
+double pyib_tuple_empty(void) {
+    if (pyib_empty_tuple < 0) pyib_empty_tuple = pyib_list_new();
+    return pyib_empty_tuple;
+}
+
+double pyib_tuple_finish(double value) {
+    if (pyib_list_lengths[pyib_list_index(value)] != 0) return value;
+    pyib_list_release(value);
+    return pyib_tuple_empty();
+}
+
+double pyib_tuple_from_iterable(double value, int32_t tag) {
+    if (tag == PYIB_TAG_TUPLE && pyib_tuple_type_id(value) < 0) {
+        /* Exact tuples, including empty rows produced by older native APIs,
+         * belong to their caller and preserve identity. */
+        return value;
+    }
+    return pyib_tuple_finish(pyib_iterable_to_list(value, tag));
+}
+
 /* Tuple subclasses share element storage, equality, hashing, and tracing with
  * ordinary tuples. Only construction sets this identity; copies/slices start
  * as plain rows. Metadata owns bytes rather than movable Python string rows. */
@@ -218,6 +239,9 @@ double pyib_tuple_truth_of(double value) {
 
 double pyib_tuple_subclass(double value, int32_t class_id, double specification) {
     if (class_id < 0) abort();
+    /* Zero-field records still have per-instance identity and must never
+     * install their class on the shared plain empty tuple. */
+    if (value == pyib_empty_tuple) value = pyib_list_new();
     int32_t row = pyib_list_index(value);
     if (class_id >= namedtuple_layout_count) {
         int32_t count = class_id + 1;
@@ -1375,6 +1399,7 @@ double pyib_list_concat(double a, double b) {
  * catches -- instead of through a freed pointer.
  */
 void pyib_list_release(double packed) {
+    if (packed == pyib_empty_tuple) return;
     int32_t id = pyib_id_index_of(packed);
     if (id < 0 || id >= pyib_next_list_id) {
         return;
@@ -1424,6 +1449,7 @@ void pyib_list_free_all(void) {
     pyib_next_list_id = 0;
     pyib_list_table_capacity = 0;
     pyib_list_free_head = -1;
+    pyib_empty_tuple = -1.0;
     for (int32_t i = 0; i < namedtuple_layout_count; ++i) {
         free(namedtuple_layouts[i].fields);
         free(namedtuple_layouts[i].text);

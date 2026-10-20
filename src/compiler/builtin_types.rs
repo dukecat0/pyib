@@ -167,6 +167,9 @@ pub(crate) fn emit_builtin_type_call<'ctx>(
             BuiltinType::Int => TAG_INT,
             BuiltinType::Float => TAG_FLOAT,
             BuiltinType::Bool => TAG_BOOL,
+            BuiltinType::Tuple => {
+                return emit_build_sequence_value(state, unit, &[], TAG_TUPLE).map(Some);
+            }
         };
         return Ok(Some(RuntimeValue::new(
             state.f64_type.const_zero(),
@@ -210,6 +213,13 @@ pub(crate) fn emit_builtin_type_call<'ctx>(
                 .map_err(builder_error)?;
             RuntimeValue::new(value, tag_const(state, TAG_BOOL))
         }
+        BuiltinType::Tuple => {
+            // Ordinary tuples can be returned unchanged; generators require
+            // emitted stepping code before their result is canonicalized.
+            let value = emit_dynamic_iterable(state, unit, arg.runtime,
+                "pyib_tuple_from_iterable", Some("pyib_tuple_finish"))?;
+            RuntimeValue::new(value, tag_const(state, TAG_TUPLE))
+        }
     };
     Ok(Some(result))
 }
@@ -221,6 +231,54 @@ pub(crate) fn builtin_type_attribute(name: &str) -> Option<u64> {
         "__module__" => Some(2),
         _ => None,
     }
+}
+
+/// Class names belong to the class identity, rather than its instance namespace.
+/// Constant string rows preserve repeated-read identity and remain GC roots.
+pub(crate) fn emit_native_class_name<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    value: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let table = match state.module.get_global("pyib_native_class_names") {
+        Some(table) => table,
+        None => {
+            let mut ordered: Vec<_> = state.classes.iter().collect();
+            ordered.sort_by_key(|(_, info)| info.index);
+            let names = ordered.iter().map(|(name, _)| {
+                let simple = name.rsplit([':', '.']).next().unwrap_or(name);
+                string_id(state, simple).map(|id| state.f64_type.const_float(id as f64))
+            }).collect::<Result<Vec<_>, _>>()?;
+            let table = state.module.add_global(state.f64_type.array_type(names.len() as u32), None,
+                "pyib_native_class_names");
+            table.set_linkage(Linkage::Internal);
+            table.set_constant(true);
+            table.set_initializer(&state.f64_type.const_array(&names));
+            table
+        }
+    };
+    let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
+        .ok_or("missing function for native class name")?;
+    let user_bb = state.context.append_basic_block(function, "user_class_name");
+    let builtin_bb = state.context.append_basic_block(function, "builtin_class_name");
+    let after_bb = state.context.append_basic_block(function, "class_name_ready");
+    let id = float_to_i32(state, value.payload(), "class_name_id")?;
+    let user = state.builder.build_int_compare(inkwell::IntPredicate::ULT, id,
+        state.i32_type.const_int(state.classes.len() as u64, false), "class_name_is_user")
+        .map_err(builder_error)?;
+    state.builder.build_conditional_branch(user, user_bb, builtin_bb).map_err(builder_error)?;
+    state.builder.position_at_end(user_bb);
+    let pointer = unsafe { state.builder.build_in_bounds_gep(state.f64_type,
+        table.as_pointer_value(), &[id], "user_class_name_slot").map_err(builder_error)? };
+    let name = state.builder.build_load(state.f64_type, pointer, "user_class_name_value")
+        .map_err(builder_error)?.into_float_value();
+    state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+    state.builder.position_at_end(builtin_bb);
+    let builtin = emit_builtin_type_attribute(state, value, 0)?;
+    state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+    state.builder.position_at_end(after_bb);
+    let result = state.builder.build_phi(state.f64_type, "native_class_name").map_err(builder_error)?;
+    result.add_incoming(&[(&name, user_bb), (&builtin.payload(), builtin_bb)]);
+    Ok(RuntimeValue::new(result.as_basic_value().into_float_value(), tag_const(state, TAG_STRING)))
 }
 
 pub(crate) fn native_class_attribute(state: &CompilerState<'_>, tag: crate::ir::tags::Tag, name: &str) -> bool {
@@ -269,7 +327,7 @@ mod tests {
 
     #[test]
     fn string_marker_base_is_supported_but_other_scalar_bases_are_refused() {
-        for base in ["str", "int", "float", "bool"] {
+        for base in ["str", "int", "float", "bool", "tuple"] {
             let unit = function("__main__:<module>", declaration("Derived", vec![i("LOAD_NAME").val(json!(base))]));
             let mut classes = collect_classes(std::slice::from_ref(&unit));
             let result = check_builtin_subclassing(&[unit], &mut classes);

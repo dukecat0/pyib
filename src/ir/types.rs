@@ -281,6 +281,12 @@ pub enum Inst {
         dst: ValueId,
         name: String,
     },
+    /// Raise NameError if a runtime binding still carries TAG_UNSET. Keeping
+    /// this explicit preserves handler edges and optimization barriers.
+    CheckBound {
+        val: ValueId,
+        name: String,
+    },
     StoreGlobal {
         name: String,
         val: ValueId,
@@ -1056,6 +1062,7 @@ impl Inst {
             Inst::SetSent { .. }
             | Inst::StoreLocal { .. }
             | Inst::StoreGlobal { .. }
+            | Inst::CheckBound { .. }
             | Inst::SetAttr { .. }
             | Inst::ListExtend { .. }
             | Inst::ListAppend { .. }
@@ -1135,6 +1142,7 @@ impl Inst {
             | Inst::FunctionRef { .. }
             | Inst::Reraise => Vec::new(),
             Inst::Raise { exc } | Inst::ExcPush { exc, .. } => vec![exc],
+            Inst::CheckBound { val, .. } => vec![val],
             Inst::ExcHandled { previous } => vec![previous],
             Inst::SetCause { exc, cause } => vec![exc, cause],
             Inst::ExcMatches { exc, cls, .. } => vec![exc, cls],

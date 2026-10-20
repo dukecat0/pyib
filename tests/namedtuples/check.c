@@ -97,6 +97,24 @@ int main(void) {
     assert(pyib_tuple_truth_of(empty) == 0);
     assert(text_calls == 1 && truth_calls == 3);
     pyib_list_free_all();
+    for (int iteration = 0; iteration < 3; ++iteration) {
+        double canonical = pyib_tuple_empty();
+        pyib_list_release(canonical);
+        collect();
+        assert(pyib_list_capacities[row(canonical)] > 0);
+        assert(pyib_tuple_empty() == canonical);
+        assert(pyib_tuple_finish(pyib_list_new()) == canonical);
+        double borrowed = pyib_list_new();
+        assert(pyib_tuple_from_iterable(borrowed, PYIB_TAG_TUPLE) == borrowed);
+        assert(pyib_list_capacities[row(borrowed)] > 0);
+        pyib_list_release(borrowed);
+        double record = pyib_tuple_subclass(canonical, 0, text("Empty"));
+        assert(record != canonical);
+        assert(pyib_tuple_type_id(record) == 0);
+        assert(pyib_tuple_type_id(canonical) == -1);
+        assert(pyib_tuple_from_iterable(record, PYIB_TAG_TUPLE) == canonical);
+        pyib_list_free_all();
+    }
     puts("namedtuple runtime: metadata ownership, tracing, row reuse and teardown passed");
     return 0;
 }

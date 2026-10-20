@@ -611,6 +611,12 @@ extern int32_t pyib_next_exc_id;
  * that is the table -- handing back an index and letting the emitter build the
  * id would put the packing in the one place that must not get it wrong. */
 double pyib_list_new(void);
+/* The shared plain empty tuple is a runtime root until table teardown. */
+extern double pyib_empty_tuple;
+double pyib_tuple_empty(void);
+/* Consume a freshly materialized sequence, canonicalizing an empty result. */
+double pyib_tuple_finish(double value);
+double pyib_tuple_from_iterable(double value, int32_t tag);
 /* The same, with the element buffers already sized for `room` elements and the
  * length still zero. What a sequence literal allocates: the count is known at
  * the construction site, so one reservation replaces the `pyib_list_reserve`
@@ -806,6 +812,8 @@ double pyib_enum_text_of(double value, int32_t repr);
 /* A member value iterated / listed: itself for a declared member, one single
  * per set bit for a composite (`P.R | P.W`). Fresh list id, `DESIGN.md#enums` 4. */
 double pyib_enum_members_of(double value);
+/* All canonical members of a registered enum class, or -1 for a non-enum. */
+double pyib_enum_class_members(double class_payload);
 /* The value bits of a member or composite, or -1 for a non-member: what
  * `m in rw` and member-vs-number equality answer through when the payloads
  * reached runtime. See print.c. */
@@ -1072,6 +1080,7 @@ double pyib_class_is(double value, int32_t tag, double class_payload);
 #define PYIB_TYPE_INT (PYIB_BUILTIN_TYPE_BASE + 1)
 #define PYIB_TYPE_FLOAT (PYIB_BUILTIN_TYPE_BASE + 2)
 #define PYIB_TYPE_BOOL (PYIB_BUILTIN_TYPE_BASE + 3)
+#define PYIB_TYPE_TUPLE (PYIB_BUILTIN_TYPE_BASE + 4)
 const char *pyib_builtin_type_name(double class_payload);
 double pyib_builtin_type_attr(double class_payload, int32_t attribute);
 double pyib_builtin_str(double value, int32_t tag);

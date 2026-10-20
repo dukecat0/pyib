@@ -6,10 +6,11 @@ pub enum BuiltinType {
     Int,
     Float,
     Bool,
+    Tuple,
 }
 
 impl BuiltinType {
-    pub const ALL: [Self; 4] = [Self::Str, Self::Int, Self::Float, Self::Bool];
+    pub const ALL: [Self; 5] = [Self::Str, Self::Int, Self::Float, Self::Bool, Self::Tuple];
     pub const BASE: u64 = 1 << 30;
 
     pub fn from_name(name: &str) -> Option<Self> {
@@ -26,6 +27,7 @@ impl BuiltinType {
             Self::Int => "int",
             Self::Float => "float",
             Self::Bool => "bool",
+            Self::Tuple => "tuple",
         }
     }
 

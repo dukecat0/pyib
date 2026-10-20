@@ -47,6 +47,30 @@ pub(crate) struct Compiled<'ctx> {
     pub(crate) ir_report: Option<String>,
 }
 
+/// Optional native libraries required by the final, optimized LLVM module.
+/// Keep this metadata with the artifact instead of rediscovering it in text IR.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LinkRequirements {
+    pub(crate) tk: bool,
+    pub(crate) readline: bool,
+}
+
+impl LinkRequirements {
+    fn include(&mut self, name: &std::ffi::CStr) {
+        let bytes = name.to_bytes();
+        self.tk |= bytes.starts_with(b"Tcl_")
+            || bytes.starts_with(b"Tk_")
+            || name
+                .to_str()
+                .is_ok_and(|name| tcl_runtime_symbols().contains(name));
+        self.readline |= bytes == b"pyib_input"
+            || bytes.starts_with(b"pyib_rl_")
+            || name
+                .to_str()
+                .is_ok_and(|name| readline_native_symbols().contains(name));
+    }
+}
+
 impl<'ctx> Compiled<'ctx> {
     pub(crate) fn new(
         context: &'ctx CompilationContext,
@@ -71,6 +95,19 @@ impl<'ctx> Compiled<'ctx> {
         self.runtime
     }
 
+    pub(crate) fn link_requirements(&self) -> LinkRequirements {
+        let mut needs = LinkRequirements::default();
+        for function in self.module.get_functions() {
+            needs.include(function.get_name());
+        }
+        // Inlining can erase every wrapper while retaining native globals
+        // such as history_length and rl_completion_entry_function.
+        for global in self.module.get_globals() {
+            needs.include(global.get_name());
+        }
+        needs
+    }
+
     pub(crate) fn into_thread_safe_module(self) -> ThreadSafeModule {
         let module = self.module.as_mut_ptr();
         // SAFETY: the module was created in self.context, checked by new().
@@ -80,6 +117,46 @@ impl<'ctx> Compiled<'ctx> {
         std::mem::forget(self.module);
         ThreadSafeModule(shared)
     }
+}
+
+/// Derive archive entry points from their implementation so adding a Tk
+/// runtime function cannot silently omit its native-library dependency.
+fn tcl_runtime_symbols() -> &'static std::collections::HashSet<&'static str> {
+    static SYMBOLS: std::sync::OnceLock<std::collections::HashSet<&'static str>> =
+        std::sync::OnceLock::new();
+    SYMBOLS.get_or_init(|| {
+        let mut names = std::collections::HashSet::new();
+        for line in include_str!("../runtime/tcl.c").lines() {
+            if line.starts_with(|c: char| c.is_whitespace()) {
+                continue;
+            }
+            let Some(open) = line.find('(') else { continue };
+            let name = line[..open]
+                .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .next()
+                .unwrap_or("");
+            if name.starts_with("pyib_") {
+                names.insert(name);
+            }
+        }
+        names
+    })
+}
+
+/// Readline's native API has rl_ names and history names without a common
+/// prefix. Derive exact identifiers from its adapter rather than depending on
+/// wrapper functions or LLVM's incidental inlined block names surviving.
+fn readline_native_symbols() -> &'static std::collections::HashSet<&'static str> {
+    static SYMBOLS: std::sync::OnceLock<std::collections::HashSet<&'static str>> =
+        std::sync::OnceLock::new();
+    SYMBOLS.get_or_init(|| {
+        include_str!("../runtime/readline.c")
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|name| {
+                *name == "readline" || name.starts_with("rl_") || name.contains("history")
+            })
+            .collect()
+    })
 }
 
 /// Owns a module until it is submitted to ORC, including on early error paths.
@@ -125,5 +202,106 @@ mod tests {
         assert_eq!(compiled.runtime(), Linkage::Bitcode);
         assert_eq!(compiled.ir_report.as_deref(), Some("ir report"));
         assert_eq!(compiled.module().get_name().to_bytes(), b"artifact");
+    }
+
+    #[test]
+    fn link_requirements_follow_runtime_and_inlined_library_symbols() {
+        for name in ["pyib_tk_new", "pyib_var_set", "Tcl_CreateInterp", "Tk_Init"] {
+            let context = CompilationContext::new();
+            let module = context.llvm().create_module("tk-link");
+            module.add_function(name, context.llvm().void_type().fn_type(&[], false), None);
+            let compiled = Compiled::new(&context, module, Linkage::Archive, None);
+            let needs = compiled.link_requirements();
+            assert!(needs.tk, "missing Tk dependency for {name}");
+            assert!(!needs.readline);
+        }
+    }
+
+    #[test]
+    fn readline_requirements_follow_archive_and_bitcode_symbols() {
+        for name in ["pyib_input", "pyib_rl_parse_and_bind", "readline"] {
+            let context = CompilationContext::new();
+            let module = context.llvm().create_module("readline-link");
+            module.add_function(name, context.llvm().void_type().fn_type(&[], false), None);
+            let compiled = Compiled::new(&context, module, Linkage::Bitcode, None);
+            assert_eq!(
+                compiled.link_requirements(),
+                LinkRequirements {
+                    tk: false,
+                    readline: true
+                },
+                "missing readline dependency for {name}",
+            );
+        }
+    }
+
+    #[test]
+    fn printed_library_names_do_not_add_link_dependencies() {
+        let context = CompilationContext::new();
+        let module = context.llvm().create_module("no-optional-libraries");
+        let message = context.llvm().const_string(
+            b"@Tcl_CreateInterp @Tk_Init pyib_tk_new pyib_input pyib_rl_ @readline(",
+            true,
+        );
+        module
+            .add_global(message.get_type(), None, "message")
+            .set_initializer(&message);
+        for name in [
+            "pyib_input_example",
+            "py_fn___main___add_history",
+            "py_fn___main___history_get",
+        ] {
+            module.add_function(name, context.llvm().void_type().fn_type(&[], false), None);
+        }
+        let compiled = Compiled::new(&context, module, Linkage::Bitcode, None);
+        assert_eq!(compiled.link_requirements(), LinkRequirements::default());
+    }
+
+    #[test]
+    fn a_module_can_require_both_optional_libraries() {
+        let context = CompilationContext::new();
+        let module = context.llvm().create_module("both-libraries");
+        for name in ["Tcl_CreateInterp", "readline"] {
+            module.add_function(name, context.llvm().void_type().fn_type(&[], false), None);
+        }
+        let compiled = Compiled::new(&context, module, Linkage::Bitcode, None);
+        assert_eq!(
+            compiled.link_requirements(),
+            LinkRequirements {
+                tk: true,
+                readline: true
+            }
+        );
+    }
+
+    #[test]
+    fn inlined_readline_history_calls_and_globals_keep_the_library() {
+        for name in [
+            "add_history",
+            "stifle_history",
+            "unstifle_history",
+            "history_get",
+            "replace_history_entry",
+            "rl_parse_and_bind",
+        ] {
+            let context = CompilationContext::new();
+            let module = context.llvm().create_module("inlined-history");
+            module.add_function(name, context.llvm().void_type().fn_type(&[], false), None);
+            let compiled = Compiled::new(&context, module, Linkage::Bitcode, None);
+            assert!(
+                compiled.link_requirements().readline,
+                "missing history API {name}"
+            );
+        }
+        for name in ["rl_line_buffer", "history_length", "pyib_rl_callback_table"] {
+            let context = CompilationContext::new();
+            let module = context.llvm().create_module("inlined-readline-global");
+            module.add_global(context.llvm().i32_type(), None, name);
+            let compiled = Compiled::new(&context, module, Linkage::Bitcode, None);
+            assert!(
+                compiled.link_requirements().readline,
+                "missing readline global {name}"
+            );
+        }
     }
 }

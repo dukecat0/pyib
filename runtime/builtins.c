@@ -311,6 +311,14 @@ double pyib_iterable_to_list(double value, int32_t tag) {
         return pyib_list_copy(value, false);
     case PYIB_TAG_SET:
         return pyib_set_to_list(value);
+    case PYIB_TAG_ENUM:
+        return pyib_enum_members_of(value);
+    case PYIB_TAG_CLASS: {
+        double members = pyib_enum_class_members(value);
+        if (members >= 0) return members;
+        pyib_trap_math("cannot iterate a value of this type");
+        return pyib_list_new();
+    }
     case PYIB_TAG_RANGE: {
         int32_t id = pyib_range_index(value);
         double start = pyib_range_starts[id];
@@ -479,6 +487,7 @@ double pyib_class_is(double value, int32_t tag, double class_payload) {
                (tag == PYIB_TAG_ARRAY && pyib_array_is_scalar(value) &&
                 pyib_array_dtype(value) == PYIB_DTYPE_F64);
     case PYIB_TYPE_BOOL: return tag == PYIB_TAG_BOOL;
+    case PYIB_TYPE_TUPLE: return tag == PYIB_TAG_TUPLE;
     }
     if (tag == PYIB_TAG_STRING) {
         int32_t actual = pyib_str_type_id(value);
@@ -518,6 +527,7 @@ const char *pyib_builtin_type_name(double class_payload) {
     case PYIB_TYPE_INT: return "int";
     case PYIB_TYPE_FLOAT: return "float";
     case PYIB_TYPE_BOOL: return "bool";
+    case PYIB_TYPE_TUPLE: return "tuple";
     default: return NULL;
     }
 }
@@ -530,8 +540,7 @@ double pyib_instance_class(double value, int32_t tag) {
     case PYIB_TAG_TUPLE: {
         int32_t actual = pyib_tuple_type_id(value);
         if (actual >= 0) return actual;
-        fputs("pyib: __class__ of plain tuples is not supported\n", stderr);
-        exit(1);
+        return PYIB_TYPE_TUPLE;
     }
     case PYIB_TAG_INT: return PYIB_TYPE_INT;
     case PYIB_TAG_FLOAT: return PYIB_TYPE_FLOAT;

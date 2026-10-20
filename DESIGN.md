@@ -70,8 +70,11 @@ Rust source parser / normalized Python bytecode
                     ↓
        backend::Compiled(module, linkage, report)
                  ↙                  ↘
-          ORC owns module       write .ll → clang
-             JIT runs              executable
+          ORC owns module       write .ll + link requirements
+                 ↓                    ↓
+             JIT runs          aot::LinkPlan → clang
+                                      ↓
+                                  executable
 ```
 
 `backend::CompilationContext` owns the LLVM context; `backend::Compiled`
@@ -79,6 +82,21 @@ borrows it until emission or transfer. ORC keeps the shared context and owns
 generated code through execution. RAII releases unsubmitted modules and error
 paths. AOT releases LLVM before spawning clang. Runtime linkage is chosen once
 and travels with the compiled artifact.
+
+The AOT boundary extracts optional Tcl/Tk and readline requirements from the
+final module's function and global symbols, not from string searches over
+serialized IR.
+It recognizes both archive runtime entry points and native-library calls left
+after bitcode inlining, including readline's history APIs and native globals;
+printed symbol names do not add library dependencies.
+Readline's exact-name inventory is conservatively tokenized from the embedded
+adapter, including adapter-local and comment identifiers; it is not a C parser.
+Only actual LLVM symbol names are queried, never initializer string contents or
+suffixes of generated user-function names.
+`src/aot.rs` resolves toolchain, SDK and optional-library flags once per build.
+The immutable link plan is reused for PGO training and final linking, retaining
+the opt-in policy, GUI exclusion, timeout and ordinary-build fallback. LLVM is
+still released before clang starts, and the `.ll` output remains available.
 
 Embedded runtime bitcode is parsed directly from static bytes. Native archives
 need a filesystem path for clang or ORC's archive loader. Archive JIT is the
@@ -185,6 +203,26 @@ closed-world assumptions. Iteration exhaustion widens/discards proofs; joining
 stale speculative results can incorrectly freeze `Top` or claim an unsound type.
 Diagnostics and emitted code consume the same finalized facts.
 
+Codegen prepares its program-wide range-producer census once per finalized
+`Program`, then borrows it and the existing per-unit origins throughout emission.
+`CodegenFacts` belongs to one compile attempt and is rebuilt on module-pruning
+retries; it does not cache evolving type facts or change range-row proofs.
+`PYIB_TIMINGS=1` reports this preparation under `codegen_facts`.
+
+Escape analysis uses an invocation-local structural context borrowing the same
+immutable function. Alias classes are prepared once; loop bodies and local
+liveness are initialized lazily and reused for allocation-site and deep-owned
+element queries. Per-value carrier propagation and escape verdicts remain
+separate, including receiver-exempt and exception-seeding modes. Nested-loop
+ordering and header read-before-overwrite rules are unchanged. Work-count tests
+guard against rebuilding structural facts for every candidate.
+
+Unknown callable values branch on their runtime tag once. Plain functions and
+closures prepare a function index, then join through an LLVM phi into one shared
+function-index dispatch. Only the closure arm installs captured cells. Argument
+binding, wrong-arity traps, class/object/NumPy branches and caller-side exception
+propagation use the existing implementations; LLVM verification checks the join.
+
 Language effects live in `src/ir/effects.rs`; runtime C signatures and private
 lifecycle hooks live in `src/runtime_api.rs`. Effects describe Python mutation,
 callbacks, exceptions and retention; they are not LLVM purity attributes.
@@ -203,7 +241,8 @@ Bounds checks and the supported integer-domain checks remain in native paths.
 
 | Concern | Current location |
 | --- | --- |
-| CLI, linking and backend ownership | `src/main.rs`, `src/backend.rs`, `src/jit.rs` |
+| CLI and backend ownership | `src/main.rs`, `src/backend.rs`, `src/jit.rs` |
+| AOT link plans and profile-guided training | `src/aot.rs` |
 | Source and bytecode input | `src/frontend.rs`, `src/frontend/`, `src/python_bridge.rs` |
 | IR, verifier, tags, effects and escape analysis | `src/ir/` |
 | LLVM emission and builtin adapters | `src/compiler/` |
@@ -968,8 +1007,41 @@ python3.12 tests/bench_jit.py --all-benchmarks --runs 7 --warmup 1 \
 python3.12 tests/bench_jit.py --compare-pyib /path/to/previous/pyib \
   --modes jit,jit-bitcode --compiler-timings
 python3.12 tests/bench_frontend.py
+python3.12 tests/bench_architecture.py --before /path/to/previous/pyib
 python3.12 tests/gc/bench.py
 ```
+
+### Structural reuse and shared-dispatch measurement
+
+`tests/bench_architecture.py` checks CPython output before accepting each sample,
+interleaves preserved/current compilers, and records binary/workload hashes and
+phase timings. Its default batch is seven measured fresh-process samples after
+one warmup, using source-only input, archive JIT and bitcode AOT. JIT measures
+complete launch; AOT measures compilation, not execution of the resulting binary.
+The allocation workload deliberately mutates its lists to prevent scalarization
+from removing the allocation sites being measured.
+
+Local macOS 26.1/arm64, Python 3.12.8 medians for this refactor:
+
+| Workload | JIT before / after (ms) | AOT compile before / after (ms) |
+| --- | ---: | ---: |
+| hello | 31.04 / 30.16 | 368.59 / 387.44 |
+| chain | 80.96 / 81.49 | 423.01 / 427.99 |
+| nested_functions | 378.69 / 345.59 | 1492.71 / 1426.60 |
+| allocation_sites | 78.91 / 76.51 | 571.35 / 559.27 |
+
+These are workload-specific compile/launch improvements, not a universal runtime
+speedup. The small AOT cases were slower in this batch; their emitted LLVM IR was
+byte-identical before/after, and the full per-sample variation is retained rather
+than hidden. In the allocation workload, alias construction fell from 53 calls to
+5 per JIT launch (median alias time 2.454 ms to 0.176 ms). Separate deterministic
+unit tests require one alias/loop/liveness preparation per relevant analysis
+invocation, independent of candidate count.
+
+Raw samples and the preserved baseline binary are under the ignored
+`tests/.bench_artifacts/architecture/` directory (`results.json`, `pyib-before`).
+Re-run the command above after preserving a fresh baseline when measuring later
+changes; the recorded binary hashes, not HEAD alone, identify these results.
 
 ## Compatibility audit
 
@@ -1178,8 +1250,32 @@ ten cases in both native modes.
 Dictionary views and reverse results still materialize snapshots. This batch
 does not add lazy iterator objects or detection of key changes that restore the
 original size before the next step. Generator coverage catches the size error
-inside the generator; general propagation of exceptions escaping a generator
-remains an audit gap.
+inside the generator. Shared generator error propagation now closes the frame
+on escaping errors; ordinary errors reach the caller, and escaping
+`StopIteration` becomes `RuntimeError` with its
+original cause. Loop stepping, `next`, and iterable materialization check for
+these errors before consuming the generator's result.
+
+### Pure-Python package compatibility
+
+Third-party Python packages use ordinary source discovery and the shared
+language lowering and runtime. Package names, versions, and source fingerprints
+must not select substitute application implementations. Compatibility work
+should implement the Python behavior a package needs, with reusable rules for
+class decorators, method installation, function metadata, and other language
+features. Unsupported behavior receives a diagnostic. Package-specific examples
+belong in acceptance fixtures and compatibility worklists.
+
+Class layouts remain static while class identities are native values.
+`LOAD_BUILD_CLASS` lowers to the original layout's `ClassRef`; decorator calls
+use ordinary `CallValue` dispatch. Decorated names have module-global storage
+and resolve through that storage rather than directly to the original layout.
+Definition lowering captures decorator expressions before class data/default
+initialization and retains Python's final name store after application.
+`CheckBound` exposes uninitialized binding reads as potentially raising IR,
+preserving exception handlers and preventing pure-load optimizations from
+dropping the check. Runtime class mutation and dynamic inheritance still need
+their own semantics; they are not implied by decorator application.
 
 Current priorities are consolidated in the [roadmap](#roadmap).
 

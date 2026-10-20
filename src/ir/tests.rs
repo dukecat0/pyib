@@ -537,24 +537,25 @@ fn dead_code_traps_rather_than_lowering() {
 }
 
 #[test]
-fn a_generator_epilogue_becomes_a_trap() {
-    // The intrinsic CPython uses to turn an escaping StopIteration into a
-    // RuntimeError, which pyib has no equivalent for. It ends its block even
-    // though a RERAISE follows it in the same run: nothing after a trap runs.
+fn a_generator_epilogue_converts_stopiteration_and_propagates_other_errors() {
     let mut unit = function(
         "g",
         vec![
+            instruction("LOAD_ASSERTION_ERROR"),
+            instruction("RAISE_VARARGS").count(1),
             instruction("CALL_INTRINSIC_1").repr("INTRINSIC_STOPITERATION_ERROR"),
             instruction("RERAISE"),
         ],
     );
     unit.is_generator = true;
+    unit.exception_table.push(ExceptionEntry { start: 0, end: 4, target: 4, depth: 0, lasti: true });
 
     let func = lower_unit(&unit, &no_functions(), &no_classes(), &symbols()).expect("should lower");
     verify_func(&func).expect("should verify");
     let text = print_func(&func);
-    assert!(text.contains("trap \"pyib: StopIteration escaped"), "got {text}");
-    assert!(!text.contains("reraise"), "the tail is unreachable: {text}");
+    assert!(text.contains("RuntimeError") && text.contains("StopIteration"), "got {text}");
+    assert!(text.contains("generator raised StopIteration"), "got {text}");
+    assert_eq!(func.blocks.iter().filter(|block| block.term == Terminator::Propagate).count(), 2);
 }
 
 // ----------------------------------------------------------------- degen

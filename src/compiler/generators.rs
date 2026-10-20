@@ -908,6 +908,7 @@ pub(crate) fn emit_drain_generator<'ctx>(
 
     state.builder.position_at_end(loop_bb);
     let item = emit_generator_step(state, generator, StepSent::NoValue)?;
+    emit_propagation_check(state, unit, &placeholder_instruction("CALL", 0))?;
     let done = emit_generator_done(state)?;
     let finished = state
         .builder
@@ -935,14 +936,14 @@ pub(crate) fn emit_drain_generator<'ctx>(
     Ok(RuntimeValue::new(payload, tag_const(state, TAG_LIST)))
 }
 
-/// An iterable whose type is only known at runtime may be a generator.
-/// Generator frames live in generated code, so C's ordinary iterable helper
-/// cannot drive them. Dispatch here before handing the other types to C.
-pub(crate) fn emit_dynamic_iterable_list<'ctx>(
+/// Materialize an iterable, dispatching generator stepping to generated code.
+/// A finalizer can convert its fresh list to the constructor's result layout.
+pub(crate) fn emit_dynamic_iterable<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     iterable: RuntimeValue<'ctx>,
     materialiser: &str,
+    generator_finalizer: Option<&str>,
 ) -> Result<FloatValue<'ctx>, String> {
     let ordinary = |state: &mut CompilerState<'ctx>| -> Result<FloatValue<'ctx>, String> {
         state
@@ -989,7 +990,12 @@ pub(crate) fn emit_dynamic_iterable_list<'ctx>(
         .build_conditional_branch(is_generator, generator_bb, ordinary_bb)
         .map_err(builder_error)?;
     state.builder.position_at_end(generator_bb);
-    let generated = emit_drain_generator(state, unit, iterable)?.payload();
+    let mut generated = emit_drain_generator(state, unit, iterable)?.payload();
+    if let Some(finalizer) = generator_finalizer {
+        generated = state.builder.build_call(state.rt.get(finalizer), &[generated.into()], "generator_result")
+            .map_err(builder_error)?.try_as_basic_value().basic()
+            .ok_or_else(|| format!("{finalizer} returned void"))?.into_float_value();
+    }
     let generator_end = state
         .builder
         .get_insert_block()
@@ -1223,6 +1229,7 @@ pub(crate) fn emit_next<'ctx>(
     };
 
     let stepped = emit_generator_step(state, generator, StepSent::NoValue)?;
+    emit_propagation_check(state, unit, instruction)?;
     let done = emit_generator_done(state)?;
     let exhausted_bb = state.context.append_basic_block(function, "next_exhausted");
     let ok_bb = state.context.append_basic_block(function, "next_ok");

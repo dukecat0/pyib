@@ -119,17 +119,10 @@ fn is_suspend(opname: &str) -> bool {
     opname == "YIELD_VALUE"
 }
 
-/// The two constructs a generator's bytecode carries that pyib does not model,
-/// both reachable only through `throw()` or a `StopIteration` escaping the body.
-/// The emitter emits a trap for each; so does this.
+/// Forwarding throw() into a delegated generator still requires injection.
 fn trap_reason(instruction: &PyInstruction) -> Option<&'static str> {
     match instruction.opname.as_str() {
         "CLEANUP_THROW" => Some("pyib: generator.throw() is not supported"),
-        "CALL_INTRINSIC_1"
-            if instruction.argrepr.trim() == "INTRINSIC_STOPITERATION_ERROR" =>
-        {
-            Some("pyib: StopIteration escaped a generator")
-        }
         _ => None,
     }
 }
@@ -215,9 +208,8 @@ enum Callee {
     Super(String),
     Builtin(Builtin),
     Class(String),
-    /// `LOAD_BUILD_CLASS`. The class was already resolved at compile time, so
-    /// the call it heads only has to drop its arguments and leave a placeholder
-    /// for the `STORE_NAME` that follows.
+    /// `LOAD_BUILD_CLASS`. Its static layout is already known; the call yields
+    /// the real native class value for decorators and the following binding.
     BuildClass,
     /// `range(...)`, which becomes `MakeRange` rather than a call.
     Range,
@@ -386,13 +378,6 @@ struct Lowering<'a> {
     /// spaces CPython uses for them (`co_cellvars` then `co_freevars`) never
     /// have to be reconstructed, because the instruction carries the name.
     cells: HashSet<String>,
-    /// Values that stand in for a class `LOAD_BUILD_CLASS` built.
-    ///
-    /// A class is compile-time here, so the `CALL` that would build one at
-    /// runtime pushes a constant nobody reads. Nobody reads it -- except a
-    /// decorator applied to the class, which is handed exactly this value, and
-    /// which has to be refused rather than allowed to decorate a zero.
-    class_placeholders: HashSet<ValueId>,
     /// The genexps this unit has `MAKE_FUNCTION`d and not yet called.
     ///
     /// CPython builds a generator expression as a nested unit and calls it
@@ -683,7 +668,7 @@ fn lower_module_member(
         lowering.push_callee(Callee::Static(qualified));
         return Ok(());
     }
-    if lowering.symbols.is_class(&qualified) {
+    if lowering.symbols.is_class(&qualified) && !lowering.symbols.is_module_global(&qualified) {
         if lowering.last_callee() == Some(&Callee::BuildClass) {
             let dst = lowering.func.new_value();
             lowering.func.block_mut(block).insts.push(Inst::ClassRef {
@@ -703,7 +688,10 @@ fn lower_module_member(
             .func
             .block_mut(block)
             .insts
-            .push(Inst::LoadGlobal { dst, name: qualified });
+            .push(Inst::LoadGlobal { dst, name: qualified.clone() });
+        if lowering.symbols.is_class(&qualified) {
+            lowering.func.block_mut(block).insts.push(Inst::CheckBound { val: dst, name: qualified });
+        }
         lowering.push(dst);
         return Ok(());
     }
@@ -1138,6 +1126,13 @@ pub fn class_names(units: &[CodeUnit]) -> HashSet<String> {
     units.iter().filter(|unit| is_class_body(unit)).filter_map(bare_name).collect()
 }
 
+/// Decorated class bindings are runtime values even though the original class
+/// still has a statically described layout and compiled methods.
+pub fn runtime_class_bindings(units: &[CodeUnit]) -> HashSet<String> {
+    units.iter().flat_map(|unit| unit.runtime_class_bindings.iter()
+        .map(|name| format!("{}:{name}", unit.module))).collect()
+}
+
 pub fn lower_unit(
     unit: &CodeUnit,
     functions: &HashSet<String>,
@@ -1304,7 +1299,6 @@ pub fn lower_unit(
         pending_kwnames: None,
         pending_slice: None,
         cells: HashSet::new(),
-        class_placeholders: HashSet::new(),
         pending_genexp: Vec::new(),
         iter_values: BTreeSet::new(),
         unit_instances: HashMap::new(),
@@ -1502,11 +1496,45 @@ fn lower_block(
         let opname = instruction.opname.as_str();
         let is_last = index + 1 == run.len();
 
-        // A trap does not fall through, so it ends the block even mid-run --
-        // the instructions after it in the same run cannot be reached. A
-        // generator's epilogue is exactly this shape: the intrinsic that would
-        // turn an escaping StopIteration into a RuntimeError, then a RERAISE
-        // nothing reaches.
+        if instruction.opname == "CALL_INTRINSIC_1"
+            && instruction.argrepr.trim() == "INTRINSIC_STOPITERATION_ERROR"
+        {
+            // The generator's outer handler reraises ordinary errors. Only
+            // StopIteration (including subclasses) becomes RuntimeError.
+            let exc = lowering.pop(instruction)?;
+            let cls = lowering.func.new_value();
+            let matched = lowering.func.new_value();
+            lowering.func.block_mut(block).insts.extend([
+                Inst::ExcClass { dst: cls, name: "$builtins:StopIteration".into() },
+                Inst::ExcMatches { dst: matched, exc, cls },
+            ]);
+            let convert = lowering.func.new_block(instruction.offset);
+            let propagate = lowering.func.new_block(instruction.offset);
+            let original = lowering.func.new_value();
+            let ordinary = lowering.func.new_value();
+            lowering.func.block_mut(convert).params.push(original);
+            lowering.func.block_mut(propagate).params.push(ordinary);
+            let runtime = lowering.func.new_value();
+            let message = lowering.func.new_value();
+            let replacement = lowering.func.new_value();
+            lowering.func.block_mut(convert).insts.extend([
+                Inst::ExcClass { dst: runtime, name: "$builtins:RuntimeError".into() },
+                Inst::Const { dst: message, value: Const::Str("generator raised StopIteration".into()) },
+                Inst::MakeExc { dst: replacement, cls: runtime, args: vec![message] },
+                Inst::SetCause { exc: replacement, cause: original },
+                Inst::Raise { exc: replacement },
+            ]);
+            lowering.func.block_mut(convert).term = Terminator::Propagate;
+            lowering.func.block_mut(propagate).insts.push(Inst::Raise { exc: ordinary });
+            lowering.func.block_mut(propagate).term = Terminator::Propagate;
+            lowering.func.block_mut(block).term = Terminator::Branch {
+                cond: matched, then_block: convert, then_args: vec![exc],
+                else_block: propagate, else_args: vec![exc],
+            };
+            return Ok(());
+        }
+
+        // A trap does not fall through, so the remaining run is unreachable.
         if let Some(reason) = trap_reason(instruction) {
             lowering.func.block_mut(block).term = Terminator::Trap(reason.to_owned());
             return Ok(());
@@ -2270,6 +2298,7 @@ fn lower_inst(
             // dropped, and the `CALL` finds `ExcClassValue` where it looks.
             if instruction.opname != "LOAD_FAST"
                 && lowering.symbols.is_exception_class(&lowering.unit.module, &name)
+                && !lowering.symbols.is_module_global(&lowering.symbols.resolve(&lowering.unit.module, &name))
             {
                 // The marker is spelled two ways: a separate `PUSH_NULL`, or bit
                 // 0 of this very `LOAD_GLOBAL`. `raise ValueError("x")` from
@@ -2315,7 +2344,8 @@ fn lower_inst(
                 && !lowering.symbols.is_module_global(&resolved);
             let callee = if let Some(module_ref) = module_ref {
                 Some(module_ref)
-            } else if !names_a_local && (lowering.functions.contains(&name) || imported_function) {
+            } else if !names_a_local && !lowering.symbols.is_module_global(&resolved)
+                && (lowering.functions.contains(&name) || imported_function) {
                 // A function in call position stays a direct call by name. Anywhere
                 // else it is a value -- `f = work`, `return work`, `build(work, x)`
                 // -- carried under `TAG_FUNCTION` and dispatched by `CallValue`. The
@@ -2340,8 +2370,8 @@ fn lower_inst(
                     return Ok(());
                 }
                 Some(Callee::Static(name.clone()))
-            } else if !names_a_local && (lowering.classes.contains(&name)
-                || lowering.symbols.is_class(&resolved)) {
+            } else if !names_a_local && !lowering.symbols.is_module_global(&resolved)
+                && (lowering.classes.contains(&name) || lowering.symbols.is_class(&resolved)) {
                 // A class in *call* position -- a `PUSH_NULL` marker is pending
                 // on the callee stack -- stays a compile-time callee, resolved
                 // to `Construct` by the `CALL`. Anywhere else the class is an
@@ -2483,6 +2513,9 @@ fn lower_inst(
                     .block_mut(block)
                     .insts
                     .push(Inst::LoadGlobal { dst, name });
+                if lowering.symbols.is_class(&resolved) {
+                    lowering.func.block_mut(block).insts.push(Inst::CheckBound { val: dst, name: resolved });
+                }
                 lowering.push(dst);
                 return Ok(());
             }
@@ -3944,17 +3977,6 @@ fn lower_inst(
                     ));
                 }
                 let first = lowering.pop(instruction)?;
-                // A class is resolved at compile time and has no value to hand
-                // a decorator: what sits here is the stand-in `LOAD_BUILD_CLASS`
-                // left behind, and decorating it would return whatever the
-                // decorator makes of a zero while every use of the name went on
-                // resolving to the undecorated class.
-                if lowering.class_placeholders.contains(&first) {
-                    return Err(lowering.refuse(
-                        Some(instruction),
-                        "a decorator on a class is not supported",
-                    ));
-                }
                 let callee = lowering.pop(instruction)?;
                 args.insert(0, first);
                 let dst = lowering.func.new_value();
@@ -4065,15 +4087,17 @@ fn lower_inst(
                     }
                 }
                 Callee::Class(class) => Inst::Construct { dst, class, args, kwnames },
-                // Nothing runs: the class exists already. The placeholder is
-                // the number the emitter pushes, and nothing ever reads it.
                 Callee::BuildClass => {
-                    // Remembered so that a `@decorator` on the class -- whose
-                    // `CALL` would otherwise be handed this stand-in as the
-                    // thing to decorate -- can be refused rather than silently
-                    // decorating a zero.
-                    lowering.class_placeholders.insert(dst);
-                    Inst::Const { dst, value: Const::Int(0) }
+                    let class = args.get(1).and_then(|name| lowering.func.blocks.iter()
+                        .flat_map(|block| &block.insts).find_map(|inst| match inst {
+                            Inst::Const { dst, value: Const::Str(text) } if dst == name => Some(text.clone()),
+                            _ => None,
+                        })).ok_or_else(|| lowering.refuse(Some(instruction), "class creation requires a static class name"))?;
+                    let qualified = lowering.symbols.resolve(&lowering.unit.module, &class);
+                    if !lowering.unit.is_module_body || !lowering.symbols.is_class(&qualified) {
+                        return Err(lowering.refuse(Some(instruction), "class creation requires a module-level native layout"));
+                    }
+                    Inst::ClassRef { dst, name: qualified }
                 }
                 // `range(stop)`, `range(start, stop)`, `range(start, stop, step)`
                 // -- normalised here so the defaults are ordinary IR values and

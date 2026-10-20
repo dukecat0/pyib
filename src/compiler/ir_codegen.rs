@@ -3,6 +3,35 @@ use crate::ir;
 use inkwell::values::PhiValue;
 use std::collections::{HashMap, HashSet};
 
+/// Structural facts shared by all emitted units of one finalized Program.
+/// Rebuild for each compile attempt; never reuse across IR transformations.
+pub(crate) struct CodegenFacts {
+    range_dsts: HashSet<ir::ValueId>,
+}
+
+impl CodegenFacts {
+    pub(crate) fn new(program: &ir::Program) -> Self {
+        let _timer = crate::telemetry::Span::new("codegen_facts");
+        // Preserve the existing program-wide ValueId census: this changes its
+        // lifetime, not the range-row proof or its key space.
+        let range_dsts = program
+            .units()
+            .filter_map(|(_, lowered)| match lowered {
+                crate::ir::program::Lowered::Ok { func, .. } => Some(func),
+                crate::ir::program::Lowered::Refused { .. }
+                | crate::ir::program::Lowered::Skipped { .. } => None,
+            })
+            .flat_map(|func| func.blocks.iter())
+            .flat_map(|block| block.insts.iter())
+            .filter_map(|inst| match inst {
+                ir::Inst::MakeRange { dst, .. } => Some(*dst),
+                _ => None,
+            })
+            .collect();
+        Self { range_dsts }
+    }
+}
+
 // Codegen from the IR.
 //
 // This lives here rather than in `src/ir/` on purpose: the IR must not know
@@ -266,6 +295,12 @@ fn emit_object_or_builtin_method<'ctx>(
             "receiver_is_object",
         )
         .map_err(builder_error)?;
+    let is_class = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+        receiver.tag(), tag_const(state, TAG_CLASS), "receiver_is_class").map_err(builder_error)?;
+    let is_tuple = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+        receiver.tag(), tag_const(state, TAG_TUPLE), "receiver_is_tuple").map_err(builder_error)?;
+    let is_object = state.builder.build_or(is_object, is_class, "receiver_object_or_class").map_err(builder_error)?;
+    let is_object = state.builder.build_or(is_object, is_tuple, "receiver_native_class").map_err(builder_error)?;
     let object_bb = state.context.append_basic_block(function, "method_object");
     let builtin_bb = state.context.append_basic_block(function, "method_builtin");
     let merge_bb = state.context.append_basic_block(function, "method_dispatched");
@@ -885,7 +920,6 @@ fn walks_a_sequence(builtin: &ir::Builtin) -> bool {
             | ir::Builtin::Min
             | ir::Builtin::Max
             | ir::Builtin::List
-            | ir::Builtin::Tuple
             | ir::Builtin::Reversed
             | ir::Builtin::Map
             | ir::Builtin::Set
@@ -1267,6 +1301,9 @@ ir::Inst::GetIter { iterable, .. } => {
                     if !state.uses_objects() || !state.is_method_name(name) {
                         return Err(format!("'{name}' is not a method of any class here"));
                     }
+                    if state.runtime_method_names.contains(name) && matches!(tags.tag(*obj),
+                        ir::tags::Tag::Class | ir::tags::Tag::Object | ir::tags::Tag::Tuple | ir::tags::Tag::Enum |
+                        ir::tags::Tag::Top | ir::tags::Tag::Bottom) { continue; }
 
                     // A *class* is a legitimate receiver for the two members
                     // that do not take an instance: `C.s()` on a static method
@@ -1383,6 +1420,7 @@ ir::Inst::GetIter { iterable, .. } => {
                     if info.bases.is_empty() {
                         return Err(format!("super() in '{class}', which has no base class"));
                     }
+                    if state.runtime_method_names.contains(name) { continue; }
                     if !info
                         .bases
                         .iter()
@@ -1467,6 +1505,7 @@ ir::Inst::GetIter { iterable, .. } => {
                 ir::Inst::GetAttr { obj, name, .. } | ir::Inst::SetAttr { obj, name, .. } => {
                     let receiver = tags.tag(*obj);
                     let is_read = matches!(inst, ir::Inst::GetAttr { .. });
+                    if !is_read && receiver == ir::tags::Tag::Class && state.runtime_method_names.contains(name) { continue; }
                     if receiver == ir::tags::Tag::Tuple && is_read && state.is_method_name(name)
                         && !state.is_property_name(name) && !has_namedtuple_field(state, name) {
                         return Err("bound NamedTuple method values are not supported".to_owned());
@@ -1488,6 +1527,9 @@ ir::Inst::GetIter { iterable, .. } => {
                             continue;
                         }
                         return Err(format!("unsupported built-in type attribute '{name}'"));
+                    }
+                    if receiver == ir::tags::Tag::Class && is_read && name == "__name__" {
+                        continue;
                     }
                     // A builtin's attributes live in that builtin's own tables
                     // -- an exception's in the exception tables, a path's in its
@@ -1663,6 +1705,9 @@ ir::Inst::GetIter { iterable, .. } => {
                             args.len()
                         ));
                     }
+                    if matches!(builtin, ir::Builtin::Tuple) && args.len() > 1 {
+                        return Err(format!("tuple takes at most one argument, got {}", args.len()));
+                    }
                     // `input()` takes a prompt or nothing, like `exit` takes a
                     // status or nothing.
                     if matches!(builtin, ir::Builtin::Input) && args.len() > 1 {
@@ -1749,6 +1794,7 @@ ir::Inst::GetIter { iterable, .. } => {
                             | ir::Builtin::Max
                             | ir::Builtin::Map
                             | ir::Builtin::Next
+                            | ir::Builtin::Tuple
                             // `complex(re, im)`: the two-argument form only.
                             | ir::Builtin::Complex
                     ) && args.len() != 1
@@ -1925,6 +1971,7 @@ pub(crate) fn try_emit_from_ir<'ctx>(
     unit: &CodeUnit,
     spec: &SpecializationInfo,
     program: &ir::Program,
+    facts: &CodegenFacts,
 ) -> Result<Option<String>, String> {
     // Lowering, verification and tag inference all happened once, for the whole
     // program, before this loop -- a unit's parameters cannot be inferred from
@@ -1944,29 +1991,9 @@ pub(crate) fn try_emit_from_ir<'ctx>(
     // A compile-time id -- an argparser's, so far -- is recovered by asking
     // which definition a use sees, so the answer is a third thing the program
     // hands out beside the IR and its tags.
-    let origins = program
-        .origins(&unit.name)
-        .cloned()
-        .unwrap_or_default();
-    // Every `MakeRange` result in the whole program, for the refusal's proof
-    // that a range-tagged value has a row to read. A result in another unit --
-    // the module body a function reads a global from -- is as much a row as
-    // one in this function, so the set is collected program-wide.
-    let range_dsts = program
-        .units()
-        .filter_map(|(_, lowered)| match lowered {
-            crate::ir::program::Lowered::Ok { func, .. } => Some(func),
-            crate::ir::program::Lowered::Refused { .. }
-            | crate::ir::program::Lowered::Skipped { .. } => None,
-        })
-        .flat_map(|func| func.blocks.iter())
-        .flat_map(|block| block.insts.iter())
-        .filter_map(|inst| match inst {
-            ir::Inst::MakeRange { dst, .. } => Some(*dst),
-            _ => None,
-        })
-        .collect::<HashSet<_>>();
-    if let Err(reason) = can_emit(state, func, &unit.module, tags, &origins, &range_dsts) {
+    let empty_origins = ir::origin::Origins::default();
+    let origins = program.origins(&unit.name).unwrap_or(&empty_origins);
+    if let Err(reason) = can_emit(state, func, &unit.module, tags, origins, &facts.range_dsts) {
         return Ok(Some(reason));
     }
     emit_func_from_ir(
@@ -1975,7 +2002,7 @@ pub(crate) fn try_emit_from_ir<'ctx>(
         &unit.module,
         spec,
         tags,
-        &origins,
+        origins,
         program.degen(&unit.name),
         program.receivers(),
         program.fresh(),
@@ -4215,6 +4242,15 @@ fn emit_inst<'ctx>(
                 .into_int_value();
             values.insert(*dst, RuntimeValue::new(value, tag));
         }
+        ir::Inst::CheckBound { val, name } => {
+            let value = lookup(values, *val, &func.name)?;
+            let unbound = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+                value.tag(), tag_const(state, TAG_UNSET), "class_binding_unbound").map_err(builder_error)?;
+            let bare = name.rsplit(':').next().unwrap_or(name);
+            let code = state.exc_classes.builtin_code("NameError").ok_or("missing native NameError")?;
+            emit_condition_error_check(state, scratch, &placeholder_instruction("LOAD_GLOBAL", 0),
+                unbound, code, &format!("name '{bare}' is not defined"))?;
+        }
         // The function value a `def` produces: its compile-time index under
         // `TAG_FUNCTION`, so a later `CallValue` on it runs the right body.
         // `func` is already the qualified name the index is keyed on. A
@@ -4326,6 +4362,11 @@ fn emit_inst<'ctx>(
                     &[receiver.payload().into(), receiver.tag().into()], "instance_class").map_err(builder_error)?
                     .try_as_basic_value().basic().ok_or_else(|| "pyib_instance_class returned void".to_owned())?.into_float_value();
                 values.insert(*dst, RuntimeValue::new(payload, tag_const(state, TAG_CLASS)));
+                return Ok(());
+            }
+            if tags.tag(*obj) == ir::tags::Tag::Class && name == "__name__" {
+                let result = emit_native_class_name(state, receiver)?;
+                values.insert(*dst, result);
                 return Ok(());
             }
             if tags.tag(*obj) == ir::tags::Tag::Tuple ||
@@ -4515,7 +4556,7 @@ fn emit_inst<'ctx>(
                         return Ok(());
                     }
                 }
-                if state.has_class_const(name) {
+                if state.has_class_const(name) || name == "__name__" {
                     let result = if tags.tag(*obj) == ir::tags::Tag::Class {
                         emit_class_load_const(state, receiver, name)?
                     } else {
@@ -6484,6 +6525,16 @@ fn emit_inst<'ctx>(
             if info.bases.is_empty() {
                 return Err(format!("super() in '{class}', which has no base class"));
             }
+            if state.runtime_method_names.contains(name) {
+                let receiver = lookup(values, *obj, &func.name)?;
+                let bound: Vec<_> = args.iter().map(|arg| lookup(values, *arg, &func.name).map(tagged))
+                    .collect::<Result<_, _>>()?;
+                let result = emit_runtime_method_call(state, scratch, &placeholder_instruction("CALL", 0), name,
+                    receiver, &bound, keywords(kwnames), None, Some(&class))?;
+                emit_propagation_check(state, scratch, &placeholder_instruction("CALL", 0))?;
+                values.insert(*dst, result);
+                return Ok(());
+            }
             let Some(qualname) = info
                 .bases
                 .clone()
@@ -6835,7 +6886,7 @@ fn emit_inst<'ctx>(
                                 })
                             }
                             (Some(TAG_RANGE | TAG_DICT), _) | (_, true) => {
-                                let list = emit_dynamic_iterable_list(state, scratch, arg.runtime, materialiser)?;
+                                let list = emit_dynamic_iterable(state, scratch, arg.runtime, materialiser, None)?;
                                 Ok(StackValueInfo {
                                     runtime: RuntimeValue::new(
                                         list,
@@ -7109,12 +7160,16 @@ fn emit_inst<'ctx>(
                         .map_err(builder_error)?;
                     none_value(state)
                 }
-                // One copy for all three; only the tag and the direction differ.
-                // `emit_list_copy` pushes, so the result comes back off the
-                // scratch stack.
-                ir::Builtin::List | ir::Builtin::Tuple | ir::Builtin::Reversed => {
+                // Tuple construction preserves exact-tuple identity and
+                // canonicalizes empty results from literals and iterables.
+                ir::Builtin::Tuple => {
+                    emit_builtin_type_call(state, scratch, &placeholder_instruction("CALL", 0),
+                        ir::builtin_types::BuiltinType::Tuple, &bound, None)?
+                        .ok_or("tuple conversion did not produce a value")?
+                }
+                // List and reversed copy; only their direction differs.
+                ir::Builtin::List | ir::Builtin::Reversed => {
                     let (reverse, tag) = match builtin {
-                        ir::Builtin::Tuple => (false, TAG_TUPLE),
                         ir::Builtin::Reversed => (true, TAG_LIST),
                         _ => (false, TAG_LIST),
                     };
@@ -8752,6 +8807,7 @@ fn emit_terminator<'ctx>(
             // down in this very block (`Inst::SetSent`), and a plain `for` over
             // a generator wrote `None` there for the same reason.
             let stepped = emit_generator_step(state, generator, StepSent::Preset)?;
+            emit_propagation_check(state, scratch, &placeholder_instruction("CALL", 0))?;
             let finished = emit_generator_done(state)?;
 
             let function = state
@@ -8794,7 +8850,13 @@ fn emit_terminator<'ctx>(
         // Leave with the exception in flight, for the caller's own propagation
         // check to find. No cleanup runs: a list the caller might catch and read
         // has to stay alive.
-        ir::Terminator::Propagate => emit_exc_return(state)?,
+        ir::Terminator::Propagate => {
+            if gen_state_ptr.is_some() {
+                state.builder.build_store(state.gen_done_ptr, state.i32_type.const_int(1, false))
+                    .map_err(builder_error)?;
+            }
+            emit_exc_return(state)?;
+        }
         ir::Terminator::Trap(reason) => emit_trap(state, reason)?,
         // Record where to come back to, then return the value with `done` clear.
         // Nothing else: `degen` put everything that has to survive into

@@ -350,7 +350,7 @@ void pyib_register_enum(int32_t class_index, const char *class_text,
                         int32_t count, const double *names,
                         const double *values, const int32_t *tags,
                         int32_t kind) {
-    if (pyib_enum_count >= PYIB_ENUM_MAX || count == 0) {
+    if (pyib_enum_count >= PYIB_ENUM_MAX) {
         return;
     }
     pyib_enum_entry *entry = &pyib_enums[pyib_enum_count++];
@@ -376,10 +376,24 @@ static const pyib_enum_entry *enum_entry_of(double value) {
     return NULL;
 }
 
+/* Runtime class values use the same canonical member order as direct calls. */
+double pyib_enum_class_members(double class_payload) {
+    for (int32_t i = 0; i < pyib_enum_count; ++i) {
+        const pyib_enum_entry *entry = &pyib_enums[i];
+        if (entry->class_index != class_payload) continue;
+        double list = pyib_list_new();
+        for (int32_t member = 0; member < entry->count; ++member) {
+            double value = (double)(((uint32_t)entry->class_index << 16) | (uint32_t)member);
+            pyib_list_append(list, value, PYIB_TAG_ENUM);
+        }
+        return list;
+    }
+    return -1.0;
+}
+
 /* Iterating / listing an enum *value* rather than its class: a declared
  * member yields itself; a composite (`P.R | P.W`) yields one single per set
- * bit, in definition order -- CPython's answer exactly. Returns a fresh list
- * of packed `TAG_ENUM` payloads. */
+ * bit, in definition order. Returns a fresh list of packed enum payloads. */
 double pyib_enum_members_of(double value) {
     double list = pyib_list_new();
     const pyib_enum_entry *entry = enum_entry_of(value);

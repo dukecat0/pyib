@@ -273,8 +273,6 @@ def lower_dataclasses(tree, resolve_module=None, class_specs=None):
                             raise ValueError("factory expressions reading class-local names")
                         serial += 1
                         captured = "$pyib$dataclass_factory$" + str(serial)
-                        if isinstance(factory, ast.Name) and factory.id == "tuple":
-                            raise ValueError("builtin tuple factories require canonical empty tuple support")
                         if isinstance(factory, ast.Name) and factory.id in {"list", "dict", "set"}:
                             if factory.id not in module_bound:
                                 empty = {"list": lambda: ast.List(elts=[], ctx=ast.Load()),

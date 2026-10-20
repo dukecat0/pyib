@@ -75,6 +75,10 @@ and [backend setup](DESIGN.md#numpy).
   listed in [RICH_SUPPORT.md](RICH_SUPPORT.md).
   String marker subclasses with a single base and no custom members retain
   native string behavior and class identity.
+  Native `tuple` type values support aliases, `isinstance`, callable factories,
+  exact-tuple constructor identity, and shared empty constructor/literal results.
+  Module-level class decorators receive native class values and bind their
+  returned values at runtime. Dynamic bases and runtime class mutation remain unfinished.
   Plain `typing.NamedTuple` declarations use immutable native tuple storage,
   with named fields, constructor defaults, tuple equality/hashing, and class identity.
   Ordinary methods, generator methods, static/class methods, and read-only

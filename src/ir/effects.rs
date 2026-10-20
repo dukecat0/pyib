@@ -49,6 +49,9 @@ pub fn of(inst: &Inst) -> Effects {
         Const { .. } | LoadLocal { .. } | StoreLocal { .. } | LoadGlobal { .. } => {
             Effects::default()
         }
+        CheckBound { .. } => Effects {
+            may_raise: true, may_trap: true, allocate: true, ..Effects::default()
+        },
         Bin { lhs, op, .. } => Effects {
             may_raise: true,
             may_trap: true,

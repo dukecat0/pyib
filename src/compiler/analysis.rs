@@ -584,6 +584,7 @@ pub(crate) fn collect_module_globals(
     // units from the set of names that resolve to a unit: one helper, so the
     // two cannot disagree about which names are still `def`s.
     let rebound = crate::ir::lower::rebound_functions(units);
+    let runtime_classes = crate::ir::lower::runtime_class_bindings(units);
     let mut names = BTreeSet::new();
     for unit in units {
         for instruction in &unit.instructions {
@@ -605,8 +606,8 @@ pub(crate) fn collect_module_globals(
             // An import binds with STORE_NAME too, but the name lives in the
             // exporting module; giving the importer its own global would shadow
             // the real one with an uninitialised copy.
-            if (function_names.contains(&key) && !rebound.contains(&key))
-                || classes.contains_key(&key)
+            if (function_names.contains(&key) && !rebound.contains(&key) && !runtime_classes.contains(&key))
+                || classes.contains_key(&key) && !runtime_classes.contains(&key)
                 || imported.contains(&key)
             {
                 continue;
