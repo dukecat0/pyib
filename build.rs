@@ -413,7 +413,7 @@ fn emit_bitcode() {
     // `asan.module_ctor` in `llvm.global_ctors` that registers the module's
     // globals and brings up the shadow mapping, and thirteen such modules
     // linked together and then run through pyib's own pipeline lose it --
-    // `tests/fib.py` dies with a SEGV inside `pyib_str_table_init`, reading a
+    // `tests/cases/fib.py` dies with a SEGV inside `pyib_str_table_init`, reading a
     // pointer built out of string-table bytes, before it prints anything. The
     // archive path has no such coupling: each object keeps its own constructor
     // and the system linker runs them all.

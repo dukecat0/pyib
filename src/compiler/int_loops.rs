@@ -189,7 +189,7 @@ fn eligible(
     // had no tag, so `is_int_or_bool` refused the loop a step later. Giving an
     // attribute or a parameter a real element type is what made a list's
     // element `Int` and this loop shape reachable for one, and
-    // `tests/for_loop_ir.py` is the program that says so -- `early([4, 5, 6],
+    // `tests/cases/for_loop_ir.py` is the program that says so -- `early([4, 5, 6],
     // 5)` answered `-1` and `leaks([1, 2, 3])` answered `2`, both of them the
     // index.
     if sources.get(iter).map(|source| tags.tag(*source)) != Some(ir::tags::Tag::Range) {

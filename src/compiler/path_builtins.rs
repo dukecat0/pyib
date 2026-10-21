@@ -10,7 +10,7 @@ use super::*;
 // The semantics being matched are CPython's `posixpath`, whose corner cases are
 // easy to get subtly wrong -- an absolute component resets a join, `..` collapses
 // only against a real component, and exactly two leading slashes are preserved.
-// `tests/os_path.py` and the differential fuzzer cover these.
+// `tests/cases/os_path.py` and the differential fuzzer cover these.
 
 /// The `/` separator as a string value. Interned as `os.sep`.
 pub(crate) fn emit_path_separator<'ctx>(

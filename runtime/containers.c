@@ -1005,7 +1005,7 @@ static void sort_uniform_strings(double *values, int32_t length, int32_t *runs) 
      * compare; it is two checked accessors, four array loads across two
      * tables, and then a compare, and a sort asks for it n log n times
      * over data it could have resolved n times. Measured on 100k of the
-     * strings `tests/bench_runtime.c` sorts, 4M comparisons, best of five:
+     * strings `benchmarks/bench_runtime.c` sorts, 4M comparisons, best of five:
      *
      *     pyib_string_cmp(id, id)          21.99 ns   (what this replaces)
      *     resolved to a table row          13.31

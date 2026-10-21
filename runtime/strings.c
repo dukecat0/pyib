@@ -903,7 +903,7 @@ double pyib_str_search_range(double subject, double needle, double start,
 /* `.upper()` and `.lower()` follow CPython, which means real Unicode case
  * mapping rather than the a-z shift these used to do. The tables in
  * `case_tables.h` are generated from CPython's own database, so the two agree by
- * construction; `tests/strings_utf8.py` sweeps every code point to check it.
+ * construction; `tests/cases/strings_utf8.py` sweeps every code point to check it.
  *
  * Case mapping is not a per-byte operation and not even length-preserving:
  * `ß` uppercases to `SS` and `İ` lowercases to two code points, so the result is

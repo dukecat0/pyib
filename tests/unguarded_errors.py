@@ -140,7 +140,7 @@ SHAPES = [
     # An array of more than one element has no truth value. In a program that
     # models exceptions this raises `ValueError` with numpy's words; here there
     # is no `try` anywhere, so it traps with the same words -- which is the half
-    # `tests/numpy_arrays.py` cannot check, since a program that can catch it is
+    # `tests/cases/numpy_arrays.py` cannot check, since a program that can catch it is
     # a program that never traps.
     (
         "array_truth_value",

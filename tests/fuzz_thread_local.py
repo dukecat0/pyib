@@ -13,7 +13,7 @@ import sys
 
 def main():
     root = Path(__file__).resolve().parents[1]
-    # Its own directory: tests/thread_local.py compiles to an artifact of the
+    # Its own directory: tests/cases/thread_local.py compiles to an artifact of the
     # same name, and one path cannot be both a file and a directory.
     output = root / "tests/.pyib_artifacts/thread_local_runtime"
     output.mkdir(parents=True, exist_ok=True)

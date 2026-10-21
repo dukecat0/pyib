@@ -1328,7 +1328,7 @@ fn escaping_values_with_aliases(
                     // that is itself frame-local, so nothing in the chain
                     // escapes the frame, and the instance would be freed at the
                     // end of the iteration while the list still names it. That
-                    // is `tests/object_regions.py`, which segfaults when this
+                    // is `tests/cases/object_regions.py`, which segfaults when this
                     // is widened to every builtin receiver.
                     let tuple_method = tags.tag(*obj) == Tag::Tuple && super::builtins::method_of(Tag::Tuple, name).is_none();
                     if *generator || tuple_method || !method_receiver_is_immutable(tags.tag(*obj)) {
@@ -1604,7 +1604,7 @@ fn escaping_values_with_aliases(
 /// that made it — `xs.append(p)` puts an instance in a list and `p` is the
 /// site. `"a:b".split(":")` has no such site: the runtime allocates the pieces
 /// inside the call, so nothing in the IR names them and nothing ever frees
-/// them. 80 B an iteration, and 193 MB on `tests/benchmark_dataset.py`.
+/// them. 80 B an iteration, and 193 MB on `tests/cases/benchmark_dataset.py`.
 ///
 /// What the region needs before it can free them is ownership *per element*,
 /// which is three conditions and every one of them is a way to get a
@@ -2223,7 +2223,7 @@ fn loop_bodies(func: &Func) -> Vec<BTreeSet<BlockId>> {
 /// left in it can still be read. Without it, `v = [1, 2, 3]` in a loop whose top
 /// does `len(v)` looks iteration-local: the store and the load are both inside
 /// the body, so no check on the body's boundary sees the value crossing the back
-/// edge. That miscompiled `tests/branch_tag_merge.py` into `[4, 0, 4]`, the 0
+/// edge. That miscompiled `tests/cases/branch_tag_merge.py` into `[4, 0, 4]`, the 0
 /// being a list freed while a local still named it.
 fn live_in_locals(func: &Func) -> Vec<BTreeSet<LocalId>> {
     #[cfg(test)]

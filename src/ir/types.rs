@@ -970,7 +970,7 @@ impl Builtin {
             "int" => Some(Builtin::Int),
             "float" => Some(Builtin::Float),
             "abs" => Some(Builtin::Abs),
-            // Safe despite `tests/boolean.py` defining its own `bool`: the
+            // Safe despite `tests/cases/boolean.py` defining its own `bool`: the
             // lowerer checks user functions before it reaches here, so a
             // shadowing definition wins exactly as it does in the emitter.
             "bool" => Some(Builtin::Bool),

@@ -60,7 +60,7 @@ class NativeOverloads(unittest.TestCase):
         return dataclass_tests.Dataclasses.environment(self)
 
     def test_native_modes(self):
-        dataclass_tests.Dataclasses.check_native_modes(self, ROOT / "tests/overloads.py")
+        dataclass_tests.Dataclasses.check_native_modes(self, ROOT / "tests/cases/overloads.py")
 
     def test_cross_module_dummy_identity_and_standalone(self):
         with temporary_directory() as directory:

@@ -22,6 +22,8 @@ import io
 import json
 import os
 from pathlib import Path
+
+from suite_selection import resolve_case
 import subprocess
 import sys
 import tempfile
@@ -96,7 +98,7 @@ class GateTests(unittest.TestCase):
             cells = {(check.mode, check.stress) for check in plan
                      if (check.fixture, check.frontend) == (fixture, frontend)}
             self.assertEqual(cells, {(mode, stress) for mode in ("aot", "archive", "bitcode") for stress in (False, True)})
-            self.assertTrue((ROOT / "tests" / fixture).is_file(), fixture)
+            self.assertTrue(resolve_case(fixture).is_file(), fixture)
             self.assertFalse(fixture.startswith(("numpy_", "benchmark_", "bench_", "fuzz_")), fixture)
         self.assertEqual(plan, build_plan(sys.executable))
 

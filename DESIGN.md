@@ -4,6 +4,8 @@ This is the maintained project reference: architecture, runtime ownership,
 library support, contributor procedures, verification, open work and dated
 measurements. [README.md](README.md) contains installation and quick-start
 commands. The [LC-3 example guide](examples/lc3/README.md) stays with that workload.
+The [documentation index](docs/README.md) also links the canonical language/package
+support notes, separate benchmark records, and test/benchmark directory guides.
 
 Consolidated on 2026-10-15. Repeated plans and implementation diaries have been
 replaced by the current contracts below and one [open roadmap](#roadmap).
@@ -266,7 +268,7 @@ The earlier proposed syntax/IR/passes/codegen/runtime/driver crate split remains
 a possible organizational target, not the current workspace layout. Several
 older scratch-stack and rescan rules remain. Migrate them incrementally against
 verified contracts; neither NaN boxing nor a general i64 value ABI has landed.
-The [HTML overview](how-it-works.html) is an additional visual introduction.
+The [HTML overview](docs/how-it-works.html) is an additional visual introduction.
 
 ## Memory
 
@@ -311,8 +313,8 @@ Ordinary region release frees a container and its buffers, not its elements.
 Deep tracking is reserved for producers such as string `split`/`rsplit`/
 `splitlines` that allocate every element themselves, whose result is read-only,
 and whose elements cannot survive the region. Returned pieces, stored pieces,
-mutation and unknown callees disqualify it. `tests/split_ownership.py` and
-`tests/reclaimed_intermediates.py` cover these exclusions.
+mutation and unknown callees disqualify it. `tests/cases/split_ownership.py` and
+`tests/cases/reclaimed_intermediates.py` cover these exclusions.
 
 Handled exceptions have a separate conservative release proof. The args tuple
 and exception row may be released at a proven handler end; borrowed messages
@@ -755,9 +757,9 @@ Measure computation separately from Python imports and process startup with:
 
 ```sh
 cargo build --release
-python3.12 tests/numpy_support/bench.py
+python3.12 benchmarks/numpy/bench.py
 # Interleave an older compiler build to measure an optimization:
-python3.12 tests/numpy_support/bench.py --baseline /path/to/old/pyib
+python3.12 benchmarks/numpy/bench.py --baseline /path/to/old/pyib
 ```
 
 The benchmark uses identical float64 workloads for native pyib and installed
@@ -767,9 +769,9 @@ overhead are included; compilation, input setup and imports are excluded.
 
 Dated NumPy performance results are in [historical measurements](#numpy-performance-record).
 
-`tests/numpy_ufuncs.py` checks public imports/aliases, sequence coercion, dtypes,
+`tests/cases/numpy_ufuncs.py` checks public imports/aliases, sequence coercion, dtypes,
 predicates, wide integers, views, independent outputs and repeated allocation.
-`tests/numpy_options.py` adds scalar/0-D extraction, output identity, masks,
+`tests/cases/numpy_options.py` adds scalar/0-D extraction, output identity, masks,
 broadcasting, dtype promotion and overlapping views. The new `numpy_dtypes.py`,
 `numpy_binary.py`, `numpy_reductions.py`, and
 `numpy_ndim.py` cover dtype, elementwise, reduction and dimensional support.
@@ -881,7 +883,7 @@ check showed widgets rendering; automated mouse/keyboard input was unverified.
 
 The opt-in GUI harness fails when no working reference is available and times
 out processes; it never replaces real window output with expected lines.
-The older `tests/tk_widgets.py` fallback is compile coverage and must not be
+The older `tests/cases/tk_widgets.py` fallback is compile coverage and must not be
 counted as evidence that a GUI window opened.
 
 ```sh
@@ -906,12 +908,12 @@ constants resolve through the MRO, with instance slots taking precedence.
 
 | Verified area | Fixture |
 | --- | --- |
-| Class constants, inheritance and shadowing | `tests/class_variables.py` |
-| Plain Enum names, values, identity and equality | `tests/enum_simple.py` |
-| Canonical iteration, aliases, lookup, membership, formatting, members map | `tests/enum_collect.py` |
-| IntEnum, StrEnum and auto | `tests/enum_kinds.py` |
-| Flag/IntFlag combinations, inversion and iteration | `tests/enum_flags.py` |
-| Instance methods, builtin properties and enum.property | `tests/enum_methods.py` |
+| Class constants, inheritance and shadowing | `tests/cases/class_variables.py` |
+| Plain Enum names, values, identity and equality | `tests/cases/enum_simple.py` |
+| Canonical iteration, aliases, lookup, membership, formatting, members map | `tests/cases/enum_collect.py` |
+| IntEnum, StrEnum and auto | `tests/cases/enum_kinds.py` |
+| Flag/IntFlag combinations, inversion and iteration | `tests/cases/enum_flags.py` |
+| Instance methods, builtin properties and enum.property | `tests/cases/enum_methods.py` |
 
 These are the completed static stages 0–5. They do not implement enum's dynamic
 metaclass machinery, pickling or CPython object integration. Extending an enum
@@ -945,7 +947,7 @@ parameters, materialization for isolated boxed readers and qualified module
 loads. Historical observations about these paths need reprobes before being
 classified as current correctness defects.
 
-`tests/complex_numbers.py` covers arithmetic; `tests/complex_globals.py` covers
+`tests/cases/complex_numbers.py` covers arithmetic; `tests/cases/complex_globals.py` covers
 both accepted parts-only globals and readers that must keep boxing. Inspect
 emitted allocation calls as well as output and timing. Never time a stale
 compiler binary after a failed build; the former rustc diagnostic-rendering
@@ -1015,18 +1017,18 @@ wrong answer for optimization. Keep mixed types, aliases, mutation, exceptions,
 identity and rounding in the regression cases.
 
 ```sh
-python3.12 tests/bench_jit.py --all-benchmarks --runs 7 --warmup 1 \
+python3.12 benchmarks/bench_jit.py --all-benchmarks --runs 7 --warmup 1 \
   --modes jit,jit-o2,jit-bitcode,jit-bitcode-o2,aot,codon
-python3.12 tests/bench_jit.py --compare-pyib /path/to/previous/pyib \
+python3.12 benchmarks/bench_jit.py --compare-pyib /path/to/previous/pyib \
   --modes jit,jit-bitcode --compiler-timings
-python3.12 tests/bench_frontend.py
-python3.12 tests/bench_architecture.py --before /path/to/previous/pyib
-python3.12 tests/gc/bench.py
+python3.12 benchmarks/bench_frontend.py
+python3.12 benchmarks/bench_architecture.py --before /path/to/previous/pyib
+python3.12 benchmarks/gc/bench.py
 ```
 
 ### Structural reuse and shared-dispatch measurement
 
-`tests/bench_architecture.py` checks CPython output before accepting each sample,
+`benchmarks/bench_architecture.py` checks CPython output before accepting each sample,
 interleaves preserved/current compilers, and records binary/workload hashes and
 phase timings. Its default batch is seven measured fresh-process samples after
 one warmup, using source-only input, archive JIT and bitcode AOT. JIT measures
@@ -1087,7 +1089,7 @@ support a gain for the eligible kernels, not a general-program speedup or a
 compile-time/JIT-launch improvement.
 
 ```sh
-python3.12 tests/scalarize_support/bench.py \
+python3.12 benchmarks/scalarize/bench.py \
   --before tests/.bench_artifacts/scalarize/pyib-before \
   --after tests/.bench_artifacts/scalarize/pyib-after \
   --runs 15 --warmup 3 --iterations 2000000
@@ -1101,7 +1103,7 @@ compilation latencies kept separate from the runtime samples. The recorded compi
 functional check under concurrent test load, not the reported measurement.
 
 Verification: all 248 Rust tests passed, including deterministic removal and
-conservative-rejection contracts. `tests/scalarize_mutation.py` matched CPython
+conservative-rejection contracts. `tests/cases/scalarize_mutation.py` matched CPython
 in 12 combinations of frontend, AOT/archive-JIT/bitcode-JIT, and normal/stress
 GC. Independent review found no soundness or security errors. The full
 `make test` run was **not green**: 223/225 fixed-output programs passed, with
@@ -1267,7 +1269,7 @@ assertions, and the first failure does not identify every remaining defect.
   shifts also retain that explicit boundary; arbitrary precision integers and
   integer conversion protocols are not added by this increment.
 
-The regression fixture is `tests/numeric_edges.py`, included in native AOT/JIT,
+The regression fixture is `tests/cases/numeric_edges.py`, included in native AOT/JIT,
 archive/bitcode, GC stress, and Python-version compatibility checks. The minimal
 reproduction report now also includes huge and negative shift counts. The
 historical all-corpus counts above are unchanged; focused cases do not establish
@@ -1308,7 +1310,7 @@ before any list-table access. This fixes `list(reversed({}))` and preserves key
 order for lists, tuples, reverse copies, sorting, enumeration and zip, as well
 as key-based `sum`, `any` and `all`.
 
-The regression fixture is `tests/dict_iteration_edges.py`, included in the
+The regression fixture is `tests/cases/dict_iteration_edges.py`, included in the
 Python 3.12–3.15 executable/JIT/GC-stress matrix and the archive/bitcode JIT
 suite. All 216 Rust tests pass with warnings denied; the 20 existing JIT tests
 and two new native/frontend checks pass, as do the 25 named-error checks.
@@ -1447,7 +1449,7 @@ then library breadth and measured performance.
   The recorded WSLg 75.6 B/widget is not explained by a passing headless ratchet.
 - Resolve attribute/method dispatch when attribute types disagree between
   classes. Builtin/class name collisions must use receiver facts or runtime tags;
-  see `tests/attribute_types.py`.
+  see `tests/cases/attribute_types.py`.
 - Reprobe the audit's regex bytes/str mismatch, invalid exception matcher,
   comprehension/closure/view and escaping-generator exception findings, then
   retain minimal regressions for actual remaining defects.

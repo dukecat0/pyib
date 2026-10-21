@@ -64,7 +64,7 @@ print(Derived().value)
                     self.assertIn(b"unresolved property setter", result.stderr)
 
     def test_accessors_match_python_in_native_modes(self):
-        script = ROOT / "tests/property_setters.py"
+        script = ROOT / "tests/cases/property_setters.py"
         reference = subprocess.run([sys.executable, str(script)], capture_output=True, timeout=15)
         self.assertEqual(reference.returncode, 0, reference.stderr)
         with temporary_directory() as directory:

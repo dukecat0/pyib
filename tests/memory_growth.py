@@ -608,7 +608,7 @@ CEILINGS_WITH_REGIONS: dict[str, float] = {
     # for these two it guards something sharper than a leak: the release is
     # only sound while `escape::deep_owned` refuses every shape that lets a
     # piece out, so a change that widened it would show up in
-    # `tests/split_ownership.py` as a wrong answer long before it showed up
+    # `tests/cases/split_ownership.py` as a wrong answer long before it showed up
     # here as a number.
     "split_in_fn": 5.0,
     "split_iter_in_fn": 5.0,
@@ -616,7 +616,7 @@ CEILINGS_WITH_REGIONS: dict[str, float] = {
     # the collector could hand an exception row back. Like the two above, the
     # ceiling guards something sharper than a leak: the release is sound only
     # while `escape::handled_exceptions` refuses every shape that lets an
-    # instance out, and `tests/exception_kept.py` is where widening it shows up
+    # instance out, and `tests/cases/exception_kept.py` is where widening it shows up
     # as a wrong answer.
     "exception_in_fn": 5.0,
     "exception_from_callee_in_fn": 5.0,

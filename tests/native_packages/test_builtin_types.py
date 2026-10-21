@@ -16,10 +16,10 @@ class BuiltinTypeValues(unittest.TestCase):
         return dataclass_tests.Dataclasses.environment(self)
 
     def test_tuple_values_and_factories_in_native_modes(self):
-        dataclass_tests.Dataclasses.check_native_modes(self, ROOT / "tests/tuple_type_values.py")
+        dataclass_tests.Dataclasses.check_native_modes(self, ROOT / "tests/cases/tuple_type_values.py")
 
     def test_generator_error_paths_in_native_modes(self):
-        dataclass_tests.Dataclasses.check_native_modes(self, ROOT / "tests/generator_errors.py")
+        dataclass_tests.Dataclasses.check_native_modes(self, ROOT / "tests/cases/generator_errors.py")
 
     def test_empty_tuple_identity_across_modules_and_standalone(self):
         with temporary_directory() as directory:
@@ -172,7 +172,7 @@ for value in [np.float64(3), np.int64(2), np.bool_(True), np.array(3.0), np.floa
                                  (expected.returncode, expected.stdout, built.stderr + expected.stderr))
 
     def test_values_match_python_in_native_modes(self):
-        script = ROOT / "tests/builtin_type_values.py"
+        script = ROOT / "tests/cases/builtin_type_values.py"
         expected = subprocess.run([sys.executable, str(script)], capture_output=True, timeout=15)
         self.assertEqual(expected.returncode, 0, expected.stderr)
         with temporary_directory() as directory:

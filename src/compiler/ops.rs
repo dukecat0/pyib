@@ -1744,7 +1744,7 @@ pub(crate) fn emit_contains_dynamic<'ctx>(
     // list table -- the same hole `emit_len_value`'s dynamic chain had, and the
     // same shape of wrong answer: `x in s` on a set the lattice could not
     // settle scanned a *list* at that id, which trapped in the program that
-    // found it (`tests/set_in_attribute.py`, `1 in b.show()`).
+    // found it (`tests/cases/set_in_attribute.py`, `1 in b.show()`).
     let set_bb = state.context.append_basic_block(function, "contains_set");
     let non_set_bb = state.context.append_basic_block(function, "contains_not_set");
     let is_set = state

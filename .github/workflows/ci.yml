@@ -104,6 +104,9 @@ jobs:
       - name: Run unit tests
         run: cargo test -- --test-threads=1
 
+      - name: Verify test corpus and benchmark helpers
+        run: python3 -m unittest discover -s tests -p 'test_*.py'
+
       - name: Verify native bytecode parity with the selected CPython
         run: python3 tests/bytecode_versions.py
 
@@ -257,10 +260,10 @@ jobs:
         run: cargo build --release
 
       - name: Run benchmark (pyib vs CPython vs Codon)
-        run: python3 tests/bench_compare.py --json /tmp/bench_compare
+        run: python3 benchmarks/bench_compare.py --json /tmp/bench_compare
 
       - name: Run memory benchmark (pyib vs CPython vs Codon)
-        run: python3 tests/bench_memory.py
+        run: python3 benchmarks/bench_memory.py
 
       - name: Upload hyperfine exports
         if: always()

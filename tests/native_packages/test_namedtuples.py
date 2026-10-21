@@ -45,16 +45,16 @@ class NativeNamedTuples(unittest.TestCase):
         return dataclass_tests.Dataclasses.environment(self)
 
     def test_native_modes(self):
-        dataclass_tests.Dataclasses.check_native_modes(self, ROOT / "tests/named_tuples.py")
+        dataclass_tests.Dataclasses.check_native_modes(self, ROOT / "tests/cases/named_tuples.py")
 
     def test_methods_and_properties_in_native_modes(self):
-        dataclass_tests.Dataclasses.check_native_modes(self, ROOT / "tests/namedtuple_methods.py")
+        dataclass_tests.Dataclasses.check_native_modes(self, ROOT / "tests/cases/namedtuple_methods.py")
 
     def test_special_methods_in_native_modes(self):
-        dataclass_tests.Dataclasses.check_native_modes(self, ROOT / "tests/namedtuple_protocols.py")
+        dataclass_tests.Dataclasses.check_native_modes(self, ROOT / "tests/cases/namedtuple_protocols.py")
 
     def test_protocol_mutation_in_native_modes(self):
-        dataclass_tests.Dataclasses.check_native_modes(self, ROOT / "tests/namedtuple_protocol_mutation.py")
+        dataclass_tests.Dataclasses.check_native_modes(self, ROOT / "tests/cases/namedtuple_protocol_mutation.py")
 
     def test_tuple_class_identity_is_independent_of_object_descriptors(self):
         with temporary_directory() as directory:

@@ -8,6 +8,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from suite_selection import resolve_case
+
 ROOT = Path(__file__).resolve().parent.parent
 PYIB = ROOT / "target/release/pyib"
 ARTIFACTS = ROOT / "tests/.pyib_artifacts/architecture_checks"
@@ -63,7 +65,7 @@ def main():
     checks = 0
     for fixture in ("architecture_contracts.py", "architecture_analysis.py", "source_dict_literals.py",
                     "native_rich/dispatch_architecture.py"):
-        script = ROOT / "tests" / fixture
+        script = ROOT / "tests" / fixture if fixture.startswith("native_rich/") else resolve_case(fixture)
         expected = run([sys.executable, str(script)], env)
         assert expected.returncode == 0, expected.stderr
         for bitcode in bitcode_modes:
@@ -80,7 +82,7 @@ def main():
                     actual = run_aot(script, settings, name)
                     assert (actual.returncode, actual.stdout) == (0, expected.stdout), (fixture, actual.stderr, actual.stdout)
                     checks += 1
-    script = ROOT / "tests/source_dict_literals.py"
+    script = ROOT / "tests/cases/source_dict_literals.py"
     expected = run([sys.executable, str(script)], env)
     actual = execute(script, {**env, "PYIB_FRONTEND": "source-only"}, "source_dict_literals_source", jit)
     assert (actual.returncode, actual.stdout) == (0, expected.stdout), actual.stderr

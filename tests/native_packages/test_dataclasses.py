@@ -41,13 +41,13 @@ class Dataclasses(unittest.TestCase):
                     PYIB_GC_STRESS="1")
 
     def test_native_modes(self):
-        self.check_native_modes(ROOT / "tests/dataclass_init.py")
+        self.check_native_modes(ROOT / "tests/cases/dataclass_init.py")
 
     def test_factory_native_modes(self):
-        self.check_native_modes(ROOT / "tests/dataclass_factories.py")
+        self.check_native_modes(ROOT / "tests/cases/dataclass_factories.py")
 
     def test_inherited_native_modes(self):
-        self.check_native_modes(ROOT / "tests/dataclass_inheritance.py")
+        self.check_native_modes(ROOT / "tests/cases/dataclass_inheritance.py")
 
     def check_native_modes(self, script):
         reference = subprocess.run([sys.executable, str(script)], capture_output=True, timeout=15)

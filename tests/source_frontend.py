@@ -28,30 +28,12 @@ import subprocess
 import sys
 from pathlib import Path
 
+from suite_selection import artifact_key, case_id, discover_programs
+
 # `path:line:column: message`, which is what every refusal has to look like --
 # a frontend whose diagnostics do not point at source has given up the one
 # advantage it has over `dis`.
 REFUSAL = re.compile(r"^[^\n]+:\d+:\d+: .+$")
-
-# Harnesses and helpers: ordinary Python that imports whatever it likes, so
-# compiling them measures nothing. Kept in step with run_compare.py's list.
-HARNESSES = {
-    "run_compare.py",
-    "run_jit.py",
-    "bench_jit.py",
-    "bench_numpy_matmul.py",
-    "test_numpy_blas_backend.py",
-    "bench_frontend.py",
-    "architecture_checks.py",
-    "source_frontend.py",
-    "bench_summary.py",
-    "bench_compare.py",
-    "bench_memory.py",
-    "memory_growth.py",
-    "unguarded_errors.py",
-    "ir_entry_allocas.py",
-}
-
 
 def run(args: list[str], cwd: Path, env: dict[str, str] | None = None):
     return subprocess.run(
@@ -84,11 +66,7 @@ def main() -> int:
         print(f"compiler not built: {pyib_bin}", file=sys.stderr)
         return 2
 
-    tests = sorted(
-        p
-        for p in tests_dir.glob("*.py")
-        if p.name not in HARNESSES and not p.name.startswith("fuzz_")
-    )
+    tests = discover_programs()
 
     env = {**os.environ, "PYIB_FRONTEND": "source-only"}
     compiled: list[str] = []
@@ -96,7 +74,8 @@ def main() -> int:
     failures: list[str] = []
 
     for test in tests:
-        binary = artifacts / (test.stem + "_source")
+        name = case_id(test)
+        binary = artifacts / (artifact_key(test) + "_source")
         result = run([str(pyib_bin), str(test), str(binary)], project_root, env=env)
         if result.returncode != 0:
             reason = result.stderr.strip().splitlines()
@@ -104,12 +83,12 @@ def main() -> int:
             message = message.removeprefix("error: ")
             if not REFUSAL.match(message):
                 failures.append(
-                    f"[FAIL] {test.name}: refusal is not a placed diagnostic: {message}"
+                    f"[FAIL] {name}: refusal is not a placed diagnostic: {message}"
                 )
-            refused.append((test.name, message))
+            refused.append((name, message))
             continue
 
-        compiled.append(test.name)
+        compiled.append(name)
         expected = run([python_exe, str(test)], test.parent)
         actual = run([str(binary)], project_root)
         if (actual.returncode, actual.stdout, actual.stderr) != (
@@ -120,7 +99,7 @@ def main() -> int:
             failures.append(
                 "\n".join(
                     [
-                        f"[FAIL] {test.name}: source frontend disagrees with CPython",
+                        f"[FAIL] {name}: source frontend disagrees with CPython",
                         f"cpython exit {expected.returncode}: {expected.stdout!r}",
                         f"pyib    exit {actual.returncode}: {actual.stdout!r}",
                         f"pyib stderr: {actual.stderr.rstrip()!r}",

@@ -33,6 +33,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from suite_selection import resolve_case
+
 # The programs to compile and read. Chosen for *shape* rather than coverage:
 # each drives instruction lowering inside a loop, which is where a scratch slot
 # emitted at the insert point becomes a per-iteration allocation. Between them
@@ -123,10 +125,7 @@ def main() -> int:
     failures: list[str] = []
 
     for name in PROGRAMS:
-        source = tests_dir / name
-        if not source.exists():
-            print(f"  {name}: missing, skipped")
-            continue
+        source = resolve_case(name)
         # Its own output name, so a parallel run of the differential suite over
         # the same programs cannot race this one for the artifact.
         binary = artifacts / f"ir_entry_allocas_{source.stem}"

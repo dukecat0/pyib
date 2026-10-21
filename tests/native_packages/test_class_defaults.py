@@ -18,7 +18,7 @@ class ClassDefaults(unittest.TestCase):
         return dataclass_tests.Dataclasses.environment(self)
 
     def test_native_modes(self):
-        dataclass_tests.Dataclasses.check_native_modes(self, ROOT / "tests/class_defaults.py")
+        dataclass_tests.Dataclasses.check_native_modes(self, ROOT / "tests/cases/class_defaults.py")
 
     def test_imported_class_data_remains_standalone(self):
         with temporary_directory() as directory:

@@ -185,7 +185,7 @@ def convert_code(code_obj, module, is_package, seen, rename_from="", rename_to="
     # suffix in code-object order, which is the order their MAKE_FUNCTIONs
     # run. A repeated *written* name keeps its spelling: two defs of one name
     # are Python's shadowing, and keeping the last of them is deliberate --
-    # see tests/redefinition.py.
+    # see tests/cases/redefinition.py.
     #
     # A rename has to reach a renamed unit's *children*: CPython derives a
     # nested unit's qualname from the parent's original path (`<genexpr>.8`'s

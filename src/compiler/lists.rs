@@ -45,7 +45,7 @@ pub(crate) fn allocate_list_reserved<'ctx>(
 /// again, reloaded the length, capacity and both base-pointer columns, and
 /// called `pyib_list_reserve`, which checked the id a second time -- all of it
 /// to decide something the construction site already knew, which is how many
-/// elements there are. `tests/benchmark_alloc.py` is four of those per
+/// elements there are. `tests/cases/benchmark_alloc.py` is four of those per
 /// iteration.
 ///
 /// So: one reservation for the whole literal, the two base pointers read once,

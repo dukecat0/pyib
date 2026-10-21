@@ -126,8 +126,8 @@ finally:
 }
 
 
-CASES['numeric_edges'] = (ROOT / 'tests/numeric_edges.py').read_text(encoding='utf-8')
-CASES['dict_iteration_edges'] = (ROOT / 'tests/dict_iteration_edges.py').read_text(encoding='utf-8')
+CASES['numeric_edges'] = (ROOT / 'tests/cases/numeric_edges.py').read_text(encoding='utf-8')
+CASES['dict_iteration_edges'] = (ROOT / 'tests/cases/dict_iteration_edges.py').read_text(encoding='utf-8')
 
 
 class BytecodeVersionTests(unittest.TestCase):
@@ -221,7 +221,7 @@ print(np.half is np.float16, np.byte is np.int8)
     def test_explicit_interpreter_is_authoritative(self):
         # A typo must not quietly select a different installed Python.
         env = dict(os.environ, PYIB_PYTHON='/no/such/pyib-python', PYIB_FRONTEND='bytecode')
-        proc = subprocess.run([str(PYIB), '--jit', str(ROOT / 'tests/function.py')],
+        proc = subprocess.run([str(PYIB), '--jit', str(ROOT / 'tests/cases/function.py')],
                               env=env, capture_output=True, timeout=30)
         self.assertNotEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout, b'')

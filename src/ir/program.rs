@@ -857,7 +857,7 @@ impl Program {
             // receiver's class, so neither one's parameter 0 is the receiver --
             // which is the rule the join below applies. `Ticket.build`'s `cls`
             // read `Object` and the `cls("plain")` inside it stopped being a
-            // construction; `tests/inheritance.py` is the program that says so.
+            // construction; `tests/cases/inheritance.py` is the program that says so.
             if symbols.is_unbound_method(&method) {
                 continue;
             }

@@ -2484,7 +2484,7 @@ pub fn infer_global_tags_with_symbols(
             // from stores alone says `xs` is a list of strings however many
             // ints another function appends to it -- and `xs[1] + 1` then
             // compiles as a string concatenation and prints garbage. Three
-            // shapes did exactly that (`tests/global_element_types.py`), and
+            // shapes did exactly that (`tests/cases/global_element_types.py`), and
             // the flow-sensitive view in the pass above cannot reach them
             // because the mutation is in a *different unit* from the read.
             for (name, element) in global_element_joins(func, &tags) {
@@ -2558,7 +2558,7 @@ pub fn infer_global_tags_with_symbols(
 /// join publishes is *stale* -- and a stale element type is a wrong answer, not
 /// a missed optimisation: the emitter compiles `xs[1] + 1` as a string
 /// concatenation on a number. Three shapes did exactly that, and
-/// `tests/global_element_types.py` is them.
+/// `tests/cases/global_element_types.py` is them.
 ///
 /// The per-unit pass already defends the reads that follow a mutation *in the
 /// same unit* (`global_elems_flow`, and the `Top` it writes when a global is

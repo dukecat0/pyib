@@ -36,7 +36,7 @@ class Terminal(unittest.TestCase):
                 yield [str(PYIB), "--jit", str(script)], env
 
     def test_pipe_output_matches_python(self):
-        script = ROOT / "tests/terminal_streams.py"
+        script = ROOT / "tests/cases/terminal_streams.py"
         expected = subprocess.run([sys.executable, str(script)], capture_output=True, timeout=10)
         for command, env in self.commands(script):
             with self.subTest(command=command, bitcode=env.get("PYIB_JIT_BITCODE")):

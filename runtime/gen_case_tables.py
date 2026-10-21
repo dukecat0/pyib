@@ -4,7 +4,7 @@
     python3 runtime/gen_case_tables.py > runtime/case_tables.h
 
 The point of generating rather than transcribing is that the tables come from
-the same source pyib is checked against. `tests/strings_utf8.py` compares
+the same source pyib is checked against. `tests/cases/strings_utf8.py` compares
 `.upper()`/`.lower()` output against CPython for every code point, so a table
 built from a *different* Unicode version would show up as a test failure rather
 than as a handful of wrong characters.
@@ -142,7 +142,7 @@ def main():
         `"A'\u03a3".lower()` is `a'\u03c2` in CPython and was `a'\u03c3` here,
         because the apostrophe was taken to break the run of cased characters
         that makes a sigma final. A single code point cannot show it, which is
-        why `tests/strings_utf8.py` passed for every one of them.
+        why `tests/cases/strings_utf8.py` passed for every one of them.
 
         `unicodedata` does not expose `Word_Break`, so the second half is asked
         of CPython rather than transcribed from a list that could be a

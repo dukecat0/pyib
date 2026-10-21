@@ -19,7 +19,7 @@ class ThreadLocal(unittest.TestCase):
         return dataclass_tests.Dataclasses.environment(self)
 
     def test_native_modes(self):
-        dataclass_tests.Dataclasses.check_native_modes(self, ROOT / "tests/thread_local.py")
+        dataclass_tests.Dataclasses.check_native_modes(self, ROOT / "tests/cases/thread_local.py")
 
     def test_source_package_remains_standalone(self):
         with temporary_directory() as directory:

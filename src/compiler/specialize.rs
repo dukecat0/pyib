@@ -240,7 +240,7 @@ pub(crate) fn resolve_call_target(
         "print" => Some(AbstractCallTarget::Print),
         "range" => Some(AbstractCallTarget::Range),
         "len" => Some(AbstractCallTarget::Len),
-        // A user `def bool()` shadows the builtin, which `tests/boolean.py`
+        // A user `def bool()` shadows the builtin, which `tests/cases/boolean.py`
         // relies on. The other builtins here do not yield that way; they
         // predate any test that shadows them.
         "bool" if !function_names.contains(name) => Some(AbstractCallTarget::Bool),

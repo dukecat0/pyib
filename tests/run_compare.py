@@ -21,6 +21,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
+from suite_selection import artifact_key, case_id, discover_programs
+
 
 @dataclass
 class RunResult:
@@ -122,13 +124,8 @@ def run_test(test: Path, ctx: Context) -> tuple[list[str], list[str]]:
     outside its own namespace: the artifact name is the program's stem, and
     the tests that touch the filesystem do so under their own /tmp paths.
     """
-    tests_dir = Path(__file__).resolve().parent
-    label = (
-        test.name
-        if test.parent == tests_dir
-        else f"{test.parent.name}/{test.name}"
-    )
-    stem = test.stem if test.parent == tests_dir else test.parent.name
+    label = case_id(test)
+    stem = artifact_key(test)
     failures: list[str] = []
 
     # CPython resolves imports relative to the script's own directory, so a
@@ -267,59 +264,7 @@ def main() -> int:
         print(f"Expected compiler binary not found: {pyib_bin}", file=sys.stderr)
         return 2
 
-    # Single-file tests sit directly in tests/. A multi-module test is a
-    # subdirectory with a main.py; its siblings are imported, not compiled on
-    # their own, so they must not be picked up as tests themselves. `fuzz_*.py`
-    # are harnesses that generate and check their own programs, run separately
-    # below rather than compiled as tests.
-    #
-    # The rest of the harnesses are named, because they have nothing in common
-    # to match on. They are ordinary Python that imports whatever it needs, so
-    # compiling them is not a meaningful test -- it just reports the first
-    # unsupported import.
-    harnesses = {
-        script_path.name,
-        # Compiles the corpus through the *other* frontend and reports its
-        # coverage, so it is a harness over these tests rather than one of them.
-        "source_frontend.py",
-        "run_jit.py",
-        "bytecode_versions.py",
-        "bench_jit.py",
-        "bench_numpy_matmul.py",
-        "bench_frontend.py",
-        "bench_architecture.py",
-        "architecture_checks.py",
-        "bench_summary.py",
-        "bench_compare.py",
-        "bench_memory.py",
-        # Times runtime primitives against CPython's and builds its own C
-        # driver to do it; there is no pyib program here to diff. See the
-        # file's header.
-        "bench_runtime.py",
-        # Times pyib against its own PYIB_PGO=1 builds; it compiles nothing
-        # worth diffing. See the file's header.
-        "bench_pgo.py",
-        MEMORY_HARNESS,
-        # Asserts exit codes and stderr rather than stdout, so it cannot be a
-        # differential test -- see the file's header.
-        "unguarded_errors.py",
-        # A coverage probe against Codon's benchmark corpus, not a fixed-output
-        # test: it fetches, adapts and compiles its own programs and reports
-        # the count that run. See the file's header.
-        "codon_compare.py",
-        # Pinned upstream coverage audit; explicitly opt in to its download and
-        # broad compatibility scan with `make cpython-audit`.
-        "cpython_compat.py",
-        # Reads the emitted `.ll` rather than running anything: asserts every
-        # alloca is in an entry block. See the file's header.
-        "ir_entry_allocas.py",
-    }
-    tests = sorted(
-        p
-        for p in tests_dir.glob("*.py")
-        if p.name not in harnesses and not p.name.startswith("fuzz_")
-    )
-    tests += sorted(tests_dir.glob("*/main.py"))
+    tests = discover_programs()
 
     if not tests:
         print("No Python test files found.")
@@ -358,6 +303,8 @@ def main() -> int:
     plans = [
         (harness, backend)
         for harness in [
+            tests_dir / "test_suite_selection.py",
+            tests_dir / "test_benchmark_support.py",
             *sorted(tests_dir.glob("fuzz_*.py")),
             tests_dir / MEMORY_HARNESS,
             tests_dir / "unguarded_errors.py",

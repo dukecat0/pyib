@@ -2093,7 +2093,7 @@ fn optimize_module_with_options(module: &Module<'_>, options: &CompilerOptions) 
     // of string scans or container loops, no POPCNT/BMI. The same trade
     // stdlib.rs makes for `sys.platform` applies: a binary is for the machine
     // that built it, and `-mcpu=native` on the clang link (main.rs) agrees.
-    // Measure against `tests/bench_compare.py` before/after when touching the
+    // Measure against `benchmarks/bench_compare.py` before/after when touching the
     // pipeline; the level itself stays `PYIB_MODULE_OPT`.
     let cpu = TargetMachine::get_host_cpu_name().to_string_lossy().into_owned();
     let features = TargetMachine::get_host_cpu_features()

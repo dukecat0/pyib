@@ -3300,7 +3300,7 @@ fn a_local_that_is_only_written_still_dies_with_the_frame() {
 
 #[test]
 fn a_value_a_later_iteration_reads_does_not_die_with_its_iteration() {
-    // `tests/branch_tag_merge.py`'s `across_a_loop`, reduced: the loop reads a
+    // `tests/cases/branch_tag_merge.py`'s `across_a_loop`, reduced: the loop reads a
     // local at the top and writes it further down, so the value one iteration
     // stores is what the *next* one reads. Both the store and the load are
     // inside the body, so no check on the body's boundary sees it cross the back
@@ -3456,7 +3456,7 @@ fn a_method_name_does_not_shadow_a_module_variable() {
     // -- methods included. A module-level `total` beside a `Wide.total` method
     // then resolved to a pending callee, pushed nothing, and the next
     // instruction popped whatever was underneath: in
-    // `tests/class_attr_slots.py`, the loop's iterator.
+    // `tests/cases/class_attr_slots.py`, the loop's iterator.
     let method = function("Wide.total", vec![instruction("RETURN_CONST").val(json!(1))]);
     let plain = function("helper", vec![instruction("RETURN_CONST").val(json!(1))]);
 

@@ -13,7 +13,7 @@ from test_packages import PYIB, ROOT, temporary_directory
 @unittest.skipUnless(PYIB.exists() and sys.platform != "win32", "requires Linux/macOS pyib")
 class StringSubclasses(unittest.TestCase):
     def test_native_modes(self):
-        script = ROOT / "tests/string_subclasses.py"
+        script = ROOT / "tests/cases/string_subclasses.py"
         expected = subprocess.run([sys.executable, str(script)], capture_output=True, timeout=15)
         self.assertEqual(expected.returncode, 0, expected.stderr)
         with temporary_directory() as directory:

@@ -1083,7 +1083,7 @@ pub fn function_names(units: &[CodeUnit]) -> HashSet<String> {
         // method's name resolved to a pending callee instead of a value, so it
         // pushed nothing and the next instruction popped whatever was beneath.
         //
-        // `tests/class_attr_slots.py` has a `Wide.total` method and a
+        // `tests/cases/class_attr_slots.py` has a `Wide.total` method and a
         // module-level `total` accumulator, and that collision cost the whole
         // module body: the loop's back edge arrived one value short of its
         // entry, reported as "bb4 is entered with 1 value(s) on one path and 0
@@ -2097,7 +2097,7 @@ fn nested_unit_name(lowering: &Lowering<'_>, simple: &str) -> Option<String> {
 /// base and asks for the same suffix -- for the same names only, decided by
 /// the last segment being one of the `<...>` spellings no program can write.
 /// A written name repeated is Python's shadowing, not a collision, and keeps
-/// every instance naming the same unit (`tests/redefinition.py`). A count with
+/// every instance naming the same unit (`tests/cases/redefinition.py`). A count with
 /// no suffixed unit behind it means the two sides disagree about how many
 /// there are, so the plain name is kept rather than guessed around.
 fn resolve_unit_instance(lowering: &mut Lowering<'_>, base: &str) -> String {

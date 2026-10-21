@@ -13,7 +13,7 @@ class KeywordDefaults(unittest.TestCase):
     maxDiff = None
 
     def test_native_modes(self):
-        script = ROOT / "tests/keyword_defaults.py"
+        script = ROOT / "tests/cases/keyword_defaults.py"
         expected = subprocess.run([sys.executable, str(script)], capture_output=True, timeout=15)
         self.assertEqual(expected.returncode, 0, expected.stderr)
         with temporary_directory() as directory:

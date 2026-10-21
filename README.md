@@ -28,117 +28,33 @@ Python script, but in binary
 
 ## Documentation
 
-[DESIGN.md](DESIGN.md) is the single reference for architecture, ownership,
-library APIs, contributor procedures, verification, the open roadmap and dated
-performance measurements.
+- [Documentation index](docs/README.md): canonical references and maintenance boundaries.
+- [Design and roadmap](DESIGN.md): architecture, runtime ownership and contributor procedures.
+- [Python support](docs/python-support.md): language/package behavior and exact limits.
+- [Tests](tests/README.md), [benchmarks](benchmarks/README.md), and [examples](examples/README.md): commands and directory guides.
+
+## Repository layout
+
+- `src/`: Rust frontends, IR, compiler and backends; embedded Python extraction helpers.
+- `runtime/`: native C runtime and generated tables.
+- `tests/cases/`: native input programs and complete import/package fixtures.
+- `tests/`: test runners, fuzzers, integration audits and feature-specific support.
+- `benchmarks/`: performance runners, paired C drivers and shared reporting helpers.
+- `docs/`: detailed support notes, benchmark records and the illustrated overview.
+- `examples/`: runnable workloads and their own guides.
 
 ## Supported Features
 
-NumPy's native subset and the shared ufunc implementation are described in
-[the NumPy reference](DESIGN.md#numpy).
-Large `float64` matrix products can use standalone OpenBLAS kernels in AOT and
-JIT modes, with automatic scalar fallback. No Python runtime is needed by the
-generated executable. See [NUMPY_BENCHMARK.md](NUMPY_BENCHMARK.md) for measurements
-and [backend setup](DESIGN.md#numpy).
+- Native numeric values, strings, containers, ranges and structural equality.
+- Branches, loops, comprehensions, functions, closures and iteration-driven generators.
+- Classes, inheritance, properties, decorators, dataclasses and named tuples within the supported subset.
+- Exceptions, local/pure-Python package imports, selected standard-library APIs, native NumPy and Tcl/Tk.
+- Standalone output: unsupported features are refused or explicitly stubbed, never executed by a CPython fallback.
 
-- **Values**: integers, floats (CPython-matching repr), strings, lists, dicts,
-  sets, tuples, ranges, `None`, booleans; structural equality for containers,
-  and `repr()`/`str()` with recursion markers for cyclic lists, tuples and dicts.
-- **Strings**: f-strings, `str()`, concatenation, comparison, common methods
-  (`lower`, `upper`, `strip`, `split`, `join`, `replace`, ...), Unicode case
-  mapping (including `casefold`), `isidentifier`, `expandtabs`, and exact
-  `removeprefix`/`removesuffix`. `find`/`rfind`, `index`/`rindex` and `count`
-  accept optional start/end bounds measured in Unicode code points.
-  `split`/`rsplit` accept `sep` and `maxsplit` (including keywords), recognize
-  Unicode whitespace, and preserve the unsplit remainder. `replace` accepts a
-  count and supports empty-pattern insertion between characters.
-- **Control flow**: `if`/`elif`/`else`, `while`, `for` over lists/dicts/sets/
-  strings, comprehensions, unpacking (`a, *rest, b = seq`). Direct dict loops
-  detect size changes; iterable builtins consume insertion-ordered dict keys.
-- **Functions**: nested defs, closures with `nonlocal`, functions as values,
-  positional-only and keyword-only parameters, native runtime defaults,
-  keyword calls through function values, decorators. Default-scope limitations
-  are listed in [RICH_SUPPORT.md](RICH_SUPPORT.md).
-  Proven `typing.overload` groups compile their final implementation natively,
-  retaining stub-default evaluation and a shared dummy that raises `NotImplementedError`.
-- **Generators**: `yield` and `yield from`, driven by iteration only.
-- **Classes**: `__init__`, attributes, methods with `self`, single/multiple
-  inheritance, `@property` with direct same-class setters and deleters,
-  `super()`, `@staticmethod`/`@classmethod`.
-  Classes with lowered method defaults capture straight-line class data and
-  defaults in source order, including reads of earlier class-local values.
-  Custom method decorators can return native functions or closures, with
-  retained captures, inheritance, `super()`, and outer static/class binding.
-  Statically described mutable dataclasses generate native constructors,
-  inherited fields and per-instance default factories, display methods, and field equality;
-  supported forms and remaining gaps are
-  listed in [RICH_SUPPORT.md](RICH_SUPPORT.md).
-  String marker subclasses with a single base and no custom members retain
-  native string behavior and class identity.
-  Native `tuple` type values support aliases, `isinstance`, callable factories,
-  exact-tuple constructor identity, and shared empty constructor/literal results.
-  Module-level class decorators receive native class values and bind their
-  returned values at runtime. Dynamic bases and runtime class mutation remain unfinished.
-  Plain `typing.NamedTuple` declarations use immutable native tuple storage,
-  with named fields, constructor defaults, tuple equality/hashing, and class identity.
-  Ordinary methods, generator methods, static/class methods, and read-only
-  properties use native dispatch. `__repr__` and `__bool__` overrides also run
-  natively, including nested rendering and `any`/`all`. Other special methods, class decorators,
-  runtime metadata APIs, and named-tuple subclasses remain unfinished.
-  Single-inheritance `threading.local` subclasses use per-thread native storage
-  and retain constructor arguments. Native thread creation and locks remain
-  unfinished; see [Rich status](RICH_SUPPORT.md).
-- **Built-in type values**: `str`, `int`, `float`, and `bool` can be stored,
-  passed, used as keys or callbacks, and called with zero or one positional
-  argument using native conversions. `isinstance` supports these types, user
-  and exception classes, and nested tuples. Broader type-object support remains
-  incomplete; see [RICH_SUPPORT.md](RICH_SUPPORT.md).
-- **Exceptions**: full `try`/`except`/`else`/`finally`, typed and bare clauses,
-  user subclasses of `Exception`, `raise X from Y`, `assert`, and bare re-raise
-  with nested handler state restored on exit.
-- **Imports**: local and installed pure-Python modules and packages compiled
-  into one binary, with aliases, transitive imports, and namespace packages.
-  `PYIB_PACKAGE_PATH` adds build-time source search directories. Packages must
-  stay within the supported Python subset; see [Rich status](RICH_SUPPORT.md).
-- **Standard library** ([extension guide](DESIGN.md#standard-library)): selected `os`/`os.path`/
-  `sys`/`string` members, `os.environ`, `pathlib.Path` (construction, `/`,
-  `.name`, `.parent`, `mkdir`, `exists`, `open`), `readline` behind `input()`,
-  `statistics` (exact rational arithmetic, matching CPython to the last
-  digit), and `re` (a Thompson NFA: linear in the subject, so no pattern makes
-  it blow up -- backreferences and lookaround are refused by name rather than
-  approximated).
-- **Context managers**: `with` over files opened via `Path.open()`.
-- **Terminal output**: `sys.stdout`/`sys.stderr` and their original-stream
-  aliases, with `write`, `writelines`, `flush`, `fileno`, and `isatty` on POSIX.
-  `time.monotonic()` and `time.perf_counter()` use the OS monotonic clock.
-
-Unsupported constructs are rejected with an error naming them, or lowered to a
-stub that writes a line to stderr and exits if called (`PYIB_STRICT=1` makes
-them fail the compile instead). See DESIGN.md for details on each area.
-
-Integers use an f64 payload. Integer arithmetic requires results strictly
-between `-2**53` and `2**53`, with overflow checked in native specializations
-too. Literals and integer strings are accepted only when the original i64 is
-exactly representable, including some wider powers of two. `int(float)`
-truncates finite values within `[-2**53, 2**53]`; NaN, infinity and larger values
-receive an explicit unsupported-domain diagnostic. Conversion hooks such as
-`__int__` are unsupported, and nonnumeric handles cannot be converted to numbers.
-
-Integer shifts handle counts beyond the machine word width; negative counts
-raise `ValueError`, and left-shift results retain the arithmetic domain limit.
-The source frontend also supports `<<`, `>>`, `<<=`, and `>>=` through the same
-checked IR path.
-Its native subset also includes list/set/dict comprehensions, f-strings with
-literal format specs, generators and `yield from`, generator expressions with
-captured locals, nested functions and lambdas, `nonlocal`, function decorators,
-variadic parameters, starred unpacking, supported method decorators, file context
-managers, exception cleanup and chaining, ordinary slice assignment, assignment
-expressions outside comprehensions, constant tuple repetition, and `global` declarations.
-The source-only coverage audit currently compiles 195 of 205 corpus programs;
-see [the frontend worklist](DESIGN.md#frontends) for remaining gaps.
-`round()` raises the appropriate numeric errors for non-finite integer results
-and decimal rounding overflow, and preserves non-finite floats and signed zero
-when `ndigits` is supplied. See `tests/numeric_edges.py` for the covered cases.
+See [Python support and exact limits](docs/python-support.md),
+[NumPy](DESIGN.md#numpy), and [Tkinter](DESIGN.md#tkinter).
+Full Rich compatibility remains unfinished; primitive terminal support is not
+proof that the package compiles.
 
 ## LC-3 example
 
@@ -250,15 +166,15 @@ isolated native passes, unsupported behavior and correctness defects. See
 results and remaining work.
 
 Benchmark JIT against CPython and executable mode with `make bench-jit`.
-`tests/bench_jit.py` reports launch-inclusive wall time and program execution
+`benchmarks/bench_jit.py` reports launch-inclusive wall time and program execution
 separately, checks output, and saves repeated samples as JSON. For example:
 
 ```bash
-python3.12 tests/bench_jit.py --runs 7 --modes cpython,aot,jit,jit-bitcode
+python3.12 benchmarks/bench_jit.py --runs 7 --modes cpython,aot,jit,jit-bitcode
 # Compare with Codon, including recursion, sorting, GC and fresh string keys:
-python3.12 tests/bench_jit.py --all-benchmarks --runs 7 --modes jit,jit-o2,jit-bitcode,jit-bitcode-o2,aot,codon
+python3.12 benchmarks/bench_jit.py --all-benchmarks --runs 7 --modes jit,jit-o2,jit-bitcode,jit-bitcode-o2,aot,codon
 # Interleave a preserved baseline binary with the current JIT:
-python3.12 tests/bench_jit.py --compare-pyib /path/to/previous/pyib --modes jit,jit-bitcode
+python3.12 benchmarks/bench_jit.py --compare-pyib /path/to/previous/pyib --modes jit,jit-bitcode
 ```
 
 ## Requirements
@@ -299,25 +215,6 @@ bytecode extraction and the reference output. The complete corpus and upstream
 compatibility audit retain their CPython 3.12 baseline; CI additionally runs the
 native compatibility cases on 3.13, 3.14 and 3.15.
 
-
-`list.index(value[, start[, stop]])` and `tuple.index` accept negative
-bounds and return original sequence positions. A missing item raises
-`ValueError`; the scan stops at the first match and supports user equality
-methods, including exceptions and list mutation during comparison.
-
-String Unicode tables follow CPython 3.12 / Unicode 15.0. `isidentifier()`
-checks XID rules, including underscore; Python keywords also return true, as
-in CPython. String search bounds accept integers, booleans and `None`.
-Sequence index bounds and split/replacement limits accept integers and
-booleans; custom `__index__` objects remain unsupported. `expandtabs()` accepts an integer or
-boolean tab size (also as `tabsize=`), within the signed 32-bit C integer
-range. Results must fit the runtime’s 32-bit string buffers; oversized
-results stop with a named size error.
-
-Tk support includes display-free `tkinter.Tcl()`, explicit StringVar masters,
-and Variable trace registration, inspection and removal. Traces retain captured
-callbacks across collection and deliver the Tcl name/index/operation arguments.
-See [the Tkinter reference](DESIGN.md#tkinter) for tested call forms and remaining boundaries.
 
 ## Example Script
 

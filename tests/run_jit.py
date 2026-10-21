@@ -13,6 +13,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from suite_selection import resolve_case
+
 ROOT = Path(__file__).resolve().parent.parent
 PYIB = ROOT / "target" / "release" / "pyib"
 FIXTURES = (
@@ -115,7 +117,7 @@ class JitTests(unittest.TestCase):
 
     def test_runtime_linking_and_gc(self):
         for name in FIXTURES:
-            script = ROOT / "tests" / name
+            script = resolve_case(name)
             expected = run([sys.executable, str(script)], cwd=script.parent)
             # Compilation notes (for example escaping allocations) also appear
             # on the JIT command's stderr. Compare them against executable mode
@@ -176,7 +178,7 @@ class JitTests(unittest.TestCase):
                     env.pop("PYIB_DISABLE_NEW_OPTIMIZATIONS", None)
                 else:
                     env["PYIB_DISABLE_NEW_OPTIMIZATIONS"] = "1"
-                compiled = run([str(PYIB), str(ROOT / "tests/benchmark_gc_scan.py"), str(binary)], env=env)
+                compiled = run([str(PYIB), str(ROOT / "tests/cases/benchmark_gc_scan.py"), str(binary)], env=env)
                 self.assertEqual(compiled.returncode, 0, compiled.stderr)
                 llvm = binary.with_suffix(".ll").read_text()
                 # This fixture has no module loop: a collector call therefore
@@ -197,7 +199,7 @@ class JitTests(unittest.TestCase):
                     env.pop("PYIB_DISABLE_NEW_OPTIMIZATIONS", None)
                 else:
                     env["PYIB_DISABLE_NEW_OPTIMIZATIONS"] = "1"
-                compiled = run([str(PYIB), str(ROOT / "tests/benchmark_sort.py"), str(binary)], env=env)
+                compiled = run([str(PYIB), str(ROOT / "tests/cases/benchmark_sort.py"), str(binary)], env=env)
                 self.assertEqual(compiled.returncode, 0, compiled.stderr)
                 llvm = binary.with_suffix(".ll").read_text()
                 signature = "define internal i64 @py_fn___main___insertion_sort_i64("
@@ -607,7 +609,7 @@ f()
         env.pop("PYIB_FRONTEND", None)
         for name in ("inheritance.py", "generators.py", "imports_package/main.py", "sys_argv_time.py"):
             with self.subTest(script=name):
-                script = ROOT / "tests" / name
+                script = resolve_case(name)
                 expected = run([str(PYIB), "--jit", str(script)], env=self.env)
                 actual = run([str(PYIB), "--jit", str(script)], env=env)
                 self.assertEqual(result(actual), result(expected))
@@ -667,7 +669,7 @@ f()
                                 for path in remaining), remaining)
 
     def test_archive_override_takes_precedence(self):
-        script = ROOT / "tests/inheritance.py"
+        script = ROOT / "tests/cases/inheritance.py"
         expected = run([sys.executable, str(script)])
         env = {**self.env, "PYIB_JIT_BITCODE": "1", "PYIB_NO_BITCODE": "1"}
         actual = run([str(PYIB), "--jit", str(script)], env=env)

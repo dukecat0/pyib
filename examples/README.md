@@ -1,0 +1,16 @@
+# Examples
+
+Run commands from the repository root. Build the compiler first with
+`cargo build --release` when using native execution.
+
+- [LC-3 simulator and tools](lc3/README.md): VM, assembler, object-file runner,
+  debugger and terminal adapter. Start with `python3.12 examples/lc3/main.py`
+  or `./target/release/pyib --jit examples/lc3/main.py`.
+- `tk_hello.py`: small Tk example, requiring a working desktop display and
+  native Tcl/Tk support in the compiler build.
+- `tk_widgets_window.py`: interactive widget window with the same prerequisites.
+- `tk_bridge_probe.c`: low-level C bridge probe, not a Python input program.
+
+GUI examples are not evidence of headless GUI correctness. The distinct
+[Tk verification modes](../DESIGN.md#gui-verification-scope) explain the
+reference interpreter, display and runtime requirements.
