@@ -1153,7 +1153,7 @@ static bool final_sigma(const char *source, int32_t length, int32_t after, bool 
  * 0x80, and final sigma needs U+03A3. So the output length equals the input
  * length, the sizing pass has nothing to discover, and the mapping is a byte
  * test -- one pass and one allocation. Its non-ASCII early exit prevents
- * auto-vectorisation, so AArch64 handles full blocks explicitly below.
+ * auto-vectorisation, so NEON and SSE2 handle full blocks explicitly below.
  *
  * The scan for a non-ASCII byte is folded into the same pass rather than run
  * first: bailing out mid-way costs one `free` on a path that then does the full
@@ -1188,12 +1188,33 @@ static char *map_case_ascii_neon(const char *source, int32_t length, bool upper)
 }
 #endif
 
+#if defined(__SSE2__)
+/* Callers check the high bits before using these signed ASCII comparisons. */
+static inline __m128i ascii_range_sse2(__m128i bytes, int low, int high) {
+    return _mm_and_si128(_mm_cmpgt_epi8(bytes, _mm_set1_epi8((char)(low - 1))),
+                         _mm_cmpgt_epi8(_mm_set1_epi8((char)(high + 1)), bytes));
+}
+#endif
+
 static char *map_case_ascii(const char *source, int32_t length, bool upper) {
 #if defined(__aarch64__)
     if (length >= 16) return map_case_ascii_neon(source, length, upper);
 #endif
     char *buffer = pyib_str_alloc(length + 1);
-    for (int32_t i = 0; i < length; i++) {
+    int32_t i = 0;
+#if defined(__SSE2__)
+    for (; length - i >= 16; i += 16) {
+        __m128i bytes = _mm_loadu_si128((const __m128i *)(source + i));
+        if (_mm_movemask_epi8(bytes) != 0) {
+            str_free(buffer);
+            return NULL;
+        }
+        __m128i letters = ascii_range_sse2(bytes, upper ? 'a' : 'A', upper ? 'z' : 'Z');
+        _mm_storeu_si128((__m128i *)(buffer + i),
+                        _mm_xor_si128(bytes, _mm_and_si128(letters, _mm_set1_epi8(32))));
+    }
+#endif
+    for (; i < length; i++) {
         unsigned char byte = (unsigned char)source[i];
         if (byte >= 0x80) {
             str_free(buffer);
@@ -1534,6 +1555,12 @@ static double classify_string(double subject, pyib_str_class which) {
         for (; length - i >= 16; i += 16) {
             if (vmaxvq_u8(vld1q_u8((const uint8_t *)source + i)) >= 0x80) return 0.0;
         }
+#elif defined(__SSE2__)
+        for (; length - i >= 16; i += 16) {
+            if (_mm_movemask_epi8(_mm_loadu_si128((const __m128i *)(source + i))) != 0) {
+                return 0.0;
+            }
+        }
 #endif
         for (; i < length; i++) {
             if ((unsigned char)source[i] >= 0x80) return 0.0;
@@ -1604,6 +1631,45 @@ static double classify_string(double subject, pyib_str_class which) {
             break;
         }
         if (vminvq_u8(valid) == 0) return 0.0;
+    }
+#elif defined(__SSE2__)
+    /* Stateful case predicates retain the Unicode walker. A non-ASCII block
+     * is likewise left entirely unconsumed, even after earlier ASCII blocks. */
+    if (which != IS_LOWER && which != IS_UPPER && which != IS_TITLE) {
+        for (; length - i >= 16; i += 16) {
+            __m128i bytes = _mm_loadu_si128((const __m128i *)(source + i));
+            if (_mm_movemask_epi8(bytes) != 0) break;
+            __m128i valid;
+            switch (which) {
+            case IS_ALPHA:
+                valid = ascii_range_sse2(_mm_or_si128(bytes, _mm_set1_epi8(32)), 'a', 'z');
+                break;
+            case IS_DECIMAL:
+            case IS_DIGIT:
+            case IS_NUMERIC:
+                valid = ascii_range_sse2(bytes, '0', '9');
+                break;
+            case IS_ALNUM:
+                valid = _mm_or_si128(
+                    ascii_range_sse2(_mm_or_si128(bytes, _mm_set1_epi8(32)), 'a', 'z'),
+                    ascii_range_sse2(bytes, '0', '9'));
+                break;
+            case IS_SPACE:
+                /* Python includes the ASCII separators 0x1C..0x1F. */
+                valid = _mm_or_si128(_mm_cmpeq_epi8(bytes, _mm_set1_epi8(' ')),
+                    _mm_or_si128(ascii_range_sse2(bytes, 9, 13),
+                                 ascii_range_sse2(bytes, 28, 31)));
+                break;
+            case IS_PRINTABLE:
+                valid = ascii_range_sse2(bytes, 32, 126);
+                break;
+            default:
+                /* IS_ASCII returned above; stateful predicates skip this loop. */
+                valid = _mm_set1_epi8(-1);
+                break;
+            }
+            if (_mm_movemask_epi8(valid) != 0xFFFF) return 0.0;
+        }
     }
 #endif
 
