@@ -2597,6 +2597,17 @@ fn a_base_class_is_an_argument_rather_than_a_callee() {
     // something to call. Resolving it to a callee left the argument off the
     // stack and refused every subclassing program for "too few arguments".
     let classes = HashSet::from(["A".to_owned()]);
+    // Class construction now requires the module's pre-collected native
+    // layout. Supply B's metadata as a real module would, without changing
+    // the base-argument stack shape this regression exercises.
+    let symbols = super::symbols::Symbols::new(
+        HashMap::new(),
+        no_functions(),
+        HashSet::from(["__main__:A".to_owned(), "__main__:B".to_owned()]),
+        HashSet::new(),
+        HashSet::new(),
+        HashSet::new(),
+    );
     let unit = function(
         "m",
         vec![
@@ -2613,7 +2624,8 @@ fn a_base_class_is_an_argument_rather_than_a_callee() {
     )
     .as_module_body();
 
-    lower_unit(&unit, &no_functions(), &classes, &symbols()).expect("should lower");
+    let func = lower_unit(&unit, &no_functions(), &classes, &symbols).expect("should lower");
+    verify_func(&func).expect("should verify");
 }
 
 #[test]
