@@ -230,12 +230,25 @@ In-place intent is explicit: mutable list/set operations preserve aliases,
 whereas frozenset operations allocate fresh rows. Callback return conventions
 must follow each generated function's LLVM ABI.
 
-The first scalarization shape is at most eight block-local sequence elements
-with constant valid indices and unobserved identity. Mutation, escaping values,
-closures, cross-block uses and generator frames exclude it. Dictionary value
+Scalarization handles at most eight block-local sequence elements with constant
+valid indices and unobserved identity. Fixed-index list writes update a virtual
+element vector in instruction order; reads forward the value at that point,
+not the final contents. Local aliases share the same virtual state. Resizing,
+dynamic or invalid indices, tuple writes, escaping values, closures, cross-block
+uses and generator frames exclude the complete alias class. Dictionary value
 specialization requires visible writes and no invalidating escapes or unknown
 mutators. Known constructor origins can select direct instance-method calls.
 Bounds checks and the supported integer-domain checks remain in native paths.
+
+The mutable-list extension adapts the virtual heap and store/load forwarding in
+Bolz et al., [Allocation Removal by Partial Evaluation in a Tracing JIT](https://doi.org/10.1145/1929501.1929508),
+PEPM 2011, sections 4–5. The related array-contraction principle appears in
+Kristensen et al., [Fusion of Array Operations at Runtime](https://arxiv.org/html/1601.05400v2),
+arXiv:1601.05400v2, section IV-A2 and Figure 1: replace an internal temporary
+container's allocation and accesses with scalar computation. This implementation
+is a bounded adaptation to local Python lists, not either paper's complete
+system: it does not add tracing, WSP partitioning, general loop fusion, virtual
+objects across CFG joins, or materialization of escaping virtual objects.
 
 ### Source map and future structure
 
@@ -1042,6 +1055,66 @@ Raw samples and the preserved baseline binary are under the ignored
 `tests/.bench_artifacts/architecture/` directory (`results.json`, `pyib-before`).
 Re-run the command above after preserving a fresh baseline when measuring later
 changes; the recorded binary hashes, not HEAD alone, identify these results.
+
+### Virtual mutable-list measurement
+
+Measured 2026-10-21 on Apple M1, macOS 26.1/arm64, CPython 3.12.8. The
+pre-edit release compiler was preserved before changing the pass; this is not
+a comparison against disabling all optimizations. The workload applies a
+modular recurrence so that scalarization does not simply expose a closed-form
+loop sum. Each kernel runs 2,000,000 iterations. Medians use 15 fresh-process
+samples per compiler after three warmups, interleaved with a deterministic
+shuffle. Timing is inside the program, excluding compilation and process
+startup. Tests/builds were finished before collecting these samples.
+
+| Kernel | Frontend | Before (ms) | After (ms) | Speedup |
+| --- | --- | ---: | ---: | ---: |
+| Fixed-index updates | source-only | 30.906 | 21.244 | 1.455× |
+| Fixed-index updates | bytecode | 30.776 | 9.713 | 3.169× |
+| Updates through an alias | source-only | 30.787 | 21.065 | 1.462× |
+| Updates through an alias | bytecode | 30.316 | 10.940 | 2.771× |
+| Resizing control | source-only | 30.412 | 30.487 | 0.998× |
+| Resizing control | bytecode | 30.346 | 30.551 | 0.993× |
+| Arithmetic control | source-only | 21.074 | 21.161 | 0.996× |
+| Arithmetic control | bytecode | 9.755 | 9.744 | 1.001× |
+
+All 240 measured executions checked their checksums against CPython. Each of
+the 16 compiled variants was also checked under GC stress. Eligible kernels
+lose their single static list-allocation call site in both frontends; the
+resizing control retains its call site. Both controls have byte-identical
+before/after LLVM IR. Their timing differences are below 1%; these results
+support a gain for the eligible kernels, not a general-program speedup or a
+compile-time/JIT-launch improvement.
+
+```sh
+python3.12 tests/scalarize_support/bench.py \
+  --before tests/.bench_artifacts/scalarize/pyib-before \
+  --after tests/.bench_artifacts/scalarize/pyib-after \
+  --runs 15 --warmup 3 --iterations 2000000
+```
+
+The ignored `tests/.bench_artifacts/scalarize/` directory contains the preserved
+compilers, generated workloads/executables/LLVM IR, and `results.json` with
+compiler/workload hashes, every measured kernel and wall time, and single-build
+compilation latencies kept separate from the runtime samples. The recorded compiler SHA-256 prefixes are
+`f8311a97508d` (before) and `f43d6e4cf5ff` (after). `smoke/` is only a harness
+functional check under concurrent test load, not the reported measurement.
+
+Verification: all 248 Rust tests passed, including deterministic removal and
+conservative-rejection contracts. `tests/scalarize_mutation.py` matched CPython
+in 12 combinations of frontend, AOT/archive-JIT/bitcode-JIT, and normal/stress
+GC. Independent review found no soundness or security errors. The full
+`make test` run was **not green**: 223/225 fixed-output programs passed, with
+the existing dictionary-update mismatch and the pre-existing untracked
+`core_suite.py` harness being treated as a program. The broader harnesses also
+reported existing large-index writes, source package/string-subclass and
+diagnostic/TTY failures, plus four C-only harnesses blocked by the local Clang
+configuration's missing SDK path. Named semantic/diagnostic/TTY failures were
+reproduced with the preserved baseline; their records and the full suite log
+are saved as `baseline-failures.json`, `baseline-selected-tests.log`, and
+`make-test.log`. Strict Clippy is blocked by two pre-existing style errors in
+the unchanged `build.rs` (`clippy.log`). These failures are not silently
+counted as passes or repaired as part of this optimization.
 
 ## Compatibility audit
 
