@@ -39,6 +39,9 @@ static const struct operation operations[] = {
     {"isdigit", pyib_str_isdigit, 0, "0192837465", "\xd9\xa9"},
     {"isspace", pyib_str_isspace, 0, "\t\n\v\f\r \x1c\x1d\x1e\x1f", "\xe3\x80\x80"},
     {"isprintable", pyib_str_isprintable, 0, "aZ09 _bY!xQ", "\xc3\xa9"},
+    {"islower", pyib_str_islower, 0, "az09 _by!xq", "\xc3\xa9"},
+    {"isupper", pyib_str_isupper, 0, "AZ09 _BY!XQ", "\xc3\x89"},
+    {"istitle", pyib_str_istitle, 0, "Abc Def ", "\xc3\xa9"},
     {"upper", pyib_str_upper, 1, "aZ09 _bY!xQ", "\xc3\x9f"},
     {"lower", pyib_str_lower, 1, "aZ09 _bY!xQ", "\xce\xa3"},
 };
@@ -145,8 +148,11 @@ int main(int argc, char **argv) {
     if (!buffer) fail("malloc failed");
     pyib_str_table_init(NULL, NULL, 0);
     for (int variant = 0; variant < INPUTS; variant++) {
+        int title = strcmp(op->name, "istitle") == 0;
+        size_t offset = title ? 0 : (size_t)variant;
         for (int32_t i = 0; i < prefix; i++)
-            buffer[i] = op->pattern[((size_t)i + (size_t)variant) % pattern_length];
+            buffer[i] = op->pattern[((size_t)i + offset) % pattern_length];
+        if (title && prefix) buffer[0] = (char)('A' + variant);
         if (suffix) memcpy(buffer + prefix, op->unicode_suffix, suffix);
         inputs[variant] = pyib_str_new(buffer, prefix + (int32_t)suffix);
     }

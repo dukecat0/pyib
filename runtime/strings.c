@@ -1633,9 +1633,9 @@ static double classify_string(double subject, pyib_str_class which) {
         if (vminvq_u8(valid) == 0) return 0.0;
     }
 #elif defined(__SSE2__)
-    /* Stateful case predicates retain the Unicode walker. A non-ASCII block
-     * is likewise left entirely unconsumed, even after earlier ASCII blocks. */
-    if (which != IS_LOWER && which != IS_UPPER && which != IS_TITLE) {
+    /* Leave a non-ASCII block entirely unconsumed so the Unicode walker
+     * inherits exactly the state of the preceding complete ASCII blocks. */
+    if (length >= 16) {
         for (; length - i >= 16; i += 16) {
             __m128i bytes = _mm_loadu_si128((const __m128i *)(source + i));
             if (_mm_movemask_epi8(bytes) != 0) break;
@@ -1663,8 +1663,27 @@ static double classify_string(double subject, pyib_str_class which) {
             case IS_PRINTABLE:
                 valid = ascii_range_sse2(bytes, 32, 126);
                 break;
+            case IS_LOWER:
+            case IS_UPPER:
+            case IS_TITLE: {
+                uint32_t lower = (uint32_t)_mm_movemask_epi8(ascii_range_sse2(bytes, 'a', 'z'));
+                uint32_t upper = (uint32_t)_mm_movemask_epi8(ascii_range_sse2(bytes, 'A', 'Z'));
+                uint32_t cased = lower | upper;
+                any_cased |= cased != 0;
+                if (which == IS_TITLE) {
+                    /* Bit k describes byte k. Shifting by one gives every byte
+                     * its left neighbor's state; bit 0 inherits the prior block.
+                     * Punctuation resets state, including NUL and ASCII digits. */
+                    uint32_t preceding = (cased << 1) | (uint32_t)previous_cased;
+                    if ((upper & preceding) || (lower & ~preceding)) return 0.0;
+                    previous_cased = (cased & 0x8000) != 0;
+                } else if (which == IS_LOWER ? upper != 0 : lower != 0) {
+                    return 0.0;
+                }
+                continue;
+            }
             default:
-                /* IS_ASCII returned above; stateful predicates skip this loop. */
+                /* IS_ASCII returned above. */
                 valid = _mm_set1_epi8(-1);
                 break;
             }

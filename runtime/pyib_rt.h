@@ -1111,6 +1111,7 @@ double pyib_pair_min_max(double a, int32_t a_tag, double b, int32_t b_tag,
 double pyib_list_copy(double id, bool reverse);
 /* `xs * n`: a fresh list, the members repeated in order; negative n is empty. */
 double pyib_list_repeat(double id, int32_t count);
+double pyib_tuple_repeat(double value, double count, int32_t tag, int32_t *status);
 /* `xs + ys`: a fresh list, xs' members then ys'. The caller tags the result. */
 double pyib_list_concat(double a, double b);
 void pyib_list_extend(double list, double source);

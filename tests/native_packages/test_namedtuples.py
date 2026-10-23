@@ -44,6 +44,39 @@ class NativeNamedTuples(unittest.TestCase):
     def environment(self):
         return dataclass_tests.Dataclasses.environment(self)
 
+    def test_tuple_repetition_in_native_modes(self):
+        dataclass_tests.Dataclasses.check_native_modes(self, ROOT / "tests/cases/tuple_repetition.py")
+
+    def test_tuple_repetition_size_limit(self):
+        with temporary_directory() as directory:
+            script = Path(directory) / "repeat_limit.py"
+            script.write_text("def repeat(v, n): return v*n\ntry:\n print(repeat((1,), 4294967296))\nexcept OverflowError:\n print('native size limit')\n", encoding="utf-8")
+            actual = subprocess.run([str(PYIB), "--jit", str(script)], env=self.environment(), capture_output=True, timeout=60)
+            self.assertEqual((actual.returncode, actual.stdout, actual.stderr), (0, b"native size limit\n", b""))
+
+    def test_actual_rich_live_cursor_tuple_repetition(self):
+        spec = importlib.util.find_spec("rich")
+        if spec is None or not spec.submodule_search_locations:
+            self.skipTest("Rich source is not installed")
+        folder = Path(next(iter(spec.submodule_search_locations)))
+        live = ast.parse((folder / "live_render.py").read_text(encoding="utf-8"))
+        owner = next(n for n in live.body if isinstance(n, ast.ClassDef) and n.name == "LiveRender")
+        methods = [n for n in owner.body if isinstance(n, ast.FunctionDef) and n.name in {"position_cursor", "restore_cursor"}]
+        controls = ast.parse((folder / "segment.py").read_text(encoding="utf-8"))
+        control_type = next(n for n in controls.body if isinstance(n, ast.ClassDef) and n.name == "ControlType")
+        # Keep the two upstream method bodies unchanged; capture their Control
+        # arguments instead of claiming the unrelated renderer is implemented.
+        recipe = ast.ClassDef(name="LiveRender", bases=[], keywords=[], decorator_list=[], body=[
+            ast.parse("def __init__(self, shape): self._shape = shape").body[0], *methods])
+        ast.fix_missing_locations(recipe)
+        source = ("from __future__ import annotations\nfrom enum import IntEnum\n" + ast.unparse(control_type) +
+                  "\ndef Control(*codes): return codes\n" + ast.unparse(recipe) +
+                  "\nfor shape in [None, (2, 0), (2, 1), (2, 4)]:\n value = LiveRender(shape)\n print(value.position_cursor(), value.restore_cursor())\n")
+        with temporary_directory() as directory:
+            script = Path(directory) / "live_cursor.py"
+            script.write_text(source, encoding="utf-8")
+            dataclass_tests.Dataclasses.check_native_modes(self, script)
+
     def test_native_modes(self):
         dataclass_tests.Dataclasses.check_native_modes(self, ROOT / "tests/cases/named_tuples.py")
 

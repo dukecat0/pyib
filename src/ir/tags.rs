@@ -945,14 +945,9 @@ pub(crate) fn binary_tag(op: BinOp, lhs: Tag, rhs: Tag) -> Tag {
         {
             Tag::Enum
         }
-        // `list * n` is repetition, and the result is a list whichever side the
-        // list is on -- `[x] * 3` and `3 * [x]` are both lists of three. A
-        // tuple count or a tuple result is not modelled; that falls to `Top`
-        // below, where the emitter's own refusal catches it.
-        // `list * n` is repetition, and the result is a list whichever side the
-        // list is on -- `[x] * 3` and `3 * [x]` are both lists of three. A
-        // tuple count or a tuple result is not modelled; that falls to `Top`
-        // below, where the emitter's own refusal catches it.
+        // Sequence repetition preserves the sequence kind on either side.
+        BinOp::Mul if (lhs == Tag::Tuple && rhs.is_number())
+            || (lhs.is_number() && rhs == Tag::Tuple) => Tag::Tuple,
         BinOp::Mul if (lhs == Tag::List && rhs.is_number())
             || (lhs.is_number() && rhs == Tag::List) =>
         {

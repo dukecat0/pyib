@@ -97,6 +97,23 @@ int main(void) {
     assert(pyib_tuple_truth_of(empty) == 0);
     assert(text_calls == 1 && truth_calls == 3);
     pyib_list_free_all();
+    int32_t status = -1;
+    double subject = pyib_list_new();
+    pyib_list_append(subject, 7, PYIB_TAG_INT);
+    assert(pyib_tuple_repeat(subject, 1, PYIB_TAG_INT, &status) == subject && status == 0);
+    root = pyib_tuple_repeat(subject, 3, PYIB_TAG_INT, &status);
+    root_tag = PYIB_TAG_TUPLE;
+    assert(status == 0 && root != subject && pyib_list_lengths[row(root)] == 3);
+    assert(pyib_tuple_type_id(root) == -1);
+    pyib_list_release(subject);
+    collect();
+    for (int i = 0; i < 3; ++i) assert(pyib_list_value_ptrs[row(root)][i] == 7);
+    assert(pyib_tuple_repeat(root, 4294967296.0, PYIB_TAG_INT, &status) == 0 && status == 2);
+    assert(pyib_tuple_repeat(root, 1, PYIB_TAG_FLOAT, &status) == 0 && status == 1);
+    assert(pyib_tuple_repeat(root, 1, PYIB_TAG_OBJECT, &status) == 0 && status == 3);
+    assert(pyib_tuple_repeat(root, -4294967296.0, PYIB_TAG_INT, &status) == pyib_tuple_empty() && status == 0);
+    root_tag = PYIB_TAG_NONE;
+    pyib_list_free_all();
     for (int iteration = 0; iteration < 3; ++iteration) {
         double canonical = pyib_tuple_empty();
         pyib_list_release(canonical);

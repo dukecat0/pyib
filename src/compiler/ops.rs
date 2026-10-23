@@ -759,6 +759,27 @@ fn emit_shift_value<'ctx>(
         .map(|value| value.into_float_value())
 }
 
+fn emit_tuple_repeat<'ctx>(
+    state: &mut CompilerState<'ctx>, unit: &UnitState<'ctx>, instruction: &PyInstruction,
+    tuple: RuntimeValue<'ctx>, count: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let status = entry_alloca(state, state.i32_type, "tuple_repeat_status")?;
+    let value = state.builder.build_call(state.rt.get("pyib_tuple_repeat"),
+        &[tuple.payload().into(), count.payload().into(), count.tag().into(), status.into()], "tuple_repeat")
+        .map_err(builder_error)?.try_as_basic_value().basic().ok_or("tuple_repeat returned void")?.into_float_value();
+    let status = state.builder.build_load(state.i32_type, status, "tuple_repeat_error")
+        .map_err(builder_error)?.into_int_value();
+    emit_runtime_status_check(state, unit, instruction, status, 1, EXC_CODE_TYPE,
+        "tuple repetition requires an integer count")?;
+    let overflow = state.exc_classes.builtin_code("OverflowError").ok_or("missing OverflowError")?;
+    emit_runtime_status_check(state, unit, instruction, status, 2, overflow,
+        "tuple repetition exceeds native sequence size")?;
+    let unsupported = state.exc_classes.builtin_code("NotImplementedError").ok_or("missing NotImplementedError")?;
+    emit_runtime_status_check(state, unit, instruction, status, 3, unsupported,
+        "tuple repetition with this index protocol is not supported")?;
+    Ok(RuntimeValue::new(value, tag_const(state, TAG_TUPLE)))
+}
+
 fn emit_binary_op_settled<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
@@ -783,25 +804,15 @@ fn emit_binary_op_settled<'ctx>(
         }
     }
 
-    // `list * n` is repetition, and it is built: a fresh list, the members
-    // repeated in order -- which is what `[None] * n` and Codon's `float`
-    // benchmark need. The count may sit on either side. A *tuple* on either
-    // side is still refused: tuple repetition is not modelled, and the numeric
-    // path below would otherwise apply `fmul` to the id.
+    // Tuple repetition preserves exact tuple identity for a count of one.
+    // Lists retain their existing fresh-copy repetition path.
     if matches!(symbol, "*" | "*=") {
-        let mut tuple_refusal: Option<&'static str> = None;
-        for side in [lhs, rhs] {
-            match known_tag_of(side) {
-                Some(TAG_LIST) => {}
-                Some(TAG_TUPLE) => tuple_refusal = Some("tuple"),
-                _ => {}
-            }
-        }
-        if let Some(kind) = tuple_refusal {
-            return Err(format!(
-                "'{kind} * int' repeats a sequence, and tuple repetition is not supported; \
-                 build the sequence with a loop or a comprehension instead"
-            ));
+        if known_tag_of(lhs) == Some(TAG_TUPLE) || known_tag_of(rhs) == Some(TAG_TUPLE) {
+            let (tuple, count) = if known_tag_of(lhs) == Some(TAG_TUPLE) {
+                (lhs.runtime, rhs.runtime)
+            } else { (rhs.runtime, lhs.runtime) };
+            let value = emit_tuple_repeat(state, unit, instruction, tuple, count)?;
+            return push_value(state, unit, value);
         }
         if known_tag_of(lhs) == Some(TAG_LIST) || known_tag_of(rhs) == Some(TAG_LIST) {
             let (list, count) = match known_tag_of(lhs) == Some(TAG_LIST) {
@@ -1065,10 +1076,7 @@ fn emit_binary_op_settled<'ctx>(
     // When `*` reaches here, at least one operand's tag was not known at
     // compile time. A *list* on either side is repetition, decided at runtime:
     // whichever side carries `TAG_LIST` is the sequence and the other is the
-    // count. A *tuple* on either side is still unsupported -- the numeric path
-    // below would apply `fmul` to the id -- so that is a runtime trap rather
-    // than a silently wrong answer. A string on either side is string
-    // repetition, which is supported.
+    // count. Tuples use their own checked repetition arm; strings use string repetition.
     //
     // *One* unsettled side is enough, and requiring both was a wrong answer:
     // `s * 2` where `s` is an instance attribute has a perfectly settled
@@ -1090,12 +1098,12 @@ fn emit_binary_op_settled<'ctx>(
         let str_bb = state.context.append_basic_block(function, "mul_str");
         let numeric_bb = state.context.append_basic_block(function, "mul_numeric");
         let after_bb = state.context.append_basic_block(function, "mul_after");
-        let tuple_trap_bb = state.context.append_basic_block(function, "mul_tuple_trap");
+        let tuple_repeat_bb = state.context.append_basic_block(function, "mul_tuple_repeat");
         let repeat_bb = state.context.append_basic_block(function, "mul_list_repeat");
         let result_ptr = entry_alloca(state, state.f64_type, "mul_result")?;
         let result_tag_ptr = entry_alloca(state, state.i32_type, "mul_result_tag")?;
 
-        // Check if either operand is a list (repeat), a tuple (trap), or a
+        // Check if either operand is a list (repeat), a tuple (repeat), or a
         // string (repeat); otherwise it is the numeric path.
         let lhs_is_list = state
             .builder
@@ -1166,22 +1174,29 @@ fn emit_binary_op_settled<'ctx>(
             .build_or(lhs_is_str, rhs_is_str, "mul_either_str")
             .map_err(builder_error)?;
 
-        // First tuple (trap), then list (repeat), then string, then numeric.
+        // First tuple (repeat), then list (repeat), then string, then numeric.
         let list_check_bb = state.context.append_basic_block(function, "mul_list_check");
         state
             .builder
-            .build_conditional_branch(either_tuple, tuple_trap_bb, list_check_bb)
+            .build_conditional_branch(either_tuple, tuple_repeat_bb, list_check_bb)
             .map_err(builder_error)?;
 
         state.builder.position_at_end(list_check_bb);
         state.builder.build_conditional_branch(either_list, repeat_bb, numeric_bb)
             .map_err(builder_error)?;
 
-        state.builder.position_at_end(tuple_trap_bb);
-        emit_trap(
-            state,
-            "pyib: tuple repetition is not supported; build the sequence with a loop or a comprehension instead",
-        )?;
+        state.builder.position_at_end(tuple_repeat_bb);
+        let tuple = state.builder.build_select(lhs_is_tuple, lhs.runtime.payload(), rhs.runtime.payload(), "mul_tuple_subject")
+            .map_err(builder_error)?.into_float_value();
+        let count = state.builder.build_select(lhs_is_tuple, rhs.runtime.payload(), lhs.runtime.payload(), "mul_tuple_count")
+            .map_err(builder_error)?.into_float_value();
+        let count_tag = state.builder.build_select(lhs_is_tuple, rhs.runtime.tag(), lhs.runtime.tag(), "mul_tuple_count_tag")
+            .map_err(builder_error)?.into_int_value();
+        let value = emit_tuple_repeat(state, unit, instruction,
+            RuntimeValue::new(tuple, tuple_tag), RuntimeValue::new(count, count_tag))?;
+        state.builder.build_store(result_ptr, value.payload()).map_err(builder_error)?;
+        state.builder.build_store(result_tag_ptr, value.tag()).map_err(builder_error)?;
+        state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
 
         state.builder.position_at_end(repeat_bb);
         // Whichever side carries TAG_LIST is the sequence; the other is the

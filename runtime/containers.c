@@ -1214,6 +1214,25 @@ double pyib_list_repeat(double id_value, int32_t count) {
     return out;
 }
 
+/* Tuple multiplication can return borrowed storage. Check the native length
+ * limit before narrowing the count, and never copy a subclass's metadata.
+ * status: 1 invalid count, 2 size limit, 3 unimplemented index protocol. */
+double pyib_tuple_repeat(double value, double count, int32_t tag, int32_t *status) {
+    *status = 0;
+    if (tag != PYIB_TAG_INT && tag != PYIB_TAG_BOOL) {
+        *status = tag == PYIB_TAG_OBJECT || tag == PYIB_TAG_ENUM || tag == PYIB_TAG_ARRAY ? 3 : 1;
+        return 0;
+    }
+    int32_t length = pyib_list_lengths[pyib_list_index(value)];
+    if (count <= 0 || length == 0) return pyib_tuple_empty();
+    if (!isfinite(count) || count > INT32_MAX / length) {
+        *status = 2;
+        return 0;
+    }
+    if (count == 1 && pyib_tuple_type_id(value) < 0) return value;
+    return pyib_list_repeat(value, (int32_t)count);
+}
+
 /* `xs.reverse()`, in place. */
 void pyib_list_reverse(double id_value) {
     int32_t id = pyib_list_index(id_value);

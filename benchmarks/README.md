@@ -18,6 +18,7 @@ GC-stress testing, rather than a separate unchecked workload corpus.
 | `gc/bench.py`, `gc/bench.c` | Collector tag scans |
 | `list_bulk/bench.py`, `list_bulk/bench.c` | Bulk-list primitives |
 | `scalarize/bench.py` | Preserved/current compiler comparison for virtual list updates |
+| `sort/bench.py` | Unmodified native list sort versus pinned SIMD/Powersort candidates; benchmark-only adapters |
 | `bench_summary.py` | Summarizes hyperfine JSON exports |
 
 `_support.py` owns the small shared reporting, Codon-linking, source-hashing,

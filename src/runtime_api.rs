@@ -629,6 +629,7 @@ runtime_api! {
     fn pyib_list_copy(id: F64, reverse: Bool) -> F64;
     // `xs * n`: a fresh list, the members repeated in order; negative n is empty.
     fn pyib_list_repeat(id: F64, count: I32) -> F64;
+    fn pyib_tuple_repeat(value: F64, count: F64, tag: I32, status: Ptr) -> F64;
     // `xs + ys`: a fresh list, xs' members then ys'.
     fn pyib_list_concat(a: F64, b: F64) -> F64;
     fn pyib_list_iadd(a: F64, b: F64, tag: I32) -> F64;

@@ -386,7 +386,18 @@ compatibility.
   `rich.color.Color` field recipes and unchanged `__rich_repr__` bodies,
   consuming their arguments with native `isinstance(argument, tuple)` checks.
   Those recipes exclude class decorators and unrelated methods.
-  Runtime tuple repetition remains a separate gap.
+  Native tuple repetition supports `tuple * int`, `int * tuple`, and rebinding
+  `*=` with native integer/boolean counts, including dynamic operands. A count
+  of one preserves exact tuple identity; NamedTuple repetition produces plain
+  tuples. Zero/negative counts use the canonical empty tuple, and repetition
+  shares child references. Ownership analysis retains borrowed tuple sources
+  and copied children. Invalid scalar counts raise TypeError; sizes beyond the
+  native 32-bit sequence limit raise OverflowError. General `__index__` hooks,
+  enum counts, and NumPy scalar counts remain explicitly unsupported.
+  A differential probe runs the installed `rich.live_render.LiveRender`
+  `position_cursor` and `restore_cursor` bodies unchanged, using the installed
+  ControlType declaration and a local argument-capture function in place of
+  Control. This checks their repeated command tuples, not terminal rendering.
   `tests/fuzz_namedtuples.py` verifies metadata ownership, GC, row reuse and
   repeated teardown; `PYIB_SANITIZE=1` enables ASan/UBSan.
 
@@ -509,8 +520,10 @@ python3 tests/bytecode_versions.py
 ```
 
 The passing package and terminal regression harnesses are included in `make test`.
-The class-decorator application change has been release-build checked; its
-native regression matrix and the full Rich audit have not been rerun.
+The tuple-repetition change passes its differential AOT/JIT probes with both
+runtime linkages, optimization on/off, and GC stress. The native tuple lifecycle
+harness also passes ASan/UBSan, including count bounds and storage reuse.
+The complete installed Rich package remains an unfinished acceptance target.
 
 With Rich installed in that build-time interpreter, run the separate acceptance
 audit:
@@ -525,12 +538,16 @@ diagnostics to `tests/.pyib_artifacts/rich_native/results.json`. It is an
 unfinished-compatibility audit and is expected to fail today. It is not part of
 the passing regression suite and does not replace Rich's upstream tests.
 
-The last isolated Rich 13.7.1 audit passed all 23 CPython references and
-**0 of 46 native checks**. That report used the since-removed decorator
-replacement and stopped at `Segment._split_cells`; it does not describe the
-current compiler. It is saved at the path above and at
-`tests/.pyib_artifacts/rich_native/results-core.json`. The audit has not been
-rerun after removal. Other blockers include the optional attrs dependency's
+The refreshed Rich 13.7.1 audit passed all 23 CPython references in both the
+system and isolated dependency environments, but passed **0 of 46 native checks**
+in each. Both now stop at the explicit refusal of cached class-method descriptors
+on `rich.segment.Segment._split_cells`. These reports use the current compiler,
+without a package-specific decorator replacement. The system report is at the
+path above; the isolated report is saved as
+`tests/.pyib_artifacts/rich_native/results-core.json`. This extraction blocker
+precedes execution of Rich's representation class decorator; passing the isolated
+cursor-method probes does not establish that Rich's console or live renderer works.
+Other blockers include the optional attrs dependency's
 `attr._make._CacheHashWrapper` (`int` inheritance), generic inheritance in
 `markdown_it.ruler.Rule`, members on `rich.prompt.InvalidResponse`, and the
 missing native/source implementation of `logging`.

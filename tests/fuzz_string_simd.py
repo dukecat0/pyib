@@ -78,6 +78,37 @@ def codegen_contract(cc, flags, out, source):
     assert loads and masks, (
         "missing explicit SSE2 ASCII detection: public pyib_str_isascii reachable code "
         "must load 16-byte vectors and reduce their high bits (auto-vectorization disabled)")
+    # Flatten one constant predicate at a time. Following classify_string's
+    # shared call graph would let unrelated isalpha/isdigit vectors satisfy
+    # a stateful-predicate contract even when its own ASCII path is scalar.
+    probe = out / "stateful.c"
+    names = ("islower", "isupper", "istitle")
+    probe.write_text(
+        f'#include "{source.as_posix()}"\n' + "\n".join(
+            f'__attribute__((flatten)) double probe_{name}(double s) {{ '
+            f'return classify_string(s, IS_{name[2:].upper()}); }}' for name in names))
+    probe_command = [*cc, *flags, *target, "-O3", "-S", "-I", str(ROOT / "runtime"),
+                     str(probe)]
+    probe_ir = out / "stateful.ll"
+    probe_assembly = out / "stateful.s"
+    subprocess.run([*probe_command, "-emit-llvm", "-o", str(probe_ir)], check=True)
+    subprocess.run([*probe_command, "-o", str(probe_assembly)], check=True)
+    probe_functions = dict(re.findall(
+        r"^define\b[^\n]*@([\w.$]+)\([^\n]*\)[^{]*\{\n(.*?)^\}",
+        probe_ir.read_text(), re.MULTILINE | re.DOTALL))
+    assembly = probe_assembly.read_text()
+    for name in names:
+        body = probe_functions[f"probe_{name}"]
+        loads = re.findall(r"\bload\s+<(?:16 x i8|8 x i16|4 x i32|2 x i64)>\s*,", body)
+        match = re.search(r"^_?probe_" + name + r":[^\n]*\n(.*?)^\s*\.cfi_endproc\b",
+                          assembly, re.MULTILINE | re.DOTALL)
+        assert match, f"setup: missing {name} probe assembly"
+        masks = re.findall(r"\bpmovmskb\b", match.group(1))
+        assert loads and masks, (
+            f"missing explicit SSE2 {name} ASCII path: constant-predicate probe "
+            "must load 16-byte vectors and reduce byte masks (auto-vectorization disabled)")
+        print(f"string SIMD codegen: {name}: 16-byte loads={len(loads)}; "
+              f"SSE2 byte masks={len(masks)}", flush=True)
     print("string SIMD codegen: PASS")
 
 
@@ -113,6 +144,17 @@ def fixtures():
         yield "A" + "b" * position + " Word"
         yield "A" + "b" * position + " word"
     rng = random.Random(0x53534532)
+    # Force successful stateful scans and Unicode handoffs after many complete
+    # vectors. Random mixed-case inputs usually reject in their first block.
+    for n in (15, 16, 17, 31, 32, 33, 63, 64, 65, 1024, 65536):
+        for pattern in ("az09 _by!xq", "AZ09 _BY!XQ", "Abc Def ", "123 _! "):
+            prefix = (pattern * (n // len(pattern) + 1))[:n]
+            yield prefix
+            for suffix in ("é", "É", "ǅ", "Σ", "\u0301", "a", "A", " A", " a"):
+                yield prefix + suffix
+    for boundary in (16, 32, 48, 64):
+        for pair in ("AA", "Aa", "aA", "aa", " A", " a", "A ", "a "):
+            yield " " * (boundary - 1) + pair + " " * 32
     alphabet = [chr(n) for n in range(128)] + list(unicode_chars)
     for _ in range(1500):
         yield "".join(rng.choice(alphabet) for _ in range(rng.randrange(160)))

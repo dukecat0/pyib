@@ -40,15 +40,18 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 ARTIFACTS = ROOT / "tests/.bench_artifacts/string_simd"
 HARNESS = ROOT / "benchmarks/string_simd/bench.c"
-OPERATIONS = ("isascii", "isalpha", "isdigit", "isspace", "isprintable", "upper", "lower")
+OPERATIONS = ("isascii", "isalpha", "isdigit", "isspace", "isprintable",
+              "islower", "isupper", "istitle", "upper", "lower")
 PATTERNS = {
     "isascii": "aZ09 _bY!xQ", "isalpha": "aZbYxQ", "isdigit": "0192837465",
     "isspace": "\t\n\v\f\r \x1c\x1d\x1e\x1f", "isprintable": "aZ09 _bY!xQ",
     "upper": "aZ09 _bY!xQ", "lower": "aZ09 _bY!xQ",
+    "islower": "az09 _by!xq", "isupper": "AZ09 _BY!XQ", "istitle": "Abc Def ",
 }
 SUFFIXES = {
     "isascii": "é", "isalpha": "é", "isdigit": "٩", "isspace": "\u3000",
     "isprintable": "é", "upper": "ß", "lower": "Σ",
+    "islower": "é", "isupper": "É", "istitle": "é",
 }
 INPUTS = 8
 MAX_BATCH = 1_000_000_000
@@ -59,6 +62,8 @@ def cases():
     # Do not multiply every size by every distribution/Unicode position.
     result = [(op, n, "ascii") for op in OPERATIONS for n in (64, 1024, 65536)]
     result += [(op, n, "ascii") for op in ("upper", "lower") for n in (8, 15, 16, 17)]
+    result += [(op, n, "ascii") for op in ("islower", "isupper", "istitle")
+               for n in (8, 15, 16, 17, 31, 32, 33)]
     result += [("isascii", 8, "ascii"), ("isalpha", 15, "ascii"),
                ("isdigit", 16, "ascii"), ("isspace", 17, "ascii"),
                ("isprintable", 16, "ascii")]
@@ -90,7 +95,12 @@ def oracle(case):
     pattern = PATTERNS[op]
     results = []
     for variant in range(INPUTS):
-        text = (pattern * ((prefix + variant) // len(pattern) + 1))[variant:variant + prefix]
+        # Title-case inputs must begin at a word boundary. All eight variants
+        # remain distinct by changing the initial uppercase letter instead.
+        offset = 0 if op == "istitle" else variant
+        text = (pattern * ((prefix + offset) // len(pattern) + 1))[offset:offset + prefix]
+        if op == "istitle":
+            text = chr(ord("A") + variant) + text[1:]
         if profile == "late-unicode":
             text += SUFFIXES[op]
         output = getattr(text, op)()

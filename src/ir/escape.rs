@@ -656,6 +656,8 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
         // `*` it can now mean **list repetition** -- `[None] * n` builds a
         // fresh list this frame owns, and classifying it as a string would
         // free the list's buffers with the string releaser.
+        // An exact tuple multiplied by one can be its caller's own tuple.
+        Inst::Bin { dst, op, .. } if op.base() == super::types::BinOp::Mul && tags.tag(*dst) == Tag::Tuple => None,
         Inst::Bin { dst, op, .. } if op.is_inplace() && tags.tag(*dst) == Tag::List => None,
         Inst::Bin { dst, .. } => match tags.tag(*dst) {
             Tag::List => Some("list"),
@@ -1423,6 +1425,17 @@ fn escaping_values_with_aliases(
                     // result keeps its source alive without claiming that
                     // every formatting operation has the same identity.
                     views.push((*val, *dst));
+                }
+                Inst::Bin { dst, lhs, rhs, op, .. } if op.base() == super::types::BinOp::Mul
+                    && matches!(tags.tag(*dst), Tag::Tuple | Tag::Top | Tag::Bottom) => {
+                    // Like tuple(source), the result can reuse its source or
+                    // retain its children in a new tuple. Keep both lifetimes.
+                    for source in [lhs, rhs] {
+                        if matches!(tags.tag(*source), Tag::Tuple | Tag::Top | Tag::Bottom) {
+                            views.push((*source, *dst));
+                        }
+                    }
+                    escape(&mut escaping, *dst, Reason::OwnedElsewhere);
                 }
                 Inst::Bin { dst, lhs, rhs, op, .. } if op.is_inplace() => {
                     views.push((*lhs, *dst));
