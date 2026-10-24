@@ -53,11 +53,13 @@ pub(crate) struct Compiled<'ctx> {
 pub(crate) struct LinkRequirements {
     pub(crate) tk: bool,
     pub(crate) readline: bool,
+    pub(crate) native_sort: bool,
 }
 
 impl LinkRequirements {
     fn include(&mut self, name: &std::ffi::CStr) {
         let bytes = name.to_bytes();
+        self.native_sort |= bytes == b"pyib_sort_simd_target" || bytes == b"pyib_sort_simd_f64";
         self.tk |= bytes.starts_with(b"Tcl_")
             || bytes.starts_with(b"Tk_")
             || name
@@ -228,7 +230,8 @@ mod tests {
                 compiled.link_requirements(),
                 LinkRequirements {
                     tk: false,
-                    readline: true
+                    readline: true,
+                    native_sort: false,
                 },
                 "missing readline dependency for {name}",
             );
@@ -240,7 +243,7 @@ mod tests {
         let context = CompilationContext::new();
         let module = context.llvm().create_module("no-optional-libraries");
         let message = context.llvm().const_string(
-            b"@Tcl_CreateInterp @Tk_Init pyib_tk_new pyib_input pyib_rl_ @readline(",
+            b"@Tcl_CreateInterp @Tk_Init pyib_tk_new pyib_input pyib_rl_ @readline( pyib_sort_simd_f64",
             true,
         );
         module
@@ -258,6 +261,23 @@ mod tests {
     }
 
     #[test]
+    fn native_sort_helpers_keep_the_native_archive_dependency() {
+        for name in ["pyib_sort_simd_target", "pyib_sort_simd_f64"] {
+            let context = CompilationContext::new();
+            let module = context.llvm().create_module("native-sort");
+            module.add_function(name, context.llvm().void_type().fn_type(&[], false), None);
+            let compiled = Compiled::new(&context, module, Linkage::Bitcode, None);
+            assert_eq!(
+                compiled.link_requirements(),
+                LinkRequirements {
+                    native_sort: true,
+                    ..LinkRequirements::default()
+                }
+            );
+        }
+    }
+
+    #[test]
     fn a_module_can_require_both_optional_libraries() {
         let context = CompilationContext::new();
         let module = context.llvm().create_module("both-libraries");
@@ -269,7 +289,8 @@ mod tests {
             compiled.link_requirements(),
             LinkRequirements {
                 tk: true,
-                readline: true
+                readline: true,
+                native_sort: false,
             }
         );
     }

@@ -34,28 +34,50 @@ fn generate_numpy_unary_api() {
             assert_eq!(fields.len(), 5, "invalid NumPy ufunc row: {line}");
             let symbol = fields[0];
             let opcode: u64 = fields[1].parse().expect("NumPy opcode must be an integer");
-            assert_eq!(opcode, symbols.len() as u64, "NumPy opcodes must be contiguous and ordered");
-            assert!(symbols.insert(symbol, opcode).is_none(), "duplicate NumPy opcode symbol");
+            assert_eq!(
+                opcode,
+                symbols.len() as u64,
+                "NumPy opcodes must be contiguous and ordered"
+            );
+            assert!(
+                symbols.insert(symbol, opcode).is_none(),
+                "duplicate NumPy opcode symbol"
+            );
             constants.push_str(&format!("const UNARY_{symbol}: u64 = {opcode};\n"));
             (fields[2], symbol)
         } else if let Some(body) = line.strip_prefix("NUMPY_UNARY_ALIAS(") {
-            let fields: Vec<_> = body.trim_end_matches(')').split(',').map(str::trim).collect();
+            let fields: Vec<_> = body
+                .trim_end_matches(')')
+                .split(',')
+                .map(str::trim)
+                .collect();
             assert_eq!(fields.len(), 2, "invalid NumPy alias row");
-            assert!(symbols.contains_key(fields[1]), "NumPy alias needs an existing opcode");
+            assert!(
+                symbols.contains_key(fields[1]),
+                "NumPy alias needs an existing opcode"
+            );
             (fields[0], fields[1])
         } else {
             continue;
         };
-        assert!(name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_' || b.is_ascii_digit()),
-            "invalid NumPy public name");
+        assert!(
+            name.bytes()
+                .all(|b| b.is_ascii_lowercase() || b == b'_' || b.is_ascii_digit()),
+            "invalid NumPy public name"
+        );
         assert!(names.insert(name), "duplicate NumPy public name");
-        members.push_str(&format!("UnaryUfunc {{ name: \"{name}\", emit: emit_np_unary::<UNARY_{symbol}> }},\n"));
+        members.push_str(&format!(
+            "UnaryUfunc {{ name: \"{name}\", emit: emit_np_unary::<UNARY_{symbol}> }},\n"
+        ));
     }
     assert!(!symbols.is_empty(), "empty NumPy ufunc catalog");
-    let path = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"))
-        .join("numpy_unary_api.rs");
-    std::fs::write(path, format!("{constants}\nconst UNARY_UFUNCS: &[UnaryUfunc] = &[\n{members}];\n"))
-        .expect("write NumPy ufunc adapters");
+    let path =
+        PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("numpy_unary_api.rs");
+    std::fs::write(
+        path,
+        format!("{constants}\nconst UNARY_UFUNCS: &[UnaryUfunc] = &[\n{members}];\n"),
+    )
+    .expect("write NumPy ufunc adapters");
 }
 
 /// The LLVM inkwell links against, from the feature that is enabled. Bitcode
@@ -106,6 +128,7 @@ const RUNTIME_SOURCES: &[&str] = &[
     "runtime/equal.c",
     "runtime/trap.c",
     "runtime/containers.c",
+    "runtime/sort.c",
     "runtime/thread_local.c",
     "runtime/sets.c",
     "runtime/arrays.c",
@@ -194,7 +217,10 @@ fn tcl_available() -> Option<(String, String)> {
             }
         }
     }
-    if let Ok(out) = Command::new("pkg-config").args(["--cflags-only-I", "tcl"]).output() {
+    if let Ok(out) = Command::new("pkg-config")
+        .args(["--cflags-only-I", "tcl"])
+        .output()
+    {
         if out.status.success() {
             let s = String::from_utf8_lossy(&out.stdout);
             for tok in s.split_whitespace() {
@@ -227,6 +253,7 @@ fn main() {
         println!("cargo:rustc-link-lib=pthread");
     }
     println!("cargo:rerun-if-changed=runtime");
+    println!("cargo:rerun-if-changed=third_party/highway");
     generate_numpy_unary_api();
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
         println!("cargo:rustc-link-lib=dl");
@@ -344,6 +371,10 @@ fn archive(name: &str, instrumented: bool) {
         .flag_if_supported("-ffunction-sections")
         .flag_if_supported("-fdata-sections");
     build.flag_if_supported("-pthread");
+    if native_sort_enabled() {
+        build.define("PYIB_HAVE_SIMD_SORT", Some("1"));
+        build.objects(native_sort_objects(instrumented));
+    }
     if let Some((inc, _)) = tcl_available() {
         build.include(inc);
         build.define("HAVE_TCL", Some("1"));
@@ -383,6 +414,56 @@ fn archive(name: &str, instrumented: bool) {
         build.file(source);
     }
     build.compile(name);
+}
+
+/// SIMD ISA boundaries live in native objects, never runtime bitcode. The
+/// kernels require C++17 headers at build time but import only C/OS symbols;
+/// no libstdc++/libc++ dependency is added to pyib or generated executables.
+fn native_sort_enabled() -> bool {
+    std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64")
+        && std::env::var("CARGO_CFG_TARGET_FAMILY").is_ok_and(|family| family == "unix")
+}
+
+fn native_sort_objects(instrumented: bool) -> Vec<PathBuf> {
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join(if instrumented {
+        "sort-native-san"
+    } else {
+        "sort-native"
+    });
+    std::fs::create_dir_all(&out).expect("create native sort output directory");
+    let mut build = cc::Build::new();
+    build
+        .cpp(true)
+        .cpp_link_stdlib(None)
+        .cargo_metadata(false)
+        .out_dir(out)
+        .include("runtime")
+        .include("third_party/highway")
+        .opt_level(2)
+        .pic(true)
+        .warnings(true)
+        .flag("-std=c++17")
+        .flag("-fno-exceptions")
+        .flag("-fno-rtti")
+        .flag("-fvisibility=hidden")
+        .flag("-ffunction-sections")
+        .flag("-fdata-sections")
+        .flag("-march=x86-64")
+        .define("NDEBUG", None)
+        .file("runtime/sort_simd.cpp")
+        .file("third_party/highway/hwy/os_rng.cc");
+    if let Some(clang) = matching_clang() {
+        build.compiler(clang);
+    }
+    if instrumented {
+        // ASan enables Highway assertions even with NDEBUG. Supply upstream
+        // inline diagnostics without pulling in a C++ runtime library.
+        build.define("HWY_HEADER_ONLY", Some("1"));
+        for flag in SANITIZE_FLAGS {
+            build.flag(flag);
+        }
+    }
+    build.compile_intermediates()
 }
 
 /// Compile each runtime source to `<name>.bc` in OUT_DIR, and write the list of
@@ -480,8 +561,19 @@ fn emit_bitcode() {
             .into_owned();
         let output = out_dir.join(&stem).with_extension("bc");
         let mut cmd = Command::new(&clang);
-        cmd.args(["-O2", "-pthread", "-emit-llvm", "-c", "-Iruntime", source, "-o"]);
+        cmd.args([
+            "-O2",
+            "-pthread",
+            "-emit-llvm",
+            "-c",
+            "-Iruntime",
+            source,
+            "-o",
+        ]);
         cmd.arg(&output);
+        if native_sort_enabled() {
+            cmd.arg("-DPYIB_HAVE_SIMD_SORT=1");
+        }
         if let Some(ref sdk) = sdk_path {
             cmd.arg("-isysroot");
             cmd.arg(sdk);

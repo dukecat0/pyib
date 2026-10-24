@@ -14,6 +14,11 @@ use std::ptr;
 
 struct Jit(LLVMOrcLLJITRef);
 
+extern "C" {
+    fn pyib_sort_simd_target() -> i32;
+    fn pyib_sort_simd_f64(values: *mut f64, length: i32) -> i32;
+}
+
 impl Drop for Jit {
     fn drop(&mut self) {
         // SAFETY: this handle was created by LLVMOrcCreateLLJIT and is owned
@@ -87,6 +92,39 @@ pub(crate) fn execute(
             .map_err(|err| format!("could not create JIT: {err}"))?;
         let jit = Jit(handle);
         let dylib = LLVMOrcLLJITGetMainJITDylib(jit.0);
+
+        // Only these table-free helpers may use pyib's native process copy.
+        // Bind explicit addresses, not general process lookup: all runtime
+        // tables still belong to the generated program. Keeping native TLS
+        // in the host avoids unsupported JIT object-file TLS relocations.
+        let native_sort = [
+            (
+                c"pyib_sort_simd_target",
+                pyib_sort_simd_target as *const () as usize as u64,
+            ),
+            (
+                c"pyib_sort_simd_f64",
+                pyib_sort_simd_f64 as *const () as usize as u64,
+            ),
+        ];
+        let mut symbols = native_sort.map(|(name, address)| LLVMOrcCSymbolMapPair {
+            Name: LLVMOrcLLJITMangleAndIntern(jit.0, name.as_ptr()),
+            Sym: LLVMJITEvaluatedSymbol {
+                Address: address,
+                Flags: LLVMJITSymbolFlags {
+                    GenericFlags: LLVMJITSymbolGenericFlags::LLVMJITSymbolGenericFlagsExported
+                        as u8
+                        | LLVMJITSymbolGenericFlags::LLVMJITSymbolGenericFlagsCallable as u8,
+                    TargetFlags: 0,
+                },
+            },
+        });
+        // AbsoluteSymbols consumes the retained names, not the stack array.
+        let unit = LLVMOrcAbsoluteSymbols(symbols.as_mut_ptr(), symbols.len());
+        if let Err(error) = check(LLVMOrcJITDylibDefine(dylib, unit)) {
+            LLVMOrcDisposeMaterializationUnit(unit);
+            return Err(format!("could not bind native sort kernels: {error}"));
+        }
 
         // The archive generator precedes process lookup, and is not needed
         // when the compiler already linked the runtime into the IR as bitcode.
@@ -183,6 +221,39 @@ mod tests {
         assert_eq!(
             run_module("main", true, &["script.py".into(), "arg".into()]),
             Ok(2)
+        );
+    }
+
+    #[test]
+    fn bitcode_can_resolve_the_native_sort_kernel() {
+        // SIMD kernels must stay native so the module optimizer cannot erase
+        // per-target ISA boundaries. A bitcode program still has to resolve
+        // their C ABI from explicit table-free native bindings, never dummy
+        // exception/hierarchy tables through general process lookup.
+        let context = CompilationContext::new();
+        let llvm = context.llvm();
+        let module = llvm.create_module("native-sort-from-bitcode");
+        let target = module.add_function(
+            "pyib_sort_simd_target",
+            llvm.i32_type().fn_type(&[], false),
+            None,
+        );
+        let main = module.add_function("main", llvm.i32_type().fn_type(&[], false), None);
+        let builder = llvm.create_builder();
+        builder.position_at_end(llvm.append_basic_block(main, "entry"));
+        let result = builder
+            .build_call(target, &[], "sort.target")
+            .unwrap()
+            .try_as_basic_value()
+            .basic()
+            .unwrap()
+            .into_int_value();
+        builder.build_return(Some(&result)).unwrap();
+        module.verify().unwrap();
+        let result = execute(Compiled::new(&context, module, Linkage::Bitcode, None), &[]);
+        assert!(
+            matches!(result, Ok(0..=4)),
+            "native sort kernel was not resolved: {result:?}"
         );
     }
 

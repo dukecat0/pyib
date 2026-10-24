@@ -1,11 +1,13 @@
 # Sorting evaluation (benchmark only)
 
-Compares the actual, unmodified `pyib_list_sort()` in `runtime/containers.c`
+Compares the generic stable `pyib_list_sort()` in `runtime/containers.c`
 against C++ standard-library sorts, VQSort, x86-simd-sort AVX2/AVX-512, and
 several configurations of the paper authors' Powersort implementation.
 Research references and versioned source URLs are in [SOURCES.md](SOURCES.md).
 
-This is an adoption experiment, **not a production sort patch**. The existing
+`bench.py` is the original adoption experiment: its C-only runtime build leaves
+the production SIMD macro disabled. The production integration is measured
+separately by `integration.py` below. The existing
 `tests/cases/benchmark_sort.py` deliberately implements insertion sort to test
 indexed access; it does not benchmark `list.sort()`.
 
@@ -82,9 +84,25 @@ instability cannot reorder distinguishable records there. This argument does
 objects. **String/mixed rows are fallback-overhead controls, not independent
 string/mixed sorter comparisons.**
 
-Production adoption would still require CPU dispatch/fallback, a C++17/Highway
-build/link/bitcode strategy, end-to-end AOT/JIT/GC coverage and testing on older
-x86 CPUs. No such integration is silently enabled by running these files.
+Production now uses the conservative numeric-only policy with native CPU
+dispatch. Running this original candidate harness does not enable that policy
+in its C-only baseline; do not mistake that row for the integrated compiler.
+
+## Integrated compiler comparison
+
+```sh
+python3.12 benchmarks/sort/integration.py --before-compiler /path/to/preserved/pyib --runs 7
+```
+
+This compiles actual `list.sort()` calls with the preserved and current
+compilers, interleaves fresh executable processes on a pinned logical CPU, and
+times sorting prebuilt banks only. Dispatch, complete eligibility scans and
+sort allocations are included; input generation/copies, launch and validation
+are excluded. It checks every result for order and a deterministic numeric
+fingerprint against CPython, rather than claiming cryptographic/exact bitwise
+validation. The direct regression harness separately checks exact records.
+The manifest records source/compiler/executable hashes and raw repeated samples.
+These reset-warmed execution timings are not application or startup speedups.
 
 The Powersort research headers use GNU/Clang C++ extensions and instantiate
 unused sentinel branches. The adapter uses compatible libstdc++ iterator

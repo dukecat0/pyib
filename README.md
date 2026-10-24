@@ -36,7 +36,7 @@ Python script, but in binary
 ## Repository layout
 
 - `src/`: Rust frontends, IR, compiler and backends; embedded Python extraction helpers.
-- `runtime/`: native C runtime and generated tables.
+- `runtime/`: native C runtime, generated tables and isolated x86 SIMD sort kernels.
 - `tests/cases/`: native input programs and complete import/package fixtures.
 - `tests/`: test runners, fuzzers, integration audits and feature-specific support.
 - `benchmarks/`: performance runners, paired C drivers and shared reporting helpers.
@@ -195,6 +195,23 @@ python3.12 benchmarks/bench_jit.py --compare-pyib /path/to/previous/pyib --modes
   `llvm-config`); without one it warns, drops the runtime bitcode, and links the
   runtime as an archive instead.
 - Linux, macOS, or WSL. Not native Windows — see *Build* above.
+- x86-64 builds also need C++17 standard-library headers for the vendored
+  Highway numeric-sort kernels. They add no C++ standard-library dependency
+  to generated executables. Non-x86 builds retain the stable C sorter.
+
+### Numeric sorting
+
+On x86-64, large disordered homogeneous numeric lists can use CPU-dispatched
+VQSort (AVX2 or AVX-512). Small/ordered inputs and lists containing NaNs,
+negative zero or mixed numeric tags retain the stable sorter; keyed, string
+and object sorting are unchanged. Dispatch checks CPU features and OS vector
+state support, not merely the compiler's build machine.
+
+`PYIB_SORT_SIMD=off` disables the specialization; `PYIB_SORT_SIMD=avx2` caps it
+at AVX2 without forcing unsupported instructions. Default is `auto`; unknown
+values disable it. The setting is read once per process. See
+[sorting tests](tests/README.md#numeric-sort-dispatch) and
+[sorting evaluation](benchmarks/sort/README.md).
 
 Bytecode is normalized to pyib's internal instruction dialect before analysis
 and lowering. This supports the existing Python subset on newer interpreters;

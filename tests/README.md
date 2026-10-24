@@ -56,3 +56,24 @@ as the differential runner. Older counts included orchestration files and/or
 omitted package entrypoints; compare identities, not just those denominators.
 Keep deliberate JIT/core subsets explicit and use `resolve_case` so a missing
 regression cannot silently reduce coverage.
+
+## Numeric sort dispatch
+
+The direct driver below requires Linux/WSL.
+
+```sh
+CC=clang-22 CXX=clang++-22 python3.12 tests/fuzz_sort_simd.py
+CC=clang-22 CXX=clang++-22 PYIB_SANITIZE=1 python3.12 tests/fuzz_sort_simd.py
+# Separately, using a compiler built with PYIB_SANITIZE=1 (not the normal one):
+python3.12 tests/sort_simd/check_production.py --pyib /path/to/sanitized/pyib
+```
+
+The direct driver exercises guarded native buffers and the real list-sort API,
+including 4096-element boundaries, held-out input shapes, mixed numeric tags,
+NaN payloads, signed zero and thread-local kernel use. The runner launches
+`auto`, `off` and AVX2-capped modes in separate processes because selection is
+cached. Unsupported CPUs must retain the stable fallback, never force AVX2.
+
+`cases/sort_simd_numeric.py` adds large native inputs to the differential corpus.
+Keep it in the explicit JIT fixture list as well; both archive/bitcode and
+normal/stress GC must match CPython, including keyed equal-record order.

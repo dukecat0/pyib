@@ -106,6 +106,17 @@ startup-oriented default; `PYIB_JIT_BITCODE=1` enables whole-runtime optimizatio
 and `PYIB_NO_BITCODE=1` forces the archive. Bitcode can improve execution while
 losing total launch time. See [benchmark methodology](#performance).
 
+The numeric sort specialization is a deliberately narrow native boundary.
+`runtime/sort.c` validates scalar representations, while `sort_simd.cpp` contains
+baseline-safe CPU/OS dispatch and per-target Highway kernels. These kernels do
+not enter runtime bitcode, so its target-attribute cleanup cannot erase ISA
+boundaries. Bitcode AOT adds the native archive only when the optimized module
+still references the exact private helper symbols. JIT binds explicit addresses
+for those two table-free helpers; every generated runtime table remains owned
+by its program. Native thread-local RNG state stays in the host rather than
+requiring ORC to load TLS relocations from a C++ object. General `pyib_*` process
+lookup is still forbidden. The vendored pin/license live in `third_party/highway`.
+
 ### Frontends
 
 JIT tries the Rust source frontend and falls back for the whole program when

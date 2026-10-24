@@ -27,6 +27,7 @@
 #include "pyib_rt.h"
 
 #include "pool.h"
+#include "sort.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -1068,6 +1069,11 @@ void pyib_list_sort(double id_value) {
         strings &= tags[i] == PYIB_TAG_STRING;
         uniform &= tags[i] == tags[0];
     }
+
+    /* Equal values are indistinguishable only on this uniform-tag scalar
+     * path. Keep keyed sorting and mixed tags on the stable merge machinery. */
+    if (uniform && numeric && length >= PYIB_SORT_SIMD_MIN_LENGTH
+        && pyib_sort_try_numeric(values, length)) return;
 
     /* A run is at least two elements long -- a shorter one would mean a
      * descending pair, which the run scan takes as a run of its own -- so

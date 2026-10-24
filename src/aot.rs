@@ -55,9 +55,9 @@ impl LinkPlan {
                 "ir",
             ])
             .arg(ir_path);
-        if runtime == runtime::Linkage::Archive {
-            // -x is sticky; reset it before the archive rather than parsing the
-            // archive as IR. Bitcode linkage must never add a second runtime.
+        if runtime == runtime::Linkage::Archive || needs.native_sort {
+            // -x is sticky. Bitcode programs only extract the table-free
+            // native SIMD members; their ordinary C runtime stays in the IR.
             command.args(["-x", "none"]).arg(runtime::archive_path()?);
         }
         if needs.tk {
@@ -351,6 +351,23 @@ mod tests {
             );
         }
         assert_eq!(plan.args.len(), 4);
+    }
+
+    #[test]
+    fn bitcode_only_adds_the_archive_for_native_sort_helpers() {
+        let archive = runtime::archive_path().unwrap().into_os_string();
+        for native_sort in [false, true] {
+            let plan = LinkPlan::new(
+                Path::new("program.ll"),
+                runtime::Linkage::Bitcode,
+                LinkRequirements {
+                    native_sort,
+                    ..LinkRequirements::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(plan.args.contains(&archive), native_sort);
+        }
     }
 
     #[test]

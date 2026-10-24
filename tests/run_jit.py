@@ -45,6 +45,7 @@ FIXTURES = (
     "function_gc.py",
     "function_gc_native.py",
     "native_list_loops.py",
+    "sort_simd_numeric.py",
     "enum_simple.py",
     "complex_numbers.py",
     "stdlib_statistics.py",
