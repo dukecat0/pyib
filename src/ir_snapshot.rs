@@ -1,15 +1,19 @@
-//! Optional packed lowered-body snapshot experiment. Compiled only in tests.
+//! Optional packed lowered-body snapshots and compact analysis storage.
 //! IR types retain their std-only contract. Generated exhaustive codecs mirror
-//! their schema without adding serde or a production compiler dependency.
+//! their schema without adding serde to the IR types.
 use crate::ir::{tags::Tag, types::*};
 use std::mem::size_of;
 
 #[path = "snapshot_schema.rs"]
 mod schema;
+#[cfg(test)]
+pub(crate) use schema::kind;
 use schema::FlatConst;
-pub(crate) use schema::{kind, INST_KINDS};
+pub(crate) use schema::INST_KINDS;
+#[cfg(feature = "compact-ir")]
+pub(crate) use schema::INST_NAMES;
 
-pub(crate) const CAPTURED: &str = "snapshot test capture completed";
+pub(crate) const CAPTURED: &str = "snapshot capture completed";
 #[derive(Default)]
 pub(crate) struct Capture {
     pub(crate) funcs: Vec<Func>,
@@ -26,7 +30,7 @@ pub(crate) fn start_capture() {
 pub(crate) fn take_capture() -> Capture {
     CAPTURE.with(|c| c.borrow_mut().take().unwrap())
 }
-pub(crate) fn capture_lowered_for_test(
+pub(crate) fn capture_lowered(
     units: &[crate::compiler::CodeUnit],
     symbols: &crate::ir::Symbols,
     pre: Option<&std::collections::HashMap<String, Func>>,
@@ -56,7 +60,9 @@ pub(crate) fn capture_lowered_for_test(
     })
 }
 
-const MAX_IMAGE: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_IMAGE: usize = 16 * 1024 * 1024;
+#[cfg(feature = "compact-ir")]
+pub(crate) const MAX_FILE: usize = 96 + MAX_IMAGE * 5;
 const MAX_ALLOC: usize = 64 * 1024 * 1024;
 const HEADER: usize = 96;
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -430,8 +436,11 @@ impl Wire for Const {
 
 pub(crate) struct Packed {
     pub(crate) bytes: Vec<u8>,
+    #[cfg(test)]
     pub(crate) image: Vec<u8>,
+    #[cfg(test)]
     pub(crate) index: Vec<u32>,
+    #[cfg(test)]
     pub(crate) hist: [u64; INST_KINDS],
 }
 fn hash(bytes: &[u8]) -> u64 {
@@ -476,6 +485,7 @@ pub(crate) fn pack(funcs: &[Func], context: [u8; 32]) -> Result<Packed, Error> {
     image.extend_from_slice(&body);
     let r = inspect(&image, true)?;
     let index = r.index;
+    #[cfg(test)]
     let hist = r.hist;
     let mut bytes = Vec::new();
     bytes.extend_from_slice(b"PYIBSNAP");
@@ -493,17 +503,26 @@ pub(crate) fn pack(funcs: &[Func], context: [u8; 32]) -> Result<Packed, Error> {
     bytes[88..96].copy_from_slice(&sum.to_le_bytes());
     Ok(Packed {
         bytes,
+        #[cfg(test)]
         image,
+        #[cfg(test)]
         index,
+        #[cfg(test)]
         hist,
     })
 }
+#[cfg(test)]
 pub(crate) struct View {
     pub(crate) image: Vec<u8>,
     pub(crate) index: Vec<u32>,
     pub(crate) hist: [u64; INST_KINDS],
 }
-pub(crate) fn open(bytes: &[u8], context: [u8; 32]) -> Result<View, Error> {
+pub(crate) struct BorrowedView<'a> {
+    pub(crate) image: &'a [u8],
+    pub(crate) index: Vec<u32>,
+    pub(crate) hist: [u64; INST_KINDS],
+}
+pub(crate) fn open_borrowed(bytes: &[u8], context: [u8; 32]) -> Result<BorrowedView<'_>, Error> {
     if bytes.len() < HEADER {
         return Err(Error::Truncated);
     }
@@ -541,19 +560,31 @@ pub(crate) fn open(bytes: &[u8], context: [u8; 32]) -> Result<View, Error> {
     {
         return Err(Error::Length);
     }
-    Ok(View {
-        image: image.to_vec(),
+    Ok(BorrowedView {
+        image,
         index: r.index,
         hist: r.hist,
     })
 }
+#[cfg(test)]
+pub(crate) fn open(bytes: &[u8], context: [u8; 32]) -> Result<View, Error> {
+    let view = open_borrowed(bytes, context)?;
+    Ok(View {
+        image: view.image.to_vec(),
+        index: view.index,
+        hist: view.hist,
+    })
+}
+#[cfg(test)]
 pub(crate) fn validate_copy(image: &[u8]) -> Result<Vec<u8>, Error> {
     inspect(image, false)?;
     Ok(image.to_vec())
 }
+#[cfg(test)]
 pub(crate) fn load_image(image: &[u8]) -> Result<View, Error> {
     load_image_limited(image, MAX_IMAGE)
 }
+#[cfg(test)]
 pub(crate) fn load_image_limited(image: &[u8], limit: usize) -> Result<View, Error> {
     let r = inspect_limited(image, true, limit)?;
     Ok(View {
@@ -562,21 +593,27 @@ pub(crate) fn load_image_limited(image: &[u8], limit: usize) -> Result<View, Err
         hist: r.hist,
     })
 }
+#[cfg(test)]
 pub(crate) fn histogram(view: &View, repeats: usize) -> [u64; INST_KINDS] {
-    let mut frame = Reader::new(&view.image);
+    histogram_borrowed(&view.image, &view.index, repeats)
+}
+pub(crate) fn histogram_borrowed(image: &[u8], index: &[u32], repeats: usize) -> [u64; INST_KINDS] {
+    let mut frame = Reader::new(image);
     let _ = uleb(&mut frame).unwrap();
-    let body = &view.image[frame.pos..];
+    let body = &image[frame.pos..];
     let mut hist = [0; INST_KINDS];
     for _ in 0..repeats {
-        for &offset in view.index.iter().rev() {
+        for &offset in index.iter().rev() {
             hist[body[offset as usize] as usize] += 1;
         }
     }
     hist
 }
+#[cfg(test)]
 pub(crate) fn materialize(image: &[u8]) -> Result<Vec<Func>, Error> {
     materialize_limited(image, MAX_IMAGE, MAX_ALLOC)
 }
+#[cfg(test)]
 pub(crate) fn materialize_limited(
     image: &[u8],
     limit: usize,
@@ -597,8 +634,13 @@ pub(crate) fn materialize_limited(
     }
     Ok(out)
 }
+#[cfg(test)]
 pub(crate) fn schema_id() -> u64 {
     u64::from_str_radix(&schema::SCHEMA[..14], 16).unwrap()
+}
+#[cfg(feature = "compact-ir")]
+pub(crate) fn schema_fingerprint() -> &'static str {
+    schema::SCHEMA
 }
 
 #[cfg(test)]

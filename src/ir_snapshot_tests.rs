@@ -472,7 +472,7 @@ fn bench(api: &Api, funcs: &[Func], runs: usize, label: &str) -> Value {
 fn roundtrip_conformance_and_benchmark() {
     let api = Api::load();
     execute_restored_bodies(&api);
-    let key = [42; 32];
+    let key = [0; 32];
     let sample = pack(&synthetic(), key).unwrap();
     assert_eq!(api.process(&sample.image, 2, 1).1, sample.image);
     let mut seed = 0xf00du64;

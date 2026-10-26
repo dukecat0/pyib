@@ -1,13 +1,21 @@
 mod aot;
 mod backend;
+#[cfg(all(
+    feature = "compact-ir",
+    target_os = "linux",
+    target_pointer_width = "64"
+))]
+mod compact_ir;
 mod compiler;
 mod frontend;
-mod goose;
 mod ir;
-#[cfg(all(test, target_os = "linux", target_pointer_width = "64"))]
+#[cfg(all(
+    any(test, feature = "compact-ir"),
+    target_os = "linux",
+    target_pointer_width = "64"
+))]
 mod ir_snapshot;
 mod jit;
-mod jit_cache;
 mod numeric;
 mod python_bridge;
 mod runtime;
@@ -34,30 +42,26 @@ fn main() {
 fn run() -> Result<i32, Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
     let first = args.next();
+    if first.as_deref().and_then(|a| a.to_str()).is_some_and(|a| {
+        a == "--ir-snapshot" || a == "--ir-analyze" || a.starts_with("--ir-analyze=")
+    }) {
+        #[cfg(all(
+            feature = "compact-ir",
+            target_os = "linux",
+            target_pointer_width = "64"
+        ))]
+        return compact_ir::run(first.as_deref().unwrap(), args);
+        #[cfg(not(all(feature = "compact-ir", target_os = "linux", target_pointer_width = "64")))]
+        return Err("compact IR commands require 64-bit Linux and cargo build --release --features compact-ir".into());
+    }
     if first
         .as_deref()
         .is_some_and(|arg| arg == "--help" || arg == "-h")
     {
-        println!("Usage: pyib [script.py [output_executable]]\n       pyib --jit script.py [script_args...]\n       pyib --jit=rust script.py [script_args...]\n       pyib --jit=goose script.py [script_args...]\n\n--jit uses Rust by default; PYIB_JIT_EXECUTOR=rust|goose changes that default.\nThe optional Goose executor requires tools/setup_goose_jit.sh.");
+        println!("Usage: pyib [script.py [output_executable]]\n       pyib --jit script.py [script_args...]\n\nOptional compact-ir feature (64-bit Linux):\n       pyib --ir-snapshot script.py output.pysnap\n       pyib --ir-analyze[=rust|goose] input.pysnap [--passes N]");
         return Ok(0);
     }
-    let explicit_executor = first
-        .as_deref()
-        .and_then(|arg| arg.to_str())
-        .and_then(|arg| arg.strip_prefix("--jit="));
-    let use_jit = explicit_executor.is_some() || first.as_deref().is_some_and(|arg| arg == "--jit");
-    let use_goose = match explicit_executor {
-        Some("rust") => false,
-        Some("goose") => true,
-        Some(_) => return Err("--jit executor must be rust or goose".into()),
-        None if use_jit => match env::var("PYIB_JIT_EXECUTOR") {
-            Err(env::VarError::NotPresent) => false,
-            Ok(value) if value.is_empty() || value == "rust" => false,
-            Ok(value) if value == "goose" => true,
-            _ => return Err("PYIB_JIT_EXECUTOR must be rust or goose".into()),
-        },
-        None => false,
-    };
+    let use_jit = first.as_deref().is_some_and(|arg| arg == "--jit");
 
     let script_path = match if use_jit {
         Some(args.next().ok_or_else(|| {
@@ -140,12 +144,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
         let argv = std::iter::once(script_path.into_os_string())
             .chain(args)
             .collect::<Vec<_>>();
-        return if use_goose {
-            goose::execute(compiled, &argv)
-        } else {
-            jit::execute(compiled, &argv)
-        }
-        .map_err(Into::into);
+        return jit::execute(compiled, &argv).map_err(Into::into);
     }
 
     let output_path = match args.next() {

@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
 
+[features]
+# Optional compact lowered-IR export and memory-focused analysis commands.
+compact-ir = []
+
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
 # `arbitrary_precision` is load-bearing, not a nicety: without it serde_json

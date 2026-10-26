@@ -265,16 +265,15 @@ objects across CFG joins, or materialization of escaping virtual objects.
 
 ### Source map and future structure
 
-The optional `--jit=goose` selects an executor implemented in Goose after the
-same LLVM compilation finishes. The AOT-compiled Goose library receives the
-ThreadSafeModule in-process and orchestrates ORC setup, runtime/symbol binding,
-module submission, lookup, execution and disposal through thin C-ABI adapters.
-Both executors use the same language surface and complete C runtime. See
-[the experiment and benchmark methodology](docs/goose-jit.md).
-Opt-in process-local object caches in `src/jit_cache.rs` and the Goose executor
-retain unrelocated code while using a fresh LLJIT for every invocation. The
-[CFG and cache experiments](docs/goose-experiments.md) compare equivalent Rust
-controls; the production IR verifier continues to use Rust.
+The optional `compact-ir` Cargo feature exposes lowered-body snapshot export
+and compact instruction analysis. `--ir-analyze=goose` validates the envelope,
+releases Rust's temporary validation index, then calls Goose once to load and
+traverse typed compact values. `--ir-analyze=rust` keeps an offset index over
+the same bytes. Neither path rebuilds `Vec<Func>` for analysis. Snapshot export
+uses the compiler's pruned units and symbol tables before Program verification,
+degen and optimization; it refuses incomplete exports. See [the format, CLI and
+limits](docs/goose-snapshot.md). Ordinary AOT and JIT compilation do not use this
+storage backend. Snapshots omit full program metadata and cannot execute alone.
 
 | Concern | Current location |
 | --- | --- |

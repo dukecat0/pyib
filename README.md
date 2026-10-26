@@ -159,14 +159,14 @@ checks. `PYIB_CLANG_OPT` and `PYIB_PGO` apply only to executable mode, while
 Run the JIT regression checks after building with
 `python3.12 tests/run_jit.py` (also included in `tests/run_compare.py`).
 
-An experimental executor implemented in Goose uses the same LLVM ORC JIT:
-`./target/release/pyib --jit=goose path/to/script.py`.
-The Rust executor remains the default; ordinary builds and runs need no Goose
-installation. Explicit `--jit=rust` selects Rust regardless of the environment.
-See [Goose executor setup, ownership and benchmarks](docs/goose-jit.md) and the
-[CFG analysis and warm object-cache experiments](docs/goose-experiments.md).
-The [compact IR memory comparison](docs/goose-memory.md) is a separate experiment;
-selecting the executor does not change the compiler's IR representation.
+An optional compact IR backend loads lowered-body snapshots and analyzes their
+instruction mix in Goose or packed Rust, without rebuilding native Rust IR.
+Build it with `cargo build --release --features compact-ir`, then use
+`pyib --ir-snapshot script.py output.pysnap` and
+`pyib --ir-analyze=goose output.pysnap`. Rust analysis is the default.
+See [setup and limits](docs/goose-snapshot.md) and the
+[RSS-budget comparison](docs/goose-memory.md). Ordinary compilation and JIT
+execution use their existing paths and require no Goose installation.
 
 Audit native compatibility against the complete pinned CPython 3.12.3 test
 corpus with `make cpython-audit`. The runner separates suite import blockers,

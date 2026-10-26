@@ -2,9 +2,7 @@
 
 Goose’s strongest demonstrated niche is expressing compact, owned data with
 static lifetime checks: mixed records, trees, inline strings and relative links.
-The earlier Pyib executor/CFG experiments did not test that combination: their
-work mostly remained in LLVM or traversed flat integer arrays. This study
-examines those other features and tests two upstream workloads locally.
+This study examines that combination and tests two upstream workloads locally.
 
 ## Local measurements (2026-10-26)
 
@@ -159,6 +157,7 @@ design to improve cold launches. LLVM optimization could still dominate.
 ## Reproduction and evidence
 
 ```bash
+bash tools/setup_goose_snapshot.sh
 source target/goose/activate.sh
 python3.12 benchmarks/bench_goose_layouts.py --runs 9 --records 1000000 --depth 20
 ```
@@ -189,10 +188,6 @@ Source references at the tested revision:
 - [Native cleanup: unimplemented proposals](https://github.com/aardappel/goose/blob/a108677d300cb0e8bbb842c35a353abe67a20c6c/docs/design/scope_exit_cleanup.md)
 - [Column arrays: unimplemented proposal](https://github.com/aardappel/goose/blob/a108677d300cb0e8bbb842c35a353abe67a20c6c/docs/design/soa.md)
 - [TinyCC backend limits](https://github.com/aardappel/goose/blob/a108677d300cb0e8bbb842c35a353abe67a20c6c/docs/design/jit_backend.md)
-
-The earlier [Pyib CFG/cache study](goose-experiments.md) remains the evidence
-for those implementations. This study narrows the promising Goose use cases
-without changing their results.
 
 The [lowered-body snapshot prototype](goose-snapshot.md) now tests this candidate
 on actual compiler inputs, including indexing and restoration into native IR.
