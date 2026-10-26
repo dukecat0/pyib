@@ -9,6 +9,11 @@ GC-stress testing, rather than a separate unchecked workload corpus.
 | `bench_compare.py` | CPython / pyib / Codon whole-program time, compilation and binary size |
 | `bench_memory.py` | Peak RSS using the same workloads |
 | `bench_jit.py` | JIT launch-inclusive time separately from execution; optional preserved baseline |
+| `bench_goose_memory.py` | RSS-budget capacity and completion with ordinary/packed Rust controls |
+| `bench_goose_snapshot.py` | Real IR-body snapshots: indexed size, validation/loading, reconstruction and opcode traversal |
+| `bench_goose_layouts.py` | Pinned upstream mixed-record/tree workloads, compact Rust controls, per-process RSS |
+| `bench_goose_experiments.py` | CFG analysis and warm object reuse with matching Rust controls |
+| `bench_goose_jit.py` | Rust versus Goose executor implementations with shared LLVM code generation |
 | `bench_architecture.py` | Interleaved baseline/current JIT launch and AOT compilation |
 | `bench_frontend.py` | Source versus bytecode startup on the same dictionary-literal input |
 | `bench_pgo.py` | Profile-guided versus ordinary AOT builds |
@@ -27,12 +32,16 @@ checked launch and telemetry helpers. Workload selection comes from
 Different timing boundaries, input setup and BLAS thread policies are deliberate,
 not redundant implementations.
 
+The executor experiment keeps its inputs in its runner. Every measured output
+is checked against CPython. See [the ownership and timing boundaries](../docs/goose-jit.md).
+
 ## Commands
 
 ```sh
 make compare
 make compare-mem
 make bench-jit
+make bench-goose-experiments       # optional Goose setup required
 make bench-runtime
 make bench-numpy
 python3.12 benchmarks/bench_compare.py --all --filter dict

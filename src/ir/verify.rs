@@ -30,7 +30,7 @@ fn error(func: &Func, message: impl Into<String>) -> VerifyError {
 }
 
 /// Blocks reachable from the entry, in no particular order.
-fn reachable(func: &Func) -> HashSet<BlockId> {
+pub(crate) fn reachable(func: &Func) -> HashSet<BlockId> {
     let mut seen = HashSet::new();
     if func.blocks.is_empty() {
         return seen;

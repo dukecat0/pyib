@@ -12,11 +12,18 @@ use inkwell::targets::{InitializationConfig, Target};
 use std::ffi::{c_char, c_void, CStr, CString, OsString};
 use std::ptr;
 
-struct Jit(LLVMOrcLLJITRef);
+struct Jit(LLVMOrcLLJITRef, Option<Box<crate::jit_cache::Capture>>);
 
 extern "C" {
     fn pyib_sort_simd_target() -> i32;
     fn pyib_sort_simd_f64(values: *mut f64, length: i32) -> i32;
+}
+
+pub(crate) fn native_sort_addresses() -> (u64, u64) {
+    (
+        pyib_sort_simd_target as *const () as usize as u64,
+        pyib_sort_simd_f64 as *const () as usize as u64,
+    )
 }
 
 impl Drop for Jit {
@@ -24,8 +31,13 @@ impl Drop for Jit {
         // SAFETY: this handle was created by LLVMOrcCreateLLJIT and is owned
         // exclusively here. All calls into its code have finished.
         unsafe {
-            if let Err(message) = check(LLVMOrcDisposeLLJIT(self.0)) {
-                eprintln!("error: JIT shutdown failed: {message}");
+            match check(LLVMOrcDisposeLLJIT(self.0)) {
+                Ok(()) => {
+                    if let Some(capture) = &mut self.1 {
+                        capture.admit();
+                    }
+                }
+                Err(message) => eprintln!("error: JIT shutdown failed: {message}"),
             }
         }
     }
@@ -55,6 +67,20 @@ pub(crate) fn execute(
     compiled: crate::backend::Compiled<'_>,
     argv: &[OsString],
 ) -> Result<i32, String> {
+    execute_with_cache(
+        compiled,
+        argv,
+        std::env::var_os("PYIB_JIT_OBJECT_CACHE").is_some(),
+    )
+}
+
+fn execute_with_cache(
+    compiled: crate::backend::Compiled<'_>,
+    argv: &[OsString],
+    object_cache: bool,
+) -> Result<i32, String> {
+    let executor_start =
+        std::env::var_os("PYIB_EXECUTOR_TIMINGS").map(|_| std::time::Instant::now());
     if cfg!(pyib_sanitize) {
         return Err("JIT is unavailable in a PYIB_SANITIZE=1 build; rebuild without sanitizers or use ahead-of-time compilation".to_owned());
     }
@@ -90,22 +116,17 @@ pub(crate) fn execute(
         let mut handle = ptr::null_mut();
         check(LLVMOrcCreateLLJIT(&mut handle, ptr::null_mut()))
             .map_err(|err| format!("could not create JIT: {err}"))?;
-        let jit = Jit(handle);
+        let mut jit = Jit(handle, None);
         let dylib = LLVMOrcLLJITGetMainJITDylib(jit.0);
 
         // Only these table-free helpers may use pyib's native process copy.
         // Bind explicit addresses, not general process lookup: all runtime
         // tables still belong to the generated program. Keeping native TLS
         // in the host avoids unsupported JIT object-file TLS relocations.
+        let (sort_target, sort_f64) = native_sort_addresses();
         let native_sort = [
-            (
-                c"pyib_sort_simd_target",
-                pyib_sort_simd_target as *const () as usize as u64,
-            ),
-            (
-                c"pyib_sort_simd_f64",
-                pyib_sort_simd_f64 as *const () as usize as u64,
-            ),
+            (c"pyib_sort_simd_target", sort_target),
+            (c"pyib_sort_simd_f64", sort_f64),
         ];
         let mut symbols = native_sort.map(|(name, address)| LLVMOrcCSymbolMapPair {
             Name: LLVMOrcLLJITMangleAndIntern(jit.0, name.as_ptr()),
@@ -162,24 +183,51 @@ pub(crate) fn execute(
         // host triple differently; use the JIT's layout for both paths.
         LLVMSetTarget(module, LLVMOrcLLJITGetTripleString(jit.0));
         LLVMSetDataLayout(module, LLVMOrcLLJITGetDataLayoutStr(jit.0));
-        let owned_module = compiled.into_thread_safe_module();
-        // AddLLVMIRModule takes ownership on success AND failure.
-        check(LLVMOrcLLJITAddLLVMIRModule(
-            jit.0,
-            dylib,
-            owned_module.into_raw(),
-        ))
-        .map_err(|err| format!("could not add JIT module: {err}"))?;
+        let cache_key = object_cache.then(|| crate::jit_cache::key(module));
+        let object = cache_key
+            .as_ref()
+            .and_then(|key| crate::jit_cache::lookup(key));
+        if let Some(object) = object {
+            drop(compiled);
+            // AddObjectFile consumes this fresh buffer even on failure.
+            check(LLVMOrcLLJITAddObjectFile(jit.0, dylib, object))
+                .map_err(|err| format!("could not add cached JIT object: {err}"))?;
+        } else {
+            if let Some(key) = cache_key {
+                jit.1 = Some(crate::jit_cache::Capture::attach(jit.0, key));
+            }
+            let owned_module = compiled.into_thread_safe_module();
+            // AddLLVMIRModule takes ownership on success AND failure.
+            check(LLVMOrcLLJITAddLLVMIRModule(
+                jit.0,
+                dylib,
+                owned_module.into_raw(),
+            ))
+            .map_err(|err| format!("could not add JIT module: {err}"))?;
+        }
         drop(runtime_timer);
         let materialization_timer = crate::telemetry::Span::new("orc_materialization");
         let mut address = 0;
         check(LLVMOrcLLJITLookup(jit.0, &mut address, c"main".as_ptr()))
             .map_err(|err| format!("could not compile JIT entry point: {err}"))?;
+        if let Some(capture) = &mut jit.1 {
+            capture.valid = true;
+        }
         drop(materialization_timer);
         crate::telemetry::report();
         let main: unsafe extern "C" fn(i32, *const *const c_char) -> i32 =
             std::mem::transmute(address as usize);
-        Ok(main(argc, pointers.as_ptr()))
+        let timed = std::env::var_os("PYIB_JIT_EXEC_TIMINGS").is_some();
+        let start = timed.then(std::time::Instant::now);
+        let status = main(argc, pointers.as_ptr());
+        if let Some(start) = start {
+            eprintln!("_PYIB_JIT_EXEC_NS_ {}", start.elapsed().as_nanos());
+        }
+        drop(jit);
+        if let Some(start) = executor_start {
+            eprintln!("_PYIB_EXECUTOR_NS_ {}", start.elapsed().as_nanos());
+        }
+        Ok(status)
     }
 }
 
@@ -214,6 +262,41 @@ mod tests {
             Compiled::new(&context, module, Linkage::Archive, None),
             argv,
         )
+    }
+
+    #[test]
+    fn object_cache_relinks_fresh_globals_and_distinguishes_ir() {
+        for initial in [0, 0, 7, 7, 0] {
+            let context = CompilationContext::new();
+            let llvm = context.llvm();
+            let module = llvm.create_module("cache-isolation");
+            let ty = llvm.i32_type();
+            let counter = module.add_global(ty, None, "counter");
+            counter.set_initializer(&ty.const_int(initial, false));
+            let main = module.add_function("main", ty.fn_type(&[], false), None);
+            let builder = llvm.create_builder();
+            builder.position_at_end(llvm.append_basic_block(main, "entry"));
+            let value = builder
+                .build_load(ty, counter.as_pointer_value(), "old")
+                .unwrap()
+                .into_int_value();
+            let value = builder
+                .build_int_add(value, ty.const_int(1, false), "new")
+                .unwrap();
+            builder
+                .build_store(counter.as_pointer_value(), value)
+                .unwrap();
+            builder.build_return(Some(&value)).unwrap();
+            module.verify().unwrap();
+            assert_eq!(
+                execute_with_cache(
+                    Compiled::new(&context, module, Linkage::Bitcode, None),
+                    &[],
+                    true
+                ),
+                Ok(initial as i32 + 1)
+            );
+        }
     }
 
     #[test]
