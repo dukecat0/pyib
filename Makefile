@@ -1,4 +1,4 @@
-.PHONY: bench-goose-memory test-goose-snapshot bench-goose-snapshot test test-tools test-goose bench-goose-experiments bench bench-jit bench-goose bench-numpy compare compare-all compare-mem compare-mem-all bench-runtime cpython-audit python-compat
+.PHONY: test-compact-ir test-goose-snapshot bench-goose-snapshot bench-goose-memory test test-tools bench bench-jit bench-numpy compare compare-all compare-mem compare-mem-all bench-runtime cpython-audit python-compat
 
 # Override with e.g. make python-compat PYTHON=python3.14.
 PYTHON ?= python3.12
@@ -20,20 +20,6 @@ test:
 # Fast checks for corpus discovery and shared benchmark infrastructure.
 test-tools:
 	$(PYTHON) -m unittest discover -s tests -p 'test_*.py'
-
-# Optional Goose-written LLVM executor: tools/setup_goose_jit.sh prepares it.
-test-goose:
-	cargo build --locked --release
-	cargo test --locked --release goose::tests::ownership_and_failures -- --ignored --test-threads=1
-	cargo test --locked --release goose::experiments::correctness_and_benchmarks -- --ignored --exact --test-threads=1
-	$(PYTHON) tests/run_goose.py
-
-bench-goose-experiments:
-	$(PYTHON) benchmarks/bench_goose_experiments.py
-
-bench-goose:
-	cargo build --locked --release
-	$(PYTHON) benchmarks/bench_goose_jit.py
 
 # Downloads a checksummed CPython 3.12.3 corpus and reports native coverage.
 # Gaps are expected; add --fail-on-gaps to use the audit as a parity gate.
@@ -97,7 +83,12 @@ bench-jit:
 bench-numpy:
 	$(PYTHON) benchmarks/bench_numpy_matmul.py
 
-# Complete lowered-body snapshot experiment; tools/setup_goose_snapshot.sh first.
+# Optional compact IR storage/analysis. No Goose dependency in normal builds.
+test-compact-ir:
+	cargo build --locked --release --features compact-ir
+	$(PYTHON) tests/run_compact_ir.py
+	cargo test --locked --release --features compact-ir compact_ir::tests::owner_thread_and_repeated_calls -- --ignored --exact --test-threads=1
+
 test-goose-snapshot:
 	$(PYTHON) tools/generate_goose_snapshot.py --check
 	cargo test --locked --release ir_snapshot::tests::schema_roundtrip_and_envelope_guards -- --exact

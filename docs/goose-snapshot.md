@@ -1,8 +1,51 @@
-# Packed lowered-IR snapshot experiment
+# Optional compact IR backend
 
-This prototype stores complete lowered function bodies in one compact format
+This backend stores complete lowered function bodies in one compact format
 shared by Goose and a safe Rust codec. It follows the [layout study](goose-strengths.md).
-The production compiler and CLI do not load snapshots.
+The `compact-ir` Cargo feature adds snapshot export and memory-focused analysis
+commands. Ordinary builds, compilation and JIT execution need no Goose dependency.
+
+## Build and use
+
+The optional backend currently requires 64-bit Linux. In addition to Pyib's
+usual build tools, setup needs CMake 3.27+, a C++20 compiler, Clang, make and git.
+It builds Goose at pinned revision
+[`a108677d300cb0e8bbb842c35a353abe67a20c6c`](https://github.com/aardappel/goose/tree/a108677d300cb0e8bbb842c35a353abe67a20c6c).
+
+```bash
+bash tools/setup_goose_snapshot.sh
+source target/goose/activate.sh
+cargo build --locked --release --features compact-ir
+./target/release/pyib --ir-snapshot tests/cases/function.py /tmp/function.pysnap
+./target/release/pyib --ir-analyze=goose /tmp/function.pysnap --passes 10
+./target/release/pyib --ir-analyze=rust /tmp/function.pysnap --passes 10
+```
+
+`PYIB_GOOSE_PREFIX` changes the setup directory. The activation file sets
+`PYIB_GOOSE_SNAPSHOT` to its library. Running analysis needs neither the Goose
+compiler nor the original Python source. A missing or incompatible Goose
+library is an error; selection never silently falls back to Rust.
+The loader checks ABI and the full schema fingerprint before Goose initialization.
+
+`--ir-analyze` defaults to packed Rust. Both paths return JSON with the same
+instruction histogram, instruction count, byte sizes and pass count; only the
+`backend` field differs. Pass counts range from 1 to 10,000. Envelope validation
+checks the persisted index against actual instruction starts before either
+backend runs. Analysis borrows the input image and never calls the native IR
+reconstruction codec. Goose releases Rust's validation index, makes its own
+compact typed owner and traverses it within one FFI call. This command chooses
+the nested walk, avoiding the extra pointer-per-instruction analysis index;
+the indexed variant remains in the benchmarks.
+
+Export lowers the compiler's pruned units using its real symbol tables and
+stops before Program verification, degen and optimization. It never executes
+the Python program and rejects a partial export if a body cannot lower.
+Export still uses the normal frontend/compiler preparation and does not promise
+reduced peak compilation memory. Snapshots carry lowered bodies for analysis,
+not the metadata needed to resume compilation or execute a complete program.
+
+Validate the optional feature with `make test-compact-ir`; the separate
+`make test-goose-snapshot` checks exhaustive round trips and restored execution.
 
 ## Representation and integration
 
@@ -21,7 +64,7 @@ maximum depth of 64. Rust reconstructs the original nested Const objects.
 A generator reads the actual IR declarations and emits an exhaustive Rust
 codec and matching Goose schema. Unsupported syntax or changed Func fields
 fail explicitly. IR types keep their std-only contract, with no serde derives
-or new dependencies. A test-only compiler hook captures bodies using the actual
+or new dependencies. An opt-in compiler hook captures bodies using the actual
 pruned units and symbol tables, before Program verification/degen/optimization.
 
 Restored bodies compile and run for functions, containers, classes, exceptions
@@ -36,8 +79,9 @@ and a framed Goose-compatible image of the functions. The envelope has a
 magic/version, full SHA-256 schema fingerprint, caller-supplied 32-byte context
 key, lengths and an FNV-1a checksum of the index/image. The checksum detects
 accidental corruption; it is not authentication. The context is compared,
-but this experiment uses a test key and does not compute production source,
-dependency, compiler-option or target invalidation keys.
+but the standalone CLI uses an all-zero context and the benchmark fixtures use
+a test context. Neither computes source, dependency, compiler-option or target
+invalidation keys: analysis reads explicitly selected files, without cache lookup.
 
 The Rust envelope loader reconstructs instruction starts during validation
 and compares every persisted offset with those starts. An index pointing into
@@ -48,8 +92,10 @@ IR verifier still handles SSA, locals, edges and compiler semantics. Structural
 validity alone does not establish IR validity.
 
 Rust wrappers cap images at 16 MiB and rehydration allocation claims at 64 MiB.
-Literals have a depth limit of 64. The embedded Goose runtime reserves 64 MiB
-per scratch stack and commits pages on demand. These are prototype limits,
+Literals have a depth limit of 64. The CLI also bounds file reading before parsing.
+Setup reserves 256 MiB of virtual address space per Goose scratch stack and
+commits pages on demand; the historical measurements below used 64 MiB.
+These are component limits,
 not guarantees of whole-process peak memory.
 
 ## Goose loading and traversal
@@ -59,7 +105,9 @@ loading, checks constant tables, then writes an image back or traverses typed
 instructions. Variable-size instructions cannot cross Goose's C FFI directly.
 The boundary is one call per image using byte slices and a fixed-size histogram.
 Calls run on the initialization thread; the library remains loaded for the
-process lifetime. All compiler hooks/codecs are compiled only in test builds.
+process lifetime. Compiler hooks/codecs are compiled only with `compact-ir`
+or in the Linux 64-bit test harness. The Goose dependency is loaded only when
+explicitly selected.
 
 The nested traversal repeatedly computes variable-size child records to advance
 Func, Block and Inst iterators. The generated C contains repeated
@@ -73,7 +121,11 @@ translation units, matching Rust's black_box on its owned buffer. It performs
 no parsing or validation. The library builds without LTO. Snapshot policy,
 validation and traversal remain in Goose or the Rust control.
 
-## Measurements, 2026-10-26
+## Historical prototype measurements, 2026-10-26
+
+These compare the original test harness, including its indexed Goose path.
+They are evidence about representation and analysis costs, not timings of the
+new CLI. The CLI additionally validates the envelope and uses the nested walk.
 
 AMD EPYC 9V74 80-Core Processor; Linux-6.18.55-x86_64-with-glibc2.41; rustc 1.95.0 (59807616e 2026-04-14); Debian clang version 22.1.8 (1~deb13u4); goose a108677 (runtime fba599d313fe). Rust release and Clang `-O3`.
 
@@ -147,7 +199,7 @@ Real-corpus raw image-loading interquartile ranges: Rust 1.091–1.210 ms; Goose
 
 ## Validation and conclusion
 
-- Default Rust release suite: 253 passed; three optional Goose tests ignored.
+- Historical harness: 253 Rust tests passed; separate executor experiments were present.
 - Snapshot conformance was explicitly exercised by the benchmark harness.
 - All 56 instruction cases and nested operator/builtin/tag cases round-trip.
 - Full captured-body equality and verifier outcomes match after restoration.
@@ -169,9 +221,8 @@ for the measured integration costs.
 ## Reproduce
 
 ```bash
-source target/goose/activate.sh
 bash tools/setup_goose_snapshot.sh
-source target/goose/snapshot/activate.sh
+source target/goose/activate.sh
 make test-goose-snapshot
 python3.12 benchmarks/bench_goose_snapshot.py --runs 21
 ```

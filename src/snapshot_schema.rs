@@ -2,6 +2,8 @@
 use super::*;
 pub const SCHEMA: &str = "a8e67e5433b538d326b65899b56b8af6fb461d39665fc15cff3710ada4954bd6";
 pub const INST_KINDS: usize = 56;
+#[cfg(feature = "compact-ir")]
+pub const INST_NAMES: [&str; INST_KINDS] = ["Const", "Bin", "Un", "Cmp", "LoadLocal", "StoreLocal", "LoadGlobal", "CheckBound", "StoreGlobal", "MakeFunction", "CallSuper", "MakeClosure", "BindClosure", "FunctionRef", "GetAttr", "SetAttr", "Construct", "ClassRef", "Subscript", "Slice", "SetSubscript", "SetSlice", "BuildSeq", "BuildConstKeyMap", "BuildMap", "BuildSet", "SetAdd", "SetUpdate", "ListExtend", "ListAppend", "MakeRange", "GetIter", "CallMethod", "CallStatic", "CallValue", "ContextExit", "CallStar", "MakeGenerator", "SetSent", "SentValue", "CallBuiltin", "FormatValue", "Import", "ModuleMember", "CallStdlib", "ImportFrom", "Catch", "ExcClass", "MakeExc", "SetCause", "Raise", "Reraise", "ExcPush", "ExcMatches", "ExcHandled", "BuildString"];
 #[derive(Clone, Debug)]
 pub enum FlatConst {
 None,
@@ -689,6 +691,7 @@ fn skip(r:&mut Reader)->Result<(),Error> {
 <u32 as Wire>::skip(r)?;
 Ok(()) }
 }
+#[cfg(test)]
 pub fn kind(inst:&Inst)->usize { match inst {
 Inst::Const {..} => 0,
 Inst::Bin {..} => 1,
@@ -747,6 +750,7 @@ Inst::ExcMatches {..} => 53,
 Inst::ExcHandled {..} => 54,
 Inst::BuildString {..} => 55,
 } }
+#[cfg(test)]
 pub fn samples_flatconst()->Vec<FlatConst> { vec![
 FlatConst::None,
 FlatConst::Bool(true),
@@ -757,6 +761,7 @@ FlatConst::Tuple(vec![7]),
 FlatConst::CodeObject("snapshot 台北".into()),
 FlatConst::Complex(1.25,1.25),
 ] }
+#[cfg(test)]
 pub fn samples_binop()->Vec<BinOp> { vec![
 BinOp::InPlace("+="),
 BinOp::Add,
@@ -773,11 +778,13 @@ BinOp::BitXor,
 BinOp::Shl,
 BinOp::Shr,
 ] }
+#[cfg(test)]
 pub fn samples_unop()->Vec<UnOp> { vec![
 UnOp::Neg,
 UnOp::Not,
 UnOp::Invert,
 ] }
+#[cfg(test)]
 pub fn samples_cmpop()->Vec<CmpOp> { vec![
 CmpOp::Eq,
 CmpOp::Ne,
@@ -790,10 +797,12 @@ CmpOp::IsNot,
 CmpOp::In,
 CmpOp::NotIn,
 ] }
+#[cfg(test)]
 pub fn samples_starcallee()->Vec<StarCallee> { vec![
 StarCallee::Stdlib("snapshot 台北".into()),
 StarCallee::Static("snapshot 台北".into()),
 ] }
+#[cfg(test)]
 pub fn samples_builtin()->Vec<Builtin> { vec![
 Builtin::Print,
 Builtin::Len,
@@ -831,6 +840,7 @@ Builtin::Map,
 Builtin::Input,
 Builtin::Next,
 ] }
+#[cfg(test)]
 pub fn samples_tag()->Vec<Tag> { vec![
 Tag::Bottom,
 Tag::Int,
@@ -869,6 +879,7 @@ Tag::Image,
 Tag::Enum,
 Tag::Top,
 ] }
+#[cfg(test)]
 pub fn samples_inst()->Vec<Inst> { vec![
 Inst::Const { dst:ValueId(0),value:Const::Tuple(vec![Const::None,Const::Bool(true),Const::Int(-7),Const::Float(-0.0),Const::Str("hello".into()),Const::CodeObject("f".into()),Const::Complex(1.0,2.0),Const::Tuple(vec![])]) },
 Inst::Bin { dst:ValueId(0),op:BinOp::InPlace("+="),lhs:ValueId(0),rhs:ValueId(0),offset:7 },
@@ -927,6 +938,7 @@ Inst::ExcMatches { dst:ValueId(0),exc:ValueId(0),cls:ValueId(0) },
 Inst::ExcHandled { previous:ValueId(0) },
 Inst::BuildString { dst:ValueId(0),parts:vec![ValueId(0)] },
 ] }
+#[cfg(test)]
 pub fn samples_terminator()->Vec<Terminator> { vec![
 Terminator::Jump { target:BlockId(0),args:vec![ValueId(0)] },
 Terminator::Branch { cond:ValueId(0),then_block:BlockId(0),then_args:vec![ValueId(0)],else_block:BlockId(0),else_args:vec![ValueId(0)] },

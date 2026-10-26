@@ -156,12 +156,15 @@ Goose's attraction is compact typed values and automatically checked lifetimes
 and loaders with less manual encoding. Mutable object graphs, sustained services,
 parallelism, cgroup memory pressure and swapping were not tested.
 
+The CLI now exposes the compact loading/analysis path behind `compact-ir`; see
+[build and use](goose-snapshot.md#build-and-use). The measurements above used
+the original isolated workers and indexed Goose traversal, not the new CLI.
+
 ## Reproduce and validation
 
 ```bash
-source target/goose/activate.sh
 bash tools/setup_goose_snapshot.sh
-source target/goose/snapshot/activate.sh
+source target/goose/activate.sh
 make test-goose-snapshot
 python3.12 benchmarks/bench_goose_memory.py --budgets 64 128 --runs 7 --confirm 5
 ```
@@ -170,7 +173,8 @@ python3.12 benchmarks/bench_goose_memory.py --budgets 64 128 --runs 7 --confirm 
 clean and builds all binaries before sampling. It does not replace the normal
 snapshot library. Default snapshot image/allocation limits remain intact.
 
-The Rust release suite passed 253 tests, with four optional experiments ignored.
+The original study was validated with 253 Rust tests and four optional tests ignored.
+Those counts describe the historical harness, which also contained executor experiments.
 The tooling suite passed 17, including real within-budget allocations, rejected
 overshoots, timeouts and nonzero exits. The final study has 346 monitored jobs:
 all 80 capacity confirmations pass and all 32 next-step trials fail the RSS

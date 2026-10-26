@@ -1416,8 +1416,8 @@ fn compile_units_inner<'ctx>(
     // place -- see `ir::Program`. Built once, from the same units the compile
     // uses, and read by every unit's emission below as well as by the report.
     let ir_timer = crate::telemetry::Span::new("ir_and_analyses");
-    #[cfg(all(test, target_os = "linux", target_pointer_width = "64"))]
-    if crate::ir_snapshot::capture_lowered_for_test(&units, &state.symbols, source.map(|s| &s.funcs)) {
+    #[cfg(all(any(test, feature = "compact-ir"), target_os = "linux", target_pointer_width = "64"))]
+    if crate::ir_snapshot::capture_lowered(&units, &state.symbols, source.map(|s| &s.funcs)) {
         return Err(crate::ir_snapshot::CAPTURED.into());
     }
     let ir_program = crate::ir::Program::lower_with_optimizations(
