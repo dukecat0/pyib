@@ -1598,6 +1598,9 @@ impl Func {
         self.next_value
     }
 
+    #[cfg(all(test, target_os = "linux", target_pointer_width = "64"))]
+    pub(crate) fn restore_snapshot_value_count(&mut self, count: u32) { self.next_value = count; }
+
     pub fn new_block(&mut self, offset: usize) -> BlockId {
         let id = BlockId(self.blocks.len() as u32);
         self.blocks.push(Block::new());

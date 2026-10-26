@@ -2,8 +2,12 @@ mod aot;
 mod backend;
 mod compiler;
 mod frontend;
+mod goose;
 mod ir;
+#[cfg(all(test, target_os = "linux", target_pointer_width = "64"))]
+mod ir_snapshot;
 mod jit;
+mod jit_cache;
 mod numeric;
 mod python_bridge;
 mod runtime;
@@ -34,10 +38,26 @@ fn run() -> Result<i32, Box<dyn Error>> {
         .as_deref()
         .is_some_and(|arg| arg == "--help" || arg == "-h")
     {
-        println!("Usage: pyib [script.py [output_executable]]\n       pyib --jit script.py [script_args...]");
+        println!("Usage: pyib [script.py [output_executable]]\n       pyib --jit script.py [script_args...]\n       pyib --jit=rust script.py [script_args...]\n       pyib --jit=goose script.py [script_args...]\n\n--jit uses Rust by default; PYIB_JIT_EXECUTOR=rust|goose changes that default.\nThe optional Goose executor requires tools/setup_goose_jit.sh.");
         return Ok(0);
     }
-    let use_jit = first.as_deref().is_some_and(|arg| arg == "--jit");
+    let explicit_executor = first
+        .as_deref()
+        .and_then(|arg| arg.to_str())
+        .and_then(|arg| arg.strip_prefix("--jit="));
+    let use_jit = explicit_executor.is_some() || first.as_deref().is_some_and(|arg| arg == "--jit");
+    let use_goose = match explicit_executor {
+        Some("rust") => false,
+        Some("goose") => true,
+        Some(_) => return Err("--jit executor must be rust or goose".into()),
+        None if use_jit => match env::var("PYIB_JIT_EXECUTOR") {
+            Err(env::VarError::NotPresent) => false,
+            Ok(value) if value.is_empty() || value == "rust" => false,
+            Ok(value) if value == "goose" => true,
+            _ => return Err("PYIB_JIT_EXECUTOR must be rust or goose".into()),
+        },
+        None => false,
+    };
 
     let script_path = match if use_jit {
         Some(args.next().ok_or_else(|| {
@@ -120,7 +140,12 @@ fn run() -> Result<i32, Box<dyn Error>> {
         let argv = std::iter::once(script_path.into_os_string())
             .chain(args)
             .collect::<Vec<_>>();
-        return jit::execute(compiled, &argv).map_err(Into::into);
+        return if use_goose {
+            goose::execute(compiled, &argv)
+        } else {
+            jit::execute(compiled, &argv)
+        }
+        .map_err(Into::into);
     }
 
     let output_path = match args.next() {

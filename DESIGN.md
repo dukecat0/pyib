@@ -265,6 +265,17 @@ objects across CFG joins, or materialization of escaping virtual objects.
 
 ### Source map and future structure
 
+The optional `--jit=goose` selects an executor implemented in Goose after the
+same LLVM compilation finishes. The AOT-compiled Goose library receives the
+ThreadSafeModule in-process and orchestrates ORC setup, runtime/symbol binding,
+module submission, lookup, execution and disposal through thin C-ABI adapters.
+Both executors use the same language surface and complete C runtime. See
+[the experiment and benchmark methodology](docs/goose-jit.md).
+Opt-in process-local object caches in `src/jit_cache.rs` and the Goose executor
+retain unrelocated code while using a fresh LLJIT for every invocation. The
+[CFG and cache experiments](docs/goose-experiments.md) compare equivalent Rust
+controls; the production IR verifier continues to use Rust.
+
 | Concern | Current location |
 | --- | --- |
 | CLI and backend ownership | `src/main.rs`, `src/backend.rs`, `src/jit.rs` |
