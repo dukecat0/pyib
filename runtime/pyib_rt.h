@@ -395,6 +395,14 @@ double pyib_str_split(double subject, double separator);
 /* `s.split()` with no separator: runs of whitespace, empty pieces dropped. */
 double pyib_str_split_whitespace(double subject);
 double pyib_str_join(double separator, double items);
+/* Private compiler-owned batches; owner is an ordinary empty managed list. */
+void pyib_owned_batch_enable(double owner, int32_t backend);
+void pyib_owned_batch_append(double owner, double text);
+double pyib_owned_batch_join(double separator, double owner);
+void pyib_owned_batch_release(double owner);
+int32_t pyib_owned_batch_live_count(void);
+size_t pyib_owned_batch_retained_bytes(void);
+
 
 /* `int(s)` / `float(s)`. Writes the value through `out` and returns whether the
  * whole string was a valid literal; a partial parse is a ValueError in CPython,

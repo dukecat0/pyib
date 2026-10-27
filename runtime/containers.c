@@ -1435,6 +1435,7 @@ void pyib_list_release(double packed) {
     if (pyib_list_capacities[id] == 0) {
         return;
     }
+    pyib_owned_batch_release(packed);
     int32_t capacity = pyib_list_capacities[id];
     pyib_pool_free(pyib_list_value_ptrs[id], (size_t)capacity * sizeof(double));
     pyib_pool_free(pyib_list_tag_ptrs[id], (size_t)capacity * sizeof(int32_t));

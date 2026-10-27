@@ -1200,6 +1200,12 @@ impl<'a> Emitter<'a> {
             },
             0,
         );
+        if kind == "owned" {
+            self.number(
+                "SOURCE_OWNED_BATCH_ENABLE",
+                crate::owned_batches::backend().unwrap().unwrap() as usize,
+            );
+        }
         // Python evaluates the outermost iterable in the enclosing scope.
         self.expr(&generators[0].iter)?;
         self.op("GET_ITER");
@@ -1255,6 +1261,7 @@ impl<'a> Emitter<'a> {
                     match kind {
                         "dict" => "MAP_ADD",
                         "set" => "SET_ADD",
+                        "owned" => "SOURCE_OWNED_BATCH_APPEND",
                         _ => "LIST_APPEND",
                     },
                     generators.len() + 1,
@@ -1627,6 +1634,27 @@ impl<'a> Emitter<'a> {
                 self.number("BUILD_MAP", s.items.len());
             }
             ast::Expr::Call(s) => {
+                // A literal str owns this method; no user join override can
+                // observe the temporary list. A nonempty literal component
+                // plus interpolation forces a fresh exact-string result.
+                if crate::owned_batches::backend().ok().flatten().is_some()
+                    && s.arguments.keywords.is_empty()
+                    && s.arguments.args.len() == 1
+                {
+                    if let (ast::Expr::Attribute(a), ast::Expr::ListComp(comp)) =
+                        (&*s.func, &s.arguments.args[0])
+                    {
+                        if a.attr.as_str() == "join"
+                            && matches!(&*a.value, ast::Expr::StringLiteral(_))
+                            && owned_fstring(&comp.elt)
+                        {
+                            self.expr(&a.value)?;
+                            self.comprehension(&comp.generators, &comp.elt, None, "owned")?;
+                            self.op("SOURCE_OWNED_BATCH_JOIN");
+                            return Ok(());
+                        }
+                    }
+                }
                 match &*s.func {
                     ast::Expr::Attribute(a) => {
                         let super_call = matches!(&*a.value, ast::Expr::Call(call)
@@ -2102,6 +2130,28 @@ impl<'a> Visitor<'a> for FunctionFacts {
             _ => ast::visitor::walk_expr(self, expr),
         }
     }
+}
+
+fn owned_fstring(expr: &ast::Expr) -> bool {
+    let ast::Expr::FString(value) = expr else {
+        return false;
+    };
+    let mut literal = false;
+    let mut interpolation = false;
+    for part in value.value.iter() {
+        match part {
+            ast::FStringPart::Literal(s) => literal |= !s.value.is_empty(),
+            ast::FStringPart::FString(s) => {
+                for element in &s.elements {
+                    match element {
+                        ast::InterpolatedStringElement::Literal(s) => literal |= !s.value.is_empty(),
+                        ast::InterpolatedStringElement::Interpolation(_) => interpolation = true,
+                    }
+                }
+            }
+        }
+    }
+    literal && interpolation
 }
 
 fn comprehension_names(target: &ast::Expr, names: &mut Vec<String>) {

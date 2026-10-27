@@ -11,6 +11,7 @@ GC-stress testing, rather than a separate unchecked workload corpus.
 | `bench_jit.py` | JIT launch-inclusive time separately from execution; optional preserved baseline |
 | `bench_goose_memory.py` | RSS-budget capacity and completion with ordinary/packed Rust controls |
 | `bench_goose_runtime.py` | Actual C runtime vs Goose batch/string components, packed C controls, GC/identity checks and RSS |
+| `bench_owned_batches.py` | Compiled Python joins using ordinary lists or owned C/Goose bytes, full-output CPython checks, operation time and process RSS |
 | `bench_goose_snapshot.py` | Real IR-body snapshots: indexed size, validation/loading, reconstruction and opcode traversal |
 | `bench_goose_layouts.py` | Pinned upstream mixed-record/tree workloads, compact Rust controls, per-process RSS |
 | `bench_architecture.py` | Interleaved baseline/current JIT launch and AOT compilation |

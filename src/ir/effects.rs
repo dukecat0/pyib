@@ -16,6 +16,7 @@ pub struct CallContract {
 
 pub fn stdlib(name: &str) -> CallContract {
     let result = match name {
+        "$pyib.owned_enable" | "$pyib.owned_append" | "$pyib.owned_join" => ResultOwnership::Fresh,
         "re.compile" => ResultOwnership::Retains(vec![0]),
         "re.search" | "re.match" | "re.fullmatch" => ResultOwnership::Retains(vec![0, 1]),
         // These materialize their output before returning; they keep no inputs.
@@ -69,6 +70,13 @@ pub fn of(inst: &Inst) -> Effects {
             user_code: true,
             allocate: true,
             unknown_mutation: true,
+            ..Effects::default()
+        },
+        CallStdlib { member, args, .. } if crate::owned_batches::intrinsic(member).is_some() => Effects {
+            may_trap: true,
+            allocate: true,
+            mutate: args.get(if member == "$pyib.owned_join" { 1 } else { 0 })
+                .copied().into_iter().collect(),
             ..Effects::default()
         },
         CallStdlib { member, .. } => Effects {

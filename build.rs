@@ -128,6 +128,7 @@ const RUNTIME_SOURCES: &[&str] = &[
     "runtime/equal.c",
     "runtime/trap.c",
     "runtime/containers.c",
+    "runtime/owned_batches.c",
     "runtime/sort.c",
     "runtime/thread_local.c",
     "runtime/sets.c",

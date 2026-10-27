@@ -6,6 +6,10 @@ The strongest fit here is **phase-owned, compact batch data whose members do not
 escape into Python's managed heap**. Ordinary references and whole-runtime
 replacement do not get the same demonstrated benefit.
 
+The follow-up [owned string batch integration](owned-batches.md) adds an opt-in
+source-compiler path with the existing collector. Its full-program measurements
+are separate from the component results below.
+
 ## Result, 2026-10-27
 
 At the same workload sizes, the mixed scalar batch goes from 23.68 to 7.41 MiB

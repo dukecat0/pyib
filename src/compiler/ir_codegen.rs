@@ -1643,7 +1643,13 @@ ir::Inst::GetIter { iterable, .. } => {
                     check_member(state, qualified, None, &[])?;
                 }
                 ir::Inst::CallStdlib { member, args, kwnames, .. } => {
-                    check_member(state, member, Some(args.len()), kwnames)?;
+                    if let Some((_, arity)) = crate::owned_batches::intrinsic(member) {
+                        if args.len() != arity || !kwnames.is_empty() {
+                            return Err("invalid owned-batch intrinsic".into());
+                        }
+                    } else {
+                        check_member(state, member, Some(args.len()), kwnames)?;
+                    }
                 }
                 // A module pyib cannot build binds nothing, and reading one of
                 // its names traps where it is used -- that much the emitter
@@ -7861,6 +7867,30 @@ fn emit_inst<'ctx>(
             values.insert(*dst, value);
         }
         ir::Inst::CallStdlib { dst, member, args, kwnames, .. } => {
+            if let Some((symbol, _)) = crate::owned_batches::intrinsic(member) {
+                let first = lookup(values, args[0], &func.name)?.payload();
+                let second = lookup(values, args[1], &func.name)?.payload();
+                let second: inkwell::values::BasicMetadataValueEnum = if member == "$pyib.owned_enable" {
+                    state.builder
+                        .build_float_to_signed_int(second, state.i32_type, "owned_backend")
+                        .map_err(builder_error)?.into()
+                } else {
+                    second.into()
+                };
+                let call = state.builder
+                    .build_call(state.rt.get(symbol), &[first.into(), second], "owned_batch")
+                    .map_err(builder_error)?;
+                let result = if member == "$pyib.owned_join" {
+                    RuntimeValue::new(
+                        call.try_as_basic_value().basic().unwrap().into_float_value(),
+                        tag_const(state, TAG_STRING),
+                    )
+                } else {
+                    none_value(state)
+                };
+                values.insert(*dst, result);
+                return Ok(());
+            }
             // `tagged_by` rather than `tagged`: a stdlib emitter often has to
             // know what it was handed. `csv.writer(f)` has to tell a file open
             // for writing from one open for reading, and the tag is the only

@@ -217,6 +217,37 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the optional Goose owned-batch library; run as its own test process"]
+    fn owned_batches_across_jit_sessions() {
+        assert!(std::env::var_os("PYIB_GOOSE_BATCH_LIBRARY").is_some());
+        std::env::set_var("PYIB_OWNED_BATCHES", "goose");
+        std::env::set_var("PYIB_GC_STRESS", "1");
+        let path = std::env::temp_dir().join(format!("pyib-owned-jit-{}.py", std::process::id()));
+        std::fs::write(
+            &path,
+            "assert '|'.join([f'x{i}' for i in range(4)]) == 'x0|x1|x2|x3'\n",
+        )
+        .unwrap();
+        for linkage in [
+            Linkage::Archive,
+            Linkage::Bitcode,
+            Linkage::Archive,
+            Linkage::Bitcode,
+        ] {
+            let loaded = crate::frontend::load(&path, crate::frontend::Choice::SourceOnly).unwrap();
+            let context = CompilationContext::new();
+            let compiled =
+                crate::compiler::compile(&context, &loaded.units, loaded.source.as_ref(), linkage)
+                    .unwrap();
+            assert_eq!(
+                execute(compiled, &[path.clone().into_os_string()]).unwrap(),
+                0
+            );
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn returns_entry_status_and_passes_argc() {
         assert_eq!(
             run_module("main", true, &["script.py".into(), "arg".into()]),

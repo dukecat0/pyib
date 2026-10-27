@@ -1,4 +1,4 @@
-.PHONY: bench-goose-runtime test-compact-ir test-goose-snapshot bench-goose-snapshot bench-goose-memory test test-tools bench bench-jit bench-numpy compare compare-all compare-mem compare-mem-all bench-runtime cpython-audit python-compat
+.PHONY: bench-owned-batches test-owned-batches bench-goose-runtime test-compact-ir test-goose-snapshot bench-goose-snapshot bench-goose-memory test test-tools bench bench-jit bench-numpy compare compare-all compare-mem compare-mem-all bench-runtime cpython-audit python-compat
 
 # Override with e.g. make python-compat PYTHON=python3.14.
 PYTHON ?= python3.12
@@ -102,3 +102,12 @@ bench-goose-memory:
 
 bench-goose-runtime:
 	$(PYTHON) benchmarks/bench_goose_runtime.py
+
+# Requires tools/setup_goose_batches.sh and its activation file.
+test-owned-batches:
+	cargo build --locked --release
+	$(PYTHON) tests/run_owned_batches.py
+	cargo test --locked --release jit::tests::owned_batches_across_jit_sessions -- --ignored --exact --test-threads=1
+
+bench-owned-batches:
+	$(PYTHON) benchmarks/bench_owned_batches.py

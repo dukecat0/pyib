@@ -17,6 +17,7 @@ mod ir;
 mod ir_snapshot;
 mod jit;
 mod numeric;
+mod owned_batches;
 mod python_bridge;
 mod runtime;
 mod runtime_api;
@@ -40,6 +41,7 @@ fn main() {
 }
 
 fn run() -> Result<i32, Box<dyn Error>> {
+    let owned_batches = owned_batches::backend()?;
     let mut args = env::args_os().skip(1);
     let first = args.next();
     if first.as_deref().and_then(|a| a.to_str()).is_some_and(|a| {
@@ -92,7 +94,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
     }
 
     let frontend_timer = telemetry::Span::new("frontend");
-    let frontend_choice = frontend::Choice::from_env(use_jit)?;
+    let frontend_choice = frontend::Choice::from_env(use_jit || owned_batches.is_some())?;
     let frontend::Loaded {
         units: code_units,
         source,

@@ -168,6 +168,12 @@ See [setup and limits](docs/goose-snapshot.md) and the
 [RSS-budget comparison](docs/goose-memory.md). Ordinary compilation and JIT
 execution use their existing paths and require no Goose installation.
 
+An optional owned-batch path also uses Goose for compact temporary string
+storage in immediate joins such as `"|".join([f"item{i}" for i in range(n)])`.
+Set `PYIB_OWNED_BATCHES=goose` when compiling; `c` provides the same packed layout
+without Goose. The default is `off`, and both keep the existing collector.
+See [owned-batch setup, eligibility and measurements](docs/owned-batches.md).
+
 Audit native compatibility against the complete pinned CPython 3.12.3 test
 corpus with `make cpython-audit`. The runner separates suite import blockers,
 isolated native passes, unsupported behavior and correctness defects. See

@@ -268,6 +268,9 @@ runtime_api! {
     fn pyib_str_split(subject: F64, separator: F64) -> F64;
     fn pyib_str_split_whitespace(subject: F64) -> F64;
     fn pyib_str_join(separator: F64, items: F64) -> F64;
+    fn pyib_owned_batch_enable(items: F64, backend: I32) -> Void;
+    fn pyib_owned_batch_append(items: F64, text: F64) -> Void;
+    fn pyib_owned_batch_join(separator: F64, items: F64) -> F64;
     fn pyib_str_parse_number(subject: F64, want_int: Bool, out: Ptr) -> Bool;
     fn pyib_str_wellknown_init(none_id: I32, true_id: I32, false_id: I32) -> Void;
     fn pyib_str_of(value: F64, tag: I32) -> F64;

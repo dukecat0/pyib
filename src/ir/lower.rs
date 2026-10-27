@@ -895,6 +895,9 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "CALL_METHOD"
             | "MAKE_FUNCTION"
             | "SOURCE_MAKE_GENERATOR"
+            | "SOURCE_OWNED_BATCH_ENABLE"
+            | "SOURCE_OWNED_BATCH_APPEND"
+            | "SOURCE_OWNED_BATCH_JOIN"
             | "LOAD_ATTR"
             | "LOAD_METHOD"
             | "STORE_ATTR"
@@ -2817,6 +2820,45 @@ fn lower_inst(
         // values between them is free here -- the stack is a list of names
         // rather than memory -- so only the append survives into the IR, and
         // the element is the only thing popped.
+        "SOURCE_OWNED_BATCH_ENABLE" => {
+            let list = *lowering.stack.last().ok_or_else(|| {
+                lowering.refuse(Some(instruction), "owned batch enable stack")
+            })?;
+            let backend = lowering.func.new_value();
+            lowering.func.block_mut(block).insts.push(Inst::Const {
+                dst: backend, value: Const::Int(instruction.arg.unwrap_or(0)),
+            });
+            let dst = lowering.func.new_value();
+            lowering.func.block_mut(block).insts.push(Inst::CallStdlib {
+                dst, member: "$pyib.owned_enable".into(), args: vec![list, backend],
+                tag: super::tags::Tag::None, kwnames: vec![],
+            });
+        }
+        "SOURCE_OWNED_BATCH_APPEND" => {
+            let value = lowering.pop(instruction)?;
+            let depth = instruction.arg.unwrap_or(0) as usize;
+            let index = lowering.stack.len().checked_sub(depth).ok_or_else(|| {
+                lowering.refuse(Some(instruction), "owned batch append stack")
+            })?;
+            let list = *lowering.stack.get(index).ok_or_else(|| {
+                lowering.refuse(Some(instruction), "owned batch append depth")
+            })?;
+            let dst = lowering.func.new_value();
+            lowering.func.block_mut(block).insts.push(Inst::CallStdlib {
+                dst, member: "$pyib.owned_append".into(), args: vec![list, value],
+                tag: super::tags::Tag::None, kwnames: vec![],
+            });
+        }
+        "SOURCE_OWNED_BATCH_JOIN" => {
+            let list = lowering.pop(instruction)?;
+            let separator = lowering.pop(instruction)?;
+            let dst = lowering.func.new_value();
+            lowering.func.block_mut(block).insts.push(Inst::CallStdlib {
+                dst, member: "$pyib.owned_join".into(), args: vec![separator, list],
+                tag: super::tags::Tag::Str, kwnames: vec![],
+            });
+            lowering.push(dst);
+        }
         "LIST_APPEND" => {
             let depth = instruction
                 .arg

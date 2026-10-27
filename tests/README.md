@@ -29,6 +29,7 @@ make test                               # full differential suite and harnesses
 python3.12 tests/run_jit.py              # native AOT/JIT/linkage/GC checks
 make test-goose-snapshot                # optional complete IR snapshot conformance
 make test-compact-ir                    # optional snapshot CLI and Goose loader ownership
+make test-owned-batches                 # optional C/Goose join storage, collector lifetimes and JIT sessions
 python3.12 tests/source_frontend.py      # source-only coverage and output checks
 make python-compat PYTHON=python3.14
 make cpython-audit                       # pinned upstream corpus; downloads data

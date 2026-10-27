@@ -260,7 +260,7 @@ pub(crate) fn infer_unit_return_tag(
             // The comprehension pair: one saves a local, the other consumes an
             // element and leaves the list it was appended to in place.
             "LOAD_FAST_AND_CLEAR" => stack.push(None),
-            "LIST_APPEND" => {
+            "LIST_APPEND" | "SOURCE_OWNED_BATCH_APPEND" => {
                 let _ = stack.pop();
             }
             "BUILD_LIST" | "BUILD_TUPLE" => {
@@ -473,6 +473,11 @@ pub(crate) fn infer_unit_return_tag(
                 };
 
                 stack.push(result_tag);
+            }
+            "SOURCE_OWNED_BATCH_JOIN" => {
+                stack.pop();
+                stack.pop();
+                stack.push(Some(TAG_STRING));
             }
             "SOURCE_MAKE_GENERATOR" => {
                 for _ in 0..instruction.arg.unwrap_or(0).max(0) {
