@@ -1,4 +1,4 @@
-.PHONY: test-compact-ir test-goose-snapshot bench-goose-snapshot bench-goose-memory test test-tools bench bench-jit bench-numpy compare compare-all compare-mem compare-mem-all bench-runtime cpython-audit python-compat
+.PHONY: bench-goose-runtime test-compact-ir test-goose-snapshot bench-goose-snapshot bench-goose-memory test test-tools bench bench-jit bench-numpy compare compare-all compare-mem compare-mem-all bench-runtime cpython-audit python-compat
 
 # Override with e.g. make python-compat PYTHON=python3.14.
 PYTHON ?= python3.12
@@ -99,3 +99,6 @@ bench-goose-snapshot:
 
 bench-goose-memory:
 	$(PYTHON) benchmarks/bench_goose_memory.py
+
+bench-goose-runtime:
+	$(PYTHON) benchmarks/bench_goose_runtime.py
