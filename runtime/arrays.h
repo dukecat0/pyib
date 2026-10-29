@@ -89,6 +89,8 @@ double pyib_array_ones(double count);
 double pyib_array_arange(double start, double stop, double step, int32_t dtype);
 double pyib_array_linspace(double start, double stop, double count);
 double pyib_array_copy(double id);
+/* Exact C-order bytes, including integer precision and floating bit patterns. */
+void pyib_array_copy_to_buffer(double id, void *destination, size_t bytes);
 /* NumPy-facing array-like coercion, implemented by array_bridge.c. */
 double pyib_numpy_astype(double value, double dtype, int32_t tag);
 double pyib_numpy_array_operand(double value, int32_t tag);

@@ -493,11 +493,17 @@ fn build_registry() -> Vec<StdlibModule> {
             ],
         ),
         // `numpy`, the v0 subset. The array is pyib's own -- runtime/arrays.c
-        // rebuilds it rather than linking numpy, because a C extension needs
-        // CPython's object model and pyib has none of it. What is here is exact
+        // rebuilds it rather than linking numpy. The opt-in C API layer does
+        // not yet cover NumPy's extension requirements. What is here is exact
         // and what is not is a named error, which is this file's rule; DESIGN.md
         // *Arrays* has the scope and the argument.
         module("numpy", numpy_members()),
+        module("pyib_capi", vec![
+            untagged_function("call", Arity::Between(3, 4), emit_capi_call)
+                .posix().with_lists().with_dicts(),
+            untagged_function("call_numpy", Arity::Between(3, 5), emit_capi_numpy_call)
+                .posix().with_lists().with_dicts(),
+        ]),
         // Everything here answers what CPython answers, including the *type*:
         // `sqrt` gives a float and `floor` an int. That distinction is why
         // `math` waited for `TAG_INT` -- without it, `math.floor(2.7)` would
@@ -2361,4 +2367,58 @@ fn emit_math_factorial<'ctx>(
         .ok_or_else(|| "pyib_math_factorial returned void".to_owned())?
         .into_float_value();
     Ok(RuntimeValue::new(out, tag_const(state, TAG_INT)))
+}
+
+fn emit_capi_call<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    emit_capi_call_impl(state, args, false)
+}
+fn emit_capi_numpy_call<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    emit_capi_call_impl(state, args, true)
+}
+fn emit_capi_call_impl<'ctx>(
+    state: &mut CompilerState<'ctx>, args: &[StackValueInfo<'ctx>], numpy: bool,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let tag_slot = entry_alloca(state, state.i32_type, "capi_tag")?;
+    let mut params: Vec<BasicMetadataValueEnum<'ctx>> = Vec::new();
+    for arg in args {
+        params.push(arg.runtime.payload().into());
+        params.push(arg.runtime.tag().into());
+    }
+    if numpy && args.len() == 3 {
+        params.push(state.f64_type.const_float(0.0).into());
+        params.push(state.i32_type.const_int(TAG_NONE, false).into());
+    }
+    params.push(tag_slot.into());
+    let symbol = if numpy && args.len() == 5 { "pyib_capi_call_numpy_typed" }
+    else if numpy { "pyib_capi_call_numpy" } else if args.len() == 4 {
+        "pyib_capi_call_keywords"
+    } else {
+        "pyib_capi_call"
+    };
+    let value = state
+        .builder
+        .build_call(state.rt.get(symbol), &params, "capi_call")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_capi_call returned void".to_owned())?
+        .into_float_value();
+    let tag = state
+        .builder
+        .build_load(state.i32_type, tag_slot, "capi_tag_load")
+        .map_err(builder_error)?
+        .into_int_value();
+    Ok(RuntimeValue::new(value, tag))
 }

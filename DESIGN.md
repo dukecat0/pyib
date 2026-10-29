@@ -17,6 +17,7 @@ Generated benchmark artifacts are usually ignored by Git and may need reproducin
 - [Compiler and backend](#current-compilerbackend-boundary)
 - [Memory and ownership](#memory)
 - [Adding standard-library support](#standard-library)
+- [C API compatibility](#c-api-compatibility)
 - [Native NumPy](#numpy)
 - [Tcl and Tkinter](#tkinter)
 - [Enums](#enums)
@@ -31,8 +32,10 @@ Generated benchmark artifacts are usually ignored by Git and may need reproducin
 
 pyib compiles a restricted Python subset to native executables or native code
 run through LLVM ORC LLJIT. Native programs use a C runtime and pyib's object
-model; they do not embed the CPython interpreter or implement its C API.
-Dynamic CPython extensions therefore cannot be linked as ordinary pyib modules.
+model; they do not embed the CPython interpreter. The opt-in
+[C API compatibility layer](#c-api-compatibility) implements a source-compatible
+subset for rebuilt, statically linked extensions. Existing CPython binaries
+cannot be linked as ordinary pyib modules.
 The supported surface is defined by behavior, not just by registered names.
 
 Preserve these rules when extending it:
@@ -502,13 +505,725 @@ imports, `emit_builtin_member`/`emit_builtin_call` for access and calls,
 a row change does not take effect, check that reader before adding another
 independent list of builtin names.
 
+## C API compatibility
+
+`runtime/capi/Python.h` is an opt-in **source** compatibility header, versioned
+by `PYIB_CAPI_VERSION`. It uses pyib-owned, reference-counted C objects; it does
+not promise CPython object layouts, the stable ABI, or compatibility with
+prebuilt wheels. Unsupported APIs are absent from the header, and unsupported
+argument formats and method conventions raise named errors.
+
+The current header ABI is version 3. Object-protocol tables and comparison/hash
+slots changed `PyTypeObject`; recompile extension objects built against earlier versions. Both
+`PYIB_CAPI_VERSION` and `--capi-config` report the version. The materialized
+include directory also ships `structmember.h`.
+
+`runtime/capi.c` owns C objects, errors, module registration and call dispatch;
+`runtime/capi_args.c` owns argument parsing and value construction;
+`runtime/capi_buffer.c` owns direct buffers and memoryviews;
+`runtime/capi_types.c` owns fixed-size custom types and descriptors;
+`runtime/capi_unicode.c` owns character storage and UTF-8 caches;
+`runtime/capi_unicode_writer.c`, `capi_format.c` and `capi_repr.c` own builders, formatting and object text;
+`runtime/capi_bytes.c` owns byte construction, joining, concatenation and formatting;
+`runtime/capi_dict.c` owns mapping and sequence-pair update protocols;
+`runtime/capi_thread.c` owns native non-owner locks;
+`runtime/capi_time.c` owns nanosecond conversions, saturating arithmetic and POSIX clocks;
+`runtime/capi_bridge.c` owns translation to/from pyib's tagged values. The object,
+argument, buffer and type files can be compiled independently for C embedding. All
+ship in the runtime archive and bitcode through `build.rs`.
+
+The current surface includes None/bools, bounded C integers, doubles,
+Unicode strings with strict UTF-8 interchange, bytes, lists, tuples, hashable-key dictionaries, reference
+ownership, thread-local exceptions, capsules, bytes buffers, direct strided
+memoryviews and native array buffer interchange. Modules use single-phase
+or a subset of multi-phase `PyModuleDef` initialization, optional module
+state, and `METH_VARARGS`, `METH_NOARGS`, `METH_O` or
+`METH_VARARGS | METH_KEYWORDS`, `METH_FASTCALL` and
+`METH_FASTCALL | METH_KEYWORDS` methods. `PyObject_Call` dispatches keyword
+methods through the corresponding C callback convention; `PyObject_CallObject` remains the
+positional-call wrapper. Initialization is cached; recursive initialization and
+invalid NULL/error return combinations are
+rejected. `PyArg_ParseTuple`, `PyArg_ParseTupleAndKeywords` and their `va_list`
+variants share a parser for flat `O/i/l/L/n/d/p/s/z/y` units, typed `O!` checks,
+`O&` converters, `#` lengths for strings/bytes, optional `|` parameters and
+`:name`/`;message` suffixes. Keyword parsing supports a leading prefix of empty
+keyword names for positional-only arguments, and `$` after `|` for optional
+keyword-only arguments. Duplicate bindings, unknown or non-string keyword keys,
+missing required arguments and too many positional arguments raise `TypeError`.
+Malformed format/name metadata raises `SystemError`; unsupported units are
+refused before any output arguments are read.
+
+`PyObject_CallFunction` and `PyObject_CallMethod` build positional arguments
+using the supported `Py_BuildValue` grammar. NULL/empty formats call with no
+arguments. A built tuple becomes the argument list; wrap a tuple with `(O)`
+to pass it as one argument. `Py_VaBuildValue` exposes the same builder for
+`va_list` callers, including `Py_ssize_t` string/bytes lengths for `#` units.
+Unsupported format units remain refused.
+
+`PyObject_CallFunctionObjArgs` and `PyObject_CallMethodObjArgs` accept borrowed
+objects followed by a NULL terminator. `PyObject_CallNoArgs`,
+`PyObject_CallOneArg`, `PyObject_CallMethodNoArgs` and
+`PyObject_CallMethodOneArg` provide the fixed-arity forms; an argument that is
+itself a tuple stays one argument in these forms. Object-name method helpers
+take Unicode names, while CallMethod takes a C string. Method lookup and calls
+use the existing C function/type dispatcher, including bound methods and
+callable C instances. These APIs do not add compiled Python callback bridging
+to ordinary Python functions. `PyObject_Vectorcall`, `PyObject_VectorcallDict`
+and `PyObject_VectorcallMethod` accept borrowed flat argument arrays, including
+`PY_VECTORCALL_ARGUMENTS_OFFSET`, and preserve keyword order through the same
+dispatcher. This implements calls to supported C functions and callable types;
+it does not expose arbitrary per-instance vectorcall offsets.
+
+Formatted `N` arguments transfer ownership during argument construction.
+CallMethod resolves and checks its method before building arguments, so a
+missing or non-callable attribute has not consumed an `N` input. CallFunction
+builds arguments before rejecting a non-callable non-NULL object. Temporary
+argument and method references are released on success and failure. Shared
+CPython tests cover tuple unpacking, NULL/empty formats, varargs building,
+borrowed/owned arguments, bound methods and nested error propagation, including
+C/C++ source, object and archive linking and native sanitizer checks.
+
+Multi-phase initializers return `PyModuleDef_Init(&definition)`. The loader
+creates a normal module using its registered name, installs methods and
+attributes, allocates zeroed state for positive `m_size`, then runs each
+`Py_mod_exec` callback in order. It caches only a successfully initialized
+module. Failure breaks method/module cycles, frees state and invokes `m_free`
+while preserving the initialization exception; a later import retries with a
+fresh module. Negative multi-phase state sizes, custom `Py_mod_create`, unknown
+slots and module GC callbacks are refused. Definitions and their tables must
+have static storage duration. Recursive imports during initialization remain
+unsupported. This subset does not supply an importlib module spec or its loader
+attributes. `Py_mod_multiple_interpreters` declarations are accepted as metadata
+in the single runtime; they do not provide subinterpreters or a GIL.
+`PY_VERSION_HEX` and the major/minor/micro macros select Python 3.12 source
+branches, without promising all APIs from that release.
+
+`Python.h` and the separately shipped `pymem.h` expose the default RAW, MEM and
+OBJ allocator families: `PyMem_RawMalloc/RawCalloc/RawRealloc/RawFree`,
+`PyMem_Malloc/Calloc/Realloc/Free` and `PyObject_Malloc/Calloc/Realloc/Free`.
+These use libc with CPython's size limits and zero-size behavior. Requests
+above `PY_SSIZE_T_MAX`, including overflowing calloc products, return NULL
+without setting or replacing a Python exception. Zero-size requests allocate
+at least one byte when possible; calloc initializes it to zero. Realloc with
+size zero retains an allocated block, and failed realloc leaves the original
+block valid. Free accepts NULL. Callers must pair allocation/free functions
+within a family. RAW can run with a detached thread; MEM and OBJ require an
+attached thread and abort with the normal diagnostic on misuse.
+`PyMem_New`, `PyMem_Resize` and their legacy aliases check element-count
+multiplication. Like CPython, Resize assigns NULL to its pointer argument on
+failure, so callers must save the original pointer for cleanup. Allocator
+replacement hooks, debug allocators and tracemalloc are not supplied. Tests
+compile the same allocation edge cases against CPython and pyib, including
+C++ source linkage, detached RAW operations and preserved exception state.
+
+C integer objects retain a sign and a magnitude of up to 64 bits. Signed and
+unsigned long/long-long constructors preserve their C values; `PyLong_FromDouble`
+truncates finite inputs within that magnitude bound. NaNs raise ValueError;
+infinities and values at or beyond magnitude 2^64 raise OverflowError. This is
+not arbitrary-precision Python integer storage. The copied native-value bridge
+still accepts only its existing exactly representable signed integer values.
+
+`PyLongObject.long_value` now contains real tagged sign/count metadata and
+least-significant-first base-2^30 `digit` storage. Constructors and immortal
+booleans populate that storage; consumers may inspect it directly, and
+`_PyLong_New` allocates up to three zeroed digits for C construction.
+`_PyLong_Sign` and checked `_PyLong_AsInt` support source-level helpers.
+Raw builders must publish canonical values of at most 64 bits: a third digit
+may use only its lowest four bits. Oversized counts, digit values and magnitudes
+are rejected before numeric operations read or narrow them. This does not add
+arbitrary-precision arithmetic or CPython's variable-size allocation ABI.
+
+`PyLong_AsLongAndOverflow`/`PyLong_AsLongLongAndOverflow` report a directional
+overflow flag without setting an exception. Ordinary signed/unsigned getters
+raise OverflowError on out-of-range values; unsigned getters reject negatives.
+`PyNumber_AsSsize_t` uses the index protocol and either clamps to ssize bounds
+with a NULL exception argument or raises the supplied exception class.
+`PyLong_AsSsize_t` and unsigned getters require actual integer objects.
+Unsigned values retain correct truth, float conversion and equality/dictionary
+key behavior, including values above the signed long-long maximum.
+
+`PyIndex_Check` tests for integer/index support without calling a callback.
+`PyNumber_Index` returns an owned exact integer. Custom fixed-size C types can
+provide `tp_as_number->nb_index` or a heap `Py_nb_index` slot; tables are merged
+for single inheritance and copied into owned type metadata. `PyType_GetSlot`
+exposes the index callback. A wrong callback result raises TypeError, callback
+errors propagate, and deprecated bool results are normalized after the warning
+policy is applied. Signed long conversions, float conversion and argument
+formats `i/l/L/n/d` accept index objects. Numeric table storage is declared for
+source consumers; nb_index and nb_bool are supported, while other non-NULL
+numeric slots are refused before type publication. Class-attribute replacement of `__index__`, other arithmetic
+protocols and general builtin numeric subclassing remain unavailable.
+
+Unicode objects own 1-, 2- or 4-byte native-endian character data, a character
+count, capacity, cached hash and optional UTF-8 cache. `PyUnicodeObject` and
+`PyASCIIObject` name that actual pyib layout; they are not CPython's compact or
+inline representation. `Py_UCS1/2/4`, KIND/DATA/READ/WRITE, length and ASCII
+metadata expose the stored characters. `PyUnicode_New`, FromKindAndData,
+FromOrdinal and FromWideChar copy or initialize real character storage.
+FromKindAndData narrows to the smallest kind that holds the input. Typed
+constructors retain lone surrogates inside the C domain; strict UTF-8 export
+raises UnicodeEncodeError for them. Invalid UTF-8 raises UnicodeDecodeError.
+The copied native string bridge still accepts only strict UTF-8 values.
+
+ReadChar, WriteChar, AsUCS4/AsUCS4Copy, Substring, Concat, Append/AppendAndDel,
+Join and character-wise comparisons operate on that storage, including embedded
+NULs and non-BMP characters. Latin-1 and ASCII encoding are strict; UTF-8
+encoding/decoding supports only the strict error policy. The codec registry
+and specialized encoding-error attributes are not supplied.
+UCS4Copy results are released with PyMem_Free; AsUCS4 writes the supplied buffer.
+UTF-8 export is cached and its borrowed pointer stays valid until object release.
+WriteChar is for unique, unhashed construction objects; changing a string after
+UTF-8 export is explicitly refused to preserve borrowed pointers. Unchecked
+WRITE/DATA access is only for constructing unpublished strings, before caches or
+hashes are observed. Unicode hashes use code points so different storage kinds
+retain equal-value hash behavior. No Unicode builtin subclassing is enabled.
+
+`_PyUnicodeWriter` owns a growable character buffer with position, capacity,
+minimum allocation/character hints, and optional overallocation. Init, Prepare,
+PrepareInternal, WriteChar/Str/Substring/ASCIIString/Latin1String, Finish and
+Dealloc implement the Python 3.12 source surface used by NumPy's compatibility
+wrappers. A readonly input is retained; further writes copy it before mutation.
+Capacity and character-kind promotion preserve the existing prefix. Allocation
+failure leaves the previous buffer intact, and Finish transfers or copies a
+complete string and clears writer ownership. Buffer/data fields remain private
+construction storage until Finish. Public Python 3.14 `PyUnicodeWriter_*`
+wrappers are not declared by this Python 3.12 header; NumPy supplies its wrappers.
+
+`PyObject_Str`, Repr and ASCII render None/bools, bounded integers, doubles,
+Unicode, bytes, list/tuple/dict containers, exception instances and types.
+Float text uses the existing shortest-round-trip formatter; quoting uses the
+runtime's Unicode printability tables. Repr/str C slots are supported on static
+and heap types, inherited and exposed through PyType_GetSlot. Invalid callback
+results raise named errors. Generic custom instances use their C type name and
+address. Native function/module/buffer-specific representations remain absent;
+unsupported builtin C object types raise NotImplementedError. Python dunder
+attribute replacement cannot rebuild slots and remains refused.
+
+Containers retain the item being rendered across C callbacks. Recursive list,
+tuple and dictionary representations use Py_ReprEnter/Leave and placeholders;
+recursive conversion depth is limited to 128. Balanced guard calls retain and
+release the tracked object. Dictionary resizing from a repr callback is refused
+with RuntimeError; this does not implement every CPython mutation-during-repr
+case. List callbacks may resize the list, and iteration uses its current length.
+
+PyUnicode_FromFormat and FromFormatV handle literal ASCII, %% and d/i/u/x,
+l/ll/z integer lengths, c/p, UTF-8 s, Unicode U, object S/R/A and Unicode-or-UTF8 V
+conversions. Width, precision and integer zero padding follow the supported
+CPython forms; string precision counts characters for object/Unicode inputs and
+bytes for UTF-8 C inputs. UTF-8 formatting inputs use replacement for malformed
+sequences, while typed Unicode decoding remains strict. Unknown conversions,
+star widths, unsupported lengths and non-ASCII Unicode format literals are
+explicitly refused. No object conversion reaches libc printf. PyErr_Format
+uses the same object-aware parser after clearing the previous error indicator,
+then installs the formatted Unicode error value. It retains the earlier plain-C
+numeric length/conversion subset (including t/j/h and f/e/g) as an extension to
+the Unicode format grammar. Formatting callback errors propagate instead of
+being replaced with the requested exception class.
+
+`PyBytes_FromObject` retains exact bytes, copies direct buffers in C order
+(including strided memoryviews), or consumes an iterable of byte-valued integers
+through `nb_index`. It refuses Unicode without an encoding and integer lengths;
+this C API is distinct from the Python `bytes()` constructor. Iterator and index
+errors propagate, and conversion holds each item across index callbacks.
+`_PyBytes_Join` accepts contiguous buffer exporters, retains every item and its
+buffer lease until copying completes, and releases earlier leases when a later
+export fails. Empty and single-byte-string inputs follow CPython's value and
+identity behavior. Resizing an input list during export raises RuntimeError.
+Indirect buffers remain unsupported by the existing buffer implementation.
+
+`_PyBytes_Resize` preserves the prefix and terminates construction storage with
+NUL. No-op resizes and shared empty inputs are accepted; a size-changing resize
+of nonempty bytes requires a unique reference. Failure clears the caller's
+reference, including allocation failure. New growth bytes are unspecified until
+the caller initializes them. `PyBytes_Concat` and ConcatAndDel copy contiguous
+buffers, handle self-aliasing and shared left inputs, clear the left reference on
+failure, and implement the latter API's stealing of the right operand.
+
+`PyBytes_FromFormat` and FromFormatV implement the Python 3.12 byte grammar:
+c/d/i/u/x/p/s/%, l/z lengths for d/u, ignored widths, and byte precision for s.
+Numeric precision is ignored, zero string precision means unlimited, and an
+unknown conversion copies the remaining format literally without consuming
+further arguments. Literal and C-string bytes are preserved without decoding;
+%c requires 0..255. Precision overflow and invalid NULL arguments are explicitly
+refused. These APIs supply the bytes primitives used by NumPy's compatibility
+writer; they do not expose a CPython PyBytesObject allocation layout, bytearray
+objects or a codec registry.
+
+Float layout and Unicode printability are shared pure helpers in
+`runtime/format_number.c` and `runtime/unicode_printable.c`. They do not depend
+on the tagged string table or generated-program globals. C-only embedding links
+these object APIs from the runtime archive without section garbage collection;
+the standalone protocol driver and upstream LAPACK native driver check that
+boundary in addition to the compiled-Python comparisons.
+
+`PyErr_NewException` creates owned heap exception classes with a default
+`Exception` base or one supplied exception base. It copies class attributes,
+supplies `__module__`, retains its base and supports construction with positional
+arguments and an `args` tuple. The `args` property accepts supported iterables.
+Builtin exception constructors are supported as well, including OSError/IOError,
+EOFError, StopIteration, LookupError, ArithmeticError and RecursionError.
+`PyErr_SetObject`, `PyErr_NormalizeException` and tuple-aware
+`PyErr_GivenExceptionMatches` preserve instance/subclass identity and construct
+owned exception arguments. Cause/context setters steal their incoming reference;
+getters return a new reference. `__cause__`, `__context__`, `__traceback__` and
+`__suppress_context__` expose the same state. Clearing a cause still suppresses
+implicit context. Only None traceback assignment is supported: interpreter
+frames and traceback creation are absent. Multiple inheritance, arbitrary
+instance attributes, OSError's specialized errno/filename fields and namespace
+protocol overrides remain unavailable. Exception cycles require explicit link
+clearing because this refcounted C domain has no cycle collector. Unregistered native imports raise `ModuleNotFoundError`, a subclass of
+`ImportError`. `PyCapsule_CheckExact`, pointer/hash typedefs and a minimal
+`PyHeapTypeObject` containing `ht_type` support header-level consumers; CPython's
+additional heap fields and inline protocol tables are not exposed.
+
+`pycapsule.h` provides capsule pointer, name, context and destructor getters
+and setters, plus `PyCapsule_Import`. Capsule names and context pointers are
+borrowed; storing a Python object as context does not change its reference
+count. NULL names, contexts and destructors are valid, and NULL getter results
+for these fields do not set an error. Pointers must stay non-NULL: a failed
+SetPointer leaves the old pointer intact. Mutating a capsule does not invoke
+its destructor or free retired pointers. The destructor installed at final
+release runs once and may read or update the capsule's current metadata.
+Callers must keep borrowed names/data alive or release them in their destructor.
+
+`PyCapsule_Import("module.attribute...", no_block)` imports the first component
+through the registered native module loader, walks attributes and requires an
+exact capsule name match against the whole requested path. Failed module
+imports raise ImportError; missing attributes, non-capsule attributes and name
+mismatches raise AttributeError. As in modern CPython, no_block is ignored.
+The returned pointer is borrowed, so its exporting object's lifetime must
+cover use of the data. This does not install NumPy's upstream `_ARRAY_API`
+provider or add capsule values to the copied native-value bridge.
+Tests compare mutation, borrowed references, destructor replacement/disablement,
+error preservation and direct/nested imports with CPython, including C/C++
+source linking and native sanitizer checks. NumPy allocator probes also check
+capsule context and destructor lifetime while copied contexts retain policies.
+
+`context.h` provides opaque Context, ContextVar and Token types with exact-type
+checks. `PyContext_New`, `PyContext_Copy` and `PyContext_CopyCurrent` create
+independent binding maps sharing references to their values. Enter/Exit switch
+the calling OS thread's active context. Entering an already entered context,
+or exiting a context other than the current one, raises RuntimeError.
+`PyContextVar_New/Get/Set/Reset` support variable defaults, explicit lookup
+defaults and owned lookup results. A missing binding without a default returns
+success with a NULL output. Set returns a token retaining the previous binding;
+Reset can restore an absent binding, works out of order, and consumes the token
+once. Reused tokens raise RuntimeError; tokens from another variable or current
+context raise ValueError. Context copies isolate binding changes while sharing
+the referenced value objects, as in CPython.
+
+Bindings are held strongly. Thread exit releases that thread's context stack;
+ClearModules clears the caller's implicit context after all explicit contexts
+have been exited. Calling ClearModules with an entered context raises an error
+and leaves modules intact. External contexts and tokens retain their own
+references. Object cycles still require explicit breaking. These C APIs do not
+provide the Python `contextvars` module, context mapping/attribute protocols,
+coroutine integration or a lock for concurrent C object access. Embedding hosts
+must continue to serialize C API calls between threads.
+
+`tracemalloc.h` exposes `PyTraceMalloc_Track` and `PyTraceMalloc_Untrack`. There
+is no trace collector or start API: both return -2, CPython's documented
+disabled-state result, without changing the error indicator. They can be called
+while detached. No trace records, snapshots or successful tracking are claimed.
+The Linux Python header selects `_GNU_SOURCE` before libc headers, matching
+CPython's feature configuration and exposing `madvise` to NumPy's source.
+
+The C source API provides the `Warning` hierarchy, including Runtime/User,
+Deprecation/PendingDeprecation, Future/Import/Syntax/Unicode/Bytes/Resource and
+Encoding warnings. `PyErr_WarnEx` emits a warning or returns -1 with the warning
+as the error indicator. NULL category selects `RuntimeWarning`; categories
+outside the Warning hierarchy are refused. Compiled calls have no interpreter
+frames, so stack levels up to one use the synthetic `<pyib-capi>:1` location;
+higher levels are refused. `PyErr_WarnExplicit` accepts a filename, line and
+optional module, with a NULL registry. Non-NULL registries are refused.
+
+Warnings use C stderr and support a single global `PYTHONWARNINGS` action:
+`default`, `always`, `ignore` or `error`. Other filter specifications and Python
+warning hooks are unavailable and refused. With no setting, the standard
+ignored categories are suppressed, including DeprecationWarning outside
+`__main__`. Default WarnEx emission is suppressed after the first occurrence
+of a category/message pair at the synthetic location; ClearModules releases
+this cache and its category references. Explicit warnings without a registry
+do not retain suppression state. These APIs expect no pending error; a valid
+warning request encountering one returns -1 and leaves it in place.
+
+`PyErr_WriteUnraisable` reports a pending error with optional context, releases
+the error references and clears the indicator so cleanup can continue. String
+contexts are quoted; other contexts identify their type. Messages set through
+`PyErr_SetString`, or custom exception instances with one string argument,
+are displayed. Other exception values use an explicit unavailable-message
+marker. No traceback, Python repr execution, redirected Python streams or
+`sys.unraisablehook` is supplied. Tests compare warning categories/messages,
+suppression, error actions and cleanup with CPython, accounting for the lack
+of interpreter frames, and check native ownership under sanitizers.
+
+`PyThreadState_Get`, `PyEval_SaveThread`/`PyEval_RestoreThread` and the
+`Py_BEGIN_ALLOW_THREADS` macros track attachment to a thread-local state and
+preserve its error indicator. Calling threads start attached for C embedding;
+saved states cannot migrate to another thread. Restore without a preceding save,
+double saves/restores and error/thread-state access while detached abort with a
+diagnostic. Object/error APIs and pyib runtime calls require attachment; the
+RAW allocation family and disabled tracing calls can run in a detached region.
+This attachment bookkeeping does not supply a GIL or permit concurrent access
+to C objects or tagged runtime tables.
+
+`pythread.h` exposes native binary locks through PyThread_allocate/free_lock,
+PyThread_acquire_lock and PyThread_release_lock. They use a pthread mutex and
+condition variable to support blocking/nonblocking acquisition and release by a
+different thread, matching the primitive non-owner semantics. Freeing a held
+lock is allowed once all users/waiters have stopped. These functions work while
+detached, preserve the Python error indicator and protect caller-owned C data;
+they do not add a GIL or authorize concurrent access to C API objects. Timed
+acquisition, Python thread creation and interpreter-managed thread APIs remain
+absent. Allocation failure returns NULL without setting a Python exception.
+
+`PyGILState_Ensure`/`PyGILState_Release` provide balanced callback attachment
+scopes. They reattach the current thread's saved state, preserve its error
+indicator, and restore its prior attachment when the scope ends. Nesting is
+limited to 64 scopes; unbalanced releases, mismatched state tokens and releases
+while detached abort with a diagnostic. `PyGILState_Check` reports attachment,
+not possession of a lock. These APIs do not provide concurrent extension calls.
+`PyOS_snprintf` and its `va_list` variant use C formatting, return the full
+formatted length on truncation and terminate positive-size buffers. Invalid
+NULL/zero-size arguments abort; sizes above `INT_MAX - 1` return a negative
+result with an empty buffer.
+
+`_PyTime_t` stores signed 64-bit nanoseconds. Seconds/milliseconds object
+conversion accepts floats or the integer index protocol and checks range before
+casting; NaN raises ValueError, and infinity/out-of-range values raise
+OverflowError. NanosecondsObject requires an actual integer. Scalar nanosecond
+round trips preserve the full signed range without routing through double.
+Floor, ceiling, nearest/ties-to-even and away-from-zero rounding are implemented
+for unit conversions. Add, microsecond scaling and MulDiv clamp on overflow;
+MulDiv requires a nonnegative multiplier and positive divisor. Pure arithmetic
+helpers do not inspect Python state and can run detached.
+
+System, monotonic and performance-counter reads use POSIX clock_gettime;
+performance-counter and monotonic reads share CLOCK_MONOTONIC. WithInfo variants
+report the actual implementation, resolution, monotonicity and adjustability,
+and raise on clock failure or range overflow. Unchecked reads work detached,
+return zero on OS failure and clamp overflow. Successful reads preserve a
+pending C API error. Deadlines use the monotonic clock; arithmetic additionally
+saturates at signed limits outside ordinary timeout intervals. Wall-clock
+values are Unix-epoch timestamps, while only differences between monotonic
+readings carry meaning. These APIs supply NumPy's Python 3.12 compatibility
+wrappers; newer public PyTime aliases are left to those wrappers. Timeval,
+timespec and calendar conversion APIs, timed lock acquisition and signal
+handling are not supplied by this subset.
+
+An opt-in NumPy **source** API is shipped at `numpy_include_dir` from
+`--capi-config`. Its `numpy/arrayobject.h` exposes only array type/data, dtype,
+size, shape, strides, item/byte counts, contiguity and byte-order operations, source API initialization and thread
+macros. Opaque objects in `runtime/capi_ndarray.c` own C-contiguous buffer
+copies and export the buffer protocol. Five native dtypes, int32 C buffers and
+complex128 C buffers are supported; structured, non-native-endian and read-only buffers
+are refused. This header does not expose NumPy's `_ARRAY_API` capsule or
+upstream object layouts. Unsupported source APIs remain absent declarations.
+Metadata describes the owned C-contiguous copy after dtype conversion. Empty
+copies have zero byte counts and zero strides. Shape and stride pointers are
+borrowed until the array is destroyed and must not be modified by callers.
+
+`pyib_capi.call_numpy(module, method, args_tuple[, kwargs_dict[, array_dtypes]])` converts native
+array inputs to these objects and returns
+`(result, positional_outputs, keyword_outputs_or_None)`. Mutated arguments are
+copied into new native values. Original inputs and aliases are not shared;
+each argument is copied independently. Ordinary `call` continues to use
+memoryviews and returns only the method result. Extension C sources linked by
+`PYIB_CAPI_MODULES` can include the shipped NumPy header; manually compiled
+objects must select `numpy_include_dir` and the matching Python header together.
+The optional dtype dictionary maps nonnegative positional indices or keyword
+names to `"int32"` or `"complex128_pairs"`. Only array arguments may be annotated.
+For `"int32"`, signed int64 input
+is narrowed with per-element range checks; floats and overflow are refused
+before calling the extension. Returned int32 buffers widen losslessly to native
+int64 arrays. Native `np.int32` arrays are not introduced by this API.
+For `"complex128_pairs"`, float64 arrays with a trailing axis of length two
+carry real/imaginary pairs. That axis is removed when copying into a complex128
+C buffer (PEP 3118 `Zd`, NumPy `NPY_CDOUBLE`). Complex buffer outputs become
+float64 arrays with a trailing pair axis, including scalar and empty buffers.
+This encoding does not add a native `np.complex128` dtype. Strided inputs are
+gathered before interpreting pairs; wrong dtypes or pair shapes are refused.
+`PyibArray_FromBufferType` exposes the checked conversion to C embedding hosts.
+Dynamic array scalars from extension containers are unboxed before scalar
+arithmetic, comparisons and `abs`; int64 scalars with magnitude above 2^53
+are refused on that scalar path. Full arrays in these generic scalar paths
+must use explicit native NumPy operations such as `np.add`.
+Length and slicing of dynamically returned arrays dispatch to the array runtime
+and retain array shapes and view semantics.
+
+Omitted optional outputs retain their defaults, including when later parameters
+arrive by keyword. Successful `O&` converters returning `Py_CLEANUP_SUPPORTED`
+receive a cleanup call with a NULL object if a later conversion fails; cleanup
+preserves the original exception. Successful parses transfer resource ownership
+to the extension, as in CPython. Object outputs remain borrowed from the input
+tuple or keyword dictionary.
+
+Buffer argument formats `s*`, `z*`, `y*` and `w*` acquire contiguous buffer
+leases. Text accepted by `s*`/`z*` is exposed as UTF-8; `z*` also accepts None.
+`y*` accepts contiguous readable buffers, and `w*` requires writable storage.
+The extension releases a successful lease with `PyBuffer_Release`; a later
+argument-conversion failure releases earlier leases automatically.
+
+`Py_BuildValue` supports `i/l/L/n/d/f/O/N/s/z/y`, string/bytes `#`
+lengths, tuples, lists and dictionaries. `PyErr_Format` accepts plain C
+scalar/string conversions; Python-specific `%R`, `%S` and `%U` are refused.
+
+Executable mode statically links extension inputs declared through
+`PYIB_CAPI_MODULES`, a JSON object mapping ASCII module identifiers to C/C++
+source files, object files or static archives. It emits a registration unit for
+`PyInit_<name>` and forces archive runtime linkage, preserving public C API
+symbols that external objects reference. No extension code runs during
+compilation (except when the user explicitly enables PGO training). Ordinary
+package import discovery continues to reject extension binaries; scripts opt in
+through the native `pyib_capi.call(module, method, args_tuple, kwargs_dict)`
+entry point. The fourth argument is optional; omitting it or passing None
+performs a positional call. Existing three-argument calls remain supported.
+
+For example, build `tests/capi/extension.c` into a standalone executable:
+
+```sh
+cat > /tmp/capi_example.py <<'EOF'
+from pyib_capi import call
+print(call("capi_demo", "add", (12, 30)))
+print(call("capi_demo", "summarize", ([1, 2, 3],), {"factor": 3.0, "label": "scaled"}))
+EOF
+PYIB_CAPI_MODULES='{"capi_demo":"tests/capi/extension.c"}' \
+    ./target/release/pyib /tmp/capi_example.py /tmp/capi_example
+/tmp/capi_example  # Prints 42, then the scaled summary
+./target/release/pyib --capi-config
+```
+
+`--capi-config` prints JSON with `version`, `include_dir`, and
+`runtime_archive`. The headers and archive are embedded and materialized on
+demand, so external C builds need no original checkout or Python development
+installation. Separately compile extension objects with `-I <include_dir>`;
+objects must use this header rather than the installed CPython header.
+
+The call boundary makes owned deep copies. Supported values are None, booleans,
+integers, floats, text, bytes, lists, tuples and scalar-key dictionaries. Shared
+identity and mutations do not propagate across the boundary. Native arrays also
+cross as owned C-contiguous memoryview copies. Array shape and dtype are retained;
+transposed and sliced inputs are gathered in logical C order. The five native
+dtypes (float64, int64, bool, float16 and int8) are copied byte for byte, preserving
+integer precision, signed zero and floating NaN bit patterns. NumPy scalar
+buffers remain read-only; ndarray copies are writable. Returned typed
+memoryviews become fresh native arrays; one-dimensional unsigned-byte `B` views
+become native bytes. Unsupported formats, byte-swapped formats and incompatible
+item sizes raise named errors. Compiled programs importing `pyib_capi` include
+dynamic array dispatch even when they do not import `numpy`.
+
+Recursion beyond 64 levels is rejected, including cycles. Scalar conversion
+rejects integers that do
+not fit signed 64 bits or cannot be represented exactly by pyib's double
+payload. No pointers into pyib's collected tables escape into C objects. C API
+errors can be handled inside an extension; an error escaping `pyib_capi.call`
+prints its type/message and terminates with status 1, rather than entering
+pyib's generated exception handlers.
+
+The buffer surface includes `PyBuffer_FillInfo`, `PyBuffer_IsContiguous`,
+`PyBuffer_GetPointer`, C/F/A-order contiguous copying, and
+`PyMemoryView_FromObject`, `PyMemoryView_FromMemory` and
+`PyMemoryView_FromBuffer`. Direct positive and negative strides, ranks up to 64,
+scalar and empty shapes, read-only exports and contiguity flags are supported.
+Memoryviews copy shape, stride and format metadata. `FromObject` retains its
+exporter until the last view/export is released; `FromMemory` and `FromBuffer`
+borrow raw storage, whose lifetime remains the caller's responsibility.
+`PyibCAPI_MemoryViewFromCopy` instead owns its copied data. Buffer size, offset
+and stride overflow are refused before pointer arithmetic. Suboffset-based
+buffers remain unsupported.
+
+Fixed-size custom types support static `PyTypeObject` declarations with
+`PyType_Ready`, heap types from `PyType_FromSpec`/`PyType_FromSpecWithBases`,
+single inheritance from object or a custom base marked `Py_TPFLAGS_BASETYPE`,
+and `PyType_GetSlot`/`PyType_IsSubtype`. Construction dispatches `tp_new`,
+`tp_alloc` and `tp_init`; instances can supply `tp_call`, attribute callbacks,
+sequence/mapping/iterator/comparison/hash slots, and `PyBufferProcs` callbacks. Invalid layouts, inheritance cycles,
+unsupported flags/slots and inconsistent callback results fail by name.
+
+The abstract object APIs cover `PyObject_Get/Set/DelItem`, sequence indexing,
+assignment, deletion and containment, sequence/list/tuple/fast conversion,
+mapping string keys, dictionary copy/clear/delete/contains/key/value/item
+snapshots, `PyObject_Type`, and instance/subclass checks against types or nested
+tuples of types. Instance/subclass checks use the real C type hierarchy; unions,
+virtual classes and Python metaclass hooks are outside this subset.
+`PyObject_AsFileDescriptor` accepts a nonnegative C-int-sized integer or a C
+object's `fileno()` result, with checked type/range/error propagation. It does
+not add Python's file object implementation.
+
+Custom types can provide `sq_length`, `sq_item`, `sq_ass_item`, `sq_contains`,
+`mp_length`, `mp_subscript`, `mp_ass_subscript`, `nb_bool`, `tp_iter` and
+`tp_iternext` through static tables or heap slots. Type readiness copies and
+merges supported protocol tables, retaining bases for inherited callbacks.
+Mapping subscripts take precedence for general indexing; sequence APIs dispatch
+the sequence table. Truth uses nb_bool, then mapping length, then sequence
+length. Sequence iterators own their source and become permanently exhausted
+on IndexError or StopIteration. `PyIter_Next` clears StopIteration and preserves
+other errors. Dictionary iteration detects size changes, but does not implement
+CPython's complete same-size key-replacement detection. Changing protocol dunder
+attributes on a ready heap type is refused because slots cannot be rebuilt yet.
+
+`PySlice_New/Unpack/AdjustIndices/GetIndicesEx`, list slice APIs and generic
+sequence slicing implement negative steps and clipped bounds. Builtin strings,
+bytes, lists and tuples can be sliced; lists support replacement, extended
+replacement and deletion. Replacement is snapshotted before mutation, including
+self-assignment. A complete valid list is published before releasing removed
+references, so reentrant destructors can inspect it. Index callbacks and
+replacement iterators may resize the target; final bounds are adjusted after
+those callbacks complete. Slices compare their components and are hashable when
+all their components are hashable, matching the Python 3.12 source surface.
+
+Rich comparison supports all six operations on bounded integers/floats, text,
+bytes and list/tuple sequences, plus dictionary equality. Mixed integer/float
+comparisons avoid rounding an integer before comparing it. Custom
+`tp_richcompare` callbacks honor subtype priority, reversed operations and
+NotImplemented fallback; the bool helper preserves identity shortcuts. Nested
+container comparisons and tuple hashing are bounded. `tp_hash` and `PyObject_Hash` support
+scalar, tuple and custom keys; dictionaries store the insertion hash and compare
+only matching hashes. Overriding comparison without a hash makes a new custom
+type unhashable. Integer and float hashes agree across equal numeric values.
+Byte/text and tuple hashes are deterministic pyib algorithms, not CPython's
+randomized hash values. Lists, dictionaries and source arrays are unhashable.
+The copied native-value bridge retains its existing scalar-key restriction.
+
+`PyDict_SetDefault` hashes once and returns a borrowed existing or inserted
+value. `_PyDict_Pop` returns an owned stored value or fallback, removes the
+entry before releasing its old key, and raises KeyError with the requested key
+when no fallback was supplied. An empty dictionary does not hash its pop key.
+Shared removal code updates the container before destructor callbacks run.
+`PyErr_BadInternalCall`, its function-pointer form and the filename/line helper
+raise SystemError for invalid internal arguments.
+
+`PyDict_Merge` and Update accept a dictionary or an object with keys/getitem;
+they do not accept a sequence of pairs through that interface. Dictionary
+merges reuse stored hashes, and copying into an empty destination invokes no
+hash/comparison callbacks. Mapping keys are materialized into a list before
+applying updates; keep-existing mode skips getitem for keys already present.
+`PyDict_MergeFromSeq2` consumes an iterable of two-element iterables, supports
+first-value/last-value overwrite policies and retains entries applied before
+a later iterator, pair-length, hashing or assignment failure. Update is the
+replace-existing variant of Merge; any nonzero merge flag means replacement.
+
+Insertion holds its key and value across callbacks, and pair updates retain
+both operands while hashing. Dictionary key changes carry an internal version
+counter. Mutation of an active exact-dictionary merge source from a callback
+raises RuntimeError, including same-size clear/reinsert cases; this subset
+does not reproduce every CPython merge-mutation scenario. Source value changes
+and normal replacement of existing destination values remain supported. These
+APIs use pyib's own opaque dictionary storage, with no CPython dict allocation
+layout, split-key tables or public Python dict views.
+
+`PyObject_New`, `PyObject_Init`, `PyType_GenericAlloc` and `PyType_GenericNew`
+provide fixed-size allocation. Heap instances retain their type, and derived
+types retain their base. A user-supplied heap-type destructor must free the
+instance and release its type reference, following CPython's ownership rules.
+The default destructor and inherited static-base destructor wrapper perform
+this automatically. Static type metadata lives for the process.
+
+`tp_methods` bind C functions to their receiver using `PyCFunction_NewEx`.
+Bound methods retain the instance even after the creating reference is gone.
+`tp_members` supports int, long, long long, Py_ssize_t, double, bool and owned
+object fields, including read-only and `T_OBJECT_EX` semantics. Member offsets
+are checked against the declared C layout. `tp_getset` supports C getters,
+setters, deletion and closures. Instances have no arbitrary attribute dict;
+heap types can store class constants but cannot replace the C descriptors.
+Method, member and get/set tables and their closures must outlive their type;
+heap types copy the specification's name and documentation strings.
+The get/set attribute APIs dispatch these protocols without assuming the core
+runtime's private object layout.
+
+Custom buffer exporters participate in `PyObject_CheckBuffer`,
+`PyObject_GetBuffer`, `PyBuffer_Release` and memoryview ownership. Release
+callbacks run before dropping the exporter's reference. Returning a custom
+buffer object through `pyib_capi.call` copies its supported dtype into a native
+array or bytes value. Other custom objects remain inside the C extension and
+are refused at the tagged-value boundary; opaque Python-level handles are not
+implemented yet. Numeric/sequence protocols, variable-size layouts, builtin
+subclassing, metaclasses, cyclic GC and multiple inheritance remain outside
+this type subset.
+
+Extension calls and the module registry are single-threaded; thread-local error
+indicators do not make mutable objects or reference counts thread-safe. There
+is no GIL, cyclic C-object collector, arbitrary Python
+callback execution, dynamic extension loader,
+the NumPy ndarray object/C API, or JIT extension linker. Release external
+module/method references before calling `PyibCAPI_ClearModules` in an embedding
+host; it breaks module/method cache cycles and clears registrations. Process
+executables otherwise keep the cache until exit. Extension-created container
+cycles must be broken explicitly.
+
+The unchanged NumPy 2.5.4 `_dummy` build-configuration extension now compiles,
+links and imports through this layer, matching CPython in both frontends. It
+has no numerical methods. The unchanged LAPACK wrapper and its nine bundled
+companion sources compile and statically link into standalone programs. A native
+QR reconstruction/orthogonality check and the parameter-error callback match
+the same sources built as a CPython extension. With NumPy's own headers, the
+compiled Python entry point still refuses initialization because its ndarray
+module and `_ARRAY_API` capsule are missing. Selecting pyib's NumPy source
+header lets the same unchanged wrapper initialize and execute real QR
+(`dgeqrf`/`dorgqr`), complex QR (`zgeqrf`/`zungqr`)
+and real/complex least-squares solvers (`dgelsd`/`zgelsd`)
+through `call_numpy`, returning mutated arrays as copied outputs. Tests compare
+QR reconstruction, real/conjugate orthogonality, least-squares coefficients/ranks, workspace queries and errors with CPython in
+both frontends. Complex least-squares combines complex128, float64 and int32
+buffers in one call and uses the three query outputs to allocate its workspaces.
+Tests include multiple right-hand sides, nonzero residuals, rank deficiency,
+underdetermined minimum-norm solutions, zero rank and empty systems.
+Core-array sources still fail compilation; full upstream
+ndarray and NumPy C API support remain unavailable.
+The unchanged `multiarray/alloc.c` translation unit now compiles against the
+original NumPy headers. Selected raw/custom allocation and context-aware policy
+paths also link and run through compiled Python in both frontends, matching
+CPython. Section garbage collection removes unused ndarray-dependent helpers;
+the complete object still references upstream `PyArray_Type`, and no ndarray
+provider or `_ARRAY_API` capsule is supplied by this allocator probe.
+See the [source build assessment](docs/numpy-capi-build.md) for exact blockers
+and a reproducible probe using NumPy's own generated headers and compiler flags.
+Native NumPy operations continue to use pyib's existing array backend.
+
+```sh
+cargo build --release
+python3.12 tests/fuzz_capi.py
+CC=clang PYIB_SANITIZE=1 python3.12 tests/fuzz_capi.py
+```
+
+The harness compiles the same extension source against CPython and this header,
+compares executable output for C/C++ source, object and archive linkage, and
+checks native
+ownership, module state, error indicators across OS threads, buffers, integer
+bounds, copied values, keyword binding, converter cleanup and explicit refusals.
+It covers all optional-argument gaps, compares invalid-call exception types
+against CPython, and checks source-only compilation and forced collection.
+Array comparisons check all five dtypes, scalar/empty shapes, transposes, slices,
+writable copies and retained buffers across collection. Native drivers check
+exporter ownership, reverse/F-order traversal, metadata lifetime, parse failure
+cleanup, exact int64/float16 bit preservation and unsupported-format refusals.
+The comparisons require CPython development headers and NumPy. With sanitizers,
+rebuild pyib using
+`PYIB_SANITIZE=1 cargo build --release` first.
+
+The custom-type fixture compiles as C and C++ against this header and as a
+CPython extension. It compares static/heap construction, inherited methods,
+member/property access, callable instances and custom buffer exports. Native
+checks cover type/base ownership, bound-method and exporter lifetimes, heap
+metadata copies, initialization failures and malformed layouts/slots. Failure
+comparisons also assert that constructors and buffer exports release their
+resources.
+
+The multi-phase fixture compares ordered execution and persistent module state
+against CPython. Native checks cover failed execution, destructor cleanup,
+retry with fresh state, recursive initialization, invalid slots and inconsistent
+return/error combinations. `tests/probe_numpy_capi.py` separately builds an
+unchanged upstream NumPy module and records larger source compilation failures
+only after their CPython control builds succeed.
+
 ## NumPy
 
 pyib implements NumPy operations over its own array descriptors. The descriptor
 owns dtype, shape, strides, buffer ownership and generation checks. Public names
 should adapt to these operations rather than each implement an element loop.
-Linking NumPy's extension would require CPython's object model; it is not the
-interface used by compiled programs here.
+The C API compatibility subset can import NumPy's empty `_dummy` configuration
+extension, but does not support its numerical extensions; compiled NumPy
+operations use the native interface below.
 
 ### Implement operation families
 

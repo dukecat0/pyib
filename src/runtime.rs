@@ -56,7 +56,11 @@ pub(crate) enum Linkage {
 
 impl Linkage {
     pub(crate) fn for_output(jit: bool) -> Self {
-        let available = !BITCODE.is_empty() && std::env::var_os("PYIB_NO_BITCODE").is_none();
+        // External extension objects reference public C API symbols that LLVM
+        // cannot see. Archive linkage preserves them until the native link.
+        let available = !BITCODE.is_empty()
+            && std::env::var_os("PYIB_NO_BITCODE").is_none()
+            && std::env::var_os("PYIB_CAPI_MODULES").is_none();
         // JIT favors launch time. Long programs can opt into runtime inlining.
         let requested = !jit || std::env::var("PYIB_JIT_BITCODE").is_ok_and(|value| value == "1");
         if available && requested {
@@ -79,7 +83,7 @@ pub(crate) fn archive_path() -> io::Result<PathBuf> {
 }
 
 /// Write `bytes` to a temp path keyed by their own hash, and return it.
-fn materialize(bytes: &[u8], label: &str, extension: &str) -> io::Result<PathBuf> {
+pub(crate) fn materialize(bytes: &[u8], label: &str, extension: &str) -> io::Result<PathBuf> {
     let path = std::env::temp_dir().join(format!(
         "pyib-{label}-{:016x}.{extension}",
         fingerprint(bytes)
@@ -101,6 +105,47 @@ fn materialize(bytes: &[u8], label: &str, extension: &str) -> io::Result<PathBuf
     fs::write(&staging, bytes)?;
     fs::rename(&staging, &path)?;
     Ok(path)
+}
+
+/// Ship source-compatibility headers beside the embedded archive; consumers
+/// need neither CPython development headers nor pyib's original build tree.
+pub(crate) fn capi_include_path() -> io::Result<PathBuf> {
+    const PYTHON: &[u8] = include_bytes!("../runtime/capi/Python.h");
+    const BRIDGE: &[u8] = include_bytes!("../runtime/capi/pyib_capi.h");
+    const MEMBERS: &[u8] = include_bytes!("../runtime/capi/structmember.h");
+    const MEMORY: &[u8] = include_bytes!("../runtime/capi/pymem.h");
+    const CAPSULE: &[u8] = include_bytes!("../runtime/capi/pycapsule.h");
+    const CONTEXT: &[u8] = include_bytes!("../runtime/capi/context.h");
+    const TRACE: &[u8] = include_bytes!("../runtime/capi/tracemalloc.h");
+    const THREAD: &[u8] = include_bytes!("../runtime/capi/pythread.h");
+    const ARRAY: &[u8] = include_bytes!("../runtime/capi/pyib_ndarray.h");
+    const NUMPY: &[u8] = include_bytes!("../runtime/capi_numpy/numpy/arrayobject.h");
+    let bytes = [PYTHON, BRIDGE, MEMBERS, MEMORY, CAPSULE, CONTEXT, TRACE, THREAD, ARRAY, NUMPY].concat();
+    let directory = std::env::temp_dir().join(format!("pyib-capi-{:016x}", fingerprint(&bytes)));
+    fs::create_dir_all(&directory)?;
+    fs::create_dir_all(directory.join("numpy-source/numpy"))?;
+    for (name, data) in [
+        ("Python.h", PYTHON),
+        ("pyib_capi.h", BRIDGE),
+        ("structmember.h", MEMBERS),
+        ("pymem.h", MEMORY),
+        ("pycapsule.h", CAPSULE),
+        ("context.h", CONTEXT),
+        ("tracemalloc.h", TRACE),
+        ("pythread.h", THREAD),
+        ("pyib_ndarray.h", ARRAY),
+        ("numpy-source/numpy/arrayobject.h", NUMPY),
+    ] {
+        let label = name.replace('/', "-");
+        let source = materialize(data, &label, "h")?;
+        // Each source is complete before publication. Concurrent writers have
+        // identical contents and never publish a partially written header.
+        let sequence = NEXT_STAGING.fetch_add(1, Ordering::Relaxed);
+        let staging = directory.join(format!("{name}.{}.{sequence}.tmp", std::process::id()));
+        fs::copy(source, &staging)?;
+        fs::rename(staging, directory.join(name))?;
+    }
+    Ok(directory)
 }
 
 /// FNV-1a. Keyed on contents so a rebuilt runtime lands at a new path and stale

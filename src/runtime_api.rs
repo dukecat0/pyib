@@ -310,6 +310,11 @@ runtime_api! {
     // Regular expressions -- runtime/regex.c. `pyib_re_compile` mints a row a
     // `TAG_PATTERN` payload indexes; the three entry points mint a match row or
     // answer -1, which the emitter turns into `None`.
+    fn pyib_capi_call(module: F64, module_tag: I32, name: F64, name_tag: I32, arguments: F64, arguments_tag: I32, out_tag: Ptr) -> F64;
+    fn pyib_capi_call_keywords(module: F64, module_tag: I32, name: F64, name_tag: I32, arguments: F64, arguments_tag: I32, keywords: F64, keywords_tag: I32, out_tag: Ptr) -> F64;
+    fn pyib_capi_call_numpy(module: F64, module_tag: I32, name: F64, name_tag: I32, arguments: F64, arguments_tag: I32, keywords: F64, keywords_tag: I32, out_tag: Ptr) -> F64;
+    fn pyib_capi_call_numpy_typed(module: F64, module_tag: I32, name: F64, name_tag: I32, arguments: F64, arguments_tag: I32, keywords: F64, keywords_tag: I32, array_dtypes: F64, dtypes_tag: I32, out_tag: Ptr) -> F64;
+    fn pyib_capi_scalar_operand(value: F64, tag: I32, out_tag: Ptr) -> F64;
     fn pyib_re_compile(pattern: F64, flags: I32) -> F64;
     fn pyib_re_search(pattern: F64, subject: F64) -> F64;
     fn pyib_re_match(pattern: F64, subject: F64) -> F64;
