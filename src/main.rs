@@ -42,6 +42,18 @@ fn main() {
 fn run() -> Result<i32, Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
     let first = args.next();
+    if first.as_deref().is_some_and(|arg| arg == "--capi-config") {
+        println!(
+            "{}",
+            serde_json::json!({
+                "version": 3,
+                "include_dir": runtime::capi_include_path()?,
+                "numpy_include_dir": runtime::capi_include_path()?.join("numpy-source"),
+                "runtime_archive": runtime::archive_path()?,
+            })
+        );
+        return Ok(0);
+    }
     if first.as_deref().and_then(|a| a.to_str()).is_some_and(|a| {
         a == "--ir-snapshot" || a == "--ir-analyze" || a.starts_with("--ir-analyze=")
     }) {
@@ -58,10 +70,13 @@ fn run() -> Result<i32, Box<dyn Error>> {
         .as_deref()
         .is_some_and(|arg| arg == "--help" || arg == "-h")
     {
-        println!("Usage: pyib [script.py [output_executable]]\n       pyib --jit script.py [script_args...]\n\nOptional compact-ir feature (64-bit Linux):\n       pyib --ir-snapshot script.py output.pysnap\n       pyib --ir-analyze[=rust|goose] input.pysnap [--passes N]");
+        println!("Usage: pyib [script.py [output_executable]]\n       pyib --jit script.py [script_args...]\n       pyib --capi-config\n\nPYIB_CAPI_MODULES=JSON maps native module names to rebuilt C source/object files (executable mode).\n\nOptional compact-ir feature (64-bit Linux):\n       pyib --ir-snapshot script.py output.pysnap\n       pyib --ir-analyze[=rust|goose] input.pysnap [--passes N]");
         return Ok(0);
     }
     let use_jit = first.as_deref().is_some_and(|arg| arg == "--jit");
+    if use_jit && env::var_os("PYIB_CAPI_MODULES").is_some() {
+        return Err("PYIB_CAPI_MODULES requires executable mode; native C extension linking is not supported in JIT mode".into());
+    }
 
     let script_path = match if use_jit {
         Some(args.next().ok_or_else(|| {

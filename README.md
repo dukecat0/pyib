@@ -49,6 +49,11 @@ Python script, but in binary
 - Branches, loops, comprehensions, functions, closures and iteration-driven generators.
 - Classes, inheritance, properties, decorators, dataclasses and named tuples within the supported subset.
 - Exceptions, local/pure-Python package imports, selected standard-library APIs, native NumPy and Tcl/Tk.
+- Opt-in source compatibility for rebuilt C extensions through
+  [`pyib_capi.call`](DESIGN.md#c-api-compatibility); the full upstream NumPy
+  core and prebuilt CPython wheels remain unsupported. Rebuilt LAPACK real/complex QR and least-squares calls
+  work through the opt-in [NumPy source API](docs/numpy-capi-build.md).
+  Selected NumPy allocator and context-aware handler paths also compile and run.
 - Standalone output: unsupported features are refused or explicitly stubbed, never executed by a CPython fallback.
 
 See [Python support and exact limits](docs/python-support.md),

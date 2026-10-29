@@ -7213,6 +7213,7 @@ fn emit_inst<'ctx>(
                     RuntimeValue::new(id, tag_const(state, TAG_COMPLEX))
                 }
                 ir::Builtin::Abs => {
+                    let operand = super::ops::emit_capi_scalar_operand(state, bound[0])?;
                     // `abs(z)` is the magnitude -- a plain number, hypot of the
                     // two parts.
                     if known_tag_of(tags.tag(args[0])) == Some(TAG_COMPLEX) {
@@ -7233,9 +7234,9 @@ fn emit_inst<'ctx>(
                         let kind = match known_tag_of(tags.tag(args[0])) {
                             Some(TAG_INT) | Some(TAG_BOOL) => tag_const(state, TAG_INT),
                             Some(TAG_FLOAT) => tag_const(state, TAG_FLOAT),
-                            _ => bound[0].runtime.tag(),
+                            _ => operand.runtime.tag(),
                         };
-                        let value = bound[0].runtime.payload();
+                        let value = operand.runtime.payload();
                         let neg = state
                             .builder
                             .build_float_neg(value, "ir_abs_neg")

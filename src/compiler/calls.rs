@@ -1459,6 +1459,36 @@ pub(crate) fn emit_len_value<'ctx>(
     unit: &UnitState<'ctx>,
     value: StackValueInfo<'ctx>,
 ) -> Result<FloatValue<'ctx>, String> {
+    if value.known_tag.or_else(|| value.runtime.tag().get_zero_extended_constant()).is_none()
+        && state.import_names.values().any(|module| module == "pyib_capi")
+    {
+        let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
+            .ok_or("missing function for extension array length")?;
+        let array_bb = state.context.append_basic_block(function, "len_extension_array");
+        let other_bb = state.context.append_basic_block(function, "len_extension_other");
+        let done_bb = state.context.append_basic_block(function, "len_extension_done");
+        let slot = entry_alloca(state, state.f64_type, "extension_length")?;
+        let is_array = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+            value.runtime.tag(), tag_const(state, TAG_ARRAY), "len_extension_is_array").map_err(builder_error)?;
+        state.builder.build_conditional_branch(is_array, array_bb, other_bb).map_err(builder_error)?;
+        state.builder.position_at_end(array_bb);
+        let length = emit_shape_at(state, value.runtime.payload(), 0)?.payload();
+        state.builder.build_store(slot, length).map_err(builder_error)?;
+        state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
+        state.builder.position_at_end(other_bb);
+        let length = emit_len_nonarray(state, unit, value)?;
+        state.builder.build_store(slot, length).map_err(builder_error)?;
+        state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
+        state.builder.position_at_end(done_bb);
+        return state.builder.build_load(state.f64_type, slot, "extension_length_result")
+            .map_err(builder_error).map(|value| value.into_float_value());
+    }
+    emit_len_nonarray(state, unit, value)
+}
+
+fn emit_len_nonarray<'ctx>(
+    state: &mut CompilerState<'ctx>, unit: &UnitState<'ctx>, value: StackValueInfo<'ctx>,
+) -> Result<FloatValue<'ctx>, String> {
     if known_or_const_tag(value, TAG_STRING) {
         if let Some(id) = value
             .known_string_id
