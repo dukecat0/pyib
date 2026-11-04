@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build/run the actual guarded SIMD sort and stable list fallback, on Linux.
+"""Build/run the guarded SIMD sort and stable fallback on Linux x86-64.
 
     python3 tests/fuzz_sort_simd.py
     PYIB_SANITIZE=1 python3 tests/fuzz_sort_simd.py
@@ -16,10 +16,12 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path
 import shlex
 import subprocess
 import sys
+from native_toolchain import compiler_command
 
 
 def sha256(path):
@@ -33,13 +35,15 @@ def main():
     parser.add_argument("--cxx", default=os.environ.get("CXX", "clang++-22"))
     parser.add_argument("--jobs", type=int, default=2)
     args = parser.parse_args()
-    if not sys.platform.startswith("linux"):
-        parser.error("run under Linux/WSL: the guard and thread tests require mmap/pthreads")
     if args.jobs < 1:
         parser.error("--jobs must be positive")
     sanitized = os.environ.get("PYIB_SANITIZE") == "1"
     if sanitized and args.archive:
         parser.error("sanitizer mode requires the standalone fully instrumented runtime build")
+    if not sys.platform.startswith("linux") or platform.machine().lower() not in ("x86_64", "amd64"):
+        print("SKIP sort SIMD guard/thread harness: requires Linux x86-64 "
+              "(ELF linkage and pthread barriers); portable sort semantics remain in the differential suite")
+        return
     root = Path(__file__).resolve().parents[1]
     out = root / "tests/.pyib_artifacts/sort_simd" / ("sanitized" if sanitized else "normal")
     out.mkdir(parents=True, exist_ok=True)
@@ -64,7 +68,7 @@ def main():
                 print(error.stderr, file=sys.stderr)
             raise
 
-    cc, cxx = shlex.split(args.cc), shlex.split(args.cxx)
+    cc, cxx = compiler_command(args.cc), compiler_command(args.cxx)
     manifest["compiler"] = run([*cc, "--version"], capture_output=True, text=True).stdout
     manifest["cxx_compiler"] = run([*cxx, "--version"], capture_output=True, text=True).stdout
     common = ["-O2", "-g", "-march=x86-64", "-DNDEBUG", "-ffunction-sections", "-fdata-sections",

@@ -289,6 +289,11 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(pyib_tk)");
     println!("cargo::rustc-check-cfg=cfg(pyib_readline)");
     println!("cargo::rustc-check-cfg=cfg(pyib_readline_editline)");
+    println!("cargo::rustc-check-cfg=cfg(pyib_native_sort)");
+
+    if native_sort_enabled() {
+        println!("cargo:rustc-cfg=pyib_native_sort");
+    }
 
     if sanitizing() {
         println!("cargo:rustc-cfg=pyib_sanitize");

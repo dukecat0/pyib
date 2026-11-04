@@ -304,6 +304,9 @@ fn compile_units_inner<'ctx>(
         .filter(|name| !name.starts_with("__") && !name.starts_with("$pyib$"))
         .collect();
     resolve_class_bases(&mut classes, &aliases, &module_refs);
+    // Recognized builtin aliases need the specific unsupported-base refusal,
+    // not the generic runtime-binding diagnostic below (e.g. Text = str).
+    check_builtin_subclassing(units, &mut classes)?;
     for (name, info) in &classes {
         if let Some(base) = info.bases.iter().find(|base|
             runtime_class_bindings.contains(*base) || declarations.globals.contains(*base)) {
@@ -315,7 +318,6 @@ fn compile_units_inner<'ctx>(
     // attributes its base's `__init__` sets.
     assign_attribute_slots(units, &mut classes);
     check_enum_subclassing(&classes)?;
-    check_builtin_subclassing(units, &mut classes)?;
     check_thread_local_classes(&mut classes)?;
     check_enum_dynamic_hooks(&classes)?;
     for name in &runtime_class_bindings {

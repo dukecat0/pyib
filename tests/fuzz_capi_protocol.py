@@ -3,18 +3,18 @@
 import json
 import os
 from pathlib import Path
-import shlex
 import sys
 import sysconfig
 import tempfile
 from fuzz_capi import run
+from native_toolchain import compiler_command
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def main():
     env = {k: v for k, v in os.environ.items() if k not in ('PYIB_CAPI_MODULES', 'PYIB_FRONTEND')}
-    compiler = shlex.split(env.get('CC', 'clang'))
+    compiler = compiler_command(env=env)
     pyib = Path(env.get('PYIB_BIN', ROOT / 'target/release/pyib')).resolve()
     config = json.loads(run([pyib, '--capi-config'], env=env).stdout)
     fixture = ROOT / 'tests/capi/protocol_extension.c'

@@ -6,12 +6,12 @@ PYIB_SANITIZE=1 instruments the native numeric/slot-ownership checker.
 import json
 import os
 from pathlib import Path
-import shlex
 import subprocess
 import sys
 import sysconfig
 import tempfile
 from fuzz_capi import run
+from native_toolchain import compiler_command
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def main():
     env = {key: value for key, value in os.environ.items()
            if key not in ('PYIB_CAPI_MODULES', 'PYIB_FRONTEND', 'PYTHONWARNINGS')}
-    compiler = shlex.split(env.get('CC', 'clang'))
+    compiler = compiler_command(env=env)
     pyib = Path(env.get('PYIB_BIN', ROOT / 'target/release/pyib')).resolve()
     config = json.loads(run([pyib, '--capi-config'], env=env).stdout)
     fixture = ROOT / 'tests/capi/index_extension.c'

@@ -16,6 +16,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from native_toolchain import compiler_command
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -228,7 +229,7 @@ def main():
     args = parser.parse_args()
     if args.codegen_only and args.semantics_only:
         parser.error("choose at most one of --codegen-only and --semantics-only")
-    cc = shlex.split(os.environ.get("CC", "clang"))
+    cc = compiler_command()
     flags = compiler_flags(args.arch)
     with tempfile.TemporaryDirectory(prefix="pyib-string-simd-") as directory:
         if not args.semantics_only:

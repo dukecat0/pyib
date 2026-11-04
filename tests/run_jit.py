@@ -190,6 +190,20 @@ class JitTests(unittest.TestCase):
                     self.assertIn("call void @pyib_gc_roots_preserve(", llvm)
                     self.assertIn("call i1 @pyib_gc_can_collect(i1 false)", llvm)
 
+    @unittest.skipUnless(sys.platform == "darwin" and
+                         Path("/opt/homebrew/opt/tcl-tk/lib/libtcl8.6.dylib").is_file(),
+                         "requires Homebrew Tcl/Tk on macOS")
+    def test_archive_link_finds_tcl_without_package_tools(self):
+        with tempfile.TemporaryDirectory(prefix="pyib-tcl-link-") as directory:
+            script = Path(directory) / "program.py"
+            script.write_text("print(42)\n", encoding="utf-8")
+            binary = Path(directory) / "program"
+            env = dict(self.env, PATH="/usr/bin:/bin", PYIB_NO_BITCODE="1", PYIB_NO_OPT="1")
+            env.pop("PYIB_CLANG", None)
+            compiled = run([str(PYIB), str(script), str(binary)], env=env)
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            self.assertEqual(result(run([str(binary)], env=env)), (0, b"42\n", b""))
+
     def test_native_list_sort_is_emitted(self):
         with tempfile.TemporaryDirectory(prefix="pyib-native-sort-") as directory:
             for enabled in (False, True):
@@ -216,31 +230,35 @@ class JitTests(unittest.TestCase):
 
     def test_native_list_indices_do_not_wrap(self):
         for operation in ("return values[index]", "values[index] = 7\n    return values"):
-            for index in (4294967296, -4294967296, 2147483648, -2147483649):
+            for index in (4294967296, -4294967296, 2147483648, -2147483649,
+                          1152921504606846976, -9223372036854775808):
                 source = f"def access(values, index):\n    {operation}\nprint(access([1], {index}))\n"
-                frontends = ("bytecode", "source-only") if operation.startswith("return") else ("bytecode", "source")
-                for (frontend, mode), actual in self.numeric_modes(source, frontends):
-                    with self.subTest(operation=operation, index=index, frontend=frontend, mode=mode):
-                        self.assertNotEqual(actual.returncode, 0, actual.stdout)
-                        self.assertIn(b"list", actual.stderr)
-                        self.assertIn(b"index", actual.stderr)
-                        self.assertEqual(actual.stdout, b"")
+                for generic in (False, True):
+                    for (frontend, mode), actual in self.numeric_modes(source, generic=generic):
+                        with self.subTest(operation=operation, index=index, generic=generic,
+                                          frontend=frontend, mode=mode):
+                            self.assertNotEqual(actual.returncode, 0, actual.stdout)
+                            self.assertIn(b"list", actual.stderr)
+                            self.assertIn(b"index", actual.stderr)
+                            self.assertEqual(actual.stdout, b"")
 
     def test_list_loop_exceptions_remain_catchable(self):
         source = '''
 def access(values, index):
     values[index] = 7
     return values[index]
-for index in [-1, 1, -2]:
+for index in [0, -1, 1, -2, 4294967296, -4294967296, 2147483648, -2147483649,
+              1152921504606846976, -9223372036854775808]:
     try:
         print(access([1], index))
     except IndexError:
         print("bad index")
 '''
-        for (frontend, mode), actual in self.numeric_modes(source, ("bytecode", "source")):
-            with self.subTest(frontend=frontend, mode=mode):
-                self.assertEqual(actual.returncode, 0, actual.stderr)
-                self.assertEqual(actual.stdout, b"7\nbad index\nbad index\n")
+        for generic in (False, True):
+            for (frontend, mode), actual in self.numeric_modes(source, generic=generic):
+                with self.subTest(frontend=frontend, mode=mode, generic=generic):
+                    self.assertEqual(actual.returncode, 0, actual.stderr)
+                    self.assertEqual(actual.stdout, b"7\n7\n" + b"bad index\n" * 8)
 
     def test_dictionary_update_reuses_the_checked_lookup(self):
         with tempfile.TemporaryDirectory(prefix="pyib-dict-update-") as directory:
@@ -265,13 +283,17 @@ for index in [-1, 1, -2]:
             self.assertEqual(llvm.count("call void @pyib_dict_store("), 1)
             self.assertEqual(llvm.count("call i32 @pyib_dict_find("), 1)
 
-    def numeric_modes(self, source, frontends=("bytecode", "source-only")):
+    def numeric_modes(self, source, frontends=("bytecode", "source-only"), *, generic=False):
         """Exercise the numeric contract before and after LLVM optimization/linking."""
         with tempfile.TemporaryDirectory(prefix="pyib-numeric-") as directory:
             script = Path(directory) / "numeric.py"
             script.write_text(source)
             for frontend in frontends:
                 env = {**self.env, "PYIB_FRONTEND": frontend}
+                if generic:
+                    env["PYIB_DISABLE_NEW_OPTIMIZATIONS"] = "1"
+                else:
+                    env.pop("PYIB_DISABLE_NEW_OPTIMIZATIONS", None)
                 for mode in ("aot", "archive", "bitcode"):
                     if mode == "aot":
                         env.pop("PYIB_CLANG", None)

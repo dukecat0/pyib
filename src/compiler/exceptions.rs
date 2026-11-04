@@ -116,6 +116,8 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
         "tuple index out of range",
         "list assignment index out of range",
         "pop from empty list",
+        "dict.pop() needs at least one argument",
+        "list.pop() takes at most one argument",
         "list.remove(x): x not in list",
         "set.remove(x): x not in set",
         // A mutation on a frozenset names the method, CPython's wording; one
@@ -1106,7 +1108,7 @@ pub(crate) fn emit_index_bounds_check<'ctx>(
         .build_int_compare(
             inkwell::IntPredicate::SGE,
             index,
-            state.i32_type.const_zero(),
+            index.get_type().const_zero(),
             "index_not_negative",
         )
         .map_err(builder_error)?;

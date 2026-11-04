@@ -9,6 +9,7 @@ from pathlib import Path
 import shlex
 import subprocess
 import sys
+from native_toolchain import compiler_command
 
 
 def main():
@@ -21,7 +22,7 @@ def main():
                  "-fno-sanitize-recover=all", "-fno-omit-frame-pointer"]
     binary = out / "check"
     subprocess.run([
-        os.environ.get("CC", "clang"), "-O2", "-g", *flags,
+        *compiler_command(), "-O2", "-g", *flags,
         "-ffunction-sections", "-fdata-sections",
         "-Wl,-dead_strip" if sys.platform == "darwin" else "-Wl,--gc-sections",
         "-I", str(root / "runtime"), str(root / "tests/gc/check.c"),
