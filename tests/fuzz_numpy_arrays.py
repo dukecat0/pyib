@@ -28,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from native_toolchain import compiler_command
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -51,10 +52,10 @@ COMPARE = [EQ, NE, LT, LE, GT, GE]
 
 def build(tmp: Path) -> Path:
     binary = tmp / "array_check"
-    compiler = os.environ.get("CC", "cc")
+    compiler = compiler_command(default="cc")
     result = subprocess.run(
         [
-            compiler,
+            *compiler,
             "-std=c11",
             "-O1",
             "-Wall",

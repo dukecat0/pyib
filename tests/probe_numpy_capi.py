@@ -19,6 +19,7 @@ import sys
 import sysconfig
 import tempfile
 import tomllib
+from native_toolchain import compiler_command
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -75,7 +76,7 @@ def without_python_includes(command, cwd):
 
 
 def configured_command(entry):
-    return list(entry.get("arguments") or shlex.split(entry["command"]))
+    return compiler_command(entry.get("arguments") or shlex.split(entry["command"]))
 
 
 def pyib_command(entry, config, output, source_override=None):
@@ -681,7 +682,7 @@ def main():
     version = tomllib.loads((source / "pyproject.toml").read_text())["project"]["version"]
     commands = json.loads((build / "compile_commands.json").read_text())
     config = json.loads(checked([pyib, "--capi-config"]).stdout)
-    compiler = shlex.split(os.environ.get("CC", "clang"))
+    compiler = compiler_command()
     reference_include = sysconfig.get_path("include")
     env = {key: value for key, value in os.environ.items()
            if key not in ("PYIB_CAPI_MODULES", "PYIB_FRONTEND", "PYTHONPATH")}

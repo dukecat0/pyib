@@ -939,13 +939,10 @@ pub(crate) fn emit_list_length<'ctx>(
 
 /// Convert a user-supplied subscript index to a concrete list offset,
 /// applying Python's negative-index convention (`a[-1]` == `a[len - 1]`).
-/// Uses a signed float->int conversion so negatives survive, then adds the
-/// list length when the index is below zero. Non-negative indices are returned
-/// unchanged, matching the previous `float_to_i32` behaviour.
-/// Convert a subscript to a concrete offset, and -- when `bounds` names the
-/// instruction and the message to use -- raise IndexError if it lands outside
-/// the sequence. Callers that have already clamped the index (slices) pass
-/// `None`.
+/// Keep the full supported integer width until after bounds validation: an
+/// out-of-range float-to-i32 conversion is LLVM poison, not a checked error.
+/// When `bounds` names the instruction and message, raise IndexError if the
+/// offset lands outside the sequence. Already-clamped slice indices pass None.
 pub(crate) fn emit_normalize_list_index<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
@@ -954,20 +951,25 @@ pub(crate) fn emit_normalize_list_index<'ctx>(
     name: &str,
     bounds: Option<(&PyInstruction, &str)>,
 ) -> Result<IntValue<'ctx>, String> {
+    let wide_type = state.context.i64_type();
     let raw = state
         .builder
-        .build_float_to_signed_int(index_val, state.i32_type, &format!("{name}_raw"))
+        .build_float_to_signed_int(index_val, wide_type, &format!("{name}_raw"))
         .map_err(builder_error)?;
     let is_negative = state
         .builder
         .build_int_compare(
             inkwell::IntPredicate::SLT,
             raw,
-            state.i32_type.const_zero(),
+            wide_type.const_zero(),
             &format!("{name}_is_neg"),
         )
         .map_err(builder_error)?;
     let len = emit_list_length(state, unit, list)?;
+    let len = state
+        .builder
+        .build_int_s_extend(len, wide_type, &format!("{name}_length"))
+        .map_err(builder_error)?;
     let adjusted = state
         .builder
         .build_int_add(raw, len, &format!("{name}_plus_len"))
@@ -980,7 +982,10 @@ pub(crate) fn emit_normalize_list_index<'ctx>(
     if let Some((instruction, message)) = bounds {
         emit_index_bounds_check(state, unit, instruction, index, len, message)?;
     }
-    Ok(index)
+    state
+        .builder
+        .build_int_truncate(index, state.i32_type, &format!("{name}_offset"))
+        .map_err(builder_error)
 }
 
 pub(crate) fn emit_list_load_index<'ctx>(

@@ -62,11 +62,11 @@ fn visit(
         for count in 1..=components.len() {
             let name = components[..count].join(".");
             let relative = name.replace('.', "/");
-            let file = root.join(format!("{relative}.py"));
-            let init = root.join(&relative).join("__init__.py");
-            if init.is_file() {
+            let file = module_file(root, Path::new(&format!("{relative}.py")));
+            let init = module_file(root, &Path::new(&relative).join("__init__.py"));
+            if let Some(init) = init {
                 visit(&init, &name, true, root, visited, units)?;
-            } else if file.is_file() {
+            } else if let Some(file) = file {
                 visit(&file, &name, false, root, visited, units)?;
             }
             // Otherwise this is a builtin (or unavailable) module, resolved by
@@ -78,6 +78,29 @@ fn visit(
     units.push(emitter.unit);
     units.extend(children);
     Ok(())
+}
+
+// Python module names are case-sensitive even on a case-insensitive filesystem.
+// In particular, probing `from pkg import Counter` must not load `counter.py`
+// again as `pkg.Counter`, hiding a class the package re-exports. Check directory
+// components too: a differently cased package must not alias its __init__.py.
+fn module_file(root: &Path, relative: &Path) -> Option<std::path::PathBuf> {
+    let mut path = root.to_path_buf();
+    // Path::parent("main.py") is empty, which joins like cwd but cannot be
+    // enumerated directly with read_dir. Preserve bare-script local imports.
+    if path.as_os_str().is_empty() {
+        path.push(".");
+    }
+    for component in relative.components() {
+        let exact = std::fs::read_dir(&path)
+            .ok()?
+            .any(|entry| entry.is_ok_and(|entry| entry.file_name() == component.as_os_str()));
+        if !exact {
+            return None;
+        }
+        path.push(component);
+    }
+    path.is_file().then_some(path)
 }
 
 fn import_name(module: &str, package: bool, level: u32, name: &str) -> String {
@@ -1392,8 +1415,10 @@ impl<'a> Emitter<'a> {
         for element in elements {
             match element {
                 ast::InterpolatedStringElement::Literal(literal) => {
-                    self.constant(json!(literal.value.as_ref()));
-                    count += 1;
+                    if !literal.value.is_empty() {
+                        self.constant(json!(literal.value.as_ref()));
+                        count += 1;
+                    }
                 }
                 ast::InterpolatedStringElement::Interpolation(value) => {
                     if let Some(text) = &value.debug_text {
@@ -1536,15 +1561,23 @@ impl<'a> Emitter<'a> {
                 for part in s.value.iter() {
                     match part {
                         ast::FStringPart::Literal(value) => {
-                            self.constant(json!(value.value.as_ref()));
-                            count += 1;
+                            if !value.value.is_empty() {
+                                self.constant(json!(value.value.as_ref()));
+                                count += 1;
+                            }
                         }
                         ast::FStringPart::FString(value) => {
                             count += self.fstring_elements(&value.elements)?;
                         }
                     }
                 }
-                self.number("BUILD_STRING", count);
+                // A single interpolation is already the f-string's result.
+                // Concatenating it would convert __format__'s result again,
+                // stripping the identity of a str subclass. Empty adjacent
+                // literals do not introduce a concatenation in CPython either.
+                if count != 1 {
+                    self.number("BUILD_STRING", count);
+                }
             }
             ast::Expr::Named(s) => {
                 if self.comprehension_scope || !self.scopes.is_empty() {
@@ -2224,6 +2257,41 @@ mod tests {
         assert!(instrs
             .iter()
             .any(|i| i.opname == "IMPORT_NAME" && i.argrepr == "os.path"));
+    }
+
+    #[test]
+    fn a_single_f_string_part_is_not_converted_again_by_build_string() {
+        for expression in [
+            "f'{value:>1}'",
+            "f'{value:>1}' ''",
+            "'' f'{value:>1}'",
+            "f'{value:>1}' f''",
+            "f'' f'{value:>1}'",
+        ] {
+            let units = module(&format!("result = {expression}\n"));
+            let instructions = &units[0].instructions;
+            assert_eq!(
+                instructions
+                    .iter()
+                    .filter(|i| i.opname == "FORMAT_VALUE")
+                    .count(),
+                1
+            );
+            assert!(
+                !instructions.iter().any(|i| i.opname == "BUILD_STRING"),
+                "a lone __format__ result must retain its identity: {expression}"
+            );
+        }
+        for expression in ["f'prefix{value:>1}'", "f'{value:>1}{other}'"] {
+            let units = module(&format!("result = {expression}\n"));
+            assert!(
+                units[0]
+                    .instructions
+                    .iter()
+                    .any(|i| i.opname == "BUILD_STRING" && i.arg == Some(2)),
+                "multiple parts must still concatenate to plain str: {expression}"
+            );
+        }
     }
 
     #[test]

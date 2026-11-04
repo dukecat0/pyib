@@ -1038,7 +1038,8 @@ pub(crate) fn emit_list_method<'ctx>(
     name: &str,
     args: Vec<StackValueInfo<'ctx>>,
 ) -> Result<(), String> {
-    let receiver = pop_value(state, unit)?;
+    let receiver_info = pop_value_info(state, unit)?;
+    let receiver = receiver_info.runtime;
     match name {
         "append" => {
             if args.len() != 1 {
@@ -1048,6 +1049,11 @@ pub(crate) fn emit_list_method<'ctx>(
             push_number(state, unit, state.f64_type.const_float(0.0))
         }
         "pop" => {
+            // An attribute read or a mixed caller can hide a dictionary's tag
+            // from inference. The shared name is not proof of list storage.
+            if state.uses_dict && receiver_info.known_tag.is_none() {
+                return emit_dict_or_list_pop(state, unit, instruction, receiver, args);
+            }
             if args.len() > 1 {
                 return Err(error_at(instruction, "pop expects at most one argument"));
             }

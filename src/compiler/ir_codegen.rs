@@ -950,6 +950,9 @@ fn format_spec_text<'a>(func: &'a ir::Func, id: ir::ValueId) -> Option<&'a str> 
     func.blocks.iter().flat_map(|block| block.insts.iter()).find_map(|inst| {
         match inst {
             ir::Inst::Const { dst, value: ir::Const::Str(text) } if *dst == id => Some(text.as_str()),
+            // CPython 3.12 encodes the empty spec in f"{value:}" as
+            // BUILD_STRING 0, not LOAD_CONST "". It is still a constant spec.
+            ir::Inst::BuildString { dst, parts } if *dst == id && parts.is_empty() => Some(""),
             _ => None,
         }
     })

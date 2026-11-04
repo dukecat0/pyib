@@ -13,6 +13,7 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+from native_toolchain import compiler_command
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests/capi/extension.c"
@@ -216,7 +217,7 @@ def disable_core_dumps():
 
 
 def main():
-    compiler = shlex.split(os.environ.get("CC", "clang"))
+    compiler = compiler_command()
     pyib = Path(os.environ.get("PYIB_BIN", ROOT / "target/release/pyib")).resolve()
     sanitize = os.environ.get("PYIB_SANITIZE") == "1"
     flags = (["-fsanitize=address,undefined,float-cast-overflow", "-fno-sanitize-recover=all",

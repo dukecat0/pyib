@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from native_toolchain import compiler_command
 
 ROOT = Path(__file__).resolve().parent.parent
 PYIB = ROOT / "target/release/pyib"
@@ -85,7 +86,8 @@ print(Box(divide(2)).value, sum(g(10)))
             source.write_text('int pyib_snapshot_abi(void) { return 1; }\n'
                               'const char *pyib_snapshot_schema_fingerprint(void) { return "wrong"; }\n')
             library = Path(directory, "wrong.so")
-            subprocess.run([os.environ.get("PYIB_GOOSE_CC", "clang"), "-shared", "-fPIC", source, "-o", library],
+            subprocess.run([*compiler_command(os.environ.get("PYIB_GOOSE_CC", os.environ.get("CC", "clang"))),
+                            "-shared", "-fPIC", source, "-o", library],
                            check=True, capture_output=True, timeout=30)
             result = self.run_pyib("--ir-analyze=goose", path, env={"PYIB_GOOSE_SNAPSHOT": str(library)})
             self.assertNotEqual(result.returncode, 0)

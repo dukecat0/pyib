@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from native_toolchain import compiler_command
 
 sys.path.insert(0, str(Path(__file__).parent / "numpy_support"))
 from repr_model import corpus  # noqa: E402
@@ -72,10 +73,10 @@ def build(tmp: Path) -> Path:
     binary = tmp / "array_format_check"
     # `CFLAGS` so the same check runs under sanitizers:
     #   CFLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all" ...
-    compiler = os.environ.get("CC", "cc")
+    compiler = compiler_command(default="cc")
     result = subprocess.run(
         [
-            compiler,
+            *compiler,
             "-std=c11",
             "-O1",
             "-Wall",

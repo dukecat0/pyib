@@ -322,12 +322,24 @@ fn tcl_link_args() -> Option<Vec<String>> {
             }
         }
     }
+    // Finding a Homebrew library is only useful if the linker also receives
+    // its directory. Package tools may be absent from a compiled program's
+    // launch environment even when the dylibs used at build time still exist.
+    for prefix in ["/opt/homebrew/opt/tcl-tk", "/usr/local/opt/tcl-tk"] {
+        let lib = format!("{prefix}/lib");
+        if Path::new(&format!("{lib}/libtcl8.6.dylib")).is_file()
+            && Path::new(&format!("{lib}/libtk8.6.dylib")).is_file()
+            && !args.contains(&lib)
+        {
+            args.push("-L".to_owned());
+            args.push(lib);
+        }
+    }
     let has_tcl = args.iter().any(|a| a.contains("tcl-tk"))
         || Command::new("pkg-config")
             .args(["--exists", "tcl"])
             .output()
-            .is_ok_and(|o| o.status.success())
-        || Path::new("/opt/homebrew/opt/tcl-tk/lib/libtcl8.6.dylib").exists();
+            .is_ok_and(|o| o.status.success());
     if !has_tcl {
         return None;
     }

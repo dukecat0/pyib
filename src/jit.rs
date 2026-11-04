@@ -14,6 +14,7 @@ use std::ptr;
 
 struct Jit(LLVMOrcLLJITRef);
 
+#[cfg(pyib_native_sort)]
 extern "C" {
     fn pyib_sort_simd_target() -> i32;
     fn pyib_sort_simd_f64(values: *mut f64, length: i32) -> i32;
@@ -93,37 +94,42 @@ pub(crate) fn execute(
         let jit = Jit(handle);
         let dylib = LLVMOrcLLJITGetMainJITDylib(jit.0);
 
-        // Only these table-free helpers may use pyib's native process copy.
-        // Bind explicit addresses, not general process lookup: all runtime
-        // tables still belong to the generated program. Keeping native TLS
-        // in the host avoids unsupported JIT object-file TLS relocations.
-        let native_sort = [
-            (
-                c"pyib_sort_simd_target",
-                pyib_sort_simd_target as *const () as usize as u64,
-            ),
-            (
-                c"pyib_sort_simd_f64",
-                pyib_sort_simd_f64 as *const () as usize as u64,
-            ),
-        ];
-        let mut symbols = native_sort.map(|(name, address)| LLVMOrcCSymbolMapPair {
-            Name: LLVMOrcLLJITMangleAndIntern(jit.0, name.as_ptr()),
-            Sym: LLVMJITEvaluatedSymbol {
-                Address: address,
-                Flags: LLVMJITSymbolFlags {
-                    GenericFlags: LLVMJITSymbolGenericFlags::LLVMJITSymbolGenericFlagsExported
-                        as u8
-                        | LLVMJITSymbolGenericFlags::LLVMJITSymbolGenericFlagsCallable as u8,
-                    TargetFlags: 0,
+        // Only builds with out-of-line SIMD kernels need host bindings. The
+        // other builds define fallbacks in sort.c, owned by the program's
+        // archive/bitcode; registering them here would create duplicate symbols.
+        #[cfg(pyib_native_sort)]
+        {
+            // These table-free helpers alone may use pyib's native process
+            // copy. Explicit addresses keep runtime tables program-local and
+            // native TLS out of unsupported JIT object-file relocations.
+            let native_sort = [
+                (
+                    c"pyib_sort_simd_target",
+                    pyib_sort_simd_target as *const () as usize as u64,
+                ),
+                (
+                    c"pyib_sort_simd_f64",
+                    pyib_sort_simd_f64 as *const () as usize as u64,
+                ),
+            ];
+            let mut symbols = native_sort.map(|(name, address)| LLVMOrcCSymbolMapPair {
+                Name: LLVMOrcLLJITMangleAndIntern(jit.0, name.as_ptr()),
+                Sym: LLVMJITEvaluatedSymbol {
+                    Address: address,
+                    Flags: LLVMJITSymbolFlags {
+                        GenericFlags: LLVMJITSymbolGenericFlags::LLVMJITSymbolGenericFlagsExported
+                            as u8
+                            | LLVMJITSymbolGenericFlags::LLVMJITSymbolGenericFlagsCallable as u8,
+                        TargetFlags: 0,
+                    },
                 },
-            },
-        });
-        // AbsoluteSymbols consumes the retained names, not the stack array.
-        let unit = LLVMOrcAbsoluteSymbols(symbols.as_mut_ptr(), symbols.len());
-        if let Err(error) = check(LLVMOrcJITDylibDefine(dylib, unit)) {
-            LLVMOrcDisposeMaterializationUnit(unit);
-            return Err(format!("could not bind native sort kernels: {error}"));
+            });
+            // AbsoluteSymbols consumes the retained names, not the stack array.
+            let unit = LLVMOrcAbsoluteSymbols(symbols.as_mut_ptr(), symbols.len());
+            if let Err(error) = check(LLVMOrcJITDylibDefine(dylib, unit)) {
+                LLVMOrcDisposeMaterializationUnit(unit);
+                return Err(format!("could not bind native sort kernels: {error}"));
+            }
         }
 
         // The archive generator precedes process lookup, and is not needed
@@ -225,6 +231,82 @@ mod tests {
     }
 
     #[test]
+    fn archive_numeric_sort_resolves_runtime_symbols_once() {
+        // Materializing sort.o also defines the fallback SIMD entry points on
+        // non-SIMD targets. They must not collide with host absolute symbols.
+        let context = CompilationContext::new();
+        let llvm = context.llvm();
+        let module = llvm.create_module("archive-sort-symbol-ownership");
+        let sort = module.add_function(
+            "pyib_sort_try_numeric",
+            llvm.bool_type().fn_type(
+                &[
+                    llvm.ptr_type(AddressSpace::default()).into(),
+                    llvm.i32_type().into(),
+                ],
+                false,
+            ),
+            None,
+        );
+        let main = module.add_function("main", llvm.i32_type().fn_type(&[], false), None);
+        let builder = llvm.create_builder();
+        builder.position_at_end(llvm.append_basic_block(main, "entry"));
+        let result = builder
+            .build_call(
+                sort,
+                &[
+                    llvm.ptr_type(AddressSpace::default()).const_null().into(),
+                    llvm.i32_type().const_zero().into(),
+                ],
+                "sort.empty",
+            )
+            .unwrap()
+            .try_as_basic_value()
+            .basic()
+            .unwrap()
+            .into_int_value();
+        let status = builder
+            .build_int_z_extend(result, llvm.i32_type(), "status")
+            .unwrap();
+        builder.build_return(Some(&status)).unwrap();
+        module.verify().unwrap();
+        assert_eq!(
+            execute(Compiled::new(&context, module, Linkage::Archive, None), &[]),
+            Ok(0)
+        );
+    }
+
+    #[test]
+    #[cfg(not(pyib_native_sort))]
+    fn bitcode_fallback_sort_symbols_belong_to_the_module() {
+        let context = CompilationContext::new();
+        let llvm = context.llvm();
+        let module = llvm.create_module("bitcode-sort-symbol-ownership");
+        let signature = llvm.i32_type().fn_type(&[], false);
+        let target = module.add_function("pyib_sort_simd_target", signature, None);
+        let builder = llvm.create_builder();
+        builder.position_at_end(llvm.append_basic_block(target, "entry"));
+        builder
+            .build_return(Some(&llvm.i32_type().const_zero()))
+            .unwrap();
+        let main = module.add_function("main", signature, None);
+        builder.position_at_end(llvm.append_basic_block(main, "entry"));
+        let result = builder
+            .build_call(target, &[], "sort.target")
+            .unwrap()
+            .try_as_basic_value()
+            .basic()
+            .unwrap();
+        builder.build_return(Some(&result)).unwrap();
+        module.verify().unwrap();
+        assert_eq!(
+            execute(Compiled::new(&context, module, Linkage::Bitcode, None), &[]),
+            Ok(0)
+        );
+    }
+
+    #[test]
+    #[cfg(pyib_native_sort)]
     fn bitcode_can_resolve_the_native_sort_kernel() {
         // SIMD kernels must stay native so the module optimizer cannot erase
         // per-target ISA boundaries. A bitcode program still has to resolve

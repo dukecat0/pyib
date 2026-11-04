@@ -12,6 +12,23 @@ from test_packages import PYIB, ROOT, temporary_directory
 
 @unittest.skipUnless(PYIB.exists() and sys.platform != "win32", "requires Linux/macOS pyib")
 class StringSubclasses(unittest.TestCase):
+    def test_single_interpolation_preserves_formatted_subclass(self):
+        script = ROOT / "tests/cases/string_subclass_format.py"
+        expected = subprocess.run([sys.executable, str(script)], capture_output=True, timeout=15)
+        self.assertEqual(expected.returncode, 0, expected.stderr)
+        with temporary_directory() as directory:
+            for frontend in ("source-only", "bytecode"):
+                with self.subTest(frontend=frontend):
+                    env = dict(os.environ, PYIB_STRICT="1", PYIB_FRONTEND=frontend,
+                               PYIB_PYTHON=sys.executable, PYIB_GC_STRESS="1")
+                    binary = Path(directory) / frontend
+                    built = subprocess.run([str(PYIB), str(script), str(binary)], env=env,
+                                           capture_output=True, timeout=60)
+                    self.assertEqual(built.returncode, 0, built.stderr)
+                    actual = subprocess.run([str(binary)], env=env, capture_output=True, timeout=15)
+                    self.assertEqual((actual.returncode, actual.stdout, actual.stderr),
+                                     (expected.returncode, expected.stdout, expected.stderr))
+
     def test_native_modes(self):
         script = ROOT / "tests/cases/string_subclasses.py"
         expected = subprocess.run([sys.executable, str(script)], capture_output=True, timeout=15)
@@ -93,6 +110,21 @@ print(child, isinstance(child, Alias), isinstance(child, Child))
                                     PYIB_PYTHON="/nonexistent"), capture_output=True, timeout=15)
             self.assertEqual((actual.returncode, actual.stdout, actual.stderr),
                              (expected.returncode, expected.stdout, expected.stderr))
+
+    def test_aliased_builtin_base_has_specific_refusal(self):
+        with temporary_directory() as directory:
+            for assignments, base in [("Text = str\n", "Text"),
+                                      ("Text = str\nAlias = Text\n", "Alias")]:
+                with self.subTest(base=base):
+                    script = Path(directory) / "aliased.py"
+                    script.write_text(assignments + f"class S({base}): pass\nprint(S('x'))\n",
+                                      encoding="utf-8")
+                    env = dict(os.environ, PYIB_STRICT="1", PYIB_FRONTEND="bytecode",
+                               PYIB_PYTHON=sys.executable)
+                    actual = subprocess.run([str(PYIB), str(script), str(Path(directory) / "aliased")],
+                                            env=env, capture_output=True, timeout=60)
+                    self.assertNotEqual(actual.returncode, 0)
+                    self.assertIn(f"aliased native built-in base '{base}'".encode(), actual.stderr)
 
     def test_customizations_are_refused(self):
         sources = [

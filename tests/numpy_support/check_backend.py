@@ -8,6 +8,10 @@ import sys
 import tempfile
 import unittest
 
+# This file is also invoked directly, from outside the repository.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from native_toolchain import compiler_command
+
 ROOT = Path(__file__).resolve().parents[2]
 PROBE = r'''
 #include "numpy_blas.h"
@@ -108,7 +112,7 @@ class BackendTests(unittest.TestCase):
         path = cls.directory / (name + ".c")
         path.write_text(source)
         output = cls.directory / (name + (".so" if shared else ""))
-        args = [os.environ.get("CC", "cc"), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+        args = [*compiler_command(default="cc"), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
                 *shlex.split(os.environ.get("CFLAGS", "")), "-I" + str(ROOT / "runtime"), str(path)]
         args += [str(ROOT / "runtime" / item) for item in sources]
         if shared:

@@ -165,6 +165,60 @@ class TypingGuards(unittest.TestCase):
 
 @unittest.skipUnless(PYIB.exists() and sys.platform != "win32", "requires a Linux/macOS pyib build")
 class NativePackages(unittest.TestCase):
+    def test_source_only_package_reexport_aliases(self):
+        compiler = os.environ.get("PYIB_TEST_BINARY", str(PYIB))
+        env = dict(os.environ, PYIB_STRICT="1", PYIB_FRONTEND="source-only",
+                   PYIB_PYTHON="/nonexistent/source-reexports-must-not-use-python")
+        for key in ("PYIB_JIT_BITCODE", "PYIB_NO_BITCODE", "PYIB_EMIT_IR", "PYIB_TIMINGS"):
+            env.pop(key, None)
+        for layout in ("file", "package"):
+            for member in ("Counter", "double"):
+                with tempfile.TemporaryDirectory(prefix="pyib-source-reexports-") as directory:
+                    root = Path(directory)
+                    package = root / "shapes"
+                    package.mkdir()
+                    # These names differ only in case from the re-export. On
+                    # case-insensitive filesystems they must not be discovered
+                    # again as phantom shapes.Counter / shapes.double modules.
+                    module = "counter" if member == "Counter" else "DOUBLE"
+                    if layout == "file":
+                        implementation = package / (module + ".py")
+                    else:
+                        implementation = package / module / "__init__.py"
+                        implementation.parent.mkdir()
+                    implementation.write_text(
+                        "FACTOR = 2\nclass Counter:\n"
+                        "    def __init__(self, start=3):\n        self.value = start\n"
+                        "    def add(self, amount):\n        self.value += amount\n"
+                        "        return self.value\n"
+                        "def double(value):\n    return value * FACTOR\n")
+                    (package / "__init__.py").write_text(
+                        f"from .{module} import Counter, double\n")
+                    script = root / "packages.py"
+                    script.write_text(
+                        "from shapes import Counter as C, double as twice\n"
+                        "c = C()\nprint(c.add(4), c.value, twice(5))\n")
+                    reference = subprocess.run([sys.executable, str(script)], env=env,
+                                               capture_output=True, text=True, timeout=30)
+                    self.assertEqual((reference.returncode, reference.stdout, reference.stderr),
+                                     (0, "7 7 10\n", ""))
+                    for bare in (False, True):
+                        source = script.name if bare else str(script)
+                        for mode in ("aot", "jit"):
+                            with self.subTest(layout=layout, member=member, mode=mode, bare=bare):
+                                if mode == "aot":
+                                    binary = root / "native"
+                                    built = subprocess.run([compiler, source, str(binary)], cwd=root,
+                                                           env=env, capture_output=True, text=True, timeout=120)
+                                    self.assertEqual(built.returncode, 0, built.stderr)
+                                    command = [str(binary)]
+                                else:
+                                    command = [compiler, "--jit", source]
+                                actual = subprocess.run(command, cwd=root, env=env, capture_output=True,
+                                                        text=True, timeout=120)
+                                self.assertEqual((actual.returncode, actual.stdout, actual.stderr),
+                                                 (0, reference.stdout, ""))
+
     def test_build_interpreter_virtual_environment_is_used_with_no_site(self):
         import venv
         with temporary_directory() as directory:

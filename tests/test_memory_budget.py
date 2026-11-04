@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from native_toolchain import compiler_command
 ROOT=Path(__file__).resolve().parent.parent
 
 @unittest.skipUnless(sys.platform.startswith('linux') and shutil.which('cc'), 'Linux and a C compiler required')
@@ -15,7 +16,7 @@ class MemoryBudgetMonitorTests(unittest.TestCase):
     def setUpClass(cls):
         cls.temp=tempfile.TemporaryDirectory(prefix='pyib-rss-monitor-')
         directory=Path(cls.temp.name);cls.monitor=directory/'monitor';cls.allocate=directory/'allocate'
-        subprocess.run(['cc','-O2','-Wall','-Wextra','-Werror',str(ROOT/'benchmarks/goose_memory/rss_limit.c'),'-o',str(cls.monitor)],check=True,capture_output=True)
+        subprocess.run([*compiler_command(default='cc'),'-O2','-Wall','-Wextra','-Werror',str(ROOT/'benchmarks/goose_memory/rss_limit.c'),'-o',str(cls.monitor)],check=True,capture_output=True)
         source=directory/'allocate.c'
         source.write_text('''
 #include <stdlib.h>
@@ -28,7 +29,7 @@ int main(int argc, char **argv) {
  free((void *)p); return 0;
 }
 ''')
-        subprocess.run(['cc','-O2',str(source),'-o',str(cls.allocate)],check=True,capture_output=True)
+        subprocess.run([*compiler_command(default='cc'),'-O2',str(source),'-o',str(cls.allocate)],check=True,capture_output=True)
     @classmethod
     def tearDownClass(cls):cls.temp.cleanup()
     def run_job(self,args,limit=16384,timeout=5):

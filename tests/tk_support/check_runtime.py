@@ -7,6 +7,10 @@ import shutil
 import subprocess
 import sys
 
+# This file is also invoked directly, from outside the repository.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from native_toolchain import compiler_command
+
 
 def main():
     if not shutil.which('pkg-config'):
@@ -21,7 +25,7 @@ def main():
     artifacts.mkdir(exist_ok=True, parents=True)
     sanitize = os.environ.get('PYIB_SANITIZE') == '1' or os.environ.get('PYIB_TK_SANITIZE') == '1'
     binary = artifacts / ('runtime_sanitized' if sanitize else 'runtime')
-    command = shlex.split(os.environ.get('CC', 'cc')) + ['-O1', '-g', '-DHAVE_TCL=1', '-ffunction-sections', '-fdata-sections']
+    command = compiler_command(default='cc') + ['-O1', '-g', '-DHAVE_TCL=1', '-ffunction-sections', '-fdata-sections']
     if sanitize:
         command += ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']
     command += ['-I', str(root / 'runtime'), str(root / 'tests/tk_support/trace_runtime.c')]
