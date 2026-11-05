@@ -2625,3 +2625,17 @@ double pyib_array_matmul(double left, double right, double destination, int32_t 
     pyib_array_release(array_id_of(result));
     return destination;
 }
+
+void pyib_array_copy_to_buffer(double value, void *destination, size_t bytes) {
+    int32_t id = array_index(value);
+    size_t item = array_item_size(array_dtypes[id]);
+    int64_t count = array_size_at(id);
+    if (bytes != (size_t)count * item || (bytes && !destination)) array_fail("array: invalid buffer copy size");
+    if (!bytes) return;
+    if (array_is_contiguous(id)) {
+        memcpy(destination, (char *)array_data[id] + (size_t)array_offsets[id] * item, bytes);
+    } else for (int64_t i = 0; i < count; i++) {
+        memcpy((char *)destination + (size_t)i * item,
+               (char *)array_data[id] + (size_t)array_element_offset(id, i) * item, item);
+    }
+}

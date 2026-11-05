@@ -52,6 +52,11 @@ Python script, but in binary
 - Branches, loops, comprehensions, functions, closures and iteration-driven generators.
 - Classes, inheritance, properties, decorators, dataclasses and named tuples within the supported subset.
 - Exceptions, local/pure-Python package imports, selected standard-library APIs, native NumPy and Tcl/Tk.
+- Opt-in source compatibility for rebuilt C extensions through
+  [`pyib_capi.call`](DESIGN.md#c-api-compatibility); the full upstream NumPy
+  core and prebuilt CPython wheels remain unsupported. Rebuilt LAPACK real/complex QR and least-squares calls
+  work through the opt-in [NumPy source API](docs/numpy-capi-build.md).
+  Selected NumPy allocator and context-aware handler paths also compile and run.
 - Standalone output: unsupported features are refused or explicitly stubbed, never executed by a CPython fallback.
 
 See [Python support and exact limits](docs/python-support.md),
@@ -161,6 +166,15 @@ checks. `PYIB_CLANG_OPT` and `PYIB_PGO` apply only to executable mode, while
 
 Run the JIT regression checks after building with
 `python3.12 tests/run_jit.py` (also included in `tests/run_compare.py`).
+
+An optional compact IR backend loads lowered-body snapshots and analyzes their
+instruction mix in Goose or packed Rust, without rebuilding native Rust IR.
+Build it with `cargo build --release --features compact-ir`, then use
+`pyib --ir-snapshot script.py output.pysnap` and
+`pyib --ir-analyze=goose output.pysnap`. Rust analysis is the default.
+See [setup and limits](docs/goose-snapshot.md) and the
+[RSS-budget comparison](docs/goose-memory.md). Ordinary compilation and JIT
+execution use their existing paths and require no Goose installation.
 
 Audit native compatibility against the complete pinned CPython 3.12.3 test
 corpus with `make cpython-audit`. The runner separates suite import blockers,

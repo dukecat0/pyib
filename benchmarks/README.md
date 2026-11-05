@@ -9,6 +9,9 @@ GC-stress testing, rather than a separate unchecked workload corpus.
 | `bench_compare.py` | CPython / pyib / Codon whole-program time, compilation and binary size |
 | `bench_memory.py` | Peak RSS using the same workloads |
 | `bench_jit.py` | JIT launch-inclusive time separately from execution; optional preserved baseline |
+| `bench_goose_memory.py` | RSS-budget capacity and completion with ordinary/packed Rust controls |
+| `bench_goose_snapshot.py` | Real IR-body snapshots: indexed size, validation/loading, reconstruction and opcode traversal |
+| `bench_goose_layouts.py` | Pinned upstream mixed-record/tree workloads, compact Rust controls, per-process RSS |
 | `bench_architecture.py` | Interleaved baseline/current JIT launch and AOT compilation |
 | `bench_frontend.py` | Source versus bytecode startup on the same dictionary-literal input |
 | `bench_pgo.py` | Profile-guided versus ordinary AOT builds |
@@ -19,6 +22,7 @@ GC-stress testing, rather than a separate unchecked workload corpus.
 | `list_bulk/bench.py`, `list_bulk/bench.c` | Bulk-list primitives |
 | `scalarize/bench.py` | Preserved/current compiler comparison for virtual list updates |
 | `sort/bench.py` | Unmodified native list sort versus pinned SIMD/Powersort candidates; benchmark-only adapters |
+| `re2/bench.py` | pyib / Google RE2 regex compilation, first-match and warmed matching; see [setup and recorded results](re2/README.md) |
 | `bench_summary.py` | Summarizes hyperfine JSON exports |
 
 `_support.py` owns the small shared reporting, Codon-linking, source-hashing,
@@ -49,6 +53,10 @@ Generated outputs remain under the existing ignored `tests/.bench*` and
 `tests/.pyib_artifacts` locations so preserved compilers and historical samples
 are not moved or deleted. `make bench` clears only its own
 `tests/.bench/hyperfine/` exports, not other benchmark results.
+
+The standalone RE2 comparison needs no Cargo build. Its pinned C++ dependencies
+and build outputs live under `tests/.bench/re2/`; historical samples are kept in
+`benchmarks/re2/results/` rather than mixed with new runs.
 
 See [performance methods and records](../DESIGN.md#performance) and
 [NumPy matmul measurements](../docs/numpy-benchmarks.md). Check outputs before

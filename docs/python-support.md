@@ -185,7 +185,9 @@ compatibility.
 - Regular and namespace packages, relative imports, source encoding cookies, and
   `from package import submodule`, including retaining that submodule's native
   initializer and dependencies. Binary extension modules and sourceless bytecode
-  receive explicit diagnostics. Arbitrary import hooks and zip packages are not
+  receive explicit diagnostics. Rebuilt C extensions can opt into static linkage
+  and copied-value calls through the separate
+  [C API compatibility interface](../DESIGN.md#c-api-compatibility). Arbitrary import hooks and zip packages are not
   supported by this source loader.
 - Statically false `typing.TYPE_CHECKING` branches removed before import discovery.
   Conflicting bindings disable this transformation; runtime typing expressions

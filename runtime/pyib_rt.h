@@ -41,6 +41,23 @@
 #include "arrays.h"
 #include "numpy_dtype.h"
 
+/* Source-compatible C extension calls use copied values; capi/pyib_capi.h
+ * owns the C embedding API. Failures at this Python boundary terminate. */
+double pyib_capi_call(double module, int32_t module_tag, double name,
+                      int32_t name_tag, double arguments, int32_t arguments_tag,
+                      int32_t *out_tag);
+double pyib_capi_call_keywords(double module, int32_t module_tag, double name,
+                               int32_t name_tag, double arguments, int32_t arguments_tag,
+                               double keywords, int32_t keywords_tag, int32_t *out_tag);
+double pyib_capi_call_numpy(double module, int32_t module_tag, double name,
+                            int32_t name_tag, double arguments, int32_t arguments_tag,
+                            double keywords, int32_t keywords_tag, int32_t *out_tag);
+double pyib_capi_scalar_operand(double value, int32_t tag, int32_t *out_tag);
+double pyib_capi_call_numpy_typed(double module, int32_t module_tag, double name,
+                                 int32_t name_tag, double arguments, int32_t arguments_tag,
+                                 double keywords, int32_t keywords_tag, double array_dtypes,
+                                 int32_t dtypes_tag, int32_t *out_tag);
+
 /* ---------------------------------------------------------------- strings */
 
 /* The string table. Every `TAG_STRING` value is an index into these two

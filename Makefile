@@ -1,4 +1,4 @@
-.PHONY: test test-tools bench bench-jit bench-numpy compare compare-all compare-mem compare-mem-all bench-runtime cpython-audit python-compat
+.PHONY: test-compact-ir test-goose-snapshot bench-goose-snapshot bench-goose-memory test test-tools bench bench-jit bench-numpy compare compare-all compare-mem compare-mem-all bench-runtime cpython-audit python-compat
 
 # Override with e.g. make python-compat PYTHON=python3.14.
 PYTHON ?= python3.12
@@ -82,3 +82,20 @@ bench-jit:
 
 bench-numpy:
 	$(PYTHON) benchmarks/bench_numpy_matmul.py
+
+# Optional compact IR storage/analysis. No Goose dependency in normal builds.
+test-compact-ir:
+	cargo build --locked --release --features compact-ir
+	$(PYTHON) tests/run_compact_ir.py
+	cargo test --locked --release --features compact-ir compact_ir::tests::owner_thread_and_repeated_calls -- --ignored --exact --test-threads=1
+
+test-goose-snapshot:
+	$(PYTHON) tools/generate_goose_snapshot.py --check
+	cargo test --locked --release ir_snapshot::tests::schema_roundtrip_and_envelope_guards -- --exact
+	cargo test --locked --release ir_snapshot::tests::roundtrip_conformance_and_benchmark -- --ignored --exact --test-threads=1
+
+bench-goose-snapshot:
+	$(PYTHON) benchmarks/bench_goose_snapshot.py
+
+bench-goose-memory:
+	$(PYTHON) benchmarks/bench_goose_memory.py

@@ -52,12 +52,13 @@ class Terminal(unittest.TestCase):
                 master, slave = os.openpty()
                 try:
                     proc = subprocess.Popen(command, env=env, stdout=slave, stderr=slave)
-                    os.close(slave)
-                    slave = None
+                    # macOS can discard unread PTY output when the last slave
+                    # descriptor closes. Keep our copy alive until the bounded
+                    # fixture exits and its output has been drained.
                     try:
                         self.assertEqual(proc.wait(timeout=60), 0)
                         data = b""
-                        while True:
+                        while select.select([master], [], [], 0)[0]:
                             try:
                                 chunk = os.read(master, 4096)
                             except OSError as error:

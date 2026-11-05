@@ -1,5 +1,74 @@
 use super::*;
 
+/// `pop` on an unsettled builtin receiver. In particular, a dictionary stored
+/// on an object used by a hidden operator need not have an inferred attribute
+/// tag. Test the runtime tag before interpreting its handle as a list index.
+pub(crate) fn emit_dict_or_list_pop<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    receiver: RuntimeValue<'ctx>,
+    args: Vec<StackValueInfo<'ctx>>,
+) -> Result<(), String> {
+    if args.len() > 2 {
+        return Err(error_at(instruction, "pop expects at most two arguments"));
+    }
+    let function = state.builder.get_insert_block().and_then(|b| b.get_parent())
+        .ok_or_else(|| error_at(instruction, "no current function for pop dispatch"))?;
+    let dict_bb = state.context.append_basic_block(function, "pop_dict");
+    let list_bb = state.context.append_basic_block(function, "pop_list");
+    let bad_bb = state.context.append_basic_block(function, "pop_bad_receiver");
+    let after_bb = state.context.append_basic_block(function, "pop_dispatched");
+    let value_ptr = entry_alloca(state, state.f64_type, "pop_dispatch_value")?;
+    let tag_ptr = entry_alloca(state, state.i32_type, "pop_dispatch_tag")?;
+    state.builder.build_switch(receiver.tag(), bad_bb, &[
+        (tag_const(state, TAG_DICT), dict_bb),
+        (tag_const(state, TAG_LIST), list_bb),
+    ]).map_err(builder_error)?;
+    state.builder.position_at_end(bad_bb);
+    if state.uses_exceptions {
+        emit_raise_builtin(state, unit, instruction, EXC_CODE_ATTRIBUTE, "object has no such attribute")?;
+    } else {
+        emit_trap(state, "pyib: object has no such attribute")?;
+    }
+    for (block, is_dict) in [(dict_bb, true), (list_bb, false)] {
+        state.builder.position_at_end(block);
+        if (is_dict && args.is_empty()) || (!is_dict && args.len() > 1) {
+            let message = if is_dict {
+                "dict.pop() needs at least one argument"
+            } else {
+                "list.pop() takes at most one argument"
+            };
+            if state.uses_exceptions {
+                emit_raise_builtin(state, unit, instruction, EXC_CODE_TYPE, message)?;
+            } else {
+                emit_trap(state, message)?;
+            }
+            continue;
+        }
+        // Reuse the checked dictionary operation and the ordinary list pops;
+        // neither arm may interpret a handle owned by the other table.
+        let result = if is_dict {
+            push_value(state, unit, RuntimeValue::new(receiver.payload(), tag_const(state, TAG_DICT)))?;
+            emit_dict_method(state, unit, instruction, "pop", args.clone())?;
+            pop_value(state, unit)?
+        } else if args.is_empty() {
+            emit_list_pop_value(state, unit, instruction, receiver)?
+        } else {
+            emit_list_pop_at_index(state, unit, receiver, args[0].runtime)?
+        };
+        state.builder.build_store(value_ptr, result.payload()).map_err(builder_error)?;
+        state.builder.build_store(tag_ptr, result.tag()).map_err(builder_error)?;
+        state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+    }
+    state.builder.position_at_end(after_bb);
+    let value = state.builder.build_load(state.f64_type, value_ptr, "pop_dispatch_result")
+        .map_err(builder_error)?.into_float_value();
+    let tag = state.builder.build_load(state.i32_type, tag_ptr, "pop_dispatch_result_tag")
+        .map_err(builder_error)?.into_int_value();
+    push_value(state, unit, RuntimeValue::new(value, tag))
+}
+
 pub(crate) fn emit_build_map<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,

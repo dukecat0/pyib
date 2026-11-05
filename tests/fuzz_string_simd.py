@@ -16,6 +16,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from native_toolchain import compiler_command, runtime_dependencies
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -171,6 +172,7 @@ def frame(text):
 
 
 def semantic_checks(cc, flags, out, source):
+    dependency_flags, dependency_sources = runtime_dependencies(ROOT)
     sanitize = os.environ.get("PYIB_SANITIZE") == "1"
     sanitizer_flags = (["-fsanitize=address,undefined,float-cast-overflow",
                         "-fno-sanitize-recover=all", "-fno-omit-frame-pointer"]
@@ -179,11 +181,11 @@ def semantic_checks(cc, flags, out, source):
     runtime = [p for p in sorted((ROOT / "runtime").glob("*.c"))
                if p.name != "strings.c"]
     subprocess.run([
-        *cc, *flags, "-O2", "-g", "-UNDEBUG", *sanitizer_flags,
+        *cc, *flags, *dependency_flags, "-O2", "-g", "-UNDEBUG", *sanitizer_flags,
         "-ffunction-sections", "-fdata-sections",
         "-Wl,-dead_strip" if sys.platform == "darwin" else "-Wl,--gc-sections",
         "-I", str(ROOT / "runtime"), str(ROOT / "tests/string_simd/check.c"),
-        str(source), *map(str, runtime),
+        str(source), *map(str, runtime), *dependency_sources,
         *shlex.split(os.environ.get("LDFLAGS", "")), "-lm", "-o", str(binary),
     ], check=True)
     cases = list(fixtures())
@@ -228,7 +230,7 @@ def main():
     args = parser.parse_args()
     if args.codegen_only and args.semantics_only:
         parser.error("choose at most one of --codegen-only and --semantics-only")
-    cc = shlex.split(os.environ.get("CC", "clang"))
+    cc = compiler_command()
     flags = compiler_flags(args.arch)
     with tempfile.TemporaryDirectory(prefix="pyib-string-simd-") as directory:
         if not args.semantics_only:

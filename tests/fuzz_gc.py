@@ -9,10 +9,12 @@ from pathlib import Path
 import shlex
 import subprocess
 import sys
+from native_toolchain import compiler_command, runtime_dependencies
 
 
 def main():
     root = Path(__file__).resolve().parents[1]
+    dependency_flags, dependency_sources = runtime_dependencies(root)
     out = root / "tests/.pyib_artifacts/gc"
     out.mkdir(parents=True, exist_ok=True)
     flags = []
@@ -21,11 +23,12 @@ def main():
                  "-fno-sanitize-recover=all", "-fno-omit-frame-pointer"]
     binary = out / "check"
     subprocess.run([
-        os.environ.get("CC", "clang"), "-O2", "-g", *flags,
+        *compiler_command(), *dependency_flags, "-O2", "-g", *flags,
         "-ffunction-sections", "-fdata-sections",
         "-Wl,-dead_strip" if sys.platform == "darwin" else "-Wl,--gc-sections",
         "-I", str(root / "runtime"), str(root / "tests/gc/check.c"),
         *[str(p) for p in sorted((root / "runtime").glob("*.c")) if p.name != "collect.c"],
+        *dependency_sources,
         *shlex.split(os.environ.get("LDFLAGS", "")),
         "-lm", "-o", str(binary),
     ], check=True)

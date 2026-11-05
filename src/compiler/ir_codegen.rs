@@ -951,6 +951,9 @@ fn format_spec_text<'a>(func: &'a ir::Func, id: ir::ValueId) -> Option<&'a str> 
     func.blocks.iter().flat_map(|block| block.insts.iter()).find_map(|inst| {
         match inst {
             ir::Inst::Const { dst, value: ir::Const::Str(text) } if *dst == id => Some(text.as_str()),
+            // CPython 3.12 encodes the empty spec in f"{value:}" as
+            // BUILD_STRING 0, not LOAD_CONST "". It is still a constant spec.
+            ir::Inst::BuildString { dst, parts } if *dst == id && parts.is_empty() => Some(""),
             _ => None,
         }
     })
@@ -7225,7 +7228,8 @@ fn emit_inst<'ctx>(
                     RuntimeValue::new(id, tag_const(state, TAG_COMPLEX))
                 }
                 ir::Builtin::Abs => {
-                    refuse_bigint(state, bound[0].runtime, "abs()")?;
+                    let operand = super::ops::emit_capi_scalar_operand(state, bound[0])?;
+                    refuse_bigint(state, operand.runtime, "abs()")?;
                     // `abs(z)` is the magnitude -- a plain number, hypot of the
                     // two parts.
                     if known_tag_of(tags.tag(args[0])) == Some(TAG_COMPLEX) {
@@ -7246,9 +7250,9 @@ fn emit_inst<'ctx>(
                         let kind = match known_tag_of(tags.tag(args[0])) {
                             Some(TAG_INT) | Some(TAG_BOOL) => tag_const(state, TAG_INT),
                             Some(TAG_FLOAT) => tag_const(state, TAG_FLOAT),
-                            _ => bound[0].runtime.tag(),
+                            _ => operand.runtime.tag(),
                         };
-                        let value = bound[0].runtime.payload();
+                        let value = operand.runtime.payload();
                         let neg = state
                             .builder
                             .build_float_neg(value, "ir_abs_neg")

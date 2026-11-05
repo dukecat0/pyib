@@ -122,9 +122,33 @@ fn sanitizing() -> bool {
 
 const RUNTIME_SOURCES: &[&str] = &[
     "runtime/bigint.c",
+    "runtime/capi.c",
+    "runtime/capi_memory.c",
+    "runtime/capi_diagnostics.c",
+    "runtime/capi_context.c",
+    "runtime/capi_args.c",
+    "runtime/capi_calls.c",
+    "runtime/capi_protocol.c",
+    "runtime/capi_exceptions.c",
+    "runtime/capi_slice.c",
+    "runtime/capi_hash.c",
+    "runtime/capi_thread.c",
+    "runtime/capi_time.c",
+    "runtime/capi_unicode.c",
+    "runtime/capi_unicode_writer.c",
+    "runtime/capi_repr.c",
+    "runtime/capi_format.c",
+    "runtime/capi_bytes.c",
+    "runtime/capi_dict.c",
+    "runtime/capi_buffer.c",
+    "runtime/capi_types.c",
+    "runtime/capi_ndarray.c",
+    "runtime/capi_bridge.c",
     "runtime/pool.c",
     "runtime/strings.c",
     "runtime/shortest_float.c",
+    "runtime/format_number.c",
+    "runtime/unicode_printable.c",
     "runtime/print.c",
     "runtime/equal.c",
     "runtime/trap.c",
@@ -284,6 +308,11 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(pyib_tk)");
     println!("cargo::rustc-check-cfg=cfg(pyib_readline)");
     println!("cargo::rustc-check-cfg=cfg(pyib_readline_editline)");
+    println!("cargo::rustc-check-cfg=cfg(pyib_native_sort)");
+
+    if native_sort_enabled() {
+        println!("cargo:rustc-cfg=pyib_native_sort");
+    }
 
     if sanitizing() {
         println!("cargo:rustc-cfg=pyib_sanitize");

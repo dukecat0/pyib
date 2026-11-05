@@ -304,6 +304,9 @@ fn compile_units_inner<'ctx>(
         .filter(|name| !name.starts_with("__") && !name.starts_with("$pyib$"))
         .collect();
     resolve_class_bases(&mut classes, &aliases, &module_refs);
+    // Recognized builtin aliases need the specific unsupported-base refusal,
+    // not the generic runtime-binding diagnostic below (e.g. Text = str).
+    check_builtin_subclassing(units, &mut classes)?;
     for (name, info) in &classes {
         if let Some(base) = info.bases.iter().find(|base|
             runtime_class_bindings.contains(*base) || declarations.globals.contains(*base)) {
@@ -315,7 +318,6 @@ fn compile_units_inner<'ctx>(
     // attributes its base's `__init__` sets.
     assign_attribute_slots(units, &mut classes);
     check_enum_subclassing(&classes)?;
-    check_builtin_subclassing(units, &mut classes)?;
     check_thread_local_classes(&mut classes)?;
     check_enum_dynamic_hooks(&classes)?;
     for name in &runtime_class_bindings {
@@ -1416,6 +1418,10 @@ fn compile_units_inner<'ctx>(
     // place -- see `ir::Program`. Built once, from the same units the compile
     // uses, and read by every unit's emission below as well as by the report.
     let ir_timer = crate::telemetry::Span::new("ir_and_analyses");
+    #[cfg(all(any(test, feature = "compact-ir"), target_os = "linux", target_pointer_width = "64"))]
+    if crate::ir_snapshot::capture_lowered(&units, &state.symbols, source.map(|s| &s.funcs)) {
+        return Err(crate::ir_snapshot::CAPTURED.into());
+    }
     let ir_program = crate::ir::Program::lower_with_optimizations(
         &units,
         &state.symbols,

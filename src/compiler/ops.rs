@@ -559,6 +559,22 @@ fn operator_dunders(symbol: &str) -> Option<(&'static str, &'static str)> {
 /// did. Codon's `chaos` is the program this is for: a `GVector` with `__add__`,
 /// `__sub__`, `__mul__` and `__rmul__ = __mul__`, all reached through values
 /// the lattice cannot name.
+pub(crate) fn emit_capi_scalar_operand<'ctx>(
+    state: &mut CompilerState<'ctx>, mut value: StackValueInfo<'ctx>,
+) -> Result<StackValueInfo<'ctx>, String> {
+    if !state.import_names.values().any(|module| module == "pyib_capi")
+        || known_tag_of(value).is_some_and(|tag| tag != TAG_ARRAY)
+    { return Ok(value); }
+    let tag = entry_alloca(state, state.i32_type, "capi_scalar_tag")?;
+    let payload = state.builder.build_call(state.rt.get("pyib_capi_scalar_operand"),
+        &[value.runtime.payload().into(), value.runtime.tag().into(), tag.into()], "capi_scalar")
+        .map_err(builder_error)?.try_as_basic_value().basic()
+        .ok_or("capi scalar conversion returned void")?.into_float_value();
+    let kind = state.builder.build_load(state.i32_type, tag, "capi_scalar_kind")
+        .map_err(builder_error)?.into_int_value();
+    value.runtime = RuntimeValue::new(payload, kind); value.known_tag = None; Ok(value)
+}
+
 pub(crate) fn emit_binary_op<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
@@ -567,6 +583,8 @@ pub(crate) fn emit_binary_op<'ctx>(
 ) -> Result<(), String> {
     let rhs = pop_value_info(state, unit)?;
     let lhs = pop_value_info(state, unit)?;
+    let lhs = emit_capi_scalar_operand(state, lhs)?;
+    let rhs = emit_capi_scalar_operand(state, rhs)?;
 
     // Bytes have their own immutable tag. Until byte arithmetic is modeled,
     // refuse it explicitly rather than performing arithmetic on list row ids.
@@ -1736,6 +1754,8 @@ pub(crate) fn emit_compare_op_with<'ctx>(
 ) -> Result<(), String> {
     let rhs_info = pop_value_info(state, unit)?;
     let lhs_info = pop_value_info(state, unit)?;
+    let lhs_info = emit_capi_scalar_operand(state, lhs_info)?;
+    let rhs_info = emit_capi_scalar_operand(state, rhs_info)?;
     let rhs = rhs_info.runtime;
     let lhs = lhs_info.runtime;
 

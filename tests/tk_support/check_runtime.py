@@ -7,6 +7,10 @@ import shutil
 import subprocess
 import sys
 
+# This file is also invoked directly, from outside the repository.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from native_toolchain import compiler_command, runtime_dependencies
+
 
 def main():
     if not shutil.which('pkg-config'):
@@ -17,15 +21,17 @@ def main():
         print('SKIP native Tcl lifetime checks: Tcl/Tk development packages unavailable')
         return 0
     root = Path(__file__).resolve().parents[2]
+    dependency_flags, dependency_sources = runtime_dependencies(root)
     artifacts = root / 'tests/.pyib_artifacts/tk_variables'
     artifacts.mkdir(exist_ok=True, parents=True)
     sanitize = os.environ.get('PYIB_SANITIZE') == '1' or os.environ.get('PYIB_TK_SANITIZE') == '1'
     binary = artifacts / ('runtime_sanitized' if sanitize else 'runtime')
-    command = shlex.split(os.environ.get('CC', 'cc')) + ['-O1', '-g', '-DHAVE_TCL=1', '-ffunction-sections', '-fdata-sections']
+    command = compiler_command(default='cc') + dependency_flags + ['-O1', '-g', '-DHAVE_TCL=1', '-ffunction-sections', '-fdata-sections']
     if sanitize:
         command += ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']
     command += ['-I', str(root / 'runtime'), str(root / 'tests/tk_support/trace_runtime.c')]
     command += [str(p) for p in sorted((root / 'runtime').glob('*.c')) if p.name != 'collect.c']
+    command += list(map(str, dependency_sources))
     command += shlex.split(package.stdout) + shlex.split(os.environ.get('LDFLAGS', ''))
     command += ['-Wl,-dead_strip' if sys.platform == 'darwin' else '-Wl,--gc-sections', '-lm', '-o', str(binary)]
     subprocess.run(command, check=True)

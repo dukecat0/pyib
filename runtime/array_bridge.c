@@ -211,6 +211,18 @@ double pyib_numpy_scalar_number(double value, int32_t tag) {
     return value;
 }
 
+/* Extension containers can return native NumPy scalar handles. This remains
+ * in the native table bridge so ordinary JIT code never pulls in C API TLS. */
+double pyib_capi_scalar_operand(double value, int32_t tag, int32_t *out_tag) {
+    *out_tag = tag;
+    if (tag != PYIB_TAG_ARRAY) return value;
+    double number = pyib_array_scalar_value(value); /* Checks int64 precision. */
+    int32_t dtype = pyib_array_dtype(value);
+    *out_tag = dtype == PYIB_DTYPE_BOOL ? PYIB_TAG_BOOL :
+        dtype == PYIB_DTYPE_I64 || dtype == PYIB_DTYPE_I8 ? PYIB_TAG_INT : PYIB_TAG_FLOAT;
+    return number;
+}
+
 static double tuple_index(double id, double index, int32_t tag) {
     if (tag != PYIB_TAG_TUPLE) pyib_array_trap("numpy: tuple indexing requires integer axes");
     int32_t tuple = pyib_list_index(index);

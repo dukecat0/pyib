@@ -9,10 +9,12 @@ from pathlib import Path
 import shlex
 import subprocess
 import sys
+from native_toolchain import compiler_command, runtime_dependencies
 
 
 def main():
     root = Path(__file__).resolve().parents[1]
+    dependency_flags, dependency_sources = runtime_dependencies(root)
     # Its own directory: tests/cases/thread_local.py compiles to an artifact of the
     # same name, and one path cannot be both a file and a directory.
     output = root / "tests/.pyib_artifacts/thread_local_runtime"
@@ -23,11 +25,12 @@ def main():
                  "-fno-sanitize-recover=all", "-fno-omit-frame-pointer"]
     binary = output / "check"
     subprocess.run([
-        os.environ.get("CC", "clang"), "-std=gnu11", "-O2", "-g", "-pthread", *flags,
+        *compiler_command(), *dependency_flags, "-std=gnu11", "-O2", "-g", "-pthread", *flags,
         "-ffunction-sections", "-fdata-sections",
         "-Wl,-dead_strip" if sys.platform == "darwin" else "-Wl,--gc-sections",
         "-I", str(root / "runtime"), str(root / "tests/thread_local/check.c"),
         *[str(path) for path in sorted((root / "runtime").glob("*.c"))],
+        *dependency_sources,
         *shlex.split(os.environ.get("LDFLAGS", "")), "-lm", "-o", str(binary),
     ], check=True, timeout=120)
     env = dict(os.environ)

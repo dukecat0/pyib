@@ -1038,7 +1038,8 @@ pub(crate) fn emit_list_method<'ctx>(
     name: &str,
     args: Vec<StackValueInfo<'ctx>>,
 ) -> Result<(), String> {
-    let receiver = pop_value(state, unit)?;
+    let receiver_info = pop_value_info(state, unit)?;
+    let receiver = receiver_info.runtime;
     match name {
         "append" => {
             if args.len() != 1 {
@@ -1048,6 +1049,11 @@ pub(crate) fn emit_list_method<'ctx>(
             push_number(state, unit, state.f64_type.const_float(0.0))
         }
         "pop" => {
+            // An attribute read or a mixed caller can hide a dictionary's tag
+            // from inference. The shared name is not proof of list storage.
+            if state.uses_dict && receiver_info.known_tag.is_none() {
+                return emit_dict_or_list_pop(state, unit, instruction, receiver, args);
+            }
             if args.len() > 1 {
                 return Err(error_at(instruction, "pop expects at most one argument"));
             }
@@ -1460,6 +1466,36 @@ pub(crate) fn emit_len_value<'ctx>(
     value: StackValueInfo<'ctx>,
 ) -> Result<FloatValue<'ctx>, String> {
     super::ir_codegen::refuse_bigint(state, value.runtime, "len()")?;
+    if value.known_tag.or_else(|| value.runtime.tag().get_zero_extended_constant()).is_none()
+        && state.import_names.values().any(|module| module == "pyib_capi")
+    {
+        let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
+            .ok_or("missing function for extension array length")?;
+        let array_bb = state.context.append_basic_block(function, "len_extension_array");
+        let other_bb = state.context.append_basic_block(function, "len_extension_other");
+        let done_bb = state.context.append_basic_block(function, "len_extension_done");
+        let slot = entry_alloca(state, state.f64_type, "extension_length")?;
+        let is_array = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+            value.runtime.tag(), tag_const(state, TAG_ARRAY), "len_extension_is_array").map_err(builder_error)?;
+        state.builder.build_conditional_branch(is_array, array_bb, other_bb).map_err(builder_error)?;
+        state.builder.position_at_end(array_bb);
+        let length = emit_shape_at(state, value.runtime.payload(), 0)?.payload();
+        state.builder.build_store(slot, length).map_err(builder_error)?;
+        state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
+        state.builder.position_at_end(other_bb);
+        let length = emit_len_nonarray(state, unit, value)?;
+        state.builder.build_store(slot, length).map_err(builder_error)?;
+        state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
+        state.builder.position_at_end(done_bb);
+        return state.builder.build_load(state.f64_type, slot, "extension_length_result")
+            .map_err(builder_error).map(|value| value.into_float_value());
+    }
+    emit_len_nonarray(state, unit, value)
+}
+
+fn emit_len_nonarray<'ctx>(
+    state: &mut CompilerState<'ctx>, unit: &UnitState<'ctx>, value: StackValueInfo<'ctx>,
+) -> Result<FloatValue<'ctx>, String> {
     if known_or_const_tag(value, TAG_STRING) {
         if let Some(id) = value
             .known_string_id

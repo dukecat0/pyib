@@ -55,6 +55,50 @@ impl LinkPlan {
                 "ir",
             ])
             .arg(ir_path);
+        if let Some(spec) = env::var_os("PYIB_CAPI_MODULES") {
+            if runtime != runtime::Linkage::Archive {
+                return Err("C extension objects require archive runtime linkage".into());
+            }
+            let modules: std::collections::BTreeMap<String, PathBuf> =
+                serde_json::from_str(spec.to_str().ok_or("PYIB_CAPI_MODULES must be UTF-8 JSON")?)
+                    .map_err(|err| format!("PYIB_CAPI_MODULES must be a JSON object mapping module names to C source/object paths: {err}"))?;
+            let mut registration = String::from("#include <Python.h>\n#include <stdlib.h>\n");
+            for (name, path) in &modules {
+                if !valid_c_module_name(name) {
+                    return Err(format!(
+                        "invalid C extension module name: {name:?}; use an ASCII identifier"
+                    )
+                    .into());
+                }
+                if !path.is_file() {
+                    return Err(format!(
+                        "C extension source/object does not exist: {}",
+                        path.display()
+                    )
+                    .into());
+                }
+                registration.push_str(&format!("extern PyObject *PyInit_{name}(void);\n"));
+            }
+            registration.push_str(
+                "__attribute__((constructor)) static void pyib_register_c_extensions(void) {\n",
+            );
+            for name in modules.keys() {
+                registration.push_str(&format!("if (PyImport_AppendInittab(\"{name}\", PyInit_{name}) < 0) {{ PyErr_Print(); exit(1); }}\n"));
+            }
+            registration.push_str("}\n");
+            command
+                .args(["-x", "none", "-I"])
+                .arg(runtime::capi_include_path()?);
+            command.arg("-I").arg(runtime::capi_include_path()?.join("numpy-source"));
+            command.arg(runtime::materialize(
+                registration.as_bytes(),
+                "capi-register",
+                "c",
+            )?);
+            for path in modules.values() {
+                command.arg(fs::canonicalize(path)?);
+            }
+        }
         if runtime == runtime::Linkage::Archive || needs.native_sort {
             // -x is sticky. Bitcode programs only extract the table-free
             // native SIMD members; their ordinary C runtime stays in the IR.
@@ -95,6 +139,14 @@ impl LinkPlan {
         command.args(&self.args).arg("-o").arg(output);
         command
     }
+}
+
+fn valid_c_module_name(name: &str) -> bool {
+    let mut chars = name.bytes();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
 pub(crate) fn build_executable(
@@ -270,12 +322,24 @@ fn tcl_link_args() -> Option<Vec<String>> {
             }
         }
     }
+    // Finding a Homebrew library is only useful if the linker also receives
+    // its directory. Package tools may be absent from a compiled program's
+    // launch environment even when the dylibs used at build time still exist.
+    for prefix in ["/opt/homebrew/opt/tcl-tk", "/usr/local/opt/tcl-tk"] {
+        let lib = format!("{prefix}/lib");
+        if Path::new(&format!("{lib}/libtcl8.6.dylib")).is_file()
+            && Path::new(&format!("{lib}/libtk8.6.dylib")).is_file()
+            && !args.contains(&lib)
+        {
+            args.push("-L".to_owned());
+            args.push(lib);
+        }
+    }
     let has_tcl = args.iter().any(|a| a.contains("tcl-tk"))
         || Command::new("pkg-config")
             .args(["--exists", "tcl"])
             .output()
-            .is_ok_and(|o| o.status.success())
-        || Path::new("/opt/homebrew/opt/tcl-tk/lib/libtcl8.6.dylib").exists();
+            .is_ok_and(|o| o.status.success());
     if !has_tcl {
         return None;
     }
