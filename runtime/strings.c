@@ -192,7 +192,7 @@ __attribute__((noinline)) static int32_t str_fresh_row(void) {
     pyib_string_gens[id] = 0;
     pyib_string_hashes[id] = 0;
     pyib_next_string_id = id + 1;
-    pyib_gc_allocated++;
+    pyib_gc_add_allocation_debt(1);
     return id;
 }
 
@@ -2835,6 +2835,8 @@ double pyib_str_of(double value, int32_t tag) {
     case PYIB_TAG_PATH:
         return value;
 
+    case PYIB_TAG_BIGINT:
+        return pyib_bigint_to_string(value);
     case PYIB_TAG_INT: {
         /* Stack first, then a buffer the size of the digits -- see
          * `pyib_str_from_number` for why. */

@@ -280,6 +280,19 @@ int32_t pyib_gc_disabled = 0;
  * retains everything collects rarely instead of collecting constantly and
  * freeing nothing. */
 int32_t pyib_gc_allocated = 0;
+
+/* BigInt rows have variable-size limbs. Accrue saturating allocation debt in
+ * 64-byte units, but never collect here: generated safepoints own root spills. */
+void pyib_gc_note_allocation(size_t bytes) {
+    size_t debt = bytes / 64 + (bytes % 64 != 0);
+    if (debt == 0) debt = 1;
+    pyib_gc_add_allocation_debt(debt);
+}
+
+/* Generated generator/exception rows use the same saturating policy. */
+void pyib_gc_note_object_allocation(void) {
+    pyib_gc_add_allocation_debt(1);
+}
 /* Not static any more: generated code reads it to decide whether a safepoint is
  * worth taking, so the two calls a loop header used to make unconditionally --
  * a root push per live value and `pyib_gc_safepoint` itself -- now happen only
@@ -463,6 +476,9 @@ static void mark_value(PyibMarks *marks, double value, int32_t tag) {
      * NaN, infinity or negative numbers, none of which is an unsigned id. */
     int32_t id;
     switch (tag) {
+    case PYIB_TAG_BIGINT:
+        pyib_bigint_gc_mark(value);
+        return;
     case PYIB_TAG_MATCH:
     case PYIB_TAG_PATTERN:
         pyib_re_gc_trace(value, tag, mark_retained, marks);
@@ -960,8 +976,9 @@ static void collect(void) {
     };
 
     pyib_re_gc_begin();
+    pyib_bigint_gc_begin();
     mark_roots(&marks);
-    int32_t live = sweep(&marks) + pyib_re_gc_sweep();
+    int32_t live = sweep(&marks) + pyib_re_gc_sweep() + pyib_bigint_gc_sweep();
 
     /* Collect again once allocation has produced as much as survived, with a
      * floor so a small program does not collect on every handful of rows.

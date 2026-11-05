@@ -210,6 +210,9 @@ pub(crate) fn return_tag_to_abstract(tag: u64) -> AbstractType {
 }
 
 pub(crate) fn abstract_const_type(instruction: &PyInstruction) -> AbstractType {
+    if crate::numeric::bigint_decimal(&instruction.argval).is_some() {
+        return AbstractType::Top;
+    }
     match &instruction.argval {
         JsonValue::String(value) if !value.starts_with("<code object ") => AbstractType::String,
         JsonValue::Bool(_) => AbstractType::Bool,
@@ -278,10 +281,10 @@ pub(crate) fn resolve_call_target(
 
 /// Operations that can take two in-range integers out of range.
 ///
-/// `//`, `%` and the bitwise operators cannot grow a magnitude, and `/` is true
-/// division, whose result is a float in Python and so exactly the double that
-/// was computed. `<<` would belong here, but the emitter rejects it outright --
-/// `binary operator '<<' is not supported` -- so a shift never reaches a check.
+/// This marks the checked +, - and * family, not every operation that can
+/// promote. // and % use their own exact, normalizing helper (legacy wide
+/// operands and i64::MIN / -1 preclude claiming an inline integer result).
+/// Keep them out of `integer_ops`, which also drives the legacy 53-bit check.
 pub(crate) fn is_magnitude_growing_op(symbol: &str) -> bool {
     matches!(symbol.trim(), "+" | "+=" | "-" | "-=" | "*" | "*=")
 }
@@ -348,12 +351,11 @@ pub(crate) fn transfer_instruction(
         }
         "UNARY_NEGATIVE" => {
             let value = pop_stack(state);
-            // Negation cannot leave the range its operand was already in, so an
-            // int stays an int and needs no check of its own.
+            // Negating the legacy inline i64 minimum promotes to a heap int.
             state.stack.push(match value {
-                AbstractType::Integer => AbstractType::Integer,
+                AbstractType::Integer => AbstractType::Top,
                 AbstractType::Float => AbstractType::Float,
-                AbstractType::Number => AbstractType::Number,
+                AbstractType::Number => AbstractType::Top,
                 _ => AbstractType::Top,
             });
         }
@@ -388,10 +390,8 @@ pub(crate) fn transfer_instruction(
                 return;
             }
             let both_integers = lhs == AbstractType::Integer && rhs == AbstractType::Integer;
-            // Only the operations that can carry two in-range integers out of
-            // range. `//`, `%` and the bitwise ops cannot grow a magnitude, and
-            // `/` is true division, whose result is a float in Python and so
-            // exactly what the double already holds.
+            // Only +, - and * use this legacy marker. Division/remainder
+            // normalize exact results themselves and must not get a posttrap.
             if both_integers && is_magnitude_growing_op(symbol) {
                 integer_ops.insert(instruction.offset);
             }
@@ -418,17 +418,30 @@ pub(crate) fn transfer_instruction(
                         AbstractType::Number
                     }
                 }
-                "+" | "+=" | "-" | "-=" | "*" | "*=" | "//" | "//=" | "%" | "%="
-                    if both_integers =>
-                {
-                    AbstractType::Integer
+                // Integer means an unboxed f64-safe payload, not a heap
+                // BigInt handle. Promotion must keep the result fully tagged.
+                "+" | "+=" | "-" | "-=" | "*" | "*=" if both_integers => AbstractType::Top,
+                "%" | "%=" if lhs == AbstractType::String => AbstractType::String,
+                "//" | "//=" | "%" | "%=" => {
+                    let inline_numeric = |ty| matches!(ty,
+                        AbstractType::Integer | AbstractType::Bool |
+                        AbstractType::Float | AbstractType::Number);
+                    if inline_numeric(lhs) && inline_numeric(rhs)
+                        && (lhs == AbstractType::Float || rhs == AbstractType::Float) {
+                        AbstractType::Float
+                    } else {
+                        AbstractType::Top
+                    }
                 }
                 // A float anywhere gives a float; a number of unknown kind
                 // leaves the result unknown too.
-                "+" | "+=" | "-" | "-=" | "*" | "*=" | "//" | "//=" | "%" | "%="
+                "+" | "+=" | "-" | "-=" | "*" | "*="
                     if lhs.is_number() && rhs.is_number() =>
                 {
-                    if lhs == AbstractType::Number || rhs == AbstractType::Number {
+                    if is_magnitude_growing_op(symbol)
+                        && lhs != AbstractType::Float && rhs != AbstractType::Float {
+                        AbstractType::Top
+                    } else if lhs == AbstractType::Number || rhs == AbstractType::Number {
                         AbstractType::Number
                     } else {
                         AbstractType::Float
@@ -671,17 +684,18 @@ pub(crate) fn transfer_instruction(
                 Some(AbstractCallTarget::Tuple) => AbstractType::Tuple,
                 Some(AbstractCallTarget::Reversed) => AbstractType::List,
                 // Both return a Python int for any argument they accept.
-                // `sum` and `abs` do not: they follow their operand, which has
-                // already been popped, so they stay the wider `Number`.
+                // `abs` follows its operand, which has already been popped,
+                // so it stays the wider `Number`.
                 Some(AbstractCallTarget::Len) | Some(AbstractCallTarget::Int) => {
                     AbstractType::Integer
                 }
                 Some(AbstractCallTarget::Print)
                 | Some(AbstractCallTarget::Bool)
-                | Some(AbstractCallTarget::Sum)
                 | Some(AbstractCallTarget::Abs)
                 | Some(AbstractCallTarget::Float)
                 | Some(AbstractCallTarget::Exit) => AbstractType::Number,
+                // A promoted sum carries a handle, not an unboxed number.
+                Some(AbstractCallTarget::Sum) => AbstractType::Top,
                 // min/max return an element of the sequence, which may be a
                 // string; unboxing the result as a number would drop its tag.
                 Some(AbstractCallTarget::Min) | Some(AbstractCallTarget::Max) => AbstractType::Top,
@@ -960,6 +974,33 @@ mod tests {
         analyze_unit(unit, &HashSet::new(), &HashMap::new(), &HashMap::new())
     }
 
+    #[test]
+    fn division_abstract_facts_keep_possible_promotion_tagged() {
+        use AbstractType::*;
+        for symbol in ["//", "%", "//=", "%="] {
+            for left in [Integer, Bool, Number] {
+                for right in [Integer, Bool, Number] {
+                    let mut state = TypeState::bottom();
+                    state.stack = vec![left, right];
+                    let mut integer_ops = HashSet::new();
+                    transfer_instruction(&mut state, &instruction("BINARY_OP").repr(symbol),
+                        &HashSet::new(), &HashMap::new(), &mut integer_ops,
+                        &mut Vec::new(), "__main__");
+                    assert_eq!(state.stack, vec![Top], "{left:?} {symbol} {right:?}");
+                    assert!(integer_ops.is_empty(), "no legacy 53-bit postcheck for {symbol}");
+                }
+            }
+            for (left, right) in [(Float, Integer), (Number, Float), (Float, Bool)] {
+                let mut state = TypeState::bottom();
+                state.stack = vec![left, right];
+                transfer_instruction(&mut state, &instruction("BINARY_OP").repr(symbol),
+                    &HashSet::new(), &HashMap::new(), &mut HashSet::new(),
+                    &mut Vec::new(), "__main__");
+                assert_eq!(state.stack, vec![Float]);
+            }
+        }
+    }
+
 
 
 
@@ -996,6 +1037,32 @@ mod tests {
     /// the negative ones are the ones that would go unnoticed.
     fn integer_ops_of(instructions: Vec<PyInstruction>) -> HashSet<usize> {
         analyze(&function("f", instructions)).integer_ops
+    }
+
+    #[test]
+    fn promoting_arithmetic_never_claims_a_raw_numeric_result() {
+        for symbol in ["+", "-", "*", "+=", "-=", "*="] {
+            for ty in [AbstractType::Integer, AbstractType::Number] {
+                let mut state = TypeState::bottom();
+                state.stack = vec![ty, ty];
+                transfer_instruction(&mut state, &instruction("BINARY_OP").repr(symbol),
+                    &HashSet::new(), &HashMap::new(), &mut HashSet::new(),
+                    &mut Vec::new(), "__main__");
+                assert_eq!(state.stack, vec![AbstractType::Top], "{symbol}: {ty:?}");
+            }
+            for left in [TAG_INT, TAG_BOOL, TAG_BIGINT] {
+                for right in [TAG_INT, TAG_BOOL, TAG_BIGINT] {
+                    assert_eq!(infer_binary_result_tag(symbol, Some(left), Some(right)), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bigint_literals_are_not_unboxed_as_float() {
+        let value = instruction("LOAD_CONST")
+            .val(json!({"__pyib_bigint__": "9007199254740993"}));
+        assert_eq!(abstract_const_type(&value), AbstractType::Top);
     }
 
     #[test]
@@ -1059,7 +1126,7 @@ mod tests {
     }
 
     #[test]
-    fn integers_flow_through_a_local_and_a_range_loop() {
+    fn potentially_promoting_accumulator_stays_tagged_through_a_range_loop() {
         // total = 0; for i in range(...): total = total + i
         // Both operands reach the add as integers -- the accumulator through a
         // store and a merge, the loop variable out of `range` -- which is the
@@ -1084,7 +1151,10 @@ mod tests {
                 instruction("RETURN_CONST").val(JsonValue::Null),
             ],
         );
-        assert!(analyze(&unit).integer_ops.contains(&offset_of(10)));
+        // The back edge may carry BigInt, so the converged state is Top.
+        // Arithmetic checks its actual runtime tags instead of trusting an
+        // offset-specific small-integer fact.
+        assert!(analyze(&unit).integer_ops.is_empty());
     }
 
     #[test]

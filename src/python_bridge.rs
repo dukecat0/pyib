@@ -6,6 +6,40 @@ use std::io;
 use std::path::Path;
 use std::process::Command;
 
+#[cfg(test)]
+mod bigint_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn bridge_preserves_literals_beyond_cpython_decimal_safety_limit() {
+        let digits = "1234567890".repeat(500);
+        let path = std::env::temp_dir().join(format!("pyib_bigint_transport_{}.py", std::process::id()));
+        std::fs::write(&path, format!("x = ({digits}, -{digits})\n")).unwrap();
+        let result = extract_code_units(&path);
+        std::fs::remove_file(&path).unwrap();
+        let units = result.expect("compiler integer transport has no decimal digit limit");
+        let expected = json!([{"__pyib_bigint__": digits}, {"__pyib_bigint__": format!("-{digits}")}]);
+        assert!(units.iter().flat_map(|unit| &unit.instructions)
+            .any(|instruction| instruction.opname == "LOAD_CONST" && instruction.argval == expected));
+    }
+
+    #[test]
+    fn bridge_normalization_marks_large_ints_recursively_not_bools_or_floats() {
+        let start = EXTRACT_SCRIPT.find("def normalize(value):").unwrap();
+        let end = EXTRACT_SCRIPT.find("def convert_instruction(instruction):").unwrap();
+        let script = format!("import json\n{}\nprint(json.dumps(normalize([True, False, 9007199254740991, -9007199254740991, 9007199254740992, -9007199254740992, 2**60, (10**100, [-10**100]), 9007199254740992.0])))", &EXTRACT_SCRIPT[start..end]);
+        let output = Command::new("python3").args(["-S", "-c", &script]).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let actual: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let huge = format!("1{}", "0".repeat(100));
+        assert_eq!(actual, json!([true, false, 9007199254740991i64, -9007199254740991i64,
+            9007199254740992i64, -9007199254740992i64, 1152921504606846976i64,
+            [{"__pyib_bigint__": huge}, [{"__pyib_bigint__": format!("-{huge}")}]],
+            9007199254740992.0]));
+    }
+}
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct PyInstruction {
     pub opname: String,
@@ -80,6 +114,10 @@ import json
 import os
 import sys
 
+# These are compiler input/output, not runtime int(str) calls. Preserve every
+# digit even when source exceeds CPython's configurable conversion limit.
+sys.set_int_max_str_digits(0)
+
 
 # Normalize known CPython dialects before the Rust analyses see them. Keep a
 # version fence: unknown future bytecode must not silently acquire 3.12 meaning.
@@ -91,7 +129,14 @@ if sys.implementation.name != "cpython" or sys.version_info[:2] not in SUPPORTED
 
 
 def normalize(value):
-    if isinstance(value, (bool, int, float, str)) or value is None:
+    # bool subclasses int: keep its language/runtime tag before classifying ints.
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        if -(1 << 63) <= value < (1 << 63) and int(float(value)) == value:
+            return value
+        return {"__pyib_bigint__": str(value)}
+    if isinstance(value, (float, str)) or value is None:
         return value
     if isinstance(value, (tuple, list)):
         return [normalize(item) for item in value]

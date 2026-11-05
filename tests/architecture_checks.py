@@ -122,7 +122,8 @@ print(scalar(2), counts(2), mono())
         ir[generic] = binary.with_suffix(".ll").read_text()
     assert "call double @pyib_list_new" not in body(ir[False], "scalar")
     assert "call double @pyib_list_new" in body(ir[True], "scalar")
-    assert "scalar_add" in body(ir[False], "counts")
+    assert "llvm.sadd.with.overflow.i64" in body(ir[False], "counts")
+    assert "pyib_int_binary" in body(ir[False], "counts")
     assert "add_concat" not in body(ir[False], "counts")
     assert "add_concat" in body(ir[True], "counts")
     assert "dispatch_hit" not in body(ir[False], "mono")
@@ -140,7 +141,7 @@ print(scalar(2), counts(2), mono())
     checks += 1
     error_cases = [
         ("uncaught_eq", "class Bomb:\n    def __eq__(self, other):\n        raise ValueError('boom')\nx = Bomb()\ny = Bomb()\nprint(x == y)\nprint('after')\n", b"ValueError"),
-        ("dict_range", "def f():\n    d = {'x': 9007199254740991}\n    return d['x'] + 2\nprint(f())\n", b"2**53"),
+
         ("unsupported_list", "a=[1]\na *= 2\nprint(a)\n", b"list *= is not supported"),
     ]
     import importlib.util

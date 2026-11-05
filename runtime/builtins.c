@@ -33,6 +33,8 @@ static bool pyib_truthy(double value, int32_t tag) {
     switch (tag) {
     case PYIB_TAG_NONE:
         return false;
+    case PYIB_TAG_BIGINT:
+        return pyib_bigint_truthy(value);
     case PYIB_TAG_FLOAT:
     case PYIB_TAG_INT:
     case PYIB_TAG_BOOL:
@@ -228,6 +230,8 @@ static double int_pow_checked(double value, double factor) {
  * build: a complex number, or an exception for `0.0 ** negative`. */
 double pyib_pow_value(double a, int32_t a_tag, double b, int32_t b_tag,
                       int32_t *out_tag) {
+    if (a_tag == PYIB_TAG_BIGINT || b_tag == PYIB_TAG_BIGINT)
+        pyib_trap_math("BigInt power is not supported yet");
     bool a_int = a_tag == PYIB_TAG_INT || a_tag == PYIB_TAG_BOOL;
     bool b_int = b_tag == PYIB_TAG_INT || b_tag == PYIB_TAG_BOOL;
     if (a_int && b_int && b >= 0.0) {
@@ -271,23 +275,32 @@ double pyib_pow_value(double a, int32_t a_tag, double b, int32_t b_tag,
 
 /* ----------------------------------------------------------------- divmod */
 
-/* `divmod(a, b)`: a fresh `(quotient, remainder)` tuple. Both elements carry
- * the same tag: int when both arguments are int-like, else float.
- *
- * Quotient and remainder follow pyib's own `//` and `%` -- floor division by
- * `floor(a / b)` and `a - q * b` -- so `divmod(a, b)` agrees with the
- * language's two operators by construction, which is the invariant CPython
- * keeps and the differential suite checks. */
+/* `divmod(a, b)`: fresh quotient/remainder tuple. Integer results are computed
+ * together without passing through floating arithmetic, and may have different
+ * physical tags. Allocation accounting never collects inside this call. */
 double pyib_divmod_value(double a, int32_t a_tag, double b, int32_t b_tag) {
+    bool a_integer = a_tag == PYIB_TAG_INT || a_tag == PYIB_TAG_BOOL || a_tag == PYIB_TAG_BIGINT;
+    bool b_integer = b_tag == PYIB_TAG_INT || b_tag == PYIB_TAG_BOOL || b_tag == PYIB_TAG_BIGINT;
+    if (a_integer && b_integer) {
+        int32_t quotient_tag, remainder_tag;
+        double remainder;
+        double quotient = pyib_int_divmod(a, a_tag, b, b_tag,
+                                          &quotient_tag, &remainder, &remainder_tag);
+        double pair = pyib_list_new();
+        pyib_list_append(pair, quotient, quotient_tag);
+        pyib_list_append(pair, remainder, remainder_tag);
+        return pair;
+    }
+    if (a_tag == PYIB_TAG_BIGINT || b_tag == PYIB_TAG_BIGINT)
+        pyib_trap_math("BigInt mixed-float divmod is not supported yet");
+    if (!(a_integer || a_tag == PYIB_TAG_FLOAT) || !(b_integer || b_tag == PYIB_TAG_FLOAT))
+        pyib_trap_math("divmod requires numeric operands");
     if (b == 0.0) {
         pyib_trap_math("divmod: division by zero");
     }
     double q = floor(a / b);
     double r = a - q * b;
-    int32_t element_tag = (a_tag == PYIB_TAG_INT || a_tag == PYIB_TAG_BOOL) &&
-                                  (b_tag == PYIB_TAG_INT || b_tag == PYIB_TAG_BOOL)
-                              ? PYIB_TAG_INT
-                              : PYIB_TAG_FLOAT;
+    int32_t element_tag = PYIB_TAG_FLOAT;
     double pair = pyib_list_new();
     pyib_list_append(pair, q, element_tag);
     pyib_list_append(pair, r, element_tag);
@@ -481,7 +494,7 @@ double pyib_class_is(double value, int32_t tag, double class_payload) {
     switch ((int32_t)class_payload) {
     case PYIB_TYPE_STR: return tag == PYIB_TAG_STRING || enum_kind == 2;
     case PYIB_TYPE_INT:
-        return tag == PYIB_TAG_INT || tag == PYIB_TAG_BOOL || enum_kind == 1 || enum_kind == 4;
+        return tag == PYIB_TAG_INT || tag == PYIB_TAG_BIGINT || tag == PYIB_TAG_BOOL || enum_kind == 1 || enum_kind == 4;
     case PYIB_TYPE_FLOAT:
         return tag == PYIB_TAG_FLOAT ||
                (tag == PYIB_TAG_ARRAY && pyib_array_is_scalar(value) &&
@@ -542,7 +555,8 @@ double pyib_instance_class(double value, int32_t tag) {
         if (actual >= 0) return actual;
         return PYIB_TYPE_TUPLE;
     }
-    case PYIB_TAG_INT: return PYIB_TYPE_INT;
+    case PYIB_TAG_INT:
+    case PYIB_TAG_BIGINT: return PYIB_TYPE_INT;
     case PYIB_TAG_FLOAT: return PYIB_TYPE_FLOAT;
     case PYIB_TAG_BOOL: return PYIB_TYPE_BOOL;
     case PYIB_TAG_ENUM: return (uint32_t)(int64_t)value >> 16;
@@ -565,7 +579,7 @@ double pyib_builtin_type_attr(double class_payload, int32_t attribute) {
 
 double pyib_builtin_str(double value, int32_t tag) {
     switch (tag) {
-    case PYIB_TAG_FLOAT: case PYIB_TAG_INT: case PYIB_TAG_BOOL:
+    case PYIB_TAG_FLOAT: case PYIB_TAG_INT: case PYIB_TAG_BIGINT: case PYIB_TAG_BOOL:
     case PYIB_TAG_STRING: case PYIB_TAG_PATH: case PYIB_TAG_NONE:
     case PYIB_TAG_EXCEPTION: case PYIB_TAG_ENUM: case PYIB_TAG_OBJECT:
     case PYIB_TAG_LIST: case PYIB_TAG_TUPLE: case PYIB_TAG_DICT:

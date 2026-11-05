@@ -58,6 +58,24 @@ fn lowered(text: &str) -> Vec<(String, crate::ir::Func)> {
 }
 
 #[test]
+fn arbitrary_integer_literals_reach_source_ir_without_rounding() {
+    let digits = "123456789012345678901234567890123456789012345678901234567890";
+    let units = lowered(&format!("a = {digits}\nb = -{digits}\n"));
+    let text = crate::ir::print::print_func(&units[0].1);
+    assert!(text.contains(&format!("const {digits}")), "{text}");
+    assert!(text.contains(&format!("const -{digits}")), "{text}");
+}
+
+#[test]
+fn radix_integer_literals_and_repeated_negative_signs_are_canonical_decimal() {
+    for source in [format!("0x1_{}", "0".repeat(24)), format!("0o1{}", "0".repeat(32)), format!("0b1_{}", "0".repeat(96))] {
+        let units = lowered(&format!("a = {source}\nb = --{source}\n"));
+        let text = crate::ir::print::print_func(&units[0].1);
+        assert_eq!(text.matches("const 79228162514264337593543950336").count(), 2, "{source}: {text}");
+    }
+}
+
+#[test]
 fn a_module_body_and_its_functions_become_units() {
     let units = lowered("def f(x):\n    return x + 1\n\nprint(f(2))\n");
     let names: Vec<&str> = units.iter().map(|(name, _)| name.as_str()).collect();

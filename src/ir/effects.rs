@@ -46,6 +46,9 @@ pub struct Effects {
 pub fn of(inst: &Inst) -> Effects {
     use Inst::*;
     match inst {
+        Const { value: super::types::Const::BigInt(_), .. } => Effects {
+            may_trap: true, allocate: true, ..Effects::default()
+        },
         Const { .. } | LoadLocal { .. } | StoreLocal { .. } | LoadGlobal { .. } => {
             Effects::default()
         }
@@ -119,6 +122,15 @@ pub fn of(inst: &Inst) -> Effects {
 mod tests {
     use super::super::types::{BinOp, Const};
     use super::*;
+    #[test]
+    fn materializing_a_bigint_constant_can_allocate() {
+        let effects = of(&Inst::Const {
+            dst: ValueId(0), value: Const::BigInt("9007199254740992".to_owned()),
+        });
+        assert!(effects.allocate && effects.may_trap);
+        assert!(!effects.collect && !effects.user_code);
+    }
+
     #[test]
     fn retained_references_and_mutation_are_explicit() {
         assert_eq!(

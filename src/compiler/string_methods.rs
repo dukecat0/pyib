@@ -697,6 +697,20 @@ pub(crate) fn emit_string_method<'ctx>(
 ) -> Result<(), String> {
     let args = bind_string_arguments(state, instruction, name, args, kwnames)?;
     let receiver = pop_value(state, unit)?;
+    // Guard only concrete builtin numeric positions, after keyword binding.
+    // Method dispatch reaches here on its string arm, not for user methods.
+    let numeric_positions: &[usize] = match name {
+        "find" | "rfind" | "index" | "rindex" | "count" | "startswith" | "endswith" => &[1, 2],
+        "split" | "rsplit" => &[1],
+        "replace" => &[2],
+        "expandtabs" | "zfill" | "center" | "ljust" | "rjust" | "splitlines" => &[0],
+        _ => &[],
+    };
+    for &position in numeric_positions {
+        if let Some(arg) = args.get(position) {
+            super::ir_codegen::refuse_bigint(state, arg.runtime, "string method numeric argument")?;
+        }
+    }
     let expect = |count: usize| -> Result<(), String> {
         if args.len() == count {
             Ok(())

@@ -14,6 +14,7 @@ fn render_const(value: &Const) -> String {
         Const::Bool(true) => "True".to_owned(),
         Const::Bool(false) => "False".to_owned(),
         Const::Int(number) => number.to_string(),
+        Const::BigInt(decimal) => decimal.clone(),
         // `{:?}` on an f64 keeps the decimal point, so a whole float prints as
         // `2.0` and stays distinguishable from the integer beside it -- the one
         // distinction the runtime cannot make and the IR can.

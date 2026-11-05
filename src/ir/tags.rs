@@ -173,8 +173,8 @@ impl AttrTags {
 
 /// What a value is known to be.
 ///
-/// `Int` and `Float` sit under `Number` because pyib has one runtime number
-/// type: the distinction is the compiler's, and both carry TAG_FLOAT. `Bool`
+/// `Int` and `Float` sit under `Number`: all three guarantee a raw numeric
+/// payload. `BigInt` instead indexes heap storage and joins these at `Top`. `Bool`
 /// is deliberately *not* under it — Python calls it an int, but pyib gives it
 /// its own runtime tag, and that tag is what makes it print `True` rather than
 /// `1`.
@@ -190,8 +190,10 @@ pub enum Tag {
     /// means unreachable — never "could be anything", which is `Top`.
     Bottom,
     Int,
+    /// A heap/root-bearing integer, never a machine numeric payload.
+    BigInt,
     Float,
-    /// `Int` joined with `Float`: numeric, but not known which.
+    /// Machine `Int` joined with `Float`, never a heap integer.
     Number,
     Bool,
     Str,
@@ -777,6 +779,7 @@ fn const_tag(value: &Const) -> Tag {
         Const::None => Tag::None,
         Const::Bool(_) => Tag::Bool,
         Const::Int(_) => Tag::Int,
+        Const::BigInt(_) => Tag::BigInt,
         Const::Float(_) => Tag::Float,
         Const::Str(_) => Tag::Str,
         Const::Complex(_, _) => Tag::Complex,
@@ -794,7 +797,8 @@ fn builtin_tag(builtin: Builtin) -> Tag {
         Builtin::Float => Tag::Float,
         Builtin::Str => Tag::Str,
         // Both follow their argument, which is not modelled here.
-        Builtin::Abs | Builtin::Sum => Tag::Number,
+        Builtin::Abs => Tag::Number,
+        Builtin::Sum => Tag::Top,
         // `min`/`max` return an element, which may be a string.
         Builtin::Min | Builtin::Max => Tag::Top,
         Builtin::Bool => Tag::Bool,
@@ -917,6 +921,7 @@ pub(crate) fn binary_tag(op: BinOp, lhs: Tag, rhs: Tag) -> Tag {
         // concatenate. Mixed is a TypeError in Python, which pyib does not
         // raise, so nothing is claimed about it.
         BinOp::Add if lhs == Tag::Str && rhs == Tag::Str => Tag::Str,
+        BinOp::Mod if lhs == Tag::Str => Tag::Str,
         // `Path("a") / "b"` joins, and the result is a path -- which is what
         // keeps `deep.mkdir()` on the path emitter after two joins. Only with
         // the path on the left, exactly as `emit_binary_op` routes it.
@@ -970,9 +975,42 @@ pub(crate) fn binary_tag(op: BinOp, lhs: Tag, rhs: Tag) -> Tag {
         // this too and are refused at emission, which is where the message can
         // name the operator.
         _ if lhs == Tag::Complex || rhs == Tag::Complex => Tag::Complex,
+        // Even two machine-small integers can promote. `Number` is reserved
+        // for raw numeric payloads, so it would be an unsound result proof.
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::FloorDiv | BinOp::Mod
+            if matches!(lhs, Tag::Int | Tag::Bool | Tag::BigInt | Tag::Number)
+                && matches!(rhs, Tag::Int | Tag::Bool | Tag::BigInt | Tag::Number) => Tag::Top,
+        BinOp::FloorDiv | BinOp::Mod
+            if matches!(lhs, Tag::Int | Tag::Bool | Tag::Float | Tag::Number)
+                && matches!(rhs, Tag::Int | Tag::Bool | Tag::Float | Tag::Number)
+                && (lhs == Tag::Float || rhs == Tag::Float) => Tag::Float,
         _ if lhs == Tag::Int && rhs == Tag::Int => Tag::Int,
         _ if lhs.is_number() && rhs.is_number() => Tag::Number,
         _ => Tag::Top,
+    }
+}
+
+#[cfg(test)]
+mod division_facts_tests {
+    use super::*;
+
+    #[test]
+    fn integer_division_results_are_not_raw_numeric_payloads() {
+        for op in [BinOp::FloorDiv, BinOp::Mod, BinOp::InPlace("//="), BinOp::InPlace("%=")] {
+            for left in [Tag::Int, Tag::Bool, Tag::BigInt, Tag::Number] {
+                for right in [Tag::Int, Tag::Bool, Tag::BigInt, Tag::Number] {
+                    assert_eq!(binary_tag(op, left, right), Tag::Top, "{left:?} {op:?} {right:?}");
+                }
+            }
+            for other in [Tag::Int, Tag::Bool, Tag::Float, Tag::Number] {
+                assert_eq!(binary_tag(op, Tag::Float, other), Tag::Float);
+                assert_eq!(binary_tag(op, other, Tag::Float), Tag::Float);
+            }
+            assert_eq!(binary_tag(op, Tag::BigInt, Tag::Float), Tag::Top);
+            assert_eq!(binary_tag(op, Tag::Object, Tag::Float), Tag::Top);
+            assert_eq!(binary_tag(op, Tag::Bottom, Tag::Int), Tag::Bottom);
+        }
+        assert_eq!(binary_tag(BinOp::Mod, Tag::Str, Tag::Int), Tag::Str);
     }
 }
 
@@ -1409,6 +1447,8 @@ pub fn infer_tags_full_with_symbols(
                                 match values.get(val).copied().unwrap_or(Tag::Bottom) {
                                     Tag::Array if *op == UnOp::Neg => Tag::Array,
                                     Tag::Complex => Tag::Complex,
+                                    Tag::Int | Tag::Number if *op == UnOp::Neg => Tag::Top,
+                                    Tag::BigInt if *op == UnOp::Neg => Tag::BigInt,
                                     other if other.is_number() => other,
                                     Tag::Bottom => Tag::Bottom,
                                     _ => Tag::Top,

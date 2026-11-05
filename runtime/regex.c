@@ -1094,7 +1094,7 @@ static double re_row_new(ReRow **rows, int32_t *count, int32_t *cap, int32_t *he
         index = (*count)++;
     }
     (*rows)[index].value = value;
-    pyib_gc_allocated++;
+    pyib_gc_add_allocation_debt(1);
     return pyib_id_pack(index, (*rows)[index].generation);
 }
 

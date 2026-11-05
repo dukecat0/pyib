@@ -33,6 +33,7 @@
  * include, and the table columns it declares are grown beside the existing ones
  * in strings.c and containers.c. */
 #include "pyib_id.h"
+#include "gc_debt.h"
 
 /* The array table -- runtime/arrays.c. Its own header because it is checked on
  * its own against numpy (tests/fuzz_numpy_arrays.py), which a header pulling in
@@ -503,6 +504,12 @@ void pyib_var_trace_remove(double var, double mode, int32_t mode_tag, double com
  * exactly like a range row does. */
 #define PYIB_TAG_COMPLEX 30
 #define PYIB_TAG_BYTES 34
+/* A heap-backed Python int. The payload is an exact generation-checked id,
+ * never the integer's numeric value. Keep it out of f64 numeric fast paths. */
+#define PYIB_TAG_BIGINT 35
+#include "bigint.h"
+void pyib_gc_note_allocation(size_t bytes);
+void pyib_gc_note_object_allocation(void);
 
 /* A compiled regular expression. The payload indexes the pattern table in
  * `runtime/regex.c`, which holds the NFA program the Thompson simulation runs

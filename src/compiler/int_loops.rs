@@ -78,7 +78,7 @@
 
 use super::*;
 use crate::ir;
-use crate::ir::types::{BinOp, CmpOp};
+use crate::ir::types::CmpOp;
 use inkwell::values::PhiValue;
 use std::collections::BTreeMap;
 
@@ -209,7 +209,7 @@ fn eligible(
         }
     }
 
-    let is_int = |value: ir::ValueId| tags.tag(value) == ir::tags::Tag::Int;
+
     let is_int_or_bool = |value: ir::ValueId| {
         matches!(tags.tag(value), ir::tags::Tag::Int | ir::tags::Tag::Bool)
     };
@@ -274,15 +274,11 @@ fn eligible(
                     region.written_globals.insert(name.clone());
                     is_int_or_bool(*val)
                 }
-                // `//` and `%` are `int_specialize`'s and not this module's:
-                // their zero divisor traps, and whether that is right here
-                // depends on the handler an enclosing block may carry.
-                ir::Inst::Bin { dst, op, lhs, rhs, .. } => {
-                    matches!(op.base(), BinOp::Add | BinOp::Sub | BinOp::Mul)
-                        && is_int(*dst)
-                        && is_int(*lhs)
-                        && is_int(*rhs)
-                }
+                // This region has neither tags nor heap roots. Without a
+                // complete bound proof, promotion must stay in tagged code,
+                // including // and % on legacy wide inline integers. Neither
+                // a machine trap nor replay of the region is a valid fallback.
+                ir::Inst::Bin { .. } => false,
                 ir::Inst::Cmp { lhs, rhs, .. } => is_int_or_bool(*lhs) && is_int_or_bool(*rhs),
                 _ => false,
             };

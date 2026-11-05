@@ -117,15 +117,9 @@ pub(crate) fn emit_dynamic_add<'ctx>(
     state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
 
     state.builder.position_at_end(numeric_bb);
-    let sum = state.builder
-        .build_float_add(lhs.payload(), rhs.payload(), "add_numeric_sum")
-        .map_err(builder_error)?;
-    // Two ints add to an int. `fib`'s `f(n-1) + f(n-2)` reaches exactly here --
-    // both operands are call results, so neither tag is known while emitting --
-    // and answering TAG_FLOAT made it print `55.0`.
-    let sum_tag = emit_numeric_result_tag(state, "+", lhs, rhs)?;
-    state.builder.build_store(result_ptr, sum).map_err(builder_error)?;
-    state.builder.build_store(result_tag_ptr, sum_tag).map_err(builder_error)?;
+    let sum = emit_checked_scalar_arithmetic(state, lhs, rhs, "+")?;
+    state.builder.build_store(result_ptr, sum.payload()).map_err(builder_error)?;
+    state.builder.build_store(result_tag_ptr, sum.tag()).map_err(builder_error)?;
     state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
 
     state.builder.position_at_end(seq_mixed_bb);
@@ -142,6 +136,312 @@ pub(crate) fn emit_dynamic_add<'ctx>(
             .map_err(builder_error)?
             .into_int_value(),
     ))
+}
+
+/// Refuse unsupported BigInt consumers before reading a heap handle as a number.
+fn emit_refuse_bigint_operands<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    lhs: RuntimeValue<'ctx>,
+    rhs: RuntimeValue<'ctx>,
+    symbol: &str,
+) -> Result<(), String> {
+    let function = state.builder.get_insert_block().and_then(|b| b.get_parent())
+        .ok_or("BigInt guard outside a function")?;
+    let left = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+        lhs.tag(), tag_const(state, TAG_BIGINT), "lhs_bigint").map_err(builder_error)?;
+    let right = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+        rhs.tag(), tag_const(state, TAG_BIGINT), "rhs_bigint").map_err(builder_error)?;
+    let bad = state.builder.build_or(left, right, "unsupported_bigint").map_err(builder_error)?;
+    let refuse = state.context.append_basic_block(function, "bigint_refuse");
+    let plain = state.context.append_basic_block(function, "bigint_plain");
+    state.builder.build_conditional_branch(bad, refuse, plain).map_err(builder_error)?;
+    state.builder.position_at_end(refuse);
+    emit_trap(state, &format!("pyib: BigInt operator {symbol} is not supported"))?;
+    state.builder.position_at_end(plain);
+    Ok(())
+}
+
+/// Checked scalar +, - and *; all callers must preserve both returned fields.
+/// Integer operands are never rounded through float arithmetic. Promotion uses
+/// the original tagged operands, not a wrapped i64 or a rounded f64 result.
+pub(crate) fn emit_checked_scalar_arithmetic<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    lhs: RuntimeValue<'ctx>,
+    rhs: RuntimeValue<'ctx>,
+    symbol: &str,
+) -> Result<RuntimeValue<'ctx>, String> {
+    use crate::ir::types::BinOp;
+    let (op, code) = match symbol.trim().trim_end_matches('=') {
+        "+" => (BinOp::Add, 0),
+        "-" => (BinOp::Sub, 1),
+        "*" => (BinOp::Mul, 2),
+        _ => return Err(format!("not checked scalar arithmetic: {symbol}")),
+    };
+    let function = state.builder.get_insert_block().and_then(|b| b.get_parent())
+        .ok_or("checked arithmetic outside a function")?;
+    let small = state.context.append_basic_block(function, "arith_small");
+    let classify = state.context.append_basic_block(function, "arith_classify");
+    let native = state.context.append_basic_block(function, "arith_native");
+    let float = state.context.append_basic_block(function, "arith_float");
+    let boxed_small = state.context.append_basic_block(function, "arith_box_small");
+    let after = state.context.append_basic_block(function, "arith_after");
+    let is_tag = |value: RuntimeValue<'ctx>, tag: u64| {
+        state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+            value.tag(), tag_const(state, tag), "arith_tag").map_err(builder_error)
+    };
+    let left_int = state.builder.build_or(is_tag(lhs, TAG_INT)?, is_tag(lhs, TAG_BOOL)?,
+        "arith_lhs_integral").map_err(builder_error)?;
+    let right_int = state.builder.build_or(is_tag(rhs, TAG_INT)?, is_tag(rhs, TAG_BOOL)?,
+        "arith_rhs_integral").map_err(builder_error)?;
+    let both = state.builder.build_and(left_int, right_int, "arith_both_small").map_err(builder_error)?;
+    let bigint = state.builder.build_or(is_tag(lhs, TAG_BIGINT)?, is_tag(rhs, TAG_BIGINT)?,
+        "arith_either_bigint").map_err(builder_error)?;
+    let left_numeric = state.builder.build_or(left_int, is_tag(lhs, TAG_FLOAT)?,
+        "arith_lhs_numeric").map_err(builder_error)?;
+    let right_numeric = state.builder.build_or(right_int, is_tag(rhs, TAG_FLOAT)?,
+        "arith_rhs_numeric").map_err(builder_error)?;
+    let numeric = state.builder.build_and(left_numeric, right_numeric, "arith_numeric").map_err(builder_error)?;
+    state.builder.build_conditional_branch(both, small, classify).map_err(builder_error)?;
+
+    state.builder.position_at_end(classify);
+    // The native helper explicitly refuses BigInt/float, without interpreting
+    // either payload in the wrong domain.
+    state.builder.build_conditional_branch(bigint, native, float).map_err(builder_error)?;
+
+    state.builder.position_at_end(small);
+    let i64_type = state.context.i64_type();
+    // Preserve exact wide legacy inputs, but reject NaN/infinity and values
+    // outside i64 before fptosi can produce poison. Results are normalized to
+    // the contiguous small range or promoted through the original operands.
+    let limit = state.f64_type.const_float(9223372036854775808.0);
+    let minimum = state.f64_type.const_float(-9223372036854775808.0);
+    let mut valid = state.context.bool_type().const_int(1, false);
+    for value in [lhs, rhs] {
+        let low = state.builder.build_float_compare(FloatPredicate::OGE, value.payload(), minimum, "small_operand_low")
+            .map_err(builder_error)?;
+        let high = state.builder.build_float_compare(FloatPredicate::OLT, value.payload(), limit, "small_operand_high")
+            .map_err(builder_error)?;
+        let bounded = state.builder.build_and(low, high, "small_operand_bounded").map_err(builder_error)?;
+        valid = state.builder.build_and(valid, bounded, "small_operands_valid").map_err(builder_error)?;
+    }
+    let convert = state.context.append_basic_block(function, "arith_small_convert");
+    let invalid = state.context.append_basic_block(function, "arith_invalid_small");
+    state.builder.build_conditional_branch(valid, convert, invalid).map_err(builder_error)?;
+    state.builder.position_at_end(invalid);
+    emit_trap(state, "pyib: integer library operand exceeds the supported small-integer domain")?;
+    state.builder.position_at_end(convert);
+    let left = state.builder.build_float_to_signed_int(lhs.payload(), i64_type, "arith_lhs_i64")
+        .map_err(builder_error)?;
+    let right = state.builder.build_float_to_signed_int(rhs.payload(), i64_type, "arith_rhs_i64")
+        .map_err(builder_error)?;
+    let (out, overflow) = int_specialize::emit_i64_arithmetic(state, op, left, right)?;
+    let high = i64_type.const_int(crate::numeric::SMALL_INTEGER_MAX as u64, false);
+    let low = i64_type.const_int((-crate::numeric::SMALL_INTEGER_MAX) as u64, true);
+    let above = state.builder.build_int_compare(inkwell::IntPredicate::SGT, out, high,
+        "arith_above_small").map_err(builder_error)?;
+    let below = state.builder.build_int_compare(inkwell::IntPredicate::SLT, out, low,
+        "arith_below_small").map_err(builder_error)?;
+    let outside = state.builder.build_or(above, below, "arith_outside_small").map_err(builder_error)?;
+    let promote = state.builder.build_or(outside, overflow, "arith_promote").map_err(builder_error)?;
+    state.builder.build_conditional_branch(promote, native, boxed_small).map_err(builder_error)?;
+
+    state.builder.position_at_end(boxed_small);
+    let small_payload = state.builder.build_signed_int_to_float(out, state.f64_type,
+        "arith_small_payload").map_err(builder_error)?;
+    state.builder.build_unconditional_branch(after).map_err(builder_error)?;
+
+    state.builder.position_at_end(native);
+    let out_tag = entry_alloca(state, state.i32_type, "arith_native_tag")?;
+    let native_payload = state.builder.build_call(state.rt.get("pyib_int_binary"), &[
+        lhs.payload().into(), lhs.tag().into(), rhs.payload().into(), rhs.tag().into(),
+        state.i32_type.const_int(code, false).into(), out_tag.into(),
+    ], "arith_native_payload").map_err(builder_error)?.try_as_basic_value().basic()
+        .ok_or("pyib_int_binary returned void")?.into_float_value();
+    let native_tag = state.builder.build_load(state.i32_type, out_tag, "arith_native_result_tag")
+        .map_err(builder_error)?.into_int_value();
+    state.builder.build_unconditional_branch(after).map_err(builder_error)?;
+
+    state.builder.position_at_end(float);
+    let calculate = state.context.append_basic_block(function, "arith_float_calculate");
+    let refuse = state.context.append_basic_block(function, "arith_bad_type");
+    state.builder.build_conditional_branch(numeric, calculate, refuse).map_err(builder_error)?;
+    state.builder.position_at_end(refuse);
+    emit_trap(state, &format!("pyib: unsupported scalar operands for {symbol}"))?;
+    state.builder.position_at_end(calculate);
+    let float_payload = match op {
+        BinOp::Add => state.builder.build_float_add(lhs.payload(), rhs.payload(), "arith_fadd"),
+        BinOp::Sub => state.builder.build_float_sub(lhs.payload(), rhs.payload(), "arith_fsub"),
+        BinOp::Mul => state.builder.build_float_mul(lhs.payload(), rhs.payload(), "arith_fmul"),
+        _ => unreachable!(),
+    }.map_err(builder_error)?;
+    state.builder.build_unconditional_branch(after).map_err(builder_error)?;
+
+    state.builder.position_at_end(after);
+    let payload = state.builder.build_phi(state.f64_type, "arith_payload").map_err(builder_error)?;
+    payload.add_incoming(&[(&small_payload, boxed_small), (&native_payload, native),
+        (&float_payload, calculate)]);
+    let tag = state.builder.build_phi(state.i32_type, "arith_result_tag").map_err(builder_error)?;
+    tag.add_incoming(&[(&tag_const(state, TAG_INT), boxed_small), (&native_tag, native),
+        (&tag_const(state, TAG_FLOAT), calculate)]);
+    Ok(RuntimeValue::new(payload.as_basic_value().into_float_value(),
+        tag.as_basic_value().into_int_value()))
+}
+
+/// Validate actual tags before examining numeric payloads. `Top`/unknown at
+/// compile time is not evidence that an argument is numeric. The return bit
+/// selects the native integer arm, including bool and heap-backed integers.
+fn emit_divmod_operand_checks<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    instruction: &PyInstruction,
+    lhs: RuntimeValue<'ctx>,
+    rhs: RuntimeValue<'ctx>,
+    symbol: &str,
+) -> Result<IntValue<'ctx>, String> {
+    let is_tag = |value: RuntimeValue<'ctx>, tag: u64| {
+        state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+            value.tag(), tag_const(state, tag), "divmod_tag").map_err(builder_error)
+    };
+    let integral = |value: RuntimeValue<'ctx>| -> Result<IntValue<'ctx>, String> {
+        let inline = state.builder.build_or(is_tag(value, TAG_INT)?, is_tag(value, TAG_BOOL)?,
+            "divmod_inline_integer").map_err(builder_error)?;
+        state.builder.build_or(inline, is_tag(value, TAG_BIGINT)?,
+            "divmod_integer").map_err(builder_error)
+    };
+    let left_int = integral(lhs)?;
+    let right_int = integral(rhs)?;
+    let left_float = is_tag(lhs, TAG_FLOAT)?;
+    let right_float = is_tag(rhs, TAG_FLOAT)?;
+    let left_number = state.builder.build_or(left_int, left_float, "divmod_left_number")
+        .map_err(builder_error)?;
+    let right_number = state.builder.build_or(right_int, right_float, "divmod_right_number")
+        .map_err(builder_error)?;
+    let numeric = state.builder.build_and(left_number, right_number, "divmod_numeric")
+        .map_err(builder_error)?;
+    let bad_type = state.builder.build_not(numeric, "divmod_bad_type").map_err(builder_error)?;
+    let both_integer = state.builder.build_and(left_int, right_int, "divmod_both_integer")
+        .map_err(builder_error)?;
+    let bigint = state.builder.build_or(is_tag(lhs, TAG_BIGINT)?, is_tag(rhs, TAG_BIGINT)?,
+        "divmod_either_bigint").map_err(builder_error)?;
+    let float = state.builder.build_or(left_float, right_float, "divmod_either_float")
+        .map_err(builder_error)?;
+    let bigint_float = state.builder.build_and(bigint, float, "divmod_bigint_float")
+        .map_err(builder_error)?;
+    emit_condition_error_check(state, unit, instruction, bad_type, EXC_CODE_TYPE,
+        &format!("unsupported numeric operands for {symbol}"))?;
+    let unsupported = state.exc_classes.builtin_code("NotImplementedError")
+        .ok_or("missing NotImplementedError")?;
+    emit_condition_error_check(state, unit, instruction, bigint_float, unsupported,
+        &format!("BigInt/float operator {symbol} is not supported"))?;
+    Ok(both_integer)
+}
+
+/// Canonical BigInts are nonzero (zero normalizes to an inline integer).
+/// In particular, handle 0 denotes a nonzero integer, not a zero divisor.
+/// Only the inline arm is allowed to compare a payload against numeric zero.
+fn emit_divmod_divisor_check<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    instruction: &PyInstruction,
+    rhs: RuntimeValue<'ctx>,
+    symbol: &str,
+) -> Result<(), String> {
+    let function = state.builder.get_insert_block().and_then(|b| b.get_parent())
+        .ok_or("divisor check outside a function")?;
+    let inline = state.context.append_basic_block(function, "divmod_inline_divisor");
+    let nonzero = state.context.append_basic_block(function, "divmod_nonzero_divisor");
+    let bigint = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+        rhs.tag(), tag_const(state, TAG_BIGINT), "divmod_divisor_bigint").map_err(builder_error)?;
+    state.builder.build_conditional_branch(bigint, nonzero, inline).map_err(builder_error)?;
+    state.builder.position_at_end(inline);
+    let zero = state.builder.build_float_compare(FloatPredicate::OEQ,
+        rhs.payload(), state.f64_type.const_zero(), "divmod_zero_divisor").map_err(builder_error)?;
+    emit_condition_error_check(state, unit, instruction, zero, EXC_CODE_ZERO_DIVISION,
+        zero_division_message(symbol))?;
+    state.builder.build_unconditional_branch(nonzero).map_err(builder_error)?;
+    state.builder.position_at_end(nonzero);
+    Ok(())
+}
+
+/// Exact integer // and %, with a separate legacy floating-point arm.
+/// The native helper consumes the original operands and normalizes the result
+/// to an inline small integer or a BigInt. Both fields must survive the merge.
+/// No fptosi/sdiv is emitted here, so i64::MIN / -1 cannot become LLVM poison.
+pub(crate) fn emit_checked_scalar_division<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    instruction: &PyInstruction,
+    lhs: RuntimeValue<'ctx>,
+    rhs: RuntimeValue<'ctx>,
+    symbol: &str,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let code = match symbol.trim().trim_end_matches('=') {
+        "//" => 3,
+        "%" => 4,
+        _ => return Err(format!("not integer floor division or modulo: {symbol}")),
+    };
+    let both_integer = emit_divmod_operand_checks(state, unit, instruction, lhs, rhs, symbol)?;
+    emit_divmod_divisor_check(state, unit, instruction, rhs, symbol)?;
+    let function = state.builder.get_insert_block().and_then(|b| b.get_parent())
+        .ok_or("scalar division outside a function")?;
+    let integer = state.context.append_basic_block(function, "division_integer");
+    let float = state.context.append_basic_block(function, "division_float");
+    let after = state.context.append_basic_block(function, "division_after");
+    state.builder.build_conditional_branch(both_integer, integer, float).map_err(builder_error)?;
+
+    state.builder.position_at_end(integer);
+    let out_tag = entry_alloca(state, state.i32_type, "division_native_tag")?;
+    let integer_payload = state.builder.build_call(state.rt.get("pyib_int_binary"), &[
+        lhs.payload().into(), lhs.tag().into(), rhs.payload().into(), rhs.tag().into(),
+        state.i32_type.const_int(code, false).into(), out_tag.into(),
+    ], "division_native_payload").map_err(builder_error)?.try_as_basic_value().basic()
+        .ok_or("pyib_int_binary returned void")?.into_float_value();
+    let integer_tag = state.builder.build_load(state.i32_type, out_tag, "division_native_result_tag")
+        .map_err(builder_error)?.into_int_value();
+    state.builder.build_unconditional_branch(after).map_err(builder_error)?;
+
+    state.builder.position_at_end(float);
+    let quotient = state.builder.build_float_div(lhs.payload(), rhs.payload(), "division_float_quotient")
+        .map_err(builder_error)?;
+    let floor = state.builder.build_call(state.floor_fn, &[quotient.into()], "division_float_floor")
+        .map_err(builder_error)?.try_as_basic_value().basic()
+        .ok_or("llvm.floor.f64 returned void")?.into_float_value();
+    let float_payload = if code == 3 {
+        floor
+    } else {
+        let product = state.builder.build_float_mul(floor, rhs.payload(), "division_float_product")
+            .map_err(builder_error)?;
+        state.builder.build_float_sub(lhs.payload(), product, "division_float_remainder")
+            .map_err(builder_error)?
+    };
+    state.builder.build_unconditional_branch(after).map_err(builder_error)?;
+
+    state.builder.position_at_end(after);
+    let payload = state.builder.build_phi(state.f64_type, "division_payload").map_err(builder_error)?;
+    payload.add_incoming(&[(&integer_payload, integer), (&float_payload, float)]);
+    let tag = state.builder.build_phi(state.i32_type, "division_result_tag").map_err(builder_error)?;
+    tag.add_incoming(&[(&integer_tag, integer), (&tag_const(state, TAG_FLOAT), float)]);
+    Ok(RuntimeValue::new(payload.as_basic_value().into_float_value(),
+        tag.as_basic_value().into_int_value()))
+}
+
+/// Shared builtin emitter for already-evaluated operands. The runtime returns
+/// a fresh tuple and preserves independent quotient/remainder integer tags.
+/// Callers own tuple allocation tracking, exactly as for other builtin tuples.
+pub(crate) fn emit_divmod_builtin<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    lhs: RuntimeValue<'ctx>,
+    rhs: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    emit_divmod_operand_checks(state, unit, instruction, lhs, rhs, "divmod")?;
+    emit_divmod_divisor_check(state, unit, instruction, rhs, "divmod")?;
+    let payload = state.builder.build_call(state.rt.get("pyib_divmod_value"), &[
+        lhs.payload().into(), lhs.tag().into(), rhs.payload().into(), rhs.tag().into(),
+    ], "divmod_value").map_err(builder_error)?.try_as_basic_value().basic()
+        .ok_or("pyib_divmod_value returned void")?.into_float_value();
+    Ok(RuntimeValue::new(payload, tag_const(state, TAG_TUPLE)))
 }
 
 /// Whether a tag is one of the three numeric ones.
@@ -763,6 +1063,7 @@ fn emit_tuple_repeat<'ctx>(
     state: &mut CompilerState<'ctx>, unit: &UnitState<'ctx>, instruction: &PyInstruction,
     tuple: RuntimeValue<'ctx>, count: RuntimeValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
+    emit_refuse_bigint_operands(state, tuple, count, "repetition")?;
     let status = entry_alloca(state, state.i32_type, "tuple_repeat_status")?;
     let value = state.builder.build_call(state.rt.get("pyib_tuple_repeat"),
         &[tuple.payload().into(), count.payload().into(), count.tag().into(), status.into()], "tuple_repeat")
@@ -789,14 +1090,27 @@ fn emit_binary_op_settled<'ctx>(
     rhs: StackValueInfo<'ctx>,
 ) -> Result<(), String> {
 
-    // `%` is string formatting when its left operand is a string and numeric
-    // modulo otherwise, and the zero-divisor check must only fire on the
-    // latter -- the format values on the right are not a divisor. The condition
-    // is the one the string-formatting arm below tests, hoisted here so the
-    // check does not trap on a string whose id happens to be zero.
-    let percent_formats_string = matches!(symbol, "%" | "%=")
-        && (lhs.known_string_id.is_some() || is_const_string_tag(state, lhs.runtime.tag()));
-    if is_division_symbol(symbol) && !percent_formats_string {
+    // Object forward/reflected/in-place dunders have already dispatched before
+    // reaching here. String formatting is not integer remainder, and its right
+    // operand (including a numeric zero or a heap integer) is not a divisor.
+    if matches!(symbol, "%" | "%=")
+        && (lhs.known_string_id.is_some() || is_const_string_tag(state, lhs.runtime.tag()))
+    {
+        let value = emit_percent_string_format(state, unit, instruction, lhs, rhs)?;
+        return push_value(state, unit, value);
+    }
+    // This route precedes every raw zero check, numeric f64 shortcut and BigInt
+    // refusal. Settled, unsettled and dunder-fallback numeric operands all take
+    // the same actual-tag dispatch and preserve the returned payload/tag pair.
+    if matches!(symbol, "//" | "//=" | "%" | "%=") {
+        let value = emit_checked_scalar_division(state, unit, instruction,
+            lhs.runtime, rhs.runtime, symbol)?;
+        return push_value(state, unit, value);
+    }
+    if !is_magnitude_growing_op(symbol) {
+        emit_refuse_bigint_operands(state, lhs.runtime, rhs.runtime, symbol)?;
+    }
+    if is_division_symbol(symbol) {
         if state.uses_exceptions {
             emit_zero_division_check(state, unit, rhs.runtime.payload(), symbol)?;
         } else {
@@ -819,6 +1133,7 @@ fn emit_binary_op_settled<'ctx>(
                 true => (lhs.runtime, rhs.runtime),
                 false => (rhs.runtime, lhs.runtime),
             };
+            emit_refuse_bigint_operands(state, list, count, "repetition")?;
             // Signed on purpose: a negative count is an empty list in Python,
             // and this one helper's unsigned form would make the value poison.
             let count_i32 = state
@@ -887,24 +1202,17 @@ fn emit_binary_op_settled<'ctx>(
     let numeric = |info: StackValueInfo<'ctx>| known_tag_of(info).filter(|tag| is_numeric_tag(*tag));
     let both_numbers = numeric(lhs).is_some() && numeric(rhs).is_some();
     if both_numbers {
+        if is_magnitude_growing_op(symbol) {
+            let out = emit_checked_scalar_arithmetic(state, lhs.runtime, rhs.runtime, symbol)?;
+            return push_value(state, unit, out);
+        }
         let tag = numeric_result_tag(
             symbol,
             numeric(lhs).unwrap_or(TAG_FLOAT),
             numeric(rhs).unwrap_or(TAG_FLOAT),
         );
         let out = match symbol {
-            "+" | "+=" => state
-                .builder
-                .build_float_add(lhs.runtime.payload(), rhs.runtime.payload(), "fadd")
-                .map_err(builder_error)?,
-            "-" | "-=" => state
-                .builder
-                .build_float_sub(lhs.runtime.payload(), rhs.runtime.payload(), "fsub")
-                .map_err(builder_error)?,
-            "*" | "*=" => state
-                .builder
-                .build_float_mul(lhs.runtime.payload(), rhs.runtime.payload(), "fmul")
-                .map_err(builder_error)?,
+
             "/" | "/=" => state
                 .builder
                 .build_float_div(lhs.runtime.payload(), rhs.runtime.payload(), "fdiv")
@@ -1053,21 +1361,16 @@ fn emit_binary_op_settled<'ctx>(
             .into_float_value();
         return push_value(state, unit, RuntimeValue::new(out, result_tag));
     }
-    if matches!(symbol, "%" | "%=")
-        && (lhs.known_string_id.is_some() || is_const_string_tag(state, lhs.runtime.tag()))
-    {
-        let value = emit_percent_string_format(state, unit, instruction, lhs, rhs)?;
-        return push_value(state, unit, value);
-    }
-
     // String repetition: `s * n` or `n * s`. The string side is the subject,
     // the integer side is the count.
     if matches!(symbol, "*" | "*=") {
         if known_or_const_tag(lhs, TAG_STRING) {
+            emit_refuse_bigint_operands(state, lhs.runtime, rhs.runtime, "repetition")?;
             let value = emit_runtime_repeat(state, lhs.runtime, rhs.runtime.payload())?;
             return push_value(state, unit, value);
         }
         if known_or_const_tag(rhs, TAG_STRING) {
+            emit_refuse_bigint_operands(state, lhs.runtime, rhs.runtime, "repetition")?;
             let value = emit_runtime_repeat(state, rhs.runtime, lhs.runtime.payload())?;
             return push_value(state, unit, value);
         }
@@ -1199,6 +1502,7 @@ fn emit_binary_op_settled<'ctx>(
         state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
 
         state.builder.position_at_end(repeat_bb);
+        emit_refuse_bigint_operands(state, lhs.runtime, rhs.runtime, "repetition")?;
         // Whichever side carries TAG_LIST is the sequence; the other is the
         // count.
         let repeated_list_payload = state
@@ -1268,18 +1572,14 @@ fn emit_binary_op_settled<'ctx>(
         // range". The numeric path below this block is unreachable from here --
         // the block returns -- so it cannot be left to fall through to it.
         state.builder.position_at_end(numeric_calc_bb);
-        let product = state
-            .builder
-            .build_float_mul(lhs.runtime.payload(), rhs.runtime.payload(), "mul_numeric_product")
-            .map_err(builder_error)?;
-        let product_tag = emit_numeric_result_tag(state, symbol, lhs.runtime, rhs.runtime)?;
+        let product = emit_checked_scalar_arithmetic(state, lhs.runtime, rhs.runtime, symbol)?;
         state
             .builder
-            .build_store(result_ptr, product)
+            .build_store(result_ptr, product.payload())
             .map_err(builder_error)?;
         state
             .builder
-            .build_store(result_tag_ptr, product_tag)
+            .build_store(result_tag_ptr, product.tag())
             .map_err(builder_error)?;
         state
             .builder
@@ -1287,6 +1587,7 @@ fn emit_binary_op_settled<'ctx>(
             .map_err(builder_error)?;
 
         state.builder.position_at_end(str_bb);
+        emit_refuse_bigint_operands(state, lhs.runtime, rhs.runtime, "repetition")?;
         // Determine which side is the string and which is the count.
         let subject = state
             .builder
@@ -1326,19 +1627,12 @@ fn emit_binary_op_settled<'ctx>(
         return push_value(state, unit, RuntimeValue::new(result, result_tag));
     }
 
+    if is_magnitude_growing_op(symbol) {
+        let out = emit_checked_scalar_arithmetic(state, lhs.runtime, rhs.runtime, symbol)?;
+        return push_value(state, unit, out);
+    }
     let out = match symbol {
-        "+" | "+=" => state
-            .builder
-            .build_float_add(lhs.runtime.payload(), rhs.runtime.payload(), "fadd")
-            .map_err(builder_error)?,
-        "-" | "-=" => state
-            .builder
-            .build_float_sub(lhs.runtime.payload(), rhs.runtime.payload(), "fsub")
-            .map_err(builder_error)?,
-        "*" | "*=" => state
-            .builder
-            .build_float_mul(lhs.runtime.payload(), rhs.runtime.payload(), "fmul")
-            .map_err(builder_error)?,
+
         "/" | "/=" => state
             .builder
             .build_float_div(lhs.runtime.payload(), rhs.runtime.payload(), "fdiv")
@@ -1906,7 +2200,10 @@ pub(crate) fn emit_runtime_equal<'ctx>(
         // All three numeric tags compare as one class -- `1 == 1.0` and
         // `1 == True` -- and the payload is the number for each, so one float
         // compare settles it.
-        if left == TAG_NUMPY_DTYPE || right == TAG_NUMPY_DTYPE {
+        // BigInt payloads are handles, including when both tags match. Let
+        // exact numeric equality handle BigInt/float before tag mismatch.
+        if left == TAG_BIGINT || right == TAG_BIGINT
+            || left == TAG_NUMPY_DTYPE || right == TAG_NUMPY_DTYPE {
             return emit_deep_equal_call(state, lhs, rhs);
         }
         let numeric = is_numeric_tag;
@@ -2210,6 +2507,7 @@ pub(crate) fn emit_truthy<'ctx>(
     if let Some(tag) = known {
         return match tag {
             TAG_NONE => Ok(bool_type.const_zero()),
+            TAG_BIGINT => emit_bigint_truthy(state, value.runtime),
             TAG_FLOAT | TAG_INT | TAG_BOOL => emit_payload_nonzero(state, value.runtime.payload()),
             TAG_STRING | TAG_PATH => {
                 // A constant string's emptiness is known here, so `if "":` folds
@@ -2401,6 +2699,12 @@ pub(crate) fn emit_truthy<'ctx>(
     let payload = emit_payload_nonzero(state, value.runtime.payload())?;
     store_and_join!(state, payload);
 
+    state.builder.position_at_end(rest_bb);
+    let (bigint_bb, rest_bb) = next_check(state, &[TAG_BIGINT], "bigint")?;
+    state.builder.position_at_end(bigint_bb);
+    let truth = emit_bigint_truthy(state, value.runtime)?;
+    store_and_join!(state, truth);
+
     // A range whose tag is only known at runtime -- read out of a container,
     // usually. No `uses_*` gate, matching the known-tag `len` arm: a range
     // tag at runtime means some `MakeRange` minted a row for it, so the
@@ -2513,6 +2817,12 @@ pub(crate) fn emit_truthy<'ctx>(
         .into_int_value())
 }
 
+
+fn emit_bigint_truthy<'ctx>(state: &CompilerState<'ctx>, value: RuntimeValue<'ctx>) -> Result<IntValue<'ctx>, String> {
+    state.builder.build_call(state.rt.get("pyib_bigint_truthy"), &[value.payload().into()], "bigint_truthy")
+        .map_err(builder_error)?.try_as_basic_value().basic()
+        .ok_or_else(|| "pyib_bigint_truthy returned void".to_owned()).map(|v| v.into_int_value())
+}
 
 fn emit_tuple_truth<'ctx>(state: &CompilerState<'ctx>, value: RuntimeValue<'ctx>) -> Result<IntValue<'ctx>, String> {
     let truth = state.builder.build_call(state.rt.get("pyib_tuple_truth_of"), &[value.payload().into()], "tuple_truth")

@@ -189,6 +189,17 @@ struct LinkGuard<const N: usize>([*const (); N]);
 unsafe impl<const N: usize> Sync for LinkGuard<N> {}
 
 runtime_api! {
+    // Heap-backed integer literals; the tag remains distinct from f64 numbers.
+    fn pyib_bigint_init() -> Void;
+    fn pyib_bigint_shutdown() -> Void;
+    fn pyib_bigint_from_decimal(data: Ptr, length: I32) -> F64;
+    fn pyib_bigint_to_string(value: F64) -> F64;
+    fn pyib_bigint_truthy(value: F64) -> Bool;
+    fn pyib_bigint_compare(lhs: F64, lhs_tag: I32, rhs: F64, rhs_tag: I32) -> I32;
+    fn pyib_bigint_hash(value: F64) -> I32;
+    fn pyib_int_binary(lhs: F64, lhs_tag: I32, rhs: F64, rhs_tag: I32, op: I32, out_tag: Ptr) -> F64;
+    fn pyib_int_divmod(lhs: F64, lhs_tag: I32, rhs: F64, rhs_tag: I32,
+                       out_q_tag: Ptr, out_remainder: Ptr, out_r_tag: Ptr) -> F64;
     // String table.
     fn pyib_str_table_init(data: Ptr, lengths: Ptr, count: I32) -> Void;
     fn pyib_str_new(data: Ptr, length: I32) -> F64;
@@ -396,6 +407,7 @@ runtime_api! {
     fn pyib_enum_kind_of(value: F64) -> I32;
 
     fn pyib_gc_init(global_values: Ptr, global_tags: Ptr, count: I32) -> Void;
+    fn pyib_gc_note_object_allocation() -> Void;
     fn pyib_gc_register_exceptions(
         messages: Ptr,
         args: Ptr,

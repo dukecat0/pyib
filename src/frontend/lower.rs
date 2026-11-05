@@ -399,6 +399,7 @@ impl Lowerer {
                     hir::Const::None => Const::None,
                     hir::Const::Bool(value) => Const::Bool(*value),
                     hir::Const::Int(value) => Const::Int(*value),
+                    hir::Const::BigInt(value) => Const::BigInt(value.clone()),
                     hir::Const::Float(value) => Const::Float(*value),
                     hir::Const::Str(value) => Const::Str(value.clone()),
                 };

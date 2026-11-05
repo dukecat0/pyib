@@ -1886,6 +1886,10 @@ fn compile_units_inner<'ctx>(
         state.builder.build_call(state.rt.get("pyib_local_thread_clear"), &[], "").map_err(builder_error)?;
         state.builder.build_call(state.rt.get("pyib_runtime_leave"), &[], "").map_err(builder_error)?;
     }
+    // No Python values escape main. Release remaining integer limbs before
+    // an in-process JIT module (and its runtime globals) can be unloaded.
+    state.builder.build_call(state.rt.get("pyib_bigint_shutdown"), &[], "")
+        .map_err(builder_error)?;
     state
         .builder
         .build_return(Some(&state.i32_type.const_zero()))

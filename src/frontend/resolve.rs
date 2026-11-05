@@ -482,18 +482,14 @@ impl<'a> Resolver<'a> {
         let span = span_of(expr);
         match expr {
             ast::Expr::NumberLiteral(literal) => match &literal.value {
-                ast::Number::Int(value) => match value.as_i64() {
-                    Some(value) => {
-                        if let Err(message) = crate::numeric::integer_payload(value) {
-                            return self.refuse(span, message);
-                        }
-                        Ok(Expr::Const(Const::Int(value), span))
-                    }
-                    // Past 64 bits there is no exact value to carry, and pyib's
-                    // numbers stop being exact at 2^53 anyway -- so this is a
-                    // refusal rather than a silent widening to a float.
-                    None => self.refuse(span, "an integer literal wider than 64 bits"),
-                },
+                ast::Number::Int(value) => {
+                    let decimal = crate::numeric::source_integer_decimal(&value.to_string());
+                    let value = match crate::numeric::small_integer(&decimal) {
+                        Some(value) => Const::Int(value),
+                        _ => Const::BigInt(decimal),
+                    };
+                    Ok(Expr::Const(value, span))
+                }
                 ast::Number::Float(value) => Ok(Expr::Const(Const::Float(*value), span)),
                 ast::Number::Complex { .. } => self.refuse(span, "complex numbers are not supported"),
             },
@@ -521,7 +517,27 @@ impl<'a> Resolver<'a> {
                         return self.refuse(span, "`~` is not supported")
                     }
                 };
-                let val = Box::new(self.expr(&unary.operand)?);
+                let val = self.expr(&unary.operand)?;
+                if op == UnOp::Neg {
+                    match val {
+                        Expr::Const(Const::BigInt(decimal), _) => {
+                            let negative = decimal.strip_prefix('-').map(str::to_owned)
+                                .unwrap_or_else(|| format!("-{decimal}"));
+                            let value = crate::numeric::small_integer(&negative)
+                                .map(Const::Int).unwrap_or(Const::BigInt(negative));
+                            return Ok(Expr::Const(value, span));
+                        }
+                        Expr::Const(Const::Int(value), _) => {
+                            let value = match value.checked_neg() {
+                                Some(value) => Const::Int(value),
+                                None => Const::BigInt(value.to_string().trim_start_matches('-').to_owned()),
+                            };
+                            return Ok(Expr::Const(value, span));
+                        }
+                        _ => {}
+                    }
+                }
+                let val = Box::new(val);
                 Ok(Expr::Un { op, val, span })
             }
             ast::Expr::Compare(compare) => self.compare(compare),

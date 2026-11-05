@@ -21,6 +21,11 @@ FIXTURES = (
     "architecture_contracts.py",
     "architecture_analysis.py",
     "numeric_edges.py",
+    "bigint_literals.py",
+    "bigint_gc.py",
+    "bigint_arithmetic.py",
+    "bigint_divmod.py",
+    "bigint_divmod_errors.py",
     "dict_iteration_edges.py",
     "source_dict_literals.py",
     "function.py",
@@ -204,13 +209,16 @@ class JitTests(unittest.TestCase):
                 self.assertEqual(compiled.returncode, 0, compiled.stderr)
                 llvm = binary.with_suffix(".ll").read_text()
                 signature = "define internal i64 @py_fn___main___insertion_sort_i64("
-                self.assertEqual(signature in llvm, enabled)
+                # An i64-only function cannot preserve a promoted result.
+                # Until a whole-body range proof exists it must use the tagged
+                # function, with checked operations and per-operation fallback.
+                self.assertNotIn(signature, llvm)
                 if enabled:
+                    signature = "define internal { double, i32 } @py_fn___main___insertion_sort("
                     body = llvm.split(signature, 1)[1].split("\n}", 1)[0]
-                    self.assertIn("i64_list_index_ok_high = icmp slt i64", body)
                     self.assertIn("llvm.sadd.with.overflow.i64", body)
-                    self.assertNotIn(" fadd ", body)
-                    self.assertNotIn(" fsub ", body)
+                    self.assertIn("llvm.ssub.with.overflow.i64", body)
+                    self.assertIn("call double @pyib_int_binary(", body)
                 actual = run([str(binary)])
                 self.assertEqual(result(actual), (0, b"0 4505 9993\n", b""))
 
@@ -515,17 +523,43 @@ f()
                     self.assertEqual(actual.returncode, 0, actual.stderr)
                     self.assertEqual(actual.stdout, expected.stdout)
 
+    def test_promoting_integer_values(self):
+        cases = (
+            ('def f(a,b):\n    return a//b\nprint(f(-9223372036854775808,-1))\n', ('bytecode', 'source-only')),
+            ('print(9007199254740993)\n', ('bytecode', 'source-only')),
+            ('print((1, (9007199254740993,)))\n', ('bytecode', 'source-only')),
+            ('def f(x=9007199254740993):\n    print(x)\nf()\n', ('bytecode',)),
+            ('def f(a,b):\n    return a+b\nprint(f(9007199254740991,2))\n', ('bytecode', 'source-only')),
+            ('def f(a,b):\n    return a*b\nprint(f(4294967296,4294967296))\n', ('bytecode', 'source-only')),
+            ('def f(a,b):\n    return a+b\nprint(f(9223372036854774784,9223372036854774784))\n', ('bytecode', 'source-only')),
+            ('def f(a,b):\n    return a+b\nprint(f(4503599627370496,4503599627370496))\n', ('bytecode', 'source-only')),
+            ('x=4294967296\nfor i in range(2):\n    x=x*x\nprint(x)\n', ('bytecode', 'source-only')),
+            ('d={"x":9007199254740991}\nd["x"]=d["x"]+2\nprint(d["x"])\n', ('bytecode',)),
+            ('xs=[9007199254740991]\nprint(xs[0]+2)\n', ('bytecode', 'source-only')),
+            ('class Box:\n    def __init__(self):\n        self.x=9007199254740991\nb=Box()\nprint(b.x+2)\n', ('bytecode',)),
+        )
+        for source, frontends in cases:
+            with tempfile.TemporaryDirectory() as directory:
+                script = Path(directory) / "expected.py"
+                script.write_text(source)
+                expected = run([sys.executable, str(script)])
+            self.assertEqual(expected.returncode, 0, expected.stderr)
+            for (frontend, mode), actual in self.numeric_modes(source, frontends):
+                with self.subTest(source=source, frontend=frontend, mode=mode):
+                    self.assertEqual(actual.returncode, 0, actual.stderr)
+                    self.assertEqual(actual.stdout, expected.stdout)
+
     def test_checked_numeric_refusals(self):
         cases = (
-            ("print(9007199254740993)\n", b"integer", ("bytecode", "source-only")),
-            ("print((1, (9007199254740993,)))\n", b"integer", ("bytecode", "source-only")),
-            ("def f(x=9007199254740993):\n    print(x)\nf()\n", b"integer", ("bytecode",)),
-            ("def f(a,b):\n    return a+b\nprint(f(9007199254740991,2))\n", b"2**53", ("bytecode", "source-only")),
-            ("def f(a,b):\n    return a*b\nprint(f(4294967296,4294967296))\n", b"2**53", ("bytecode", "source-only")),
-            ("def f(a,b):\n    return a+b\nprint(f(9223372036854774784,9223372036854774784))\n", b"2**53", ("bytecode", "source-only")),
-            ("def f(a,b):\n    return a+b\nprint(f(4503599627370496,4503599627370496))\n", b"2**53", ("bytecode", "source-only")),
-            ("x=4294967296\nfor i in range(2):\n    x=x*x\nprint(x)\n", b"2**53", ("bytecode", "source-only")),
-            ("def f(a,b):\n    return a//b\nprint(f(-9223372036854775808,-1))\n", b"2**53", ("bytecode",)),
+
+
+
+
+
+
+
+
+
             ("print(int([]))\n", b"unsupported operand type", ("bytecode", "source-only")),
             ("def f(x):\n    return int(x)\nprint(f([]))\n", b"unsupported operand type", ("bytecode", "source-only")),
             ("print(float([[]][0]))\n", b"unsupported operand type", ("bytecode", "source-only")),
@@ -537,9 +571,9 @@ f()
             ("print(int(1e300))\n", b"2**53", ("bytecode", "source-only")),
             ("print(int('9007199254740993'))\n", b"integer", ("bytecode", "source-only")),
             ("print(int('999999999999999999999999999999'))\n", b"integer", ("bytecode", "source-only")),
-            ('d={"x":9007199254740991}\nd["x"]=d["x"]+2\nprint(d["x"])\n', b"2**53", ("bytecode",)),
-            ("xs=[9007199254740991]\nprint(xs[0]+2)\n", b"2**53", ("bytecode", "source-only")),
-            ("class Box:\n    def __init__(self):\n        self.x=9007199254740991\nb=Box()\nprint(b.x+2)\n", b"2**53", ("bytecode",)),
+
+
+
             ("class Box:\n    def __init__(self):\n        self.x=[]\nb=Box()\nprint(int(b.x))\n", b"unsupported operand type", ("bytecode",)),
         )
         for source, diagnostic, frontends in cases:

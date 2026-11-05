@@ -2133,7 +2133,11 @@ fn const_from(instruction: &PyInstruction) -> Option<Const> {
             if number.is_f64() {
                 number.as_f64().map(Const::Float)
             } else {
-                number.as_i64().map(Const::Int)
+                let decimal = number.to_string();
+                Some(match crate::numeric::small_integer(&decimal) {
+                    Some(value) => Const::Int(value),
+                    None => Const::BigInt(decimal),
+                })
             }
         }
         // Just the function's name, not the whole repr. `dis` renders a code
@@ -2149,7 +2153,10 @@ fn const_from(instruction: &PyInstruction) -> Option<Const> {
         // A complex constant, tagged by the bridge -- see `normalize` there.
         // Its `repr` would otherwise arrive as an ordinary string and `0j`
         // would load as the text `"0j"`.
-        JsonValue::Object(map) => match map.get("__pyib_complex__") {
+        JsonValue::Object(_) if crate::numeric::bigint_decimal(&instruction.argval).is_some() => {
+            crate::numeric::bigint_decimal(&instruction.argval).map(|decimal| Const::BigInt(decimal.to_owned()))
+        }
+        JsonValue::Object(map) if map.len() == 1 => match map.get("__pyib_complex__") {
             Some(JsonValue::Array(parts)) if parts.len() == 2 => {
                 let (re, im) = match (parts[0].as_f64(), parts[1].as_f64()) {
                     (Some(re), Some(im)) => (re, im),
@@ -2159,6 +2166,7 @@ fn const_from(instruction: &PyInstruction) -> Option<Const> {
             }
             _ => None,
         },
+        JsonValue::Object(_) => None,
         // Nests: a tuple constant may hold tuples.
         JsonValue::Array(items) => items
             .iter()

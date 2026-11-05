@@ -46,6 +46,9 @@ Python script, but in binary
 ## Supported Features
 
 - Native numeric values, strings, containers, ranges and structural equality.
+- Exact arbitrary-size integer literals and integer `+`, `-`, `*`, `//`, `%`
+  and `divmod()` with automatic heap promotion, decimal output and GC-traced storage.
+  Other BigInt operations remain staged; see the [integer limits](docs/python-support.md#staged-arbitrary-precision-integers).
 - Branches, loops, comprehensions, functions, closures and iteration-driven generators.
 - Classes, inheritance, properties, decorators, dataclasses and named tuples within the supported subset.
 - Exceptions, local/pure-Python package imports, selected standard-library APIs, native NumPy and Tcl/Tk.

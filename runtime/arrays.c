@@ -37,13 +37,11 @@
 #include <string.h>
 
 #include "arrays.h"
+#include "gc_debt.h"
 #include "numpy_blas.h"
 #include "pyib_id.h"
 #include "shortest_float.h"
 
-/* The collector's allocation counter, declared here rather than reached through
- * pyib_rt.h so this file keeps compiling on its own for the numpy checks. */
-extern int32_t pyib_gc_allocated;
 
 /* Buffers here are `n * 8` bytes, which is past `PYIB_POOL_MAX` for all but the
  * smallest arrays, so they come from `malloc` -- which is where the pool would
@@ -182,14 +180,8 @@ static int32_t array_fresh_row(void) {
  * Charge recycled rows too; retaining a view never charges its shared buffer.
  * Collection itself cannot run here: intermediate operands are not roots yet.
  */
-static void array_allocation_debt(size_t units) {
-    int32_t room = INT32_MAX - 1 - pyib_gc_allocated;
-    if (room <= 0 || units >= (size_t)room) pyib_gc_allocated = INT32_MAX - 1;
-    else pyib_gc_allocated += (int32_t)units;
-}
-
 static int32_t array_take_row(void) {
-    array_allocation_debt(1);
+    pyib_gc_add_allocation_debt(1);
     int32_t id = array_free_head;
     if (id >= 0) {
         array_free_head = array_links[id];
@@ -270,7 +262,7 @@ static int32_t array_new_shape_at(int32_t dtype, int32_t ndim, const int64_t *sh
     array_data[id] = array_alloc(bytes ? bytes : 1);
     if (!array_data[id]) array_fail("array: out of memory");
     /* The descriptor has already charged one unit. Only the payload is new. */
-    array_allocation_debt(bytes / 4096);
+    pyib_gc_add_allocation_debt(bytes / 4096);
     return id;
 }
 

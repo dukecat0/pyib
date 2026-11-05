@@ -155,6 +155,7 @@ pub(crate) const TAG_NAMESPACE: u64 = 29;
 pub(crate) const TAG_COMPLEX: u64 = 30;
 /// Immutable bytes, stored as a list of integer byte values.
 pub(crate) const TAG_BYTES: u64 = 34;
+pub(crate) const TAG_BIGINT: u64 = 35;
 
 /// A compiled regular expression: the payload indexes `runtime/regex.c`'s
 /// pattern table, which holds the NFA program. Its own tag rather than a
@@ -1515,6 +1516,7 @@ mod tests {
             // no header define; COMPLEX takes 30 on both sides.
             ("COMPLEX", super::TAG_COMPLEX),
             ("BYTES", super::TAG_BYTES),
+            ("BIGINT", super::TAG_BIGINT),
         ];
 
         for (name, value) in expected {

@@ -23,6 +23,8 @@ use super::*;
 /// pointers rather than copying, so the buffers stay the static globals they
 /// already were.
 pub(crate) fn emit_string_table_init<'ctx>(state: &mut CompilerState<'ctx>) -> Result<(), String> {
+    state.builder.build_call(state.rt.get("pyib_bigint_init"), &[], "")
+        .map_err(builder_error)?;
     let count = state.num_string_constants;
     if count == 0 {
         // No constants: the tables stay null with capacity 0 and grow lazily.
@@ -590,7 +592,7 @@ pub(crate) fn emit_to_string<'ctx>(
         // integral and goes straight to decimal. That difference is the whole
         // observable point of the split: `42` against `42.0`.
         Some(TAG_FLOAT) => emit_number_to_string(state, value.runtime.payload()),
-        Some(TAG_INT) | Some(TAG_LIST) | Some(TAG_TUPLE) | Some(TAG_DICT)
+        Some(TAG_INT) | Some(TAG_BIGINT) | Some(TAG_LIST) | Some(TAG_TUPLE) | Some(TAG_DICT)
         | Some(TAG_SET) | Some(TAG_RANGE) | Some(TAG_CLASS) => emit_to_string_runtime(state, value.runtime),
         Some(TAG_NONE) => Ok(RuntimeValue::new(
             state.f64_type.const_float(state.none_string_id as f64),

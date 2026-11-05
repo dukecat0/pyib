@@ -89,6 +89,18 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
         "",
         "'",
         "integer division or modulo by zero",
+        // Checked division emits these guards even when an integer path is
+        // selected later. Catchable errors require pre-interned messages.
+        "unsupported numeric operands for //",
+        "unsupported numeric operands for //=",
+        "unsupported numeric operands for %",
+        "unsupported numeric operands for %=",
+        "unsupported numeric operands for divmod",
+        "BigInt/float operator // is not supported",
+        "BigInt/float operator //= is not supported",
+        "BigInt/float operator % is not supported",
+        "BigInt/float operator %= is not supported",
+        "BigInt/float operator divmod is not supported",
         "ord() expected a character",
         "chr() argument must be an integer",
         "chr() arg not in range(0x110000)",
@@ -530,18 +542,9 @@ pub(crate) fn emit_new_exception_function<'ctx>(
     // is made by the generated module rather than by the runtime, so nothing
     // else would count it -- and a sweep that never runs reclaims nothing,
     // which is exactly how the generator table measured before it did this.
-    let allocated = state
-        .builder
-        .build_load(state.i32_type, state.gc_allocated_ptr, "gc_allocated")
-        .map_err(builder_error)?
-        .into_int_value();
-    let bumped = state
-        .builder
-        .build_int_add(allocated, state.i32_type.const_int(1, false), "gc_allocated_next")
-        .map_err(builder_error)?;
     state
         .builder
-        .build_store(state.gc_allocated_ptr, bumped)
+        .build_call(state.rt.get("pyib_gc_note_object_allocation"), &[], "")
         .map_err(builder_error)?;
 
     for (table, value, name) in [

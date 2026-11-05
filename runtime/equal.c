@@ -105,6 +105,10 @@ bool pyib_deep_equal(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag) {
     if (is_numeric_tag(lhs_tag) && is_numeric_tag(rhs_tag)) {
         return lhs == rhs;
     }
+    if ((lhs_tag == PYIB_TAG_BIGINT || rhs_tag == PYIB_TAG_BIGINT) &&
+        (lhs_tag == PYIB_TAG_BIGINT || is_numeric_tag(lhs_tag)) &&
+        (rhs_tag == PYIB_TAG_BIGINT || is_numeric_tag(rhs_tag)))
+        return pyib_bigint_compare(lhs, lhs_tag, rhs, rhs_tag) == 0;
 
     /* Container searches use identity before rich equality. The callback also
      * receives the other operand's tag: an instance may compare to an int,
@@ -198,6 +202,8 @@ static int32_t sequence_cmp(double lhs_id, double rhs_id) {
  * number orders their payloads, which is meaningless but is what the emitted
  * version did, and CPython raises TypeError there rather than defining one. */
 int32_t pyib_value_cmp(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag) {
+    if (lhs_tag == PYIB_TAG_BIGINT || rhs_tag == PYIB_TAG_BIGINT)
+        pyib_trap_math("BigInt ordering is not supported yet");
     if (lhs_tag == PYIB_TAG_STRING && rhs_tag == PYIB_TAG_STRING) {
         return pyib_string_cmp(lhs, rhs);
     }
@@ -346,6 +352,8 @@ static uint32_t hash_sequence(double id, int32_t tag, int32_t depth) {
 
 static uint32_t hash_at(double value, int32_t tag, int32_t depth) {
     if (pyib_exception_pending()) return 0;
+    if (tag == PYIB_TAG_BIGINT)
+        pyib_trap_math("BigInt dictionary/set keys are not supported yet");
     if (depth >= PYIB_HASH_MAX_DEPTH) {
         return 0;
     }

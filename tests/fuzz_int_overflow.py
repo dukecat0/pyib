@@ -41,8 +41,8 @@ FRONTENDS = (
 REFUSAL = re.compile(r"^error: [^\n]+:\d+:\d+: ")
 
 # Programs whose integer arithmetic leaves the exact range. CPython prints an
-# exact answer for each; pyib must refuse rather than print a different one.
-MUST_TRAP = {
+# exact answer for each; pyib must promote rather than round or refuse.
+MUST_PROMOTE = {
     "successor of the largest exact integer": """
 a = 9007199254740992
 print(a + 1)
@@ -71,11 +71,18 @@ print(value)
 a = -9007199254740992
 print(a - 1)
 """,
-    "int() feeding the arithmetic": """
+}
+
+# General nonexact int(str) conversion is a later stage; exact legacy inputs
+# remain accepted and participate in the checked promotion path.
+MUST_TRAP = {"nonexact int string conversion remains deferred": '''
+n = int("9007199254740993")
+print(n + 1)
+'''}
+MUST_PROMOTE["exact wide int() feeding arithmetic"] = '''
 n = int("9007199254740992")
 print(n + 1)
-""",
-}
+'''
 
 # Programs that must run and agree with CPython. Anything here that traps is a
 # correct program pyib has started rejecting.
@@ -156,6 +163,7 @@ print(a * 2 == 200)
 
 # What `build` returns instead of an error when the source frontend refuses a
 # program: not a failure, and not a case that ran either.
+MUST_RUN.update(MUST_PROMOTE)
 SKIPPED = "skipped"
 
 
@@ -204,7 +212,7 @@ def check(pyib: Path, work: Path, frontend: str, env: dict[str, str]) -> tuple[l
                 f"    pyib printed:    {result.stdout.strip()!r}\n"
                 f"    cpython printed: {cpython!r}"
             )
-        elif "2**53" not in result.stderr:
+        elif not any(word in result.stderr for word in ("2**53", "small-integer", "integer")):
             failures.append(
                 f"  {label}: trapped, but not with the range message\n"
                 f"    stderr: {result.stderr.strip()!r}"

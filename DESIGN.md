@@ -48,13 +48,43 @@ Preserve these rules when extending it:
 5. Optimization proofs fail closed: an unknown type, escape, mutation, caller
    or identity observation keeps the generic path.
 
-Values carry an f64 payload and an i32 tag. Integer arithmetic requires results
-strictly between `-2**53` and `2**53`; native integer specializations retain
-those checks. Literals and integer strings can include wider exactly
-representable i64 values. `int(float)` truncates finite values within the
-documented payload domain; conversion hooks and arbitrary-precision integers
-are separate work. Stored NumPy int64 elements retain their bits until a
-conversion to a Python scalar reaches this boundary.
+Values retain the `(f64 payload, i32 tag)` ABI. Exact i64/f64 literals preserve
+their legacy inline `INT` representation, including sparse wide values. Other
+integer literals travel as validated canonical decimal strings and become
+immutable, generation-checked heap handles with internal tag `BIGINT=35`.
+Both identify as Python `int`; a handle is never a raw numeric double.
+
+Scalar integer `+`, `-` and `*` share checked i64 overflow/range lowering and
+fall back, with the original evaluated tagged operands, to the vendored
+LibTomMath backend. Results within `±(2**53-1)` are inline; other results
+promote. Potentially promoting SSA/return facts are `Top`, not raw-f64-safe
+`Number`, and unbounded i64-only function/loop shortcuts are excluded.
+Literal construction and arithmetic participate in allocation/root analysis;
+the collector marks/sweeps BigInt leaves, regions release owned rows, and
+allocation debt never collects before generated root spills. Module startup
+resets the table and normal main teardown frees remaining limbs for JIT unload.
+LibTomMath's pinned subset/configuration is shared by archive and bitcode builds.
+
+Integer `//`, `%` and `divmod` also use original tagged integer operands, with
+one exact division followed by Python floor/remainder-sign correction. Each
+output normalizes independently; the compiler checks divisor value (not a heap
+handle's numeric bits) and emits catchable zero-division errors before the C
+domain guard. A fresh `divmod` tuple owns its fresh heap elements only when the
+existing container-read/element-escape proof permits deep region release.
+
+The existing conservative nested-function GC policy still limits reclamation
+when arithmetic operands have unsettled types: discarded BigInt temporaries
+can remain until a later permitted collection or module teardown. Region
+rollback is bounded for the proven integer-family path tested by
+`tests/bigint/check_promotion_memory.py`; that result is not a claim of bounded
+temporary memory for every dynamically typed call profile.
+
+Printing, storage, truth, int type identity, negation, equality and integer
+`sum` accumulation understand heap integers. Remaining arithmetic, ordering,
+hash/key integration, conversions and mixed-float operations are staged work
+and explicitly refuse heap operands. `int(float)` and stored NumPy int64 scalar
+extraction retain their documented legacy boundaries; this increment does not
+claim full Python integer semantics. See [exact scope](docs/python-support.md#staged-arbitrary-precision-integers).
 
 The frontend accepts supported programs using CPython 3.12–3.15 bytecode;
 the native stdlib's compatibility baseline remains CPython 3.12. A newer

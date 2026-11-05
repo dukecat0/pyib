@@ -644,6 +644,7 @@ fn known_tag_of(tag: ir::tags::Tag) -> Option<u64> {
     match tag {
         Tag::Str => Some(TAG_STRING),
         Tag::Bytes => Some(TAG_BYTES),
+        Tag::BigInt => Some(TAG_BIGINT),
         Tag::List => Some(TAG_LIST),
         Tag::Tuple => Some(TAG_TUPLE),
         Tag::Dict => Some(TAG_DICT),
@@ -939,7 +940,7 @@ fn can_stringify(state: &CompilerState<'_>, tag: ir::tags::Tag) -> bool {
                 || !state.member_implementations("__repr__", false).is_empty()
         }
         Some(TAG_STRING) | Some(TAG_PATH) | Some(TAG_BOOL) | Some(TAG_FLOAT) | Some(TAG_INT)
-        | Some(TAG_NONE) | Some(TAG_EXCEPTION) | Some(TAG_ENUM) | Some(TAG_LIST)
+        | Some(TAG_BIGINT) | Some(TAG_NONE) | Some(TAG_EXCEPTION) | Some(TAG_ENUM) | Some(TAG_LIST)
         | Some(TAG_TUPLE) | Some(TAG_DICT) | Some(TAG_SET) | Some(TAG_RANGE) => true,
         Some(_) => false,
         None => true,
@@ -1910,7 +1911,7 @@ ir::Inst::GetIter { iterable, .. } => {
                             ir::tags::Tag::Int | ir::tags::Tag::Float | ir::tags::Tag::Number | ir::tags::Tag::Bool
                         )
                     };
-                    if matches!(builtin, ir::Builtin::Round | ir::Builtin::Pow | ir::Builtin::DivMod)
+                    if matches!(builtin, ir::Builtin::Round | ir::Builtin::Pow)
                         && (!number(tags.tag(args[0]))
                             || (args.len() == 2 && !number(tags.tag(args[1]))))
                     {
@@ -1924,6 +1925,15 @@ ir::Inst::GetIter { iterable, .. } => {
                             builtin.name(),
                             bad
                         ));
+                    }
+                    if matches!(builtin, ir::Builtin::DivMod) {
+                        for arg in args {
+                            if !matches!(tags.tag(*arg), ir::tags::Tag::Int | ir::tags::Tag::Bool
+                                | ir::tags::Tag::BigInt | ir::tags::Tag::Float | ir::tags::Tag::Number
+                                | ir::tags::Tag::Top | ir::tags::Tag::Bottom) {
+                                return Err(format!("divmod() of a {:?}", tags.tag(*arg)));
+                            }
+                        }
                     }
                     if matches!(builtin, ir::Builtin::Hex)
                         && !matches!(tags.tag(args[0]), ir::tags::Tag::Int | ir::tags::Tag::Bool)
@@ -3372,6 +3382,8 @@ fn inst_can_allocate(tags: &ir::tags::TagInfo, inst: &ir::Inst) -> bool {
         // A complex constant is a row in the complex table -- the same
         // allocation a `MakeRange` is, one column wider.
         | ir::Inst::Const { value: ir::Const::Complex(..), .. }
+        | ir::Inst::Const { value: ir::Const::BigInt(_), .. }
+        | ir::Inst::Const { value: ir::Const::Tuple(_), .. }
         | ir::Inst::FormatValue { .. }
         | ir::Inst::BuildString { .. }
         | ir::Inst::Slice { .. }
@@ -3444,7 +3456,7 @@ fn inst_can_allocate(tags: &ir::tags::TagInfo, inst: &ir::Inst) -> bool {
             )
         }
         ir::Inst::Un { op: ir::UnOp::Neg, val, .. } => matches!(
-            tags.tag(*val), ir::tags::Tag::Array | ir::tags::Tag::Complex
+            tags.tag(*val), ir::tags::Tag::Array | ir::tags::Tag::Complex | ir::tags::Tag::BigInt | ir::tags::Tag::Int | ir::tags::Tag::Number | ir::tags::Tag::Top | ir::tags::Tag::Bottom
         ),
         // An array comparison yields an array of bools.
         ir::Inst::Cmp { lhs, rhs, .. } => {
@@ -3523,7 +3535,6 @@ fn builtin_can_allocate(builtin: ir::Builtin) -> bool {
         builtin,
         ir::Builtin::Len
             | ir::Builtin::Abs
-            | ir::Builtin::Sum
             | ir::Builtin::Min
             | ir::Builtin::Max
             | ir::Builtin::Int
@@ -4744,14 +4755,8 @@ fn emit_inst<'ctx>(
             {
                 let l = lookup(values, lhs_id, &func.name)?;
                 let r = lookup(values, rhs_id, &func.name)?;
-                let payload = match op.base() {
-                    ir::types::BinOp::Add => state.builder.build_float_add(l.payload(), r.payload(), "scalar_add"),
-                    ir::types::BinOp::Sub => state.builder.build_float_sub(l.payload(), r.payload(), "scalar_sub"),
-                    _ => state.builder.build_float_mul(l.payload(), r.payload(), "scalar_mul"),
-                }.map_err(builder_error)?;
-                let kind = if tags.tag(lhs_id) == ir::tags::Tag::Float || tags.tag(rhs_id) == ir::tags::Tag::Float { TAG_FLOAT } else { TAG_INT };
-                let result = RuntimeValue::new(payload, tag_const(state, kind));
-                emit_checked_integer_result(state, result, &placeholder_instruction("BINARY_OP", *offset))?;
+                let result = emit_checked_scalar_arithmetic(state, l, r, op.base().symbol())?;
+                region.track(state, *dst, result)?;
                 values.insert(*dst, result);
                 return Ok(());
             }
@@ -4770,8 +4775,9 @@ fn emit_inst<'ctx>(
                 // the power needs the integer, not a row carrying it.
                 let parts = match op {
                     ir::types::BinOp::Pow => {
-                        let exponent = lookup(values, rhs_id, &func.name)?.payload();
-                        Some(emit_complex_parts_pow(state, a, exponent)?)
+                        let exponent = lookup(values, rhs_id, &func.name)?;
+                        refuse_bigint(state, exponent, "complex exponentiation")?;
+                        Some(emit_complex_parts_pow(state, a, exponent.payload())?)
                     }
                     _ => {
                         let b =
@@ -5547,6 +5553,7 @@ fn emit_inst<'ctx>(
             // `~flag` inverts within the bits the class claims, folding to a
             // composite (DESIGN.md#enums Stage 4): `~P.R` is `<P.W|X: 6>`.
             if *op == ir::UnOp::Invert {
+                refuse_bigint(state, operand, "bitwise inversion")?;
                 if let Some((qual, bits)) = enum_flag_const(state, operand) {
                     let claimed = enum_flag_claimed_bits(state, &qual);
                     let mask = claimed & !bits;
@@ -5590,17 +5597,7 @@ fn emit_inst<'ctx>(
                 // operand shape it can see.
                 ir::UnOp::Invert => unreachable!("invert handled above"),
                 // `-x` keeps its operand's type, so `-1` stays an int.
-                ir::UnOp::Neg => RuntimeValue::new(
-                    state
-                    .builder
-                    .build_float_neg(operand.payload(), "ir_neg")
-                    .map_err(builder_error)?,
-                    match known_tag_of(tags.tag(*val)) {
-                        Some(TAG_INT) | Some(TAG_BOOL) => tag_const(state, TAG_INT),
-                        Some(TAG_FLOAT) => tag_const(state, TAG_FLOAT),
-                        _ => operand.tag(),
-                    },
-                ),
+                ir::UnOp::Neg => emit_scalar_neg(state, operand)?,
                 ir::UnOp::Not => {
                     // Through the emitter's truthiness, so `not x` and `if x:`
                     // cannot disagree about what is falsy.
@@ -5625,6 +5622,7 @@ fn emit_inst<'ctx>(
         // Pushed onto the scratch stack and handed to the emitter's own
         // builders, so the allocation and growth policy stay in one place.
         ir::Inst::Subscript { dst, container, index } => {
+            refuse_bigint(state, lookup(values, *index, &func.name)?, "indexing")?;
             // An index loop's unpacking subscript: the container is the loop
             // *counter*, not a container at all, and the constant position
             // selects what it stands for. `enumerate(xs)` unpacks to
@@ -5737,6 +5735,7 @@ fn emit_inst<'ctx>(
             values.insert(*dst, result);
         }
         ir::Inst::SetSubscript { container, index, value } => {
+            refuse_bigint(state, lookup(values, *index, &func.name)?, "index assignment")?;
             let value_v = lookup(values, *value, &func.name)?;
             let container_value = lookup(values, *container, &func.name)?;
             let index_value = lookup(values, *index, &func.name)?;
@@ -5781,6 +5780,8 @@ fn emit_inst<'ctx>(
             }
             let start_value = lookup(values, *start, &func.name)?;
             let end_value = lookup(values, *end, &func.name)?;
+            refuse_bigint(state, start_value, "slice assignment bounds")?;
+            refuse_bigint(state, end_value, "slice assignment bounds")?;
             let flag = |omitted: &bool| {
                 state
                     .context
@@ -5933,6 +5934,9 @@ fn emit_inst<'ctx>(
             emit_list_append_value(state, scratch, list, element)?;
         }
         ir::Inst::MakeRange { dst, start, end, step } => {
+            for id in [start, end, step] {
+                refuse_bigint(state, lookup(values, *id, &func.name)?, "range bounds")?;
+            }
             let start = lookup(values, *start, &func.name)?.payload();
             let end = lookup(values, *end, &func.name)?.payload();
             let step = lookup(values, *step, &func.name)?.payload();
@@ -6767,6 +6771,11 @@ fn emit_inst<'ctx>(
                     lookup(values, *arg, &func.name).map(|value| tagged_by(value, tags, *arg))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            if matches!(builtin, ir::Builtin::Int | ir::Builtin::Float | ir::Builtin::Round
+                | ir::Builtin::Pow | ir::Builtin::Hex | ir::Builtin::Chr
+                | ir::Builtin::Complex) {
+                for value in &bound { refuse_bigint(state, value.runtime, "numeric builtin conversion")?; }
+            }
             // A set argument to anything that walks a sequence becomes a list
             // of its members here, once, so every one of those emitters keeps
             // reading the list tables it already reads. The alternative is a
@@ -7144,14 +7153,17 @@ fn emit_inst<'ctx>(
                 // Nothing reads it.
                 ir::Builtin::Exit => {
                     let code = match bound.first() {
-                        Some(status) => state
-                            .builder
-                            .build_float_to_signed_int(
-                                status.runtime.payload(),
-                                state.i32_type,
-                                "exit_code",
-                            )
-                            .map_err(builder_error)?,
+                        Some(status) => {
+                            refuse_bigint(state, status.runtime, "exit()/quit() status")?;
+                            state
+                                .builder
+                                .build_float_to_signed_int(
+                                    status.runtime.payload(),
+                                    state.i32_type,
+                                    "exit_code",
+                                )
+                                .map_err(builder_error)?
+                        },
                         None => state.i32_type.const_zero(),
                     };
                     state
@@ -7213,6 +7225,7 @@ fn emit_inst<'ctx>(
                     RuntimeValue::new(id, tag_const(state, TAG_COMPLEX))
                 }
                 ir::Builtin::Abs => {
+                    refuse_bigint(state, bound[0].runtime, "abs()")?;
                     // `abs(z)` is the magnitude -- a plain number, hypot of the
                     // two parts.
                     if known_tag_of(tags.tag(args[0])) == Some(TAG_COMPLEX) {
@@ -7469,24 +7482,9 @@ fn emit_inst<'ctx>(
                 // `divmod(a, b)`: a fresh `(quotient, remainder)` tuple, with
                 // the same floor-division semantics `//` and `%` have.
                 ir::Builtin::DivMod => {
-                    let out = state
-                        .builder
-                        .build_call(
-                            state.rt.get("pyib_divmod_value"),
-                            &[
-                                bound[0].runtime.payload().into(),
-                                bound[0].runtime.tag().into(),
-                                bound[1].runtime.payload().into(),
-                                bound[1].runtime.tag().into(),
-                            ],
-                            "divmod_value",
-                        )
-                        .map_err(builder_error)?
-                        .try_as_basic_value()
-                        .basic()
-                        .ok_or_else(|| "pyib_divmod_value returned void".to_owned())?
-                        .into_float_value();
-                    RuntimeValue::new(out, tag_const(state, TAG_TUPLE))
+                    let instruction = placeholder_instruction("CALL", 0);
+                    emit_divmod_builtin(state, scratch, &instruction,
+                        bound[0].runtime, bound[1].runtime)?
                 }
                 // `enumerate(xs)` and `zip(xs, ys)`: fresh lists of fresh
                 // tuples, both built by one runtime walk.
@@ -7762,6 +7760,9 @@ fn emit_inst<'ctx>(
             let start_value = lookup(values, *start, &func.name)?;
             let end_value = lookup(values, *end, &func.name)?;
             let step_value = lookup(values, *step, &func.name)?;
+            for bound in [start_value, end_value, step_value] {
+                refuse_bigint(state, bound, "slice bounds")?;
+            }
             let flag = |omitted: &bool| state.i32_type.const_int(u64::from(*omitted), false);
             // The same six operands `emit_binary_slice` builds. A stepped slice
             // reaches the identical helper -- what the emitter needs a slice
@@ -7871,6 +7872,7 @@ fn emit_inst<'ctx>(
                 .map(|arg| lookup(values, *arg, &func.name).map(|value| tagged_by(value, tags, *arg)))
                 .collect::<Result<Vec<_>, _>>()?;
             let instruction = placeholder_instruction("CALL", 0);
+            for value in &bound { refuse_bigint(state, value.runtime, "standard-library argument conversion")?; }
             let result = emit_builtin_call(state, scratch, &instruction, member, &bound, kwnames)?;
             // `ArgumentParser()` mints a registry index and hands it back as the
             // payload. Recorded against the value that built it, because that is
@@ -8362,6 +8364,7 @@ fn complex_parts_of<'ctx>(
         return Ok(*parts);
     }
     let value = lookup(values, id, name)?;
+    refuse_bigint(state, value, "complex coercion")?;
     if tags.tag(id) == ir::tags::Tag::Complex {
         let re = emit_complex_part(state, value.payload(), "pyib_complex_real")?;
         let im = emit_complex_part(state, value.payload(), "pyib_complex_imag")?;
@@ -8511,6 +8514,7 @@ fn emit_complex_binary<'ctx>(
     // operand, because the power needs the integer itself, not a row that
     // would carry it.
     if symbol == "**" {
+        refuse_bigint(state, rhs, "complex exponentiation")?;
         if rhs.tag().get_zero_extended_constant() == Some(TAG_COMPLEX) {
             return Err("complex ** complex is not supported".to_owned());
         }
@@ -8569,6 +8573,62 @@ fn emit_complex_binary<'ctx>(
     }
 }
 
+/// Unimplemented integer consumers must never reinterpret a heap id as a
+/// numeric payload. Keep this runtime guard for values whose tag is unsettled.
+fn emit_scalar_neg<'ctx>(state: &mut CompilerState<'ctx>, operand: RuntimeValue<'ctx>) -> Result<RuntimeValue<'ctx>, String> {
+    let function = state.builder.get_insert_block().and_then(|b| b.get_parent())
+        .ok_or_else(|| "missing function for integer negation".to_owned())?;
+    let big = state.context.append_basic_block(function, "neg_bigint");
+    let small = state.context.append_basic_block(function, "neg_payload");
+    let done = state.context.append_basic_block(function, "neg_ready");
+    let is_big = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+        operand.tag(), tag_const(state, TAG_BIGINT), "neg_is_bigint").map_err(builder_error)?;
+    let is_int = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+        operand.tag(), tag_const(state, TAG_INT), "neg_is_inline_int").map_err(builder_error)?;
+    let is_bool = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+        operand.tag(), tag_const(state, TAG_BOOL), "neg_is_integer_bool").map_err(builder_error)?;
+    let inline = state.builder.build_or(is_int, is_bool, "neg_is_inline_integer").map_err(builder_error)?;
+    let integer = state.builder.build_or(is_big, inline, "neg_is_integer").map_err(builder_error)?;
+    state.builder.build_conditional_branch(integer, big, small).map_err(builder_error)?;
+    state.builder.position_at_end(big);
+    let zero = RuntimeValue::new(state.f64_type.const_zero(), tag_const(state, TAG_INT));
+    let large_result = emit_checked_scalar_arithmetic(state, zero, operand, "-")?;
+    let big_end = state.builder.get_insert_block().ok_or("missing integer negation block")?;
+    state.builder.build_unconditional_branch(done).map_err(builder_error)?;
+    state.builder.position_at_end(small);
+    let payload = state.builder.build_float_neg(operand.payload(), "neg_payload_value").map_err(builder_error)?;
+    let is_bool = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+        operand.tag(), tag_const(state, TAG_BOOL), "neg_is_bool").map_err(builder_error)?;
+    let tag = state.builder.build_select(is_bool, tag_const(state, TAG_INT), operand.tag(), "neg_tag")
+        .map_err(builder_error)?.into_int_value();
+    state.builder.build_unconditional_branch(done).map_err(builder_error)?;
+    state.builder.position_at_end(done);
+    let result = state.builder.build_phi(state.f64_type, "neg_result").map_err(builder_error)?;
+    result.add_incoming(&[(&large_result.payload(), big_end), (&payload, small)]);
+    let kind = state.builder.build_phi(state.i32_type, "neg_result_tag").map_err(builder_error)?;
+    kind.add_incoming(&[(&large_result.tag(), big_end), (&tag, small)]);
+    Ok(RuntimeValue::new(result.as_basic_value().into_float_value(), kind.as_basic_value().into_int_value()))
+}
+
+pub(crate) fn refuse_bigint<'ctx>(
+    state: &mut CompilerState<'ctx>, value: RuntimeValue<'ctx>, operation: &str,
+) -> Result<(), String> {
+    if value.tag().get_zero_extended_constant().is_some_and(|tag| tag != TAG_BIGINT) {
+        return Ok(());
+    }
+    let function = state.builder.get_insert_block().and_then(|b| b.get_parent())
+        .ok_or_else(|| "missing function for integer representation guard".to_owned())?;
+    let bad = state.context.append_basic_block(function, "bigint_unsupported");
+    let ok = state.context.append_basic_block(function, "bigint_operand_ok");
+    let is_big = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+        value.tag(), tag_const(state, TAG_BIGINT), "operand_is_bigint").map_err(builder_error)?;
+    state.builder.build_conditional_branch(is_big, bad, ok).map_err(builder_error)?;
+    state.builder.position_at_end(bad);
+    emit_trap(state, &format!("pyib: BigInt {operation} is not supported yet"))?;
+    state.builder.position_at_end(ok);
+    Ok(())
+}
+
 fn emit_const<'ctx>(
     state: &mut CompilerState<'ctx>,
     scratch: &mut UnitState<'ctx>,
@@ -8584,6 +8644,7 @@ fn emit_const<'ctx>(
             state.f64_type.const_float(crate::numeric::integer_payload(*number)?),
             tag_const(state, TAG_INT),
         ),
+        ir::Const::BigInt(decimal) => emit_bigint_literal(state, decimal)?,
         ir::Const::Float(number) => RuntimeValue::new(
             state.f64_type.const_float(*number),
             tag_const(state, TAG_FLOAT),

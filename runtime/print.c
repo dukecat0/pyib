@@ -582,6 +582,11 @@ static void render_value_inner(pyib_render *r, double value, int32_t tag, int32_
         }
         return;
 
+    case PYIB_TAG_BIGINT: {
+        double text = pyib_bigint_to_string(value);
+        render_bytes(r, pyib_str_buffer(text), pyib_str_length(text));
+        return;
+    }
     case PYIB_TAG_INT: {
         char buffer[PYIB_NUMBER_BUFFER];
         pyib_format_int(buffer, value);

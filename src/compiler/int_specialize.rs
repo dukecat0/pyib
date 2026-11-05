@@ -34,13 +34,10 @@ use std::collections::HashMap as StdHashMap;
 //
 // What is deliberately outside the subset, and why:
 //
-//   * `//` and `%` -- supported, but only in a program with no exceptions:
-//     Python's floor semantics are reproduced with `sdiv`/`srem` plus a sign
-//     adjustment, and a zero divisor traps exactly as the tagged path does.
-//     Where the tagged path would *raise* ZeroDivisionError (the program uses
-//     exceptions) division is excluded, because the raise needs the exception
-//     state this subset does not touch. `/` is out by construction: its result
-//     is a float, never an int.
+//   * `//` and `%` -- excluded without a complete bound proof. Legacy exact
+//     wide inline inputs can require heap normalization; MIN / -1 promotes,
+//     and zero must raise where exception state exists. The i64-only ABI can
+//     reproduce none of that. `/` is out by construction: its result is float.
 //   * `for i in range(a, b, step)` -- a range's bounds are integers, so the
 //     loop can be a plain i64 counter rather than a runtime range object. The
 //     bounds stay compile-time ids (`range_flow` resolves any range value back
@@ -105,6 +102,35 @@ fn qualify(unit: &str, callee: &str) -> String {
     match unit.split_once(':') {
         Some((module, _)) => format!("{module}:{callee}"),
         None => callee.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod division_eligibility_tests {
+    use super::*;
+
+    #[test]
+    fn division_cannot_enter_an_unbounded_i64_function() {
+        for op in [BinOp::FloorDiv, BinOp::Mod, BinOp::InPlace("//="), BinOp::InPlace("%=")] {
+            let mut func = ir::Func::new("f");
+            let block = func.new_block(0);
+            let lhs = func.new_value();
+            let rhs = func.new_value();
+            let dst = func.new_value();
+            func.block_mut(block).insts = vec![
+                ir::Inst::Const { dst: lhs, value: ir::Const::Int(i64::MIN) },
+                ir::Inst::Const { dst: rhs, value: ir::Const::Int(-1) },
+                ir::Inst::Bin { dst, op, lhs, rhs, offset: 4 },
+            ];
+            func.block_mut(block).term = ir::Terminator::Return(dst);
+            let mut tags = ir::tags::infer_tags(&func);
+            // Even an optimistic result tag does not prove bounded operands or
+            // that Python's quotient fits the variant's i64 return ABI.
+            tags.seed(dst, ir::tags::Tag::Int);
+            for exceptions in [false, true] {
+                assert!(!eligible("__main__:f", &func, &tags, &BTreeSet::new(), exceptions, true));
+            }
+        }
     }
 }
 
@@ -191,24 +217,11 @@ fn eligible(
                 }
                 ir::Inst::LoadLocal { dst, .. } => carried(*dst),
                 ir::Inst::StoreLocal { val, .. } => carried(*val),
-                ir::Inst::Bin { dst, op, lhs, rhs, .. } => {
-                    let op = op.base();
-                    // `//` and `%` divide, and a zero divisor raises in the
-                    // tagged path when the program uses exceptions -- a raise
-                    // an i64 variant has no state to reproduce, so division is
-                    // only eligible where the tagged path would trap. `/` needs
-                    // no clause: its result is a float, so `is_int(*dst)` below
-                    // excludes it.
-                    let divides = matches!(op, BinOp::FloorDiv | BinOp::Mod);
-                    (!divides || !uses_exceptions)
-                        && matches!(
-                            op,
-                            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::FloorDiv | BinOp::Mod
-                        )
-                        && is_int(*dst)
-                        && is_int(*lhs)
-                        && is_int(*rhs)
-                }
+                // No bounds proof exists here. Even // and % need tagged
+                // normalization for legacy wide inputs; MIN / -1 also exceeds
+                // i64. The i64 ABI has no way to return that promotion, and a
+                // trap/replay would not reproduce Python's operation.
+                ir::Inst::Bin { .. } => false,
                 // A range with integer bounds: the loop the subset can emit.
                 // The result is `Range`, not an int, so the result tag is not
                 // checked -- the bounds are the part that has to be integral.

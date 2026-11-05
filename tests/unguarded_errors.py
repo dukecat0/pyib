@@ -113,30 +113,8 @@ SHAPES = [
         "def f(x):\n    return round(x)\nprint(f(1e100))\n",
         "integer arithmetic exceeded 2**53",
     ),
-    # The 2^53 trap, from inside a native-integer loop region -- where the check
-    # is *deferred* to the way out rather than taken at the offending iteration
-    # (`int_loops::accumulate_overflow`). Deferring is what lets the loop lose
-    # its side exit; this is the half that says the trap still happens, with the
-    # same words and the same exit status. `break` leaves through a different
-    # edge, so it gets its own shape.
-    (
-        "integer_range_in_a_loop",
-        "total = 0\n"
-        "for k in range(200):\n"
-        "    total = total + 99999999999999\n"
-        "print(total)\n",
-        "pyib: integer arithmetic exceeded 2**53",
-    ),
-    (
-        "integer_range_before_a_break",
-        "total = 0\n"
-        "for k in range(200):\n"
-        "    total = total + 99999999999999\n"
-        "    if k > 150:\n"
-        "        break\n"
-        "print(total)\n",
-        "pyib: integer arithmetic exceeded 2**53",
-    ),
+    # Former arithmetic-range refusals now have exact success coverage in
+    # cases/bigint_arithmetic.py, including loop exits through `break`.
     # An array of more than one element has no truth value. In a program that
     # models exceptions this raises `ValueError` with numpy's words; here there
     # is no `try` anywhere, so it traps with the same words -- which is the half

@@ -383,18 +383,9 @@ pub(crate) fn emit_make_generator<'ctx>(
     // never reaches the threshold and never collects -- which is not a
     // hypothetical, it is 27.7MB of abandoned frames with a sweep in place and
     // nothing to trigger it.
-    let allocated = state
-        .builder
-        .build_load(state.i32_type, state.gc_allocated_ptr, "gc_allocated")
-        .map_err(builder_error)?
-        .into_int_value();
-    let bumped = state
-        .builder
-        .build_int_add(allocated, state.i32_type.const_int(1, false), "gc_allocated_next")
-        .map_err(builder_error)?;
     state
         .builder
-        .build_store(state.gc_allocated_ptr, bumped)
+        .build_call(state.rt.get("pyib_gc_note_object_allocation"), &[], "")
         .map_err(builder_error)?;
 
     let values = state

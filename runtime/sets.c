@@ -187,7 +187,7 @@ __attribute__((noinline)) static int32_t set_fresh_row(void) {
     }
     pyib_set_gens[id] = 0;
     pyib_next_set_id = id + 1;
-    pyib_gc_allocated++;
+    pyib_gc_add_allocation_debt(1);
     return id;
 }
 

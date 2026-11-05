@@ -619,6 +619,7 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
         // `BUILD_CONST_KEY_MAP` over a constant key tuple, so a dict literal in
         // a loop was building and dropping a tuple nobody counted.
         Inst::Const { value: Const::Tuple(_), .. } => Some("tuple"),
+        Inst::Const { value: Const::BigInt(_), .. } => Some("bigint"),
         Inst::BuildMap { .. } | Inst::BuildConstKeyMap { .. } => Some("dict"),
         // A set literal allocates a row and a slot table, both reclaimable by
         // the region exactly as a dict's are. The `set()` builtin is covered
@@ -659,6 +660,11 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
         // An exact tuple multiplied by one can be its caller's own tuple.
         Inst::Bin { dst, op, .. } if op.base() == super::types::BinOp::Mul && tags.tag(*dst) == Tag::Tuple => None,
         Inst::Bin { dst, op, .. } if op.is_inplace() && tags.tag(*dst) == Tag::List => None,
+        Inst::Bin { op, lhs, rhs, .. }
+            if matches!(op.base(), super::types::BinOp::Add | super::types::BinOp::Sub | super::types::BinOp::Mul
+                | super::types::BinOp::FloorDiv | super::types::BinOp::Mod)
+                && matches!(tags.tag(*lhs), Tag::Int | Tag::Bool | Tag::BigInt)
+                && matches!(tags.tag(*rhs), Tag::Int | Tag::Bool | Tag::BigInt) => Some("bigint"),
         Inst::Bin { dst, .. } => match tags.tag(*dst) {
             Tag::List => Some("list"),
             // `a | b`, `a & b`, `a - b`, `a ^ b` between sets each build a
@@ -680,7 +686,8 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
         // element, and every other builtin returns a number or None, so those
         // allocate nothing here.
         Inst::CallBuiltin { builtin, args, .. } => match builtin {
-            Builtin::Str => tags.tag(args[0]).is_number().then_some("string"),
+            Builtin::Str => (tags.tag(args[0]).is_number() || tags.tag(args[0]) == Tag::BigInt).then_some("string"),
+            Builtin::Sum => Some("bigint"),
             Builtin::List | Builtin::Reversed => Some("list"),
             // Exact tuple inputs are returned unchanged; an unsettled input
             // may therefore alias storage owned by another frame.
@@ -779,6 +786,7 @@ fn method_can_retain_receiver(tag: Tag) -> bool {
             | Tag::Range
             | Tag::Argparser
             | Tag::Int
+            | Tag::BigInt
             | Tag::Float
             | Tag::Number
             | Tag::Bool
@@ -788,13 +796,14 @@ fn method_can_retain_receiver(tag: Tag) -> bool {
 
 /// Whether a tag names something with a table entry behind it.
 ///
-/// Numbers, bools and `None` are immediate: they are the payload itself, and
+/// Machine numbers, bools and `None` are immediate: they are the payload itself, and
 /// nothing is allocated for them. A `Range` is three numbers the emitter keeps
 /// in registers. Everything else indexes a table that has to be freed.
 fn on_the_heap(tag: Tag) -> bool {
     matches!(
         tag,
         Tag::Str
+            | Tag::BigInt
             | Tag::List
             | Tag::Tuple
             | Tag::Dict
@@ -1427,7 +1436,8 @@ fn escaping_values_with_aliases(
                     views.push((*val, *dst));
                 }
                 Inst::Bin { dst, lhs, rhs, op, .. } if op.base() == super::types::BinOp::Mul
-                    && matches!(tags.tag(*dst), Tag::Tuple | Tag::Top | Tag::Bottom) => {
+                    && matches!(tags.tag(*dst), Tag::Tuple | Tag::Top | Tag::Bottom)
+                    && allocates(inst, tags) != Some("bigint") => {
                     // Like tuple(source), the result can reuse its source or
                     // retain its children in a new tuple. Keep both lifetimes.
                     for source in [lhs, rhs] {
@@ -1437,7 +1447,8 @@ fn escaping_values_with_aliases(
                     }
                     escape(&mut escaping, *dst, Reason::OwnedElsewhere);
                 }
-                Inst::Bin { dst, lhs, rhs, op, .. } if op.is_inplace() => {
+                Inst::Bin { dst, lhs, rhs, op, .. } if op.is_inplace()
+                    && allocates(inst, tags) != Some("bigint") => {
                     views.push((*lhs, *dst));
                     // Sequence extension copies references into its receiver.
                     // Keep their source's contents if the result escapes.
@@ -1628,6 +1639,9 @@ fn escaping_values_with_aliases(
 ///    when the receiver is a string — `pyib_str_split` builds each piece with
 ///    `pyib_str_new`, never handing back the subject's own id, so no element is
 ///    shared with anything the caller already holds.
+///    Numeric `divmod` also builds both results itself: heap integers are fresh
+///    allocations, never borrowed operand handles; float/small results are
+///    immediate. Its tuple can use the same element-lifetime proof.
 /// 2. **Nothing but a read ever touches it.** A mutation could put a value the
 ///    frame does *not* own into the list (`parts.append(kept)`), and handing the
 ///    list to a callee could do the same out of sight — so the uses are a
@@ -1658,6 +1672,7 @@ pub fn deep_owned(func: &Func, tags: &TagInfo, receivers: &Receivers) -> BTreeSe
             {
                 Some(*dst)
             }
+            Inst::CallBuiltin { dst, builtin: Builtin::DivMod, .. } => Some(*dst),
             _ => None,
         })
         .collect();
@@ -2489,6 +2504,40 @@ mod tests {
     }
 
     #[test]
+    fn bigint_storage_is_heap_bearing_and_allocations_are_tracked() {
+        assert!(on_the_heap(Tag::BigInt));
+        assert!(!Tag::BigInt.is_number());
+        let mut func = Func::new("bigint_storage");
+        let block = func.new_block(0);
+        let dst = func.new_value();
+        func.block_mut(block).insts.push(Inst::Const {
+            dst, value: Const::BigInt("123456789012345678901234567890".to_owned()),
+        });
+        func.block_mut(block).term = Terminator::Return(dst);
+        let tags = super::super::tags::infer_tags(&func);
+        assert_eq!(tags.tag(dst), Tag::BigInt);
+        assert_eq!(allocates(&func.block(block).insts[0], &tags), Some("bigint"));
+    }
+
+    #[test]
+    fn promoting_integer_arithmetic_tracks_conditional_heap_storage() {
+        let mut func = Func::new("bigint_promotion");
+        let block = func.new_block(0);
+        let lhs = func.new_value();
+        let rhs = func.new_value();
+        let dst = func.new_value();
+        func.block_mut(block).insts.extend([
+            Inst::Const { dst: lhs, value: Const::Int(9007199254740991) },
+            Inst::Const { dst: rhs, value: Const::Int(1) },
+            Inst::Bin { dst, op: super::super::types::BinOp::Add, lhs, rhs, offset: 0 },
+        ]);
+        func.block_mut(block).term = Terminator::Return(dst);
+        let tags = super::super::tags::infer_tags(&func);
+        assert_eq!(tags.tag(dst), Tag::Top);
+        assert_eq!(allocates(&func.block(block).insts[2], &tags), Some("bigint"));
+    }
+
+    #[test]
     fn analyse_structural_preparations_are_bounded_per_invocation() {
         let mut observed = Vec::new();
         for count in [1, 24] {
@@ -2596,6 +2645,39 @@ mod tests {
             observed.push(counts);
         }
         assert_eq!(observed, vec![[1, 1, 1]; 2], "reuse the candidate aliases and lazy liveness for all element reads");
+    }
+
+    #[test]
+    fn divmod_owns_fresh_elements_only_while_their_reads_do_not_escape() {
+        for escape in ["discard", "return_element", "store_element", "return_pair"] {
+            let mut func = Func::new("divmod_elements");
+            let block = func.new_block(0);
+            let lhs = func.new_value();
+            let rhs = func.new_value();
+            let pair = func.new_value();
+            let index = func.new_value();
+            let element = func.new_value();
+            func.block_mut(block).insts.extend([
+                Inst::Const { dst: lhs, value: Const::BigInt("123456789012345678901234567890".into()) },
+                Inst::Const { dst: rhs, value: Const::BigInt("9007199254740993".into()) },
+                Inst::CallBuiltin { dst: pair, builtin: Builtin::DivMod, args: vec![lhs, rhs],
+                    key: None, reverse: None, sep: None, end: None },
+                Inst::Const { dst: index, value: Const::Int(0) },
+                Inst::Subscript { dst: element, container: pair, index },
+            ]);
+            match escape {
+                "return_element" => func.block_mut(block).term = Terminator::Return(element),
+                "return_pair" => func.block_mut(block).term = Terminator::Return(pair),
+                "store_element" => {
+                    func.block_mut(block).insts.push(Inst::StoreGlobal { name: "kept".into(), val: element });
+                    finish(&mut func, block);
+                }
+                _ => finish(&mut func, block),
+            }
+            let tags = super::super::tags::infer_tags(&func);
+            let deep = deep_owned(&func, &tags, &Receivers::Unknown);
+            assert_eq!(deep.contains(&pair), escape == "discard", "{escape}");
+        }
     }
 
     #[test]

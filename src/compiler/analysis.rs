@@ -10,6 +10,9 @@ pub(crate) fn const_json_runtime_value<'ctx>(
     instruction: &PyInstruction,
     value: &JsonValue,
 ) -> Result<RuntimeValue<'ctx>, String> {
+    if let Some(decimal) = value.get("__pyib_bigint__").and_then(JsonValue::as_str) {
+        return emit_bigint_literal(state, decimal);
+    }
     match value {
         JsonValue::Number(number) => {
             // `[1, 2.0]` is an int beside a float, and the bridge keeps them
@@ -62,6 +65,9 @@ pub(crate) fn const_json_runtime_value<'ctx>(
 /// It was discarded while there was a single number tag; it is the seed every
 /// other `int` in a program grows from now.
 pub(crate) fn const_tag(instruction: &PyInstruction) -> u64 {
+    if instruction.argval.get("__pyib_bigint__").is_some() {
+        return TAG_BIGINT;
+    }
     match instruction.argval {
         JsonValue::Bool(_) => TAG_BOOL,
         JsonValue::Null => TAG_NONE,
@@ -73,6 +79,27 @@ pub(crate) fn const_tag(instruction: &PyInstruction) -> u64 {
 
 pub(crate) fn tag_const<'ctx>(state: &CompilerState<'ctx>, tag: u64) -> IntValue<'ctx> {
     state.i32_type.const_int(tag, false)
+}
+
+/// Literal digits never travel through JSON/i64/f64. Only the allocated table
+/// handle uses the existing f64 ABI; the magnitude remains exact in the runtime.
+pub(crate) fn emit_bigint_literal<'ctx>(
+    state: &CompilerState<'ctx>,
+    decimal: &str,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let length = u32::try_from(decimal.len()).map_err(|_| "integer literal is too long")?;
+    if length > i32::MAX as u32 {
+        return Err("integer literal is too long".to_owned());
+    }
+    let data = state.builder.build_global_string_ptr(decimal, "bigint_digits")
+        .map_err(builder_error)?;
+    let value = state.builder.build_call(
+        state.rt.get("pyib_bigint_from_decimal"),
+        &[data.as_pointer_value().into(), state.i32_type.const_int(length as u64, false).into()],
+        "bigint_literal",
+    ).map_err(builder_error)?.try_as_basic_value().basic()
+        .ok_or_else(|| "pyib_bigint_from_decimal returned void".to_owned())?.into_float_value();
+    Ok(RuntimeValue::new(value, tag_const(state, TAG_BIGINT)))
 }
 
 pub(crate) fn none_value<'ctx>(state: &CompilerState<'ctx>) -> RuntimeValue<'ctx> {
@@ -184,7 +211,8 @@ pub(crate) fn infer_unit_return_tag(
                 // Negation keeps its operand's kind, so `-1` is still an int.
                 let value = stack.pop().flatten();
                 stack.push(match value {
-                    Some(TAG_INT) | Some(TAG_BOOL) => Some(TAG_INT),
+                    Some(TAG_BOOL) => Some(TAG_INT),
+                    Some(TAG_INT) | Some(TAG_BIGINT) => None,
                     Some(TAG_FLOAT) => Some(TAG_FLOAT),
                     Some(TAG_ARRAY) => Some(TAG_ARRAY),
                     _ => None,
@@ -423,10 +451,11 @@ pub(crate) fn infer_unit_return_tag(
                 let result_tag = match call_targets.pop() {
                     Some(CallTarget::Print)
                     | Some(CallTarget::Len)
-                    | Some(CallTarget::Sum)
                     | Some(CallTarget::Abs)
                     | Some(CallTarget::Int)
                     | Some(CallTarget::Float) => Some(TAG_FLOAT),
+                    // Summation can promote to a heap-backed integer.
+                    Some(CallTarget::Sum) => None,
                     Some(CallTarget::Bool) => Some(TAG_BOOL),
                     // min/max return an *element*, so the result tag is
                     // whatever the sequence holds, not necessarily a number.
@@ -552,6 +581,10 @@ pub(crate) fn infer_binary_result_tag(symbol: &str, lhs: Option<u64>, rhs: Optio
         // anywhere gives a float, and an operand whose tag never settled leaves
         // the result unsettled. Claiming TAG_FLOAT unconditionally is what made
         // a function returning `a + b` on two ints report a float.
+        // Small integer arithmetic may promote: no single return tag is sound.
+        "+" | "+=" | "-" | "-=" | "*" | "*=" | "//" | "//=" | "%" | "%="
+            if matches!(lhs, Some(TAG_INT) | Some(TAG_BOOL))
+                && matches!(rhs, Some(TAG_INT) | Some(TAG_BOOL)) => None,
         "+" | "+=" | "-" | "-=" | "*" | "*=" | "//" | "//=" | "%" | "%=" => {
             match (lhs?, rhs?) {
                 (TAG_INT, TAG_INT) | (TAG_INT, TAG_BOOL) | (TAG_BOOL, TAG_INT)
@@ -2370,6 +2403,24 @@ mod tests {
 
     fn return_tag(unit: &CodeUnit) -> Option<u64> {
         infer_unit_return_tag(unit, &HashMap::new())
+    }
+
+    #[test]
+    fn division_return_facts_do_not_unbox_promoted_integers() {
+        for symbol in ["//", "%", "//=", "%="] {
+            for left in [TAG_INT, TAG_BOOL, TAG_BIGINT] {
+                for right in [TAG_INT, TAG_BOOL, TAG_BIGINT] {
+                    assert_eq!(infer_binary_result_tag(symbol, Some(left), Some(right)), None);
+                }
+            }
+            for other in [TAG_INT, TAG_BOOL, TAG_FLOAT] {
+                assert_eq!(infer_binary_result_tag(symbol, Some(TAG_FLOAT), Some(other)), Some(TAG_FLOAT));
+                assert_eq!(infer_binary_result_tag(symbol, Some(other), Some(TAG_FLOAT)), Some(TAG_FLOAT));
+            }
+            assert_eq!(infer_binary_result_tag(symbol, Some(TAG_BIGINT), Some(TAG_FLOAT)), None);
+            assert_eq!(infer_binary_result_tag(symbol, Some(TAG_OBJECT), Some(TAG_FLOAT)), None);
+        }
+        assert_eq!(infer_binary_result_tag("%", Some(TAG_STRING), Some(TAG_INT)), Some(TAG_STRING));
     }
 
     fn in_module(module: &str, is_package: bool) -> CodeUnit {

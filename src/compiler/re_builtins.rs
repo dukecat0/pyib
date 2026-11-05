@@ -220,10 +220,13 @@ fn count_of<'ctx>(
     at: usize,
 ) -> Result<IntValue<'ctx>, String> {
     match args.get(at) {
-        Some(value) => state
-            .builder
-            .build_float_to_signed_int(value.runtime.payload(), state.i32_type, "re_count")
-            .map_err(builder_error),
+        Some(value) => {
+            super::ir_codegen::refuse_bigint(state, value.runtime, "regex count/maxsplit")?;
+            state
+                .builder
+                .build_float_to_signed_int(value.runtime.payload(), state.i32_type, "re_count")
+                .map_err(builder_error)
+        },
         None => Ok(state.i32_type.const_zero()),
     }
 }
@@ -333,9 +336,10 @@ fn group_operand<'ctx>(
     state: &mut CompilerState<'ctx>,
     args: &[StackValueInfo<'ctx>],
     at: usize,
-) -> (FloatValue<'ctx>, IntValue<'ctx>) {
-    match args.get(at) {
+) -> Result<(FloatValue<'ctx>, IntValue<'ctx>), String> {
+    Ok(match args.get(at) {
         Some(value) => {
+            super::ir_codegen::refuse_bigint(state, value.runtime, "regex group index")?;
             let is_name = matches!(value.known_tag, Some(TAG_STRING));
             (
                 value.runtime.payload(),
@@ -344,7 +348,7 @@ fn group_operand<'ctx>(
         }
         // `m.group()` is `m.group(0)`.
         None => (state.f64_type.const_float(0.0), state.i32_type.const_zero()),
-    }
+    })
 }
 
 /// `m.group(...)`, `.start()`, `.end()`, `.span()`, `.groups()`.
@@ -364,7 +368,7 @@ pub(crate) fn emit_match_method<'ctx>(
                     "group() with more than one index is not supported yet",
                 ));
             }
-            let (which, is_name) = group_operand(state, args, 0);
+            let (which, is_name) = group_operand(state, args, 0)?;
             let id = call_re(
                 state,
                 "pyib_re_group",
@@ -409,7 +413,7 @@ pub(crate) fn emit_match_method<'ctx>(
             Ok(RuntimeValue::new(id, tag_const(state, TAG_TUPLE)))
         }
         "start" | "end" => {
-            let (which, is_name) = group_operand(state, args, 0);
+            let (which, is_name) = group_operand(state, args, 0)?;
             let func = if name == "start" {
                 "pyib_re_start"
             } else {
@@ -424,7 +428,7 @@ pub(crate) fn emit_match_method<'ctx>(
             Ok(RuntimeValue::new(id, tag_const(state, TAG_INT)))
         }
         "span" => {
-            let (which, is_name) = group_operand(state, args, 0);
+            let (which, is_name) = group_operand(state, args, 0)?;
             let id = call_re(
                 state,
                 "pyib_re_span",

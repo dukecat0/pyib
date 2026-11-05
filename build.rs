@@ -121,6 +121,7 @@ fn sanitizing() -> bool {
 }
 
 const RUNTIME_SOURCES: &[&str] = &[
+    "runtime/bigint.c",
     "runtime/pool.c",
     "runtime/strings.c",
     "runtime/shortest_float.c",
@@ -150,6 +151,23 @@ const RUNTIME_SOURCES: &[&str] = &[
     "runtime/random.c",
     "runtime/readline.c",
 ];
+
+/// The pinned BigInt backend is embedded in both runtime forms. Enumerate the
+/// vendored subset in a stable order; the archive and bitcode cannot drift.
+fn runtime_sources() -> Vec<String> {
+    let mut sources: Vec<_> = RUNTIME_SOURCES.iter().map(|s| (*s).to_owned()).collect();
+    let mut integers = Vec::new();
+    for entry in std::fs::read_dir("third_party/libtommath").expect("vendored BigInt backend") {
+        let path = entry.expect("read BigInt backend entry").path();
+        if path.extension().and_then(|s| s.to_str()) == Some("c") {
+            integers.push(path.to_str().expect("UTF-8 backend path").to_owned());
+        }
+    }
+    integers.sort();
+    assert!(!integers.is_empty(), "missing vendored BigInt sources");
+    sources.extend(integers);
+    sources
+}
 
 /// Where readline's headers live on this machine, if it has them.
 ///
@@ -254,6 +272,7 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=runtime");
     println!("cargo:rerun-if-changed=third_party/highway");
+    println!("cargo:rerun-if-changed=third_party/libtommath");
     generate_numpy_unary_api();
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
         println!("cargo:rustc-link-lib=dl");
@@ -359,6 +378,9 @@ fn archive(name: &str, instrumented: bool) {
     let mut build = cc::Build::new();
     build
         .include("runtime")
+        .include("third_party/libtommath")
+        .flag("-include")
+        .flag("third_party/libtommath/pyib_ltm_config.h")
         .opt_level(2)
         .warnings(true)
         // Give the linker per-function granularity to drop what a program does
@@ -410,7 +432,7 @@ fn archive(name: &str, instrumented: bool) {
             build.flag(flag);
         }
     }
-    for source in RUNTIME_SOURCES {
+    for source in runtime_sources() {
         build.file(source);
     }
     build.compile(name);
@@ -502,16 +524,6 @@ fn emit_bitcode() {
     // So a sanitized build links the runtime as an archive. That costs
     // cross-module inlining, which is a *performance* property, and a
     // sanitized build is not one anything is timed under.
-    if sanitizing() {
-        give_up(
-            "PYIB_SANITIZE=1: building without runtime bitcode, since instrumented \
-             bitcode linked into the generated module loses ASan's module constructor. \
-             Compiled programs link the instrumented archive instead."
-                .to_owned(),
-        );
-        return;
-    }
-
     let Some(clang) = matching_clang() else {
         give_up(format!(
             "no clang matching LLVM {INKWELL_LLVM_MAJOR} found; \
@@ -529,6 +541,18 @@ fn emit_bitcode() {
     // `PYIB_CLANG` overrides it, the same way `PYIB_RT_CLANG` overrides this
     // search.
     println!("cargo:rustc-env=PYIB_BUILD_CLANG={}", clang.display());
+
+    // Archive-only sanitizer builds still consume the emitter's LLVM 22 IR.
+    // Select their AOT compiler before returning without runtime bitcode.
+    if sanitizing() {
+        give_up(
+            "PYIB_SANITIZE=1: building without runtime bitcode, since instrumented \
+             bitcode linked into the generated module loses ASan's module constructor. \
+             Compiled programs link the instrumented archive instead."
+                .to_owned(),
+        );
+        return;
+    }
 
     let tcl_inc = tcl_available().map(|(inc, _)| inc);
     // The same readline defines `archive()` applies. Without them the guard
@@ -553,8 +577,8 @@ fn emit_bitcode() {
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
         .filter(|path| !path.is_empty() && Path::new(path).is_dir());
     let mut entries = Vec::new();
-    for source in RUNTIME_SOURCES {
-        let stem = Path::new(source)
+    for source in runtime_sources() {
+        let stem = Path::new(&source)
             .file_stem()
             .expect("runtime source has a file name")
             .to_string_lossy()
@@ -567,7 +591,10 @@ fn emit_bitcode() {
             "-emit-llvm",
             "-c",
             "-Iruntime",
-            source,
+            "-Ithird_party/libtommath",
+            "-include",
+            "third_party/libtommath/pyib_ltm_config.h",
+            &source,
             "-o",
         ]);
         cmd.arg(&output);

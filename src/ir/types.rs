@@ -41,6 +41,8 @@ pub enum Const {
     None,
     Bool(bool),
     Int(i64),
+    /// An exact integer outside the machine-small range, in canonical decimal.
+    BigInt(String),
     Float(f64),
     Str(String),
     /// A tuple constant, as `(1, 2, 3)` in the bytecode.

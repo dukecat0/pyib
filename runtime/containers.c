@@ -141,7 +141,7 @@ __attribute__((noinline)) static int32_t list_fresh_row(void) {
     pyib_next_list_id = id + 1;
     /* Fresh and recycled list rows both count toward the next collection:
      * every construction allocates element buffers, even with a reused id. */
-    pyib_gc_allocated++;
+    pyib_gc_add_allocation_debt(1);
     return id;
 }
 
@@ -155,7 +155,7 @@ static int32_t list_take_row(void) {
     int32_t id = pyib_list_free_head;
     if (id >= 0) {
         pyib_list_free_head = pyib_list_lengths[id];
-        pyib_gc_allocated++;
+        pyib_gc_add_allocation_debt(1);
         return id;
     }
     return list_fresh_row();
@@ -1271,14 +1271,34 @@ double pyib_list_sum(double id_value, int32_t *out_tag) {
     /* CPython's `sum` of ints is an int, so rendering `sum([1,2,3])` as `6.0`
      * was part of the single-number-type divergence. An empty list sums to the
      * integer 0, as it does there. */
-    bool integral = true;
+    int32_t total_tag = PYIB_TAG_INT;
     for (int32_t i = 0; i < length; i++) {
-        total += values[i];
-        if (tags[i] != PYIB_TAG_INT && tags[i] != PYIB_TAG_BOOL) {
-            integral = false;
+        bool integer = tags[i] == PYIB_TAG_INT || tags[i] == PYIB_TAG_BOOL || tags[i] == PYIB_TAG_BIGINT;
+        if (total_tag != PYIB_TAG_FLOAT && integer) {
+            if (total_tag != PYIB_TAG_BIGINT && tags[i] != PYIB_TAG_BIGINT &&
+                total >= -9007199254740991.0 && total <= 9007199254740991.0 &&
+                values[i] >= -9007199254740991.0 && values[i] <= 9007199254740991.0) {
+                int64_t sum = (int64_t)total + (int64_t)values[i];
+                if (sum >= -9007199254740991LL && sum <= 9007199254740991LL) {
+                    total = (double)sum;
+                    continue;
+                }
+            }
+            double previous = total;
+            bool previous_owned = total_tag == PYIB_TAG_BIGINT;
+            total = pyib_int_binary(total, total_tag, values[i], tags[i], 0, &total_tag);
+            /* Heap totals come only from our private binary calls, which return
+             * new owned rows and never collect. Release after the addition, not
+             * before it, and never release the borrowed values[i] operand. */
+            if (previous_owned) pyib_bigint_release(previous);
+        } else {
+            if (total_tag == PYIB_TAG_BIGINT || tags[i] == PYIB_TAG_BIGINT)
+                pyib_trap_math("BigInt mixed-float sum is not supported yet");
+            total += values[i];
+            total_tag = PYIB_TAG_FLOAT;
         }
     }
-    *out_tag = integral ? PYIB_TAG_INT : PYIB_TAG_FLOAT;
+    *out_tag = total_tag;
     return total;
 }
 
@@ -1508,7 +1528,7 @@ __attribute__((noinline)) static int32_t dict_fresh_row(void) {
     }
     pyib_dict_gens[id] = 0;
     pyib_next_dict_id = id + 1;
-    pyib_gc_allocated++;
+    pyib_gc_add_allocation_debt(1);
     return id;
 }
 
@@ -1963,7 +1983,7 @@ double pyib_range_new(double start, double end, double step) {
     pyib_range_steps[id] = step;
     /* Invariant 3 in DESIGN.md#memory: a row the collector may free has to move the
      * threshold, or the sweep that would reclaim it never runs. */
-    pyib_gc_allocated++;
+    pyib_gc_add_allocation_debt(1);
     return pyib_id_pack((uint32_t)id, pyib_range_gens[id]);
 }
 
@@ -2066,7 +2086,7 @@ double pyib_complex_new(double re, double im) {
     pyib_complex_links[id] = PYIB_RANGE_LIVE;
     pyib_complex_res[id] = re;
     pyib_complex_ims[id] = im;
-    pyib_gc_allocated++;
+    pyib_gc_add_allocation_debt(1);
     return pyib_id_pack((uint32_t)id, pyib_complex_gens[id]);
 }
 
@@ -2347,7 +2367,7 @@ __attribute__((noinline)) static int32_t slots_fresh_row(void) {
     }
     pyib_slot_gens[id] = 0;
     pyib_next_slots_id = id + 1;
-    pyib_gc_allocated++;
+    pyib_gc_add_allocation_debt(1);
     return id;
 }
 
@@ -2479,7 +2499,7 @@ __attribute__((noinline)) static int32_t object_fresh_row(void) {
     }
     pyib_object_gens[id] = 0;
     pyib_next_object_id = id + 1;
-    pyib_gc_allocated++;
+    pyib_gc_add_allocation_debt(1);
     return id;
 }
 

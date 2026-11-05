@@ -117,6 +117,7 @@ pub enum Const {
     None,
     Bool(bool),
     Int(i64),
+    BigInt(String),
     Float(f64),
     Str(String),
 }

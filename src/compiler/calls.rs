@@ -1459,6 +1459,7 @@ pub(crate) fn emit_len_value<'ctx>(
     unit: &UnitState<'ctx>,
     value: StackValueInfo<'ctx>,
 ) -> Result<FloatValue<'ctx>, String> {
+    super::ir_codegen::refuse_bigint(state, value.runtime, "len()")?;
     if known_or_const_tag(value, TAG_STRING) {
         if let Some(id) = value
             .known_string_id

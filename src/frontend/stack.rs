@@ -853,7 +853,8 @@ impl<'a> Emitter<'a> {
         if self.function
             && defaults
                 .iter()
-                .any(|d| literal(d).is_none_or(|v| v.is_array() || v.is_object()))
+                .any(|d| literal(d).is_none_or(|v| v.is_array()
+                    || (v.is_object() && crate::numeric::bigint_decimal(&v).is_none())))
         {
             return self.error(
                 s,
@@ -1450,7 +1451,8 @@ impl<'a> Emitter<'a> {
         // from the same expression overwrite each other's captured values.
         if parameters.iter_non_variadic_params().any(|p| {
             p.default.as_ref().is_some_and(|d| {
-                literal(d).is_none_or(|value| value.is_array() || value.is_object())
+                literal(d).is_none_or(|value| value.is_array()
+                    || (value.is_object() && crate::numeric::bigint_decimal(&value).is_none()))
             })
         }) {
             return self.error(s, "source lambdas require scalar constant defaults");
@@ -2125,7 +2127,9 @@ fn comprehension_names(target: &ast::Expr, names: &mut Vec<String>) {
 fn literal(expr: &ast::Expr) -> Option<Value> {
     match expr {
         ast::Expr::NumberLiteral(n) => match &n.value {
-            ast::Number::Int(n) => n.as_i64().map(|n| json!(n)),
+            ast::Number::Int(n) => Some(crate::numeric::integer_json(
+                &crate::numeric::source_integer_decimal(&n.to_string()),
+            )),
             ast::Number::Float(n) if n.is_finite() => Some(json!(n)),
             ast::Number::Complex { real, imag } if real.is_finite() && imag.is_finite() => {
                 Some(json!({"__pyib_complex__": [real, imag]}))
@@ -2161,15 +2165,13 @@ fn literal(expr: &ast::Expr) -> Option<Value> {
             ))
         }
         ast::Expr::UnaryOp(s) if s.op == ast::UnaryOp::USub => {
-            if let ast::Expr::NumberLiteral(n) = &*s.operand {
-                if let ast::Number::Int(n) = &n.value {
-                    if n.as_u64() == Some(1u64 << 63) {
-                        return Some(json!(i64::MIN));
-                    }
-                }
+            let value = literal(&s.operand)?;
+            if let Some(decimal) = crate::numeric::bigint_decimal(&value) {
+                let negative = decimal.strip_prefix('-').map(str::to_owned)
+                    .unwrap_or_else(|| format!("-{decimal}"));
+                return Some(crate::numeric::integer_json(&negative));
             }
-            literal(&s.operand)
-                .and_then(|v| v.as_i64().and_then(|n| n.checked_neg()).map(|n| json!(n)))
+            value.as_i64().and_then(|n| n.checked_neg()).map(|n| json!(n))
         }
         _ => None,
     }
@@ -2188,6 +2190,33 @@ mod tests {
         let mut units = vec![emitter.unit];
         units.extend(emitter.children);
         units
+    }
+
+    #[test]
+    fn bigint_literals_use_exact_markers_in_nested_source_containers() {
+        let digits = "12345678901234567890123456789012345678901234567890";
+        let units = module(&format!("x = [{digits}, (-{digits}, 9007199254740992, 9007199254740991, True, 9007199254740992.0)]\n"));
+        let constants: Vec<_> = units[0].instructions.iter()
+            .filter(|i| i.opname == "LOAD_CONST").map(|i| i.argval.clone()).collect();
+        for expected in [json!({"__pyib_bigint__": digits}),
+            json!({"__pyib_bigint__": format!("-{digits}")}),
+            json!(9007199254740992i64),
+            json!(9007199254740991i64), json!(true), json!(9007199254740992.0)] {
+            assert!(constants.contains(&expected), "missing {expected} in {constants:?}");
+        }
+    }
+
+    #[test]
+    fn bigint_markers_remain_scalar_defaults_for_nested_functions_and_lambdas() {
+        let units = module("def outer():\n    def inner(x=9007199254740993):\n        return x\n    return inner()\nf = lambda x=-123456789012345678901234567890: x\n");
+        fn contains(value: &Value, decimal: &str) -> bool {
+            crate::numeric::bigint_decimal(value) == Some(decimal)
+                || value.as_array().is_some_and(|items| items.iter().any(|item| contains(item, decimal)))
+        }
+        for decimal in ["9007199254740993", "-123456789012345678901234567890"] {
+            assert!(units.iter().flat_map(|unit| &unit.instructions)
+                .any(|instruction| contains(&instruction.argval, decimal)));
+        }
     }
 
     #[test]

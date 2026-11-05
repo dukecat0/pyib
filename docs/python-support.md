@@ -89,15 +89,46 @@ Unsupported constructs are rejected with an error naming them, or lowered to a
 stub that writes a line to stderr and exits if called (`PYIB_STRICT=1` makes
 them fail the compile instead). See DESIGN.md for details on each area.
 
-Integers use an f64 payload. Integer arithmetic requires results strictly
-between `-2**53` and `2**53`, with overflow checked in native specializations
-too. Literals and integer strings are accepted only when the original i64 is
-exactly representable, including some wider powers of two. `int(float)`
-truncates finite values within `[-2**53, 2**53]`; NaN, infinity and larger values
-receive an explicit unsupported-domain diagnostic. Conversion hooks such as
-`__int__` are unsupported, and nonnumeric handles cannot be converted to numbers.
+### Staged arbitrary-precision integers
 
-Integer shifts handle counts beyond the machine word width; negative counts
+Integer literals have exact decimal transport in both frontends, including
+values larger than i64. An inline value uses the existing f64 payload only
+when its original i64 survives conversion exactly; other values use a
+GC-traced, generation-checked BigInt handle with a separate internal tag.
+Both representations are Python `int`, not different public numeric types.
+Decimal printing, `str`/`repr`, truth testing, Python `int` class identity and
+`isinstance` checks, plus storage in supported containers, instance attributes
+and suspended generators retain the original integer value.
+
+Integer `+`, `-`, `*`, `//` and `%` use exact integer operations, never float-first
+arithmetic. Each operation promotes independently on overflow or when its
+result leaves `[-(2**53-1), 2**53-1]`; a result back in that interval demotes.
+Promotion uses the already-evaluated operands without repeating calls or
+other side effects. Negation, numeric equality and integer-only `sum`
+accumulation also understand heap integers. Existing exactly representable
+wide inline literals remain accepted for compatibility with the older subset.
+
+Integer division floors toward negative infinity; a nonzero remainder has the
+divisor's sign. `divmod(a, b)` computes both results together, with independent
+promotion/demotion tags, and preserves `a == b*q + r`. Integer zero divisors
+raise catchable `ZeroDivisionError`. Discarded pairs release their freshly
+created heap elements when the existing escape analysis proves none outlive
+the region; returning or retaining an element disables that deep release.
+
+This is **not complete Python integer support**. Heap integers in true division
+(`/`), powers, shifts/bitwise operations, ordering, dict/set
+keys, general conversions, mixed-float arithmetic, indexing/range bounds and
+other unimplemented consumers receive named refusals rather than numeric
+operations on their handle. Their existing inline-value behavior and limits
+remain; in particular, general large `int(str)` conversion is not added.
+`int(float)` still truncates finite values within `[-2**53, 2**53]`; NaN,
+infinity and larger values receive an explicit unsupported-domain diagnostic.
+Conversion hooks such as `__int__` remain unsupported.
+
+See [BigInt verification](../tests/README.md#staged-bigint-support) for the
+production AOT/JIT, linkage, GC and sanitizer checks.
+
+Inline integer shifts handle counts beyond the machine word width; negative counts
 raise `ValueError`, and left-shift results retain the arithmetic domain limit.
 The source frontend also supports `<<`, `>>`, `<<=`, and `>>=` through the same
 checked IR path.

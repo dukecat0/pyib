@@ -61,6 +61,34 @@ func f() {
 }
 
 #[test]
+fn bigint_constants_lower_exactly_nested_and_keep_small_float_bool_distinct() {
+    let huge = "-12345678901234567890123456789012345678901234567890";
+    let unit = function("f", vec![
+        instruction("LOAD_CONST").val(json!([
+            {"__pyib_bigint__": huge}, [9007199254740992u64, 18446744073709551615u64],
+            9007199254740991i64, true, 9007199254740992.0, "12345678901234567890"
+        ])), instruction("RETURN_VALUE"),
+    ]);
+    let func = lower_unit(&unit, &no_functions(), &no_classes(), &symbols()).expect("exact constants lower");
+    verify_func(&func).unwrap();
+    let expected = Const::Tuple(vec![Const::BigInt(huge.to_owned()),
+        Const::Tuple(vec![Const::Int(9007199254740992), Const::BigInt("18446744073709551615".to_owned())]),
+        Const::Int(9007199254740991), Const::Bool(true), Const::Float(9007199254740992.0),
+        Const::Str("12345678901234567890".to_owned())]);
+    assert!(func.blocks.iter().flat_map(|b| &b.insts).any(|i|
+        matches!(i, Inst::Const { value, .. } if *value == expected)));
+}
+
+#[test]
+fn malformed_bigint_markers_are_refused_by_lowering() {
+    for value in [json!({"__pyib_bigint__": "-0"}), json!({"__pyib_bigint__": "9007199254740992", "extra": 1}),
+        json!([0, [{"__pyib_bigint__": 9007199254740992u64}]]), json!({"__pyib_bigint__": "1e100"})] {
+        let unit = function("f", vec![instruction("LOAD_CONST").val(value.clone()), instruction("RETURN_VALUE")]);
+        assert!(lower_unit(&unit, &no_functions(), &no_classes(), &symbols()).is_err(), "accepted {value}");
+    }
+}
+
+#[test]
 fn int_and_float_constants_stay_distinguishable() {
     // The runtime has one number type; the IR does not, and losing the
     // distinction here is what forced the specializer to recover it from the
@@ -910,14 +938,42 @@ fn the_lattice_puts_int_and_float_under_number_but_not_bool() {
 
 #[test]
 fn arithmetic_keeps_int_and_float_apart() {
-    assert_eq!(binary_of(json!(1), "+", json!(2)), Tag::Int);
-    assert_eq!(binary_of(json!(1), "*", json!(2)), Tag::Int);
+    assert_eq!(binary_of(json!(1), "+", json!(2)), Tag::Top);
+    assert_eq!(binary_of(json!(1), "*", json!(2)), Tag::Top);
     assert_eq!(binary_of(json!(1.5), "+", json!(2)), Tag::Number);
     // True division is float even when it divides evenly -- `4 / 2` is `2.0`.
     assert_eq!(binary_of(json!(4), "/", json!(2)), Tag::Float);
     // The one operator that is not arithmetic.
     assert_eq!(binary_of(json!("a"), "+", json!("b")), Tag::Str);
     assert_eq!(binary_of(json!("a"), "+", json!(1)), Tag::Top);
+}
+
+#[test]
+fn promoting_integer_arithmetic_never_proves_a_machine_numeric_payload() {
+    use super::tags::binary_tag;
+    assert_eq!(Tag::BigInt.join(Tag::Int), Tag::Top);
+    assert_eq!(Tag::BigInt.join(Tag::Float), Tag::Top);
+    assert_eq!(Tag::BigInt.join(Tag::Number), Tag::Top);
+    assert_eq!(Tag::BigInt.join(Tag::BigInt), Tag::BigInt);
+    assert!(!Tag::BigInt.is_number());
+    assert!(!Tag::BigInt.could_be_object());
+    for op in [BinOp::Add, BinOp::Sub, BinOp::Mul, BinOp::FloorDiv, BinOp::Mod,
+               BinOp::InPlace("+="), BinOp::InPlace("-="), BinOp::InPlace("*="),
+               BinOp::InPlace("//="), BinOp::InPlace("%=")] {
+        for lhs in [Tag::Int, Tag::Bool, Tag::BigInt, Tag::Number] {
+            for rhs in [Tag::Int, Tag::Bool, Tag::BigInt, Tag::Number] {
+                assert_eq!(binary_tag(op, lhs, rhs), Tag::Top, "{lhs:?} {op:?} {rhs:?}");
+            }
+        }
+    }
+    // Existing numeric and nonnumeric shape proofs remain unchanged.
+    // Floor division can promote too (including i64::MIN // -1).
+    assert_eq!(binary_tag(BinOp::FloorDiv, Tag::Int, Tag::Int), Tag::Top);
+    assert_eq!(binary_tag(BinOp::TrueDiv, Tag::Int, Tag::Int), Tag::Float);
+    assert_eq!(binary_tag(BinOp::Mul, Tag::Float, Tag::Float), Tag::Number);
+    assert_eq!(binary_tag(BinOp::Mul, Tag::List, Tag::Int), Tag::List);
+    assert_eq!(binary_tag(BinOp::Add, Tag::Tuple, Tag::Tuple), Tag::Tuple);
+    assert_eq!(binary_tag(BinOp::Sub, Tag::Set, Tag::Set), Tag::Set);
 }
 
 #[test]
@@ -1052,12 +1108,13 @@ fn a_block_parameter_takes_the_join_of_its_incoming_edges() {
     let tags = infer_tags(&func);
 
     // One arm is an int, the other a float, so the parameter is numeric but not
-    // either -- and the addition that consumes it is numeric too.
+    // either. Addition may promote when that parameter is an int; its result
+    // must not inherit the raw-payload proof.
     let merge = func.block(BlockId(3));
     assert_eq!(merge.params.len(), 1);
     assert_eq!(tags.tag(merge.params[0]), Tag::Number);
     match merge.term {
-        Terminator::Return(value) => assert_eq!(tags.tag(value), Tag::Number),
+        Terminator::Return(value) => assert_eq!(tags.tag(value), Tag::Top),
         ref other => panic!("expected a return, got {other:?}"),
     }
 }
@@ -1099,10 +1156,8 @@ fn a_back_edge_widens_what_the_code_after_the_loop_sees() {
 fn a_loop_reaches_a_fixpoint_through_its_back_edge() {
     // total = 0; while c: total = total + 1; return total
     //
-    // The accumulator's tag has to survive the back edge: on the first pass the
-    // loop body reads a `total` written before the loop, and on the second it
-    // reads one written by the body itself. A single pass would settle for
-    // whichever it saw first.
+    // The accumulator's promoting result has to survive the back edge: the
+    // small initializer cannot prove that repeated addition stays small.
     let unit = function(
         "f",
         vec![
@@ -1120,7 +1175,7 @@ fn a_loop_reaches_a_fixpoint_through_its_back_edge() {
         ],
     )
     .with_params(&["c"]);
-    assert_eq!(returned_tag(&unit), Tag::Int);
+    assert_eq!(returned_tag(&unit), Tag::Top);
 }
 
 #[test]
