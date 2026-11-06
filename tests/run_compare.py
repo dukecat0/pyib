@@ -307,6 +307,7 @@ def main() -> int:
             tests_dir / "test_benchmark_support.py",
             tests_dir / "test_native_toolchain.py",
             tests_dir / "run_dict_updates_objects.py",
+            tests_dir / "run_function_targets.py",
             *sorted(tests_dir.glob("fuzz_*.py")),
             tests_dir / MEMORY_HARNESS,
             tests_dir / "unguarded_errors.py",

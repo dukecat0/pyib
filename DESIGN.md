@@ -269,6 +269,18 @@ function-index dispatch. Only the closure arm installs captured cells. Argument
 binding, wrong-arity traps, class/object/NumPy branches and caller-side exception
 propagation use the existing implementations; LLVM verification checks the join.
 
+For a proved plain function, finalized callable identities can instead select a
+direct call or a switch over only the known targets. Every qualified target must
+have a function index; an unknown/empty/incomplete set keeps the generic switch.
+Parameter target sets require a function referenced only by statically enumerated
+calls: escaped or forwarded wrappers cannot publish a partial caller census.
+Exceptional edges discard normal-exit local callable identities, since an earlier
+instruction may have raised before a rebinding. Argument binding and runtime
+arity traps remain shared with generic dispatch; closures keep their environment
+setup and existing dispatch. `PYIB_DISABLE_NEW_OPTIMIZATIONS=1` disables narrowing.
+This consumes existing analysis facts; it does not clone functions, add
+polyvariant type analysis, or implement lazy basic block versioning.
+
 Language effects live in `src/ir/effects.rs`; runtime C signatures and private
 lifecycle hooks live in `src/runtime_api.rs`. Effects describe Python mutation,
 callbacks, exceptions and retention; they are not LLVM purity attributes.

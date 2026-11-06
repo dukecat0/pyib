@@ -444,6 +444,12 @@ impl Program {
         program.globals = globals;
         program.global_elems = global_elems;
         let hidden = program.hidden_callees(units, symbols);
+        // IR parameter counts include keyword-only locals; excess positional
+        // arguments belong to *args, not to those named slots.
+        let positional_counts: HashMap<String, usize> = units
+            .iter()
+            .map(|unit| (unit.name.clone(), unit.positional_count))
+            .collect();
         // Which method names dispatch only to call sites this pass can see, so
         // a method's parameters can be inferred at all. Structural like
         // `hidden_callees`, so it is computed once outside the fixpoint.
@@ -498,6 +504,7 @@ impl Program {
             );
             let (params, param_elems, param_tuples, param_callees) = infer_param_tags(
                 &lowered,
+                &positional_counts,
                 &program.globals,
                 &program.global_elems,
                 &returns,
@@ -1350,7 +1357,14 @@ fn infer_return_tags(
 ///
 /// A function a non-lowering unit can reach is out for the same reason, which
 /// is what `hidden` carries in.
-fn followable_functions(lowered: &[(String, Func)], hidden: &HashSet<String>) -> HashSet<String> {
+// With `static_only`, even forwarding a function as a call argument excludes
+// it. Target-identity proofs cannot assume the indirect-call census is complete:
+// a forwarded parameter can escape again inside another function.
+fn followable_functions(
+    lowered: &[(String, Func)],
+    hidden: &HashSet<String>,
+    static_only: bool,
+) -> HashSet<String> {
     // Every value that names a function, and which function it names. The two
     // instructions are kept apart because their *binding* store is treated
     // differently below.
@@ -1395,8 +1409,8 @@ fn followable_functions(lowered: &[(String, Func)], hidden: &HashSet<String>) ->
                 // makes of its own name. Everything else an instruction touches
                 // is a use this scan cannot follow.
                 let allowed: &[ValueId] = match inst {
-                    Inst::CallStatic { args, .. } => args,
-                    Inst::CallValue { callee, .. } => std::slice::from_ref(callee),
+                    Inst::CallStatic { args, .. } if !static_only => args,
+                    Inst::CallValue { callee, .. } if !static_only => std::slice::from_ref(callee),
                     // `def f` lowers to `MakeFunction` then `store global f`.
                     // That store is the binding rather than a value going
                     // somewhere -- and it is only harmless because a
@@ -1469,6 +1483,7 @@ fn module_of(qualname: &str) -> &str {
 
 fn infer_param_tags(
     lowered: &[(String, Func)],
+    positional_counts: &HashMap<String, usize>,
     globals: &GlobalTags,
     global_elems: &GlobalElems,
     returns: &ReturnTags,
@@ -1515,7 +1530,8 @@ fn infer_param_tags(
     let mut callee_seen: HashMap<(String, usize), Option<BTreeSet<String>>> = HashMap::new();
     // The names whose every reference the pass can follow. Structural, so it is
     // computed once rather than per round.
-    let followable = followable_functions(lowered, hidden_callees);
+    let followable = followable_functions(lowered, hidden_callees, false);
+    let static_callers = followable_functions(lowered, hidden_callees, true);
     // How many parameters each callee has, so a call that fills fewer of them
     // than that can say so. See `join_argument`'s caller.
     let param_counts: HashMap<&str, usize> =
@@ -1558,6 +1574,13 @@ fn infer_param_tags(
                 for index in 0..func.param_count {
                     round_elems.insert((func.name.clone(), index), None);
                     round_tuples.insert((func.name.clone(), index), None);
+                }
+            }
+            // A visible static call must not publish a partial target set for
+            // a function also reached through a container, returned value or
+            // forwarded callback. Keep these parameters' identities unknown.
+            if !static_callers.contains(&func.name) {
+                for index in 0..func.param_count {
                     round_callees.insert((func.name.clone(), index), None);
                 }
             }
@@ -1662,6 +1685,13 @@ fn infer_param_tags(
                         .get(qualname.as_str())
                         .copied()
                         .unwrap_or(offset + positional);
+                    let positional_limit = positional_counts
+                        .get(qualname)
+                        .copied()
+                        .unwrap_or(0)
+                        .min(count);
+                    let bound_positionals =
+                        positional.min(positional_limit.saturating_sub(offset));
                     // Which value fills which parameter. `None` is a parameter
                     // this call site fills with something the pass cannot see:
                     // a keyword argument, whose position it does not work out,
@@ -1674,10 +1704,10 @@ fn infer_param_tags(
                     if let Some(obj) = receiver {
                         bound.push((0, Some(obj)));
                     }
-                    for (index, arg) in args.iter().take(positional).enumerate() {
+                    for (index, arg) in args.iter().take(bound_positionals).enumerate() {
                         bound.push((index + offset, Some(*arg)));
                     }
-                    for index in (offset + positional)..count {
+                    for index in (offset + bound_positionals)..count {
                         bound.push((index, None));
                     }
                     for (index, arg) in bound {
@@ -1685,12 +1715,32 @@ fn infer_param_tags(
                             Some(arg) => tags.tag(arg),
                             None => Tag::Top,
                         };
-                        // A value with no tag yet claims nothing: joining it in
-                        // is a no-op, and it is revisited next round.
+                        let key = (qualname.clone(), index);
+                        // Callable-set completeness is independent of the tag
+                        // lattice: a reachable subscript can stay Bottom while
+                        // still passing a function this pass cannot name.
+                        // Rebuild each round so deferred forwarding can recover
+                        // a complete set once its identities become known.
+                        let names = arg.and_then(|arg| tags.callees_of(arg).cloned());
+                        match round_callees.entry(key.clone()) {
+                            std::collections::hash_map::Entry::Vacant(slot) => {
+                                slot.insert(names);
+                            }
+                            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                                match (slot.get_mut(), names) {
+                                    (Some(seen), Some(incoming)) => seen.extend(incoming),
+                                    // One caller the pass cannot name is enough:
+                                    // the set would be missing whatever it
+                                    // passes.
+                                    (slot_names, _) => *slot_names = None,
+                                }
+                            }
+                        }
+                        // Tag, element-type and tuple-shape inference still
+                        // defers Bottom observations until a later round.
                         if tag == Tag::Bottom {
                             continue;
                         }
-                        let key = (qualname.clone(), index);
                         let existing = params.get(&key).copied().unwrap_or(Tag::Bottom);
                         let joined = existing.join(tag);
                         if joined != existing {
@@ -1729,24 +1779,6 @@ fn infer_param_tags(
                             std::collections::hash_map::Entry::Occupied(mut slot) => {
                                 if *slot.get() != shape {
                                     slot.insert(None);
-                                }
-                            }
-                        }
-                        // And which functions the argument can be, united over
-                        // the call sites rather than agreed: a parameter two
-                        // callers hand two different functions holds either.
-                        let names = arg.and_then(|arg| tags.callees_of(arg).cloned());
-                        match round_callees.entry(key) {
-                            std::collections::hash_map::Entry::Vacant(slot) => {
-                                slot.insert(names);
-                            }
-                            std::collections::hash_map::Entry::Occupied(mut slot) => {
-                                match (slot.get_mut(), names) {
-                                    (Some(seen), Some(incoming)) => seen.extend(incoming),
-                                    // One caller the pass cannot name is enough:
-                                    // the set would be missing whatever it
-                                    // passes.
-                                    (slot_names, _) => *slot_names = None,
                                 }
                             }
                         }

@@ -2343,11 +2343,19 @@ pub fn infer_tags_full_with_symbols(
                 // a fact rather than a disagreement. A local one path knows
                 // nothing about still drops -- an incomplete set is what makes
                 // a devirtualised call wrong.
+                // An exception may leave before a later local assignment in
+                // this block. Until per-instruction exception states are
+                // modelled, its handler cannot inherit normal-exit identities.
+                let incoming_callees = if block.handler.as_ref().is_some_and(|h| h.block == target) {
+                    None
+                } else {
+                    Some(&local_callees)
+                };
                 match &mut entry_local_callees[successor] {
                     Some(existing) => {
                         let mut drop: Vec<LocalId> = Vec::new();
                         for (local, names) in existing.iter_mut() {
-                            match local_callees.get(local) {
+                            match incoming_callees.and_then(|incoming| incoming.get(local)) {
                                 Some(incoming) => {
                                     for name in incoming {
                                         if names.insert(name.clone()) {
@@ -2364,7 +2372,7 @@ pub fn infer_tags_full_with_symbols(
                         }
                     }
                     slot @ None => {
-                        *slot = Some(local_callees.clone());
+                        *slot = Some(incoming_callees.cloned().unwrap_or_default());
                         changed = true;
                     }
                 }

@@ -1629,17 +1629,45 @@ pub(crate) fn emit_dynamic_function_call<'ctx>(
     args: &[StackValueInfo<'ctx>],
     kw_names: Option<&[String]>,
 ) -> Result<RuntimeValue<'ctx>, String> {
+    emit_function_call_with_targets(state, unit, instruction, callee, args, kw_names, None)
+}
+
+/// Consume a finalized, complete target set only for a proved plain function.
+/// Validate every qualified name before narrowing: a missing member means the
+/// entire set is unknown, not permission to discard that possible callee.
+pub(crate) fn emit_function_call_with_targets<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    callee: StackValueInfo<'ctx>,
+    args: &[StackValueInfo<'ctx>],
+    kw_names: Option<&[String]>,
+    targets: Option<&BTreeSet<String>>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let known = targets.filter(|names| state.new_optimizations && !names.is_empty())
+        .and_then(|names| names.iter().map(|name| {
+            state.function_indices.get(name).map(|&index| (index, name.clone()))
+        }).collect::<Option<Vec<_>>>());
+    if let Some(candidates) = &known {
+        if let [(_, name)] = candidates.as_slice() {
+            // Preserve runtime arity/binding traps. The ordinary direct binder
+            // would instead reject compilation for an unbindable invocation.
+            if call_binds(state, name, args.len(), kw_names) {
+                return emit_direct_call(state, unit, instruction, name, args, kw_names);
+            }
+        }
+    }
     let function = state
         .builder
         .get_insert_block()
         .and_then(|block| block.get_parent())
         .ok_or_else(|| error_at(instruction, "missing function for a function call"))?;
 
-    let mut candidates: Vec<(u64, String)> = state
+    let mut candidates: Vec<(u64, String)> = known.unwrap_or_else(|| state
         .function_indices
         .iter()
         .map(|(name, &index)| (index, name.clone()))
-        .collect();
+        .collect());
     candidates.sort_by_key(|(index, _)| *index);
 
     let after_bb = state

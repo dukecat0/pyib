@@ -6629,8 +6629,10 @@ fn emit_inst<'ctx>(
                 // names, by a runtime switch. The result is a call result like
                 // any other, so the propagation check follows.
                 ir::tags::Tag::Function => {
-                    let result =
-                        emit_dynamic_function_call(state, scratch, &instruction, callee_info, &bound, keywords(kwnames))?;
+                    let result = emit_function_call_with_targets(
+                        state, scratch, &instruction, callee_info, &bound,
+                        keywords(kwnames), tags.callees_of(*callee),
+                    )?;
                     emit_propagation_check(state, scratch, &instruction)?;
                     values.insert(*dst, result);
                 }

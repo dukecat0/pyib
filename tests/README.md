@@ -11,6 +11,9 @@ Run commands from the repository root.
 - `suite_selection.py`: shared case discovery, explicit fixture resolution and
   collision-checked artifact identities for tests and benchmarks.
 - `test_suite_selection.py`, `test_benchmark_support.py`: fast infrastructure tests.
+- `run_function_targets.py`: direct/small-set function-value dispatch contracts,
+  opaque-caller and handler fallbacks, and both frontends in AOT/JIT/GC modes.
+  `PYIB_TEST_BINARY=/path/to/pyib` selects a preserved compiler for reproduction.
 - `native_packages/`, `native_rich/`, `cpython_audit/`: package/integration audits.
 - `capi/`: C extension source shared with CPython and native ownership/buffer checks;
   `fuzz_capi.py` tests rebuilt extension linkage, copied-value calls, keyword
