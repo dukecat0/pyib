@@ -1157,15 +1157,38 @@ fn escaping_values_with_aliases(
                 // source, even when GetIter returns the same runtime handle.
                 Inst::GetIter { dst, iterable } => stored_into.push((*iterable, *dst)),
                 Inst::SetAttr { obj, val, .. } => stored_into.push((*val, *obj)),
+                // `d[k] = v` retains BOTH, because for a dict the index *is*
+                // the key and the dict holds it for as long as the row lives.
+                // Retaining only the value is what made every dict with a
+                // runtime-built string key read a recycled row: the key was
+                // treated as a frame temporary, freed at the region's exit, and
+                // the dict kept its id -- so `len(d)` was right while any
+                // lookup or key iteration trapped on the generation check. The
+                // `BuildMap` arm below always retained both; `d[k] = v` is the
+                // same store written differently and had not.
+                //
+                // Unconditional rather than gated on the container being a
+                // dict. A list or array index is a number, which owns no row,
+                // so the only values this pessimizes are a BigInt index or a
+                // slice marker, and the cost there is a missed early free
+                // rather than a premature one -- the direction
+                // DESIGN.md#product-and-compatibility-contract rule 5 requires.
+                // The sibling analysis in `escapes_body` has no tag
+                // information at all, so gating here would also make the two
+                // disagree about the same instruction.
+                Inst::SetSubscript { container, index, value } => {
+                    stored_into.push((*value, *container));
+                    stored_into.push((*index, *container));
+                }
                 // A slice store copies the value's *elements* in, so the
                 // conservative edge is the same one an element store takes:
                 // what was assigned is treated as retained by the container.
                 // The copies are shallow, so `xs[a:b] = ys` keeps `ys` itself
                 // unretained -- but `ys`'s members are now reachable through
                 // `xs`, and claiming less would let a region free them under
-                // it.
-                Inst::SetSubscript { container, value, .. }
-                | Inst::SetSlice { container, value, .. } => {
+                // it. Its bounds are not keys, so unlike `SetSubscript` above
+                // there is nothing else to retain.
+                Inst::SetSlice { container, value, .. } => {
                     stored_into.push((*value, *container))
                 }
                 Inst::ListAppend { list, value } => stored_into.push((*value, *list)),
@@ -2325,10 +2348,19 @@ fn escapes_body(context: &StructuralContext<'_>, value: ValueId, body: &BTreeSet
                     Inst::SetUpdate { set, source } => retain(*source, *set),
                     Inst::ListExtend { list, source } => retain(*source, *list),
                     Inst::SetAttr { obj, val, .. } => retain(*val, *obj),
+                    // Both, for the reason `escaping_values_with_aliases`
+                    // gives: a dict retains its key as well as its value, and
+                    // this analysis has no tags to tell a dict from a list, so
+                    // it retains the index either way.
                     Inst::SetSubscript {
-                        container, value, ..
+                        container,
+                        index,
+                        value,
+                    } => {
+                        retain(*value, *container);
+                        retain(*index, *container);
                     }
-                    | Inst::SetSlice {
+                    Inst::SetSlice {
                         container, value, ..
                     } => retain(*value, *container),
                     Inst::BuildSeq { dst, items, .. } | Inst::BuildSet { dst, items } => {
