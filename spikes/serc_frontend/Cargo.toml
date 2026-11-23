@@ -1,0 +1,14 @@
+[package]
+name = "serc_frontend_spike"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Its own workspace root, so this spike is invisible to the pyib build at the
+# repository root: `cargo build` there neither compiles nor resolves it, and
+# pyib's Cargo.toml needs no `exclude`.
+[workspace]
+
+[dependencies]
+serc = "0.1.11"
+serde_json = "1"
