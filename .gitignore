@@ -6,3 +6,6 @@ tests/.bench_artifacts
 __pycache__/
 tests/.codon
 .DS_Store
+examples/transformer/weights.txt
+spikes/serc_frontend/target
+spikes/serc_frontend/extract_script.py
