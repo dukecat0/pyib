@@ -6,6 +6,10 @@ Run commands from the repository root. Build the compiler first with
 - [LC-3 simulator and tools](lc3/README.md): VM, assembler, object-file runner,
   debugger and terminal adapter. Start with `python3.12 examples/lc3/main.py`
   or `./target/release/pyib --jit examples/lc3/main.py`.
+- [Tiny GPT transformer](transformer/README.md): a decoder-only transformer
+  forward pass that compiles to a native executable, checked against CPython
+  and NumPy by `tests/transformer_compare.py`. Run
+  `python3.12 examples/transformer/make_weights.py` first.
 - `tk_hello.py`: small Tk example, requiring a working desktop display and
   native Tcl/Tk support in the compiler build.
 - `tk_widgets_window.py`: interactive widget window with the same prerequisites.
