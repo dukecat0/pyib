@@ -360,9 +360,10 @@ def main():
         return
     # A directory holding layout.txt is the .npy form; anything else is the
     # text file. Chosen here rather than in a helper returning either list:
-    # the element type ("a list of arrays") is proven per call, and a function
-    # that returns one of two calls' results does not carry it through, which
-    # would leave every weight untyped downstream.
+    # the element type ("a list of arrays") is proven per call, and a helper
+    # returning one of two calls' results leaves the weights untyped. That
+    # still runs -- untyped arrays dispatch at run time -- but typed weights
+    # keep the faster typed paths.
     tensors = []
     if (weight_path / "layout.txt").exists():
         tensors = load_npy_tensors(weight_path)

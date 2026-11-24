@@ -12,6 +12,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
 #include <string.h>
@@ -433,4 +434,344 @@ double pyib_numpy_join(double values, int32_t tag, bool stack,
     for (int32_t k = 0; k < count; k++) if (owned[k]) pyib_array_release(inputs[k]);
     free(inputs); free(owned);
     return result;
+}
+
+/* ---------------------------------------------------------- safetensors */
+
+/* A safetensors file is an 8-byte little-endian header length, a JSON header,
+ * then raw little-endian tensor data. The header maps each tensor name to
+ * {"dtype", "shape", "data_offsets": [begin, end]} relative to the data, plus
+ * an optional "__metadata__" object of strings. This reader parses exactly
+ * that shape of JSON -- nothing else is valid in a header -- and reads each
+ * tensor straight into a new array.
+ *
+ * dtypes: F64, F16, I64, I8 and BOOL load as themselves. F32 loads widened to
+ * float64 (exact) until pyib stores float32, so the dtype differs from the
+ * package's float32 while every value is the same. Other dtypes (BF16, the
+ * unsigned and 16/32-bit integers, the F8 formats) stop with a message naming
+ * them. Keys go into the dict in sorted order. */
+
+typedef struct { const char *at; const char *end; } SafeJson;
+
+static void sj_space(SafeJson *j) {
+    while (j->at < j->end && (*j->at == ' ' || *j->at == '\t' || *j->at == '\n' || *j->at == '\r')) j->at++;
+}
+
+static bool sj_take(SafeJson *j, char c) {
+    sj_space(j);
+    if (j->at < j->end && *j->at == c) { j->at++; return true; }
+    return false;
+}
+
+static int sj_hex(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool sj_hex4(SafeJson *j, uint32_t *out) {
+    if (j->end - j->at < 4) return false;
+    uint32_t value = 0;
+    for (int i = 0; i < 4; i++) {
+        int digit = sj_hex(j->at[i]);
+        if (digit < 0) return false;
+        value = value * 16 + (uint32_t)digit;
+    }
+    j->at += 4;
+    *out = value;
+    return true;
+}
+
+/* A JSON string, unescaped to UTF-8 in a fresh buffer the caller frees. */
+static bool sj_string(SafeJson *j, char **out, size_t *length) {
+    sj_space(j);
+    if (j->at >= j->end || *j->at != '"') return false;
+    j->at++;
+    size_t cap = (size_t)(j->end - j->at) + 1, n = 0;
+    char *text = malloc(cap * 2 + 4);
+    if (!text) return false;
+    while (j->at < j->end && *j->at != '"') {
+        unsigned char c = (unsigned char)*j->at++;
+        if (c < 0x20) { free(text); return false; }
+        if (c != '\\') { text[n++] = (char)c; continue; }
+        if (j->at >= j->end) { free(text); return false; }
+        char e = *j->at++;
+        uint32_t code;
+        switch (e) {
+        case '"': text[n++] = '"'; break;
+        case '\\': text[n++] = '\\'; break;
+        case '/': text[n++] = '/'; break;
+        case 'b': text[n++] = '\b'; break;
+        case 'f': text[n++] = '\f'; break;
+        case 'n': text[n++] = '\n'; break;
+        case 'r': text[n++] = '\r'; break;
+        case 't': text[n++] = '\t'; break;
+        case 'u':
+            if (!sj_hex4(j, &code)) { free(text); return false; }
+            if (code >= 0xD800 && code <= 0xDBFF) {
+                uint32_t low;
+                if (j->end - j->at < 2 || j->at[0] != '\\' || j->at[1] != 'u') { free(text); return false; }
+                j->at += 2;
+                if (!sj_hex4(j, &low) || low < 0xDC00 || low > 0xDFFF) { free(text); return false; }
+                code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+            } else if (code >= 0xDC00 && code <= 0xDFFF) { free(text); return false; }
+            if (code < 0x80) text[n++] = (char)code;
+            else if (code < 0x800) { text[n++] = (char)(0xC0 | (code >> 6)); text[n++] = (char)(0x80 | (code & 0x3F)); }
+            else if (code < 0x10000) {
+                text[n++] = (char)(0xE0 | (code >> 12)); text[n++] = (char)(0x80 | ((code >> 6) & 0x3F));
+                text[n++] = (char)(0x80 | (code & 0x3F));
+            } else {
+                text[n++] = (char)(0xF0 | (code >> 18)); text[n++] = (char)(0x80 | ((code >> 12) & 0x3F));
+                text[n++] = (char)(0x80 | ((code >> 6) & 0x3F)); text[n++] = (char)(0x80 | (code & 0x3F));
+            }
+            break;
+        default: free(text); return false;
+        }
+    }
+    if (j->at >= j->end) { free(text); return false; }
+    j->at++;
+    text[n] = 0;
+    *out = text;
+    *length = n;
+    return true;
+}
+
+/* A non-negative integer (shapes and offsets are unsigned in the format). */
+static bool sj_count(SafeJson *j, int64_t *out) {
+    sj_space(j);
+    if (j->at >= j->end || *j->at < '0' || *j->at > '9') return false;
+    if (*j->at == '0' && j->at + 1 < j->end && j->at[1] >= '0' && j->at[1] <= '9') return false;
+    int64_t value = 0;
+    while (j->at < j->end && *j->at >= '0' && *j->at <= '9') {
+        int digit = *j->at++ - '0';
+        if (value > (INT64_MAX - digit) / 10) return false;
+        value = value * 10 + digit;
+    }
+    *out = value;
+    return true;
+}
+
+/* Skip any JSON value; only "__metadata__" needs it. */
+static bool sj_skip(SafeJson *j, int depth) {
+    if (depth > 64) return false;
+    sj_space(j);
+    if (j->at >= j->end) return false;
+    char c = *j->at;
+    if (c == '"') { char *text; size_t n; if (!sj_string(j, &text, &n)) return false; free(text); return true; }
+    if (c == '{' || c == '[') {
+        char close = c == '{' ? '}' : ']';
+        j->at++;
+        if (sj_take(j, close)) return true;
+        for (;;) {
+            if (c == '{') {
+                char *key; size_t n;
+                if (!sj_string(j, &key, &n)) return false;
+                free(key);
+                if (!sj_take(j, ':')) return false;
+            }
+            if (!sj_skip(j, depth + 1)) return false;
+            if (sj_take(j, close)) return true;
+            if (!sj_take(j, ',')) return false;
+        }
+    }
+    const char *start = j->at;
+    while (j->at < j->end && *j->at && (strchr("+-.eE0123456789", *j->at) || (*j->at >= 'a' && *j->at <= 'z'))) j->at++;
+    return j->at > start;
+}
+
+typedef struct {
+    char *name;
+    size_t name_length;
+    int32_t dtype;      /* pyib dtype of the result */
+    int32_t source;     /* bytes per stored element */
+    bool widen_f32;
+    int32_t ndim;
+    int64_t shape[PYIB_ARRAY_MAX_NDIM];
+    int64_t begin, end;
+} SafeTensor;
+
+static bool safetensor_dtype(const char *name, SafeTensor *t) {
+    t->widen_f32 = false;
+    if (!strcmp(name, "F64")) { t->dtype = PYIB_DTYPE_F64; t->source = 8; }
+    else if (!strcmp(name, "F32")) { t->dtype = PYIB_DTYPE_F64; t->source = 4; t->widen_f32 = true; }
+    else if (!strcmp(name, "F16")) { t->dtype = PYIB_DTYPE_F16; t->source = 2; }
+    else if (!strcmp(name, "I64")) { t->dtype = PYIB_DTYPE_I64; t->source = 8; }
+    else if (!strcmp(name, "I8")) { t->dtype = PYIB_DTYPE_I8; t->source = 1; }
+    else if (!strcmp(name, "BOOL")) { t->dtype = PYIB_DTYPE_BOOL; t->source = 1; }
+    else if (!strcmp(name, "BF16") || !strcmp(name, "I32") || !strcmp(name, "I16") ||
+             !strcmp(name, "U8") || !strcmp(name, "U16") || !strcmp(name, "U32") ||
+             !strcmp(name, "U64") || !strncmp(name, "F8_", 3)) {
+        char message[96];
+        snprintf(message, sizeof message, "pyib: safetensors dtype %s is not supported", name);
+        pyib_array_trap(message);
+    } else return false;
+    return true;
+}
+
+/* One tensor's {"dtype", "shape", "data_offsets"} object, in any key order. */
+static bool safetensor_entry(SafeJson *j, SafeTensor *t) {
+    if (!sj_take(j, '{')) return false;
+    bool dtype = false, shape = false, offsets = false;
+    if (sj_take(j, '}')) return false;
+    for (;;) {
+        char *key; size_t n;
+        if (!sj_string(j, &key, &n) || !sj_take(j, ':')) return false;
+        bool ok = true;
+        if (!strcmp(key, "dtype") && !dtype) {
+            char *text; size_t length;
+            ok = sj_string(j, &text, &length);
+            if (ok) { ok = safetensor_dtype(text, t); free(text); }
+            dtype = true;
+        } else if (!strcmp(key, "shape") && !shape) {
+            t->ndim = 0;
+            ok = sj_take(j, '[');
+            if (ok && !sj_take(j, ']')) {
+                for (;;) {
+                    if (t->ndim == PYIB_ARRAY_MAX_NDIM || !sj_count(j, &t->shape[t->ndim])) { ok = false; break; }
+                    t->ndim++;
+                    if (sj_take(j, ']')) break;
+                    if (!sj_take(j, ',')) { ok = false; break; }
+                }
+            }
+            shape = true;
+        } else if (!strcmp(key, "data_offsets") && !offsets) {
+            ok = sj_take(j, '[') && sj_count(j, &t->begin) && sj_take(j, ',') &&
+                 sj_count(j, &t->end) && sj_take(j, ']');
+            offsets = true;
+        } else ok = false;
+        free(key);
+        if (!ok) return false;
+        if (sj_take(j, '}')) break;
+        if (!sj_take(j, ',')) return false;
+    }
+    return dtype && shape && offsets;
+}
+
+static int safetensor_order(const void *left, const void *right) {
+    const SafeTensor *a = left, *b = right;
+    size_t common = a->name_length < b->name_length ? a->name_length : b->name_length;
+    int c = memcmp(a->name, b->name, common);
+    if (c) return c;
+    return a->name_length < b->name_length ? -1 : a->name_length > b->name_length;
+}
+
+static void safetensors_free(SafeTensor *tensors, int32_t count) {
+    for (int32_t i = 0; i < count; i++) free(tensors[i].name);
+    free(tensors);
+}
+
+double pyib_safetensors_load(double path, int32_t *status) {
+    *status = 0;
+    FILE *file = fopen(pyib_str_buffer(path), "rb");
+    if (!file) { *status = 1; return 0; }
+    unsigned char prefix[8];
+    if (fseek(file, 0, SEEK_END) != 0) { fclose(file); *status = 1; return 0; }
+    long file_size = ftell(file);
+    if (file_size < 0 || fseek(file, 0, SEEK_SET) != 0) { fclose(file); *status = 1; return 0; }
+    if (fread(prefix, 1, 8, file) != 8) { int failed = ferror(file); fclose(file); *status = failed ? 1 : 2; return 0; }
+    uint64_t header_length = 0;
+    for (int i = 7; i >= 0; i--) header_length = (header_length << 8) | prefix[i];
+    /* The package's own ceiling on header size. */
+    if (header_length < 2 || header_length > 100000000 || header_length > (uint64_t)file_size - 8) {
+        fclose(file); *status = 2; return 0;
+    }
+    char *header = malloc((size_t)header_length);
+    if (!header) { fclose(file); pyib_array_trap("array: out of memory"); }
+    if (fread(header, 1, (size_t)header_length, file) != header_length) {
+        int failed = ferror(file); free(header); fclose(file); *status = failed ? 1 : 2; return 0;
+    }
+    int64_t data_length = (int64_t)file_size - 8 - (int64_t)header_length;
+
+    SafeJson j = {header, header + header_length};
+    int32_t count = 0, capacity = 16;
+    SafeTensor *tensors = calloc((size_t)capacity, sizeof *tensors);
+    bool ok = tensors && sj_take(&j, '{');
+    if (ok && !sj_take(&j, '}')) {
+        for (;;) {
+            char *name; size_t length;
+            if (!sj_string(&j, &name, &length) || !sj_take(&j, ':')) { ok = false; break; }
+            if (!strcmp(name, "__metadata__")) {
+                free(name);
+                if (!sj_skip(&j, 0)) { ok = false; break; }
+            } else {
+                if (count == capacity) {
+                    SafeTensor *grown = realloc(tensors, (size_t)capacity * 2 * sizeof *tensors);
+                    if (!grown) { free(name); ok = false; break; }
+                    tensors = grown;
+                    memset(tensors + capacity, 0, (size_t)capacity * sizeof *tensors);
+                    capacity *= 2;
+                }
+                SafeTensor *t = &tensors[count++];
+                t->name = name;
+                t->name_length = length;
+                if (!safetensor_entry(&j, t)) { ok = false; break; }
+            }
+            if (sj_take(&j, '}')) break;
+            if (!sj_take(&j, ',')) { ok = false; break; }
+        }
+    }
+    sj_space(&j);
+    if (ok && j.at != j.end) ok = false;
+    free(header);
+    /* Every tensor's bytes must be exactly its shape at its dtype, inside the
+     * data section. A duplicate name is not a valid header either. */
+    for (int32_t i = 0; ok && i < count; i++) {
+        SafeTensor *t = &tensors[i];
+        int64_t elements = 1;
+        for (int32_t axis = 0; axis < t->ndim; axis++) {
+            if (t->shape[axis] && elements > INT64_MAX / t->shape[axis]) { ok = false; break; }
+            elements *= t->shape[axis];
+        }
+        if (!ok || elements > INT64_MAX / t->source || t->begin > t->end || t->end > data_length ||
+            t->end - t->begin != elements * t->source) ok = false;
+    }
+    if (ok && count > 1) {
+        qsort(tensors, (size_t)count, sizeof *tensors, safetensor_order);
+        for (int32_t i = 1; i < count; i++)
+            if (!safetensor_order(&tensors[i - 1], &tensors[i])) ok = false;
+    }
+    if (!ok) {
+        if (tensors) safetensors_free(tensors, count);
+        fclose(file);
+        *status = 2;
+        return 0;
+    }
+
+    double dict = pyib_dict_new();
+    long data_start = 8 + (long)header_length;
+    for (int32_t i = 0; i < count; i++) {
+        SafeTensor *t = &tensors[i];
+        double array = pyib_array_new_shape(t->dtype, t->ndim, t->shape);
+        void *buffer = pyib_array_buffer(array);
+        size_t bytes = (size_t)(t->end - t->begin);
+        bool read = true;
+        if (bytes) {
+            read = fseek(file, data_start + (long)t->begin, SEEK_SET) == 0;
+            if (read && t->widen_f32) {
+                size_t elements = bytes / 4;
+                float *narrow = malloc(bytes);
+                read = narrow && fread(narrow, 1, bytes, file) == bytes;
+                if (read) for (size_t k = 0; k < elements; k++) ((double *)buffer)[k] = (double)narrow[k];
+                free(narrow);
+            } else if (read) {
+                read = fread(buffer, 1, bytes, file) == bytes;
+                if (read && t->dtype == PYIB_DTYPE_BOOL)
+                    for (size_t k = 0; k < bytes; k++) ((uint8_t *)buffer)[k] = ((uint8_t *)buffer)[k] != 0;
+            }
+        }
+        if (!read) {
+            int failed = ferror(file);
+            pyib_array_release(array);
+            safetensors_free(tensors, count);
+            fclose(file);
+            *status = failed ? 1 : 2;
+            return dict;
+        }
+        double key = pyib_str_new(t->name, (int32_t)t->name_length);
+        pyib_dict_store(dict, key, PYIB_TAG_STRING, array, PYIB_TAG_ARRAY);
+    }
+    safetensors_free(tensors, count);
+    fclose(file);
+    return dict;
 }

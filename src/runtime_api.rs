@@ -580,6 +580,7 @@ runtime_api! {
     fn pyib_numpy_array_operand(value: F64, tag: I32) -> F64;
     fn pyib_array_cast(id: F64, dtype: I32) -> F64;
     fn pyib_numpy_load(path: F64, status: Ptr) -> F64;
+    fn pyib_safetensors_load(path: F64, status: Ptr) -> F64;
     fn pyib_numpy_set_fast_math(enabled: Bool) -> Void;
     fn pyib_array_unary_into(id: F64, op: I32, out: F64, mask: F64) -> F64;
     fn pyib_numpy_unary(value: F64, tag: I32, op: I32, out: F64, out_tag: I32, mask: F64, where_tag: I32) -> F64;

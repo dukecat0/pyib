@@ -1361,6 +1361,30 @@ NaN), so the floating-point-warning refusal is unchanged; other inputs, other
 layouts and platforms without a vector exp keep the libm loop.
 `tests/fuzz_numpy_fast_math.py` checks both modes against NumPy.
 
+`from safetensors.numpy import load_file` is native: `load_file(path)` returns a
+dict of tensor name to array, keys in sorted order, reading the format's JSON
+header and each tensor's bytes directly (`runtime/array_bridge.c`). F64, F16,
+I64, I8 and BOOL load as themselves; F32 loads widened to float64 (exact) until
+float32 is stored. BF16, other integer widths and the F8 formats stop with a
+message naming the dtype. Read failures raise `OSError`, malformed headers or
+offsets `ValueError` (the package raises its own `SafetensorError`). The dict's
+values are untyped to the compiler; see the next paragraph for how they are
+used.
+
+A value the compiler cannot type may still be an array at run time -- a
+`load_file` dict value, or a list element returned through one of two helpers.
+In a program that uses arrays, arithmetic operators and `@` on such a value
+test the operands' runtime tags and send arrays to the same entry `np.add` uses;
+array attributes (`.T`, `.shape`, `.dtype`, ...) and methods (`.reshape`,
+`.sum`, `.copy`, ...) branch the same way, with other values keeping their own
+path. A method name another builtin also has (`copy` is a set's too) checks the
+tag before using that builtin, so a wrong type stops with a message instead of
+reading another table. Comparisons are the exception: the lattice types an
+untyped comparison as a bool, so one that meets an array at run time stops with
+a message asking for an `np.array(...)` wrap. `tests/cases/untyped_arrays.py`
+covers each path.
+`tests/fuzz_safetensors.py` checks it against a pure-Python reader.
+
 Public names are `negative`, `positive`, `absolute`, `abs`, `sqrt`, `exp`,
 `sin`, `cos`, `tan`, `log`, `log10`, `floor`, `ceil`, `square`, `isfinite`,
 `isnan` and `isinf`. Predicates produce bool. `floor`/`ceil` preserve integer and
@@ -1823,6 +1847,8 @@ their proof obligations; the historical section holds dated timings.
 | 34 | Copy same-dtype contiguous `np.array`/`concatenate`/`stack` operands as bytes and scan contiguous f64 axis `max`/`min` chunks directly; element paths keep bool, casts and strided layouts. |
 | 35 | `np.load` reads `.npy` data directly into the array buffer; the transformer example's `.npy` weights load in 4.0 ms against 190.9 ms for its text form (medium config). |
 | 36 | Opt-in `PYIB_FAST_MATH=1`: dense float64 `np.exp` through the platform vector exp (macOS `vvexp`), within one ulp; default stays bit-identical. |
+| 37 | Native `safetensors.numpy.load_file`: JSON header parsed in C, tensors read straight into arrays. |
+| 38 | Untyped values that are arrays at run time: operators, `@`, array attributes and methods branch on the runtime tag; name-chosen builtin methods confirm the tag first. |
 
 LLVM/codegen tests should prove work was removed in accepted cases and retained
 in invalidating controls. Timing alone can mistake noise, stale artifacts or a
@@ -2287,6 +2313,10 @@ then library breadth and measured performance.
 
 ### NumPy breadth
 
+- Let comparisons on an untyped value that is an array at run time return the
+  array of bools. They stop with a message today, because the lattice types an
+  untyped comparison's result as a bool; doing this soundly needs a result tag
+  that admits both. Operators, attributes and methods already dispatch.
 - Make `np.linspace` reproduce NumPy's values exactly. `np.linspace(-30.0,
   30.0, 4001)` differs from NumPy in 2,126 of 4,001 elements (for example
   -27.99 where NumPy gives -27.990000000000002, and values near zero), which

@@ -2044,6 +2044,10 @@ static int32_t npy_dtype(const char *descr) {
  * The data is read straight into the array's buffer: no per-element parsing.
  * A Fortran-ordered file is read as its C-ordered transpose and returned as
  * the transposed view, which has exactly the shape and strides NumPy gives. */
+/* The buffer behind a freshly created array (offset zero, C order), for a
+ * loader outside this file that fills it directly. */
+void *pyib_array_buffer(double packed) { return array_data[array_index(packed)]; }
+
 double pyib_array_load_npy(const char *path, int32_t *status) {
     *status = 0;
     FILE *file = fopen(path, "rb");

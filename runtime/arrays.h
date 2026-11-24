@@ -101,6 +101,9 @@ void pyib_numpy_set_fast_math(bool enabled);
 /* np.load of one .npy file; *status 1 = cannot read (OSError), 2 = not a
  * well-formed .npy file (ValueError). The bridge form takes a str/Path id. */
 double pyib_array_load_npy(const char *path, int32_t *status);
+void *pyib_array_buffer(double packed);
+/* safetensors.numpy.load_file: a dict of name -> array; *status as np.load. */
+double pyib_safetensors_load(double path, int32_t *status);
 double pyib_numpy_load(double path, int32_t *status);
 double pyib_array_unary_into(double id, int32_t op, double out, double where);
 double pyib_numpy_unary(double value, int32_t tag, int32_t op,

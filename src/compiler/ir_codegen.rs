@@ -578,6 +578,103 @@ fn method_kind(
     })
 }
 
+/// Whether a method call on an untyped receiver goes through
+/// `emit_untyped_array_method`: the program has arrays, the name is an array
+/// method, and no user class claims it (that keeps its own class-or-builtin
+/// dispatch). The other arm -- what the name resolves to without an array --
+/// must be a kind `emit_builtin_method` can emit, or nothing.
+fn untyped_array_method(state: &CompilerState<'_>, tag: ir::tags::Tag, name: &str) -> bool {
+    matches!(tag, ir::tags::Tag::Top | ir::tags::Tag::Bottom)
+        && state.uses_arrays()
+        && ir::builtins::has_method(ir::tags::Tag::Array, name)
+        && !(state.uses_objects() && state.is_method_name(name))
+        && match method_kind(state, tag, name) {
+            None => true,
+            Some(kind) => matches!(kind, BuiltinMethod::Shared | BuiltinMethod::List
+                | BuiltinMethod::Str | BuiltinMethod::Dict | BuiltinMethod::Set),
+        }
+}
+
+/// An array method on a receiver the compiler could not type. Resolving by
+/// name alone sent `x.copy()` on an array to the *set* emitter, which read the
+/// set tables with an array id. Test the tag instead: an array takes the
+/// array emitter; anything else takes what the name resolved to before, or
+/// stops with a message when nothing claims it. Pushes the result.
+fn emit_untyped_array_method<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    scratch: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    name: &str,
+    receiver: RuntimeValue<'ctx>,
+    args: Vec<StackValueInfo<'ctx>>,
+    kwnames: &[String],
+    other: Option<BuiltinMethod>,
+) -> Result<(), String> {
+    let function = state.builder.get_insert_block().and_then(|b| b.get_parent())
+        .ok_or("method call outside a function")?;
+    let payload_slot = entry_alloca(state, state.f64_type, "untyped_method_result")?;
+    let tag_slot = entry_alloca(state, state.i32_type, "untyped_method_result_tag")?;
+    let array_bb = state.context.append_basic_block(function, "untyped_method_array");
+    let other_bb = state.context.append_basic_block(function, "untyped_method_other");
+    let merge_bb = state.context.append_basic_block(function, "untyped_method_merge");
+    let is_array = state.builder.build_int_compare(inkwell::IntPredicate::EQ, receiver.tag(),
+        tag_const(state, TAG_ARRAY), "untyped_method_is_array").map_err(builder_error)?;
+    state.builder.build_conditional_branch(is_array, array_bb, other_bb).map_err(builder_error)?;
+    for (block, array) in [(array_bb, true), (other_bb, false)] {
+        state.builder.position_at_end(block);
+        if !array && other.is_none() {
+            emit_trap(state, &format!("pyib: '{name}' called on a value that is not an array"))?;
+            continue;
+        }
+        // The name chose `other` without seeing the value. Confirm the tag
+        // before using that emitter: a list reaching the set's `copy` read the
+        // set tables with a list id. Shared names already branch inside.
+        if !array {
+            let expected: &[u64] = match other {
+                Some(BuiltinMethod::Set) => &[TAG_SET],
+                Some(BuiltinMethod::Dict) => &[TAG_DICT],
+                Some(BuiltinMethod::List) => &[TAG_LIST, TAG_TUPLE],
+                Some(BuiltinMethod::Str) => &[TAG_STRING],
+                _ => &[],
+            };
+            if !expected.is_empty() {
+                let mut matches = state.context.bool_type().const_zero();
+                for tag in expected {
+                    let same = state.builder.build_int_compare(inkwell::IntPredicate::EQ, receiver.tag(),
+                        tag_const(state, *tag), "untyped_method_other_tag").map_err(builder_error)?;
+                    matches = state.builder.build_or(matches, same, "untyped_method_other_ok")
+                        .map_err(builder_error)?;
+                }
+                let ok_bb = state.context.append_basic_block(function, "untyped_method_other_ok");
+                let bad_bb = state.context.append_basic_block(function, "untyped_method_other_bad");
+                state.builder.build_conditional_branch(matches, ok_bb, bad_bb).map_err(builder_error)?;
+                state.builder.position_at_end(bad_bb);
+                emit_trap(state, &format!(
+                    "pyib: '{name}' on a value whose type pyib could not determine is not supported"))?;
+                state.builder.position_at_end(ok_bb);
+            }
+        }
+        push_value(state, scratch, receiver)?;
+        if array {
+            emit_array_method(state, scratch, instruction, name, args.clone(), kwnames)?;
+        } else {
+            emit_builtin_method(state, scratch, instruction, name, other.unwrap_or(BuiltinMethod::Array),
+                args.clone(), kwnames)?;
+        }
+        if block_has_terminator(state) { continue; }
+        let result = pop_value(state, scratch)?;
+        state.builder.build_store(payload_slot, result.payload()).map_err(builder_error)?;
+        state.builder.build_store(tag_slot, result.tag()).map_err(builder_error)?;
+        state.builder.build_unconditional_branch(merge_bb).map_err(builder_error)?;
+    }
+    state.builder.position_at_end(merge_bb);
+    let payload = state.builder.build_load(state.f64_type, payload_slot, "untyped_method_value")
+        .map_err(builder_error)?.into_float_value();
+    let tag = state.builder.build_load(state.i32_type, tag_slot, "untyped_method_tag")
+        .map_err(builder_error)?.into_int_value();
+    push_value(state, scratch, RuntimeValue::new(payload, tag))
+}
+
 /// The class a value names, where it is a `ClassRef` this function built.
 ///
 /// `C.m()` lowers the class to a value so both call forms meet in one place;
@@ -1279,6 +1376,9 @@ ir::Inst::GetIter { iterable, .. } => {
                     {
                         return Err(format!("'{name}' on an argparser built somewhere unsettled"));
                     }
+                    if untyped_array_method(state, tags.tag(*obj), name) {
+                        continue;
+                    }
                     if let Some(kind) = method_kind(state, tags.tag(*obj), name) {
                         // Only a user method reaches `bind_call_arguments`; a
                         // builtin method's emitter takes its arguments
@@ -1621,6 +1721,16 @@ ir::Inst::GetIter { iterable, .. } => {
                             return Err(format!("'{name}' is a @property, which cannot be assigned"));
                         }
                         return Err(format!("'{name}' on a {receiver:?}"));
+                    }
+                    // An array attribute on a receiver the lattice could not
+                    // type: emission tests the runtime tag (see
+                    // `emit_untyped_array_attribute`).
+                    if is_read && matches!(receiver, ir::tags::Tag::Top | ir::tags::Tag::Bottom)
+                        && state.uses_arrays()
+                        && ir::builtins::attribute_of(ir::tags::Tag::Array, name).is_some()
+                        && ambiguous_builtin_member(state, name).is_none()
+                    {
+                        continue;
                     }
                     if !state.uses_objects() {
                         return Err(format!("'{name}' on a program with no classes"));
@@ -4611,6 +4721,15 @@ fn emit_inst<'ctx>(
             // with a runtime tag test, so use that -- it pushes, like
             // `emit_property_load` above. `can_emit` has already refused the
             // receivers it has no arm for.
+            if matches!(tags.tag(*obj), ir::tags::Tag::Top | ir::tags::Tag::Bottom)
+                && state.uses_arrays()
+                && ir::builtins::attribute_of(ir::tags::Tag::Array, name).is_some()
+                && ambiguous_builtin_member(state, name).is_none()
+            {
+                let result = emit_untyped_array_attribute(state, scratch, name, receiver)?;
+                values.insert(*dst, result);
+                return Ok(());
+            }
             if ambiguous_builtin_member(state, name).is_some() {
                 let instruction = placeholder_instruction("LOAD_ATTR", 0);
                 emit_dynamic_load_attr(state, scratch, &instruction, name, receiver)?;
@@ -4844,6 +4963,51 @@ fn emit_inst<'ctx>(
                     return Ok(());
                 }
             }
+            // An operand the compiler could not type may still be an array at
+            // run time -- a value out of `safetensors.numpy.load_file`'s dict,
+            // or a list element that came back through a helper. Test the
+            // actual tags: an array on either side takes the same runtime
+            // entry `np.add` uses, everything else the generic path below,
+            // and the two meet in a phi. The result is untyped either way, so
+            // no later code assumes which arm ran.
+            let untyped = |tag| matches!(tag, ir::tags::Tag::Top | ir::tags::Tag::Bottom);
+            let mut array_arm: Option<(RuntimeValue<'ctx>, inkwell::basic_block::BasicBlock<'ctx>,
+                inkwell::basic_block::BasicBlock<'ctx>)> = None;
+            if state.uses_arrays() && !op.is_inplace() && has_array_operator(op.symbol())
+                && (untyped(tags.tag(lhs_id)) || untyped(tags.tag(rhs_id)))
+                && !matches!(tags.tag(lhs_id), ir::tags::Tag::Complex | ir::tags::Tag::Set)
+                && !matches!(tags.tag(rhs_id), ir::tags::Tag::Complex | ir::tags::Tag::Set)
+            {
+                let function = state.builder.get_insert_block().and_then(|b| b.get_parent())
+                    .ok_or("binary operator outside a function")?;
+                let array_bb = state.context.append_basic_block(function, "untyped_bin_array");
+                let scalar_bb = state.context.append_basic_block(function, "untyped_bin_other");
+                let merge_bb = state.context.append_basic_block(function, "untyped_bin_merge");
+                let array_tag = tag_const(state, TAG_ARRAY);
+                let left = state.builder.build_int_compare(inkwell::IntPredicate::EQ, lhs.tag(),
+                    array_tag, "untyped_bin_lhs_array").map_err(builder_error)?;
+                let right = state.builder.build_int_compare(inkwell::IntPredicate::EQ, rhs.tag(),
+                    array_tag, "untyped_bin_rhs_array").map_err(builder_error)?;
+                let either = state.builder.build_or(left, right, "untyped_bin_array")
+                    .map_err(builder_error)?;
+                state.builder.build_conditional_branch(either, array_bb, scalar_bb)
+                    .map_err(builder_error)?;
+                state.builder.position_at_end(array_bb);
+                let result = emit_runtime_array_binary(state, op.symbol(), lhs, rhs)?;
+                let array_end = state.builder.get_insert_block().ok_or("no block after array operator")?;
+                state.builder.build_unconditional_branch(merge_bb).map_err(builder_error)?;
+                state.builder.position_at_end(scalar_bb);
+                // `@` has no scalar form at all, so the other arm is an error
+                // in Python too; there is no generic path to join.
+                if op.symbol() == "@" {
+                    emit_trap(state, "pyib: '@' needs array operands")?;
+                    state.builder.position_at_end(merge_bb);
+                    region.track(state, *dst, result)?;
+                    values.insert(*dst, result);
+                    return Ok(());
+                }
+                array_arm = Some((result, array_end, merge_bb));
+            }
             // Complex arithmetic, one operator at a time over the complex
             // table. Either operand being complex decides it -- the other is a
             // number and is coerced, which is CPython's rule for `z * 2`. Ops
@@ -4909,7 +5073,20 @@ fn emit_inst<'ctx>(
             // entry point the emitter uses is what stops that recurring.
             let instruction = placeholder_instruction("BINARY_OP", *offset);
             emit_binary_op_checked(state, scratch, &instruction, op.symbol().to_owned())?;
-            let result = pop_value(state, scratch)?;
+            let mut result = pop_value(state, scratch)?;
+            if let Some((array, array_end, merge_bb)) = array_arm {
+                let scalar_end = state.builder.get_insert_block().ok_or("no block after operator")?;
+                state.builder.build_unconditional_branch(merge_bb).map_err(builder_error)?;
+                state.builder.position_at_end(merge_bb);
+                let payload = state.builder.build_phi(state.f64_type, "untyped_bin_value")
+                    .map_err(builder_error)?;
+                payload.add_incoming(&[(&array.payload(), array_end), (&result.payload(), scalar_end)]);
+                let tag = state.builder.build_phi(state.i32_type, "untyped_bin_tag")
+                    .map_err(builder_error)?;
+                tag.add_incoming(&[(&array.tag(), array_end), (&result.tag(), scalar_end)]);
+                result = RuntimeValue::new(payload.as_basic_value().into_float_value(),
+                    tag.as_basic_value().into_int_value());
+            }
             // A set in-place operation can either borrow a mutable receiver
             // or allocate a fresh frozenset. Track only the latter at sites
             // whose escape proof permits reclamation.
@@ -4962,6 +5139,35 @@ fn emit_inst<'ctx>(
                     values.insert(*dst, result);
                     return Ok(());
                 }
+            }
+            // The lattice types this comparison's result `Bool`, because
+            // neither operand is known to be an array. If one is at run time
+            // the answer would be an array of bools, which no later code here
+            // expects -- and the scalar path would compare two table ids. Stop
+            // with a message instead of answering either way.
+            if state.uses_arrays()
+                && matches!(op, ir::CmpOp::Eq | ir::CmpOp::Ne | ir::CmpOp::Lt
+                    | ir::CmpOp::Le | ir::CmpOp::Gt | ir::CmpOp::Ge)
+                && (matches!(tags.tag(*lhs_id), ir::tags::Tag::Top | ir::tags::Tag::Bottom)
+                    || matches!(tags.tag(*rhs_id), ir::tags::Tag::Top | ir::tags::Tag::Bottom))
+            {
+                let function = state.builder.get_insert_block().and_then(|b| b.get_parent())
+                    .ok_or("comparison outside a function")?;
+                let trap_bb = state.context.append_basic_block(function, "untyped_cmp_array");
+                let ok_bb = state.context.append_basic_block(function, "untyped_cmp_scalar");
+                let array_tag = tag_const(state, TAG_ARRAY);
+                let left = state.builder.build_int_compare(inkwell::IntPredicate::EQ, lhs.tag(),
+                    array_tag, "untyped_cmp_lhs_array").map_err(builder_error)?;
+                let right = state.builder.build_int_compare(inkwell::IntPredicate::EQ, rhs.tag(),
+                    array_tag, "untyped_cmp_rhs_array").map_err(builder_error)?;
+                let either = state.builder.build_or(left, right, "untyped_cmp_array_any")
+                    .map_err(builder_error)?;
+                state.builder.build_conditional_branch(either, trap_bb, ok_bb).map_err(builder_error)?;
+                state.builder.position_at_end(trap_bb);
+                emit_trap(state, &format!(
+                    "pyib: '{}' on an array whose type is not known at compile time is not supported; \
+                     wrap it with np.array(...)", op.symbol()))?;
+                state.builder.position_at_end(ok_bb);
             }
             // Complex equality is both parts equal; `z == w` gives a bool like
             // any scalar. Ordering a complex is a TypeError, so only Eq/Ne are
@@ -6188,6 +6394,16 @@ fn emit_inst<'ctx>(
                         }
                     }
                 }
+            }
+            if untyped_array_method(state, tags.tag(*obj), name) {
+                let instruction = placeholder_instruction("CALL", 0);
+                let other = method_kind(state, tags.tag(*obj), name);
+                emit_untyped_array_method(state, scratch, &instruction, name, receiver, bound,
+                    kwnames, other)?;
+                let result = pop_value(state, scratch)?;
+                region.track(state, *dst, result)?;
+                values.insert(*dst, result);
+                return Ok(());
             }
             // All four emitters pop the receiver off the stack and push their
             // result, so the shape is the same whichever one this is.

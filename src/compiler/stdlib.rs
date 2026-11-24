@@ -498,6 +498,14 @@ fn build_registry() -> Vec<StdlibModule> {
         // and what is not is a named error, which is this file's rule; DESIGN.md
         // *Arrays* has the scope and the argument.
         module("numpy", numpy_members()),
+        // `safetensors.numpy.load_file`, natively: the package itself is a
+        // Rust extension pyib cannot load, but its file format is a JSON
+        // header over raw tensor data -- see runtime/array_bridge.c.
+        module("safetensors", Vec::new()),
+        module("safetensors.numpy", vec![
+            function("load_file", Arity::Exactly(1), TAG_DICT,
+                super::numpy_builtins::emit_safetensors_load_file).with_dicts(),
+        ]),
         module("pyib_capi", vec![
             untagged_function("call", Arity::Between(3, 4), emit_capi_call)
                 .posix().with_lists().with_dicts(),

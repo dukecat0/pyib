@@ -154,6 +154,59 @@ pub(crate) fn emit_np_ones<'ctx>(
     emit_np_fill(state, args, names, 1.0)
 }
 
+/// Shared by the file loaders: a str or `pathlib.Path` argument (both carry a
+/// string id) or a catchable TypeError; then the runtime call, whose status
+/// raises OSError (1, cannot read) or ValueError (2, malformed file).
+fn emit_file_loader<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    path: RuntimeValue<'ctx>,
+    runtime: &str,
+    messages: [&str; 3],
+) -> Result<FloatValue<'ctx>, String> {
+    let tag = path.tag();
+    let is = |value: u64, label: &str| {
+        state.builder.build_int_compare(inkwell::IntPredicate::EQ, tag,
+            state.i32_type.const_int(value, false), label).map_err(builder_error)
+    };
+    let string = is(TAG_STRING, "loader_path_str")?;
+    let pathlike = is(TAG_PATH, "loader_path_path")?;
+    let accepted = state.builder.build_or(string, pathlike, "loader_path_ok").map_err(builder_error)?;
+    let refused = state.builder.build_int_z_extend(
+        state.builder.build_not(accepted, "loader_path_bad").map_err(builder_error)?,
+        state.i32_type, "loader_path_status").map_err(builder_error)?;
+    let type_error = state.exc_classes.builtin_code("TypeError").ok_or("missing TypeError")?;
+    emit_runtime_status_check(state, unit, instruction, refused, 1, type_error, messages[0])?;
+    let status_slot = entry_alloca(state, state.i32_type, "loader_status")?;
+    let payload = call_array(state, runtime, &[path.payload().into(), status_slot.into()], "loaded")?;
+    let status = state.builder.build_load(state.i32_type, status_slot, "loader_status_value")
+        .map_err(builder_error)?.into_int_value();
+    let os_error = state.exc_classes.builtin_code("OSError").ok_or("missing OSError")?;
+    emit_runtime_status_check(state, unit, instruction, status, 1, os_error, messages[1])?;
+    let value_error = state.exc_classes.builtin_code("ValueError").ok_or("missing ValueError")?;
+    emit_runtime_status_check(state, unit, instruction, status, 2, value_error, messages[2])?;
+    Ok(payload)
+}
+
+/// `safetensors.numpy.load_file(path)`: a dict of tensor name to array, keys
+/// in sorted order. F32 tensors load widened to float64 until float32 is
+/// stored; see `pyib_safetensors_load` for the dtype list and refusals.
+pub(crate) fn emit_safetensors_load_file<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let payload = emit_file_loader(state, unit, instruction, args[0].runtime, "pyib_safetensors_load", [
+        "load_file expects a str or pathlib.Path file name",
+        "load_file: cannot read the file",
+        "load_file: not a well-formed safetensors file",
+    ])?;
+    Ok(RuntimeValue::new(payload, tag_const(state, TAG_DICT)))
+}
+
 /// `np.load(path)` of one `.npy` file, where `path` is a str or a
 /// `pathlib.Path` (both carry a string id). Read failures raise OSError and a
 /// malformed or non-`.npy` file raises ValueError, both catchable; formats pyib
@@ -167,32 +220,11 @@ pub(crate) fn emit_np_load<'ctx>(
     args: &[StackValueInfo<'ctx>],
     _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let path = args[0].runtime;
-    let tag = path.tag();
-    let is = |value: u64, label: &str| {
-        state.builder.build_int_compare(inkwell::IntPredicate::EQ, tag,
-            state.i32_type.const_int(value, false), label).map_err(builder_error)
-    };
-    let string = is(TAG_STRING, "np_load_path_str")?;
-    let pathlike = is(TAG_PATH, "np_load_path_path")?;
-    let accepted = state.builder.build_or(string, pathlike, "np_load_path_ok").map_err(builder_error)?;
-    let refused = state.builder.build_int_z_extend(
-        state.builder.build_not(accepted, "np_load_path_bad").map_err(builder_error)?,
-        state.i32_type, "np_load_path_status").map_err(builder_error)?;
-    let type_error = state.exc_classes.builtin_code("TypeError").ok_or("missing TypeError")?;
-    emit_runtime_status_check(state, unit, instruction, refused, 1, type_error,
-        "np.load expects a str or pathlib.Path file name")?;
-    let status_slot = entry_alloca(state, state.i32_type, "np_load_status")?;
-    let payload = call_array(state, "pyib_numpy_load",
-        &[path.payload().into(), status_slot.into()], "np_load")?;
-    let status = state.builder.build_load(state.i32_type, status_slot, "np_load_status_value")
-        .map_err(builder_error)?.into_int_value();
-    let os_error = state.exc_classes.builtin_code("OSError").ok_or("missing OSError")?;
-    emit_runtime_status_check(state, unit, instruction, status, 1, os_error,
-        "np.load: cannot read the file")?;
-    let value_error = state.exc_classes.builtin_code("ValueError").ok_or("missing ValueError")?;
-    emit_runtime_status_check(state, unit, instruction, status, 2, value_error,
-        "np.load: not a well-formed .npy file")?;
+    let payload = emit_file_loader(state, unit, instruction, args[0].runtime, "pyib_numpy_load", [
+        "np.load expects a str or pathlib.Path file name",
+        "np.load: cannot read the file",
+        "np.load: not a well-formed .npy file",
+    ])?;
     Ok(RuntimeValue::new(payload, tag_const(state, TAG_ARRAY)))
 }
 
@@ -1747,6 +1779,78 @@ pub(crate) fn emit_array_binary<'ctx>(
         "array_binop",
     )?;
     Ok(Some(array_value(state, id)))
+}
+
+/// Whether an infix operator has an elementwise array form.
+pub(crate) fn has_array_operator(symbol: &str) -> bool {
+    symbol == "@" || binary_op_code(symbol).is_some()
+}
+
+/// `a op b` where at least one operand is an array at run time but neither is
+/// statically known to be one -- a value read out of a dict from
+/// `safetensors.numpy.load_file`, say. The operands go to the same runtime
+/// entry `np.add` and friends use, which dispatches on their actual tags, so
+/// the result is what the typed path computes for the same values.
+pub(crate) fn emit_runtime_array_binary<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    symbol: &str,
+    lhs: RuntimeValue<'ctx>,
+    rhs: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let none = numpy_none(state);
+    if symbol == "@" {
+        let rule = numpy_casting_rule(state)?;
+        return emit_matmul(state, lhs, rhs, none, none, rule);
+    }
+    let code = binary_op_code(symbol).ok_or_else(|| format!("no array form for {symbol}"))?;
+    let yes = RuntimeValue::new(state.f64_type.const_float(1.0), tag_const(state, TAG_BOOL));
+    let result = call_array(state, "pyib_numpy_binary", &[
+        lhs.payload().into(), lhs.tag().into(), rhs.payload().into(), rhs.tag().into(),
+        state.i32_type.const_int(code, false).into(),
+        none.payload().into(), none.tag().into(), yes.payload().into(), yes.tag().into(),
+    ], "untyped_array_binop")?;
+    Ok(array_value(state, result))
+}
+
+/// An array attribute (`.T`, `.shape`, `.dtype`, ...) read off a receiver the
+/// compiler could not type. Arrays take `emit_array_attribute`; anything else
+/// takes the instance path when the program has classes, and otherwise stops
+/// with a message naming the attribute rather than reading the object tables
+/// with some other table's id.
+pub(crate) fn emit_untyped_array_attribute<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    name: &str,
+    receiver: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let function = state.builder.get_insert_block().and_then(|b| b.get_parent())
+        .ok_or("array attribute outside a function")?;
+    let array_bb = state.context.append_basic_block(function, "untyped_attr_array");
+    let other_bb = state.context.append_basic_block(function, "untyped_attr_other");
+    let after_bb = state.context.append_basic_block(function, "untyped_attr_after");
+    let is_array = state.builder.build_int_compare(inkwell::IntPredicate::EQ, receiver.tag(),
+        tag_const(state, TAG_ARRAY), "untyped_attr_is_array").map_err(builder_error)?;
+    state.builder.build_conditional_branch(is_array, array_bb, other_bb).map_err(builder_error)?;
+    state.builder.position_at_end(array_bb);
+    let array = emit_array_attribute(state, unit, name, receiver)?;
+    let array_end = state.builder.get_insert_block().ok_or("no block after array attribute")?;
+    state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+    state.builder.position_at_end(other_bb);
+    if !state.uses_objects() {
+        emit_trap(state, &format!("pyib: '{name}' read on a value that is not an array"))?;
+        state.builder.position_at_end(after_bb);
+        return Ok(array);
+    }
+    let other = super::objects::emit_object_load_attr(state, unit, name, receiver)?;
+    let other_end = state.builder.get_insert_block().ok_or("no block after attribute")?;
+    state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+    state.builder.position_at_end(after_bb);
+    let payload = state.builder.build_phi(state.f64_type, "untyped_attr_value").map_err(builder_error)?;
+    payload.add_incoming(&[(&array.payload(), array_end), (&other.payload(), other_end)]);
+    let tag = state.builder.build_phi(state.i32_type, "untyped_attr_tag").map_err(builder_error)?;
+    tag.add_incoming(&[(&array.tag(), array_end), (&other.tag(), other_end)]);
+    Ok(RuntimeValue::new(payload.as_basic_value().into_float_value(),
+        tag.as_basic_value().into_int_value()))
 }
 
 pub(crate) fn emit_numpy_dtype_method<'ctx>(
