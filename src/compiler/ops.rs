@@ -364,9 +364,16 @@ fn emit_divmod_divisor_check<'ctx>(
 }
 
 /// Exact integer // and %, with a separate legacy floating-point arm.
-/// The native helper consumes the original operands and normalizes the result
-/// to an inline small integer or a BigInt. Both fields must survive the merge.
-/// No fptosi/sdiv is emitted here, so i64::MIN / -1 cannot become LLVM poison.
+///
+/// Two inline integers whose magnitudes are at most 2^53-1 divide in i64
+/// directly: the floor quotient's magnitude is at most the dividend's and the
+/// remainder's is below the divisor's, so both stay canonical small integers
+/// and need no promotion check. That bound also keeps `i64::MIN / -1` out, so
+/// `sdiv`/`srem` cannot overflow, and the divisor check above has already
+/// excluded zero. Everything else -- a BigInt, a wider legacy payload -- takes
+/// the native helper, which consumes the original operands and normalizes the
+/// result to an inline small integer or a BigInt. Both fields must survive the
+/// merge.
 pub(crate) fn emit_checked_scalar_division<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
@@ -385,11 +392,68 @@ pub(crate) fn emit_checked_scalar_division<'ctx>(
     let function = state.builder.get_insert_block().and_then(|b| b.get_parent())
         .ok_or("scalar division outside a function")?;
     let integer = state.context.append_basic_block(function, "division_integer");
+    let small = state.context.append_basic_block(function, "division_small");
+    let native = state.context.append_basic_block(function, "division_native");
     let float = state.context.append_basic_block(function, "division_float");
     let after = state.context.append_basic_block(function, "division_after");
     state.builder.build_conditional_branch(both_integer, integer, float).map_err(builder_error)?;
 
     state.builder.position_at_end(integer);
+    // Inline tags only: a BigInt payload is a handle, not a number. Both
+    // compares are ordered, so they are false for any NaN payload too.
+    let small_max = crate::numeric::SMALL_INTEGER_MAX as f64;
+    let mut fits = state.context.bool_type().const_int(1, false);
+    for (value, name) in [(lhs, "lhs"), (rhs, "rhs")] {
+        let bigint = state.builder.build_int_compare(inkwell::IntPredicate::EQ, value.tag(),
+            tag_const(state, TAG_BIGINT), &format!("division_{name}_bigint")).map_err(builder_error)?;
+        let inline = state.builder.build_not(bigint, &format!("division_{name}_inline"))
+            .map_err(builder_error)?;
+        let low = state.builder.build_float_compare(FloatPredicate::OGE, value.payload(),
+            state.f64_type.const_float(-small_max), &format!("division_{name}_low")).map_err(builder_error)?;
+        let high = state.builder.build_float_compare(FloatPredicate::OLE, value.payload(),
+            state.f64_type.const_float(small_max), &format!("division_{name}_high")).map_err(builder_error)?;
+        let bounded = state.builder.build_and(low, high, &format!("division_{name}_small"))
+            .map_err(builder_error)?;
+        let operand_fits = state.builder.build_and(inline, bounded, &format!("division_{name}_fits"))
+            .map_err(builder_error)?;
+        fits = state.builder.build_and(fits, operand_fits, "division_small_operands")
+            .map_err(builder_error)?;
+    }
+    state.builder.build_conditional_branch(fits, small, native).map_err(builder_error)?;
+
+    state.builder.position_at_end(small);
+    let i64_type = state.context.i64_type();
+    let left = state.builder.build_float_to_signed_int(lhs.payload(), i64_type, "division_lhs_i64")
+        .map_err(builder_error)?;
+    let right = state.builder.build_float_to_signed_int(rhs.payload(), i64_type, "division_rhs_i64")
+        .map_err(builder_error)?;
+    let truncated = state.builder.build_int_signed_div(left, right, "division_trunc_quotient")
+        .map_err(builder_error)?;
+    let remainder = state.builder.build_int_signed_rem(left, right, "division_trunc_remainder")
+        .map_err(builder_error)?;
+    // Python floors: a nonzero remainder whose sign differs from the divisor's
+    // moves the quotient down one and the remainder up by the divisor.
+    let zero = i64_type.const_zero();
+    let nonzero = state.builder.build_int_compare(inkwell::IntPredicate::NE, remainder, zero,
+        "division_remainder_nonzero").map_err(builder_error)?;
+    let signs = state.builder.build_xor(remainder, right, "division_sign_mix").map_err(builder_error)?;
+    let differ = state.builder.build_int_compare(inkwell::IntPredicate::SLT, signs, zero,
+        "division_signs_differ").map_err(builder_error)?;
+    let adjust = state.builder.build_and(nonzero, differ, "division_floor_adjust").map_err(builder_error)?;
+    let small_result = if code == 3 {
+        let lowered = state.builder.build_int_sub(truncated, i64_type.const_int(1, false),
+            "division_floor_quotient").map_err(builder_error)?;
+        state.builder.build_select(adjust, lowered, truncated, "division_quotient")
+    } else {
+        let raised = state.builder.build_int_add(remainder, right, "division_floor_remainder")
+            .map_err(builder_error)?;
+        state.builder.build_select(adjust, raised, remainder, "division_remainder")
+    }.map_err(builder_error)?.into_int_value();
+    let small_payload = state.builder.build_signed_int_to_float(small_result, state.f64_type,
+        "division_small_payload").map_err(builder_error)?;
+    state.builder.build_unconditional_branch(after).map_err(builder_error)?;
+
+    state.builder.position_at_end(native);
     let out_tag = entry_alloca(state, state.i32_type, "division_native_tag")?;
     let integer_payload = state.builder.build_call(state.rt.get("pyib_int_binary"), &[
         lhs.payload().into(), lhs.tag().into(), rhs.payload().into(), rhs.tag().into(),
@@ -418,9 +482,11 @@ pub(crate) fn emit_checked_scalar_division<'ctx>(
 
     state.builder.position_at_end(after);
     let payload = state.builder.build_phi(state.f64_type, "division_payload").map_err(builder_error)?;
-    payload.add_incoming(&[(&integer_payload, integer), (&float_payload, float)]);
+    payload.add_incoming(&[(&small_payload, small), (&integer_payload, native),
+        (&float_payload, float)]);
     let tag = state.builder.build_phi(state.i32_type, "division_result_tag").map_err(builder_error)?;
-    tag.add_incoming(&[(&integer_tag, integer), (&tag_const(state, TAG_FLOAT), float)]);
+    tag.add_incoming(&[(&tag_const(state, TAG_INT), small), (&integer_tag, native),
+        (&tag_const(state, TAG_FLOAT), float)]);
     Ok(RuntimeValue::new(payload.as_basic_value().into_float_value(),
         tag.as_basic_value().into_int_value()))
 }

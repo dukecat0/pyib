@@ -69,7 +69,11 @@ resets the table and normal main teardown frees remaining limbs for JIT unload.
 LibTomMath's pinned subset/configuration is shared by archive and bitcode builds.
 
 Integer `//`, `%` and `divmod` also use original tagged integer operands, with
-one exact division followed by Python floor/remainder-sign correction. Each
+one exact division followed by Python floor/remainder-sign correction. Scalar
+`//` and `%` on two inline integers within `±(2**53-1)` do that division in
+i64 inline (`sdiv`/`srem` plus the sign correction); the bound keeps the result
+inline and `i64::MIN // -1` unreachable, so only heap or wider legacy operands
+call LibTomMath. `divmod` always takes the native helper. Each
 output normalizes independently; the compiler checks divisor value (not a heap
 handle's numeric bits) and emits catchable zero-division errors before the C
 domain guard. A fresh `divmod` tuple owns its fresh heap elements only when the
@@ -1788,6 +1792,7 @@ their proof obligations; the historical section holds dated timings.
 | 29 (startup) | Prefer source for accepted JIT scripts and trim fixed Python-helper startup costs. |
 | 30 | Bulk-copy known-length list operations; reserve, re-read moved pointers, preserve self-extension and tags. |
 | 31 | Reuse a valid dict entry across a read/update only while effects prove it remains valid. |
+| 32 | Divide two inline small integers for scalar `//`/`%` in i64 rather than through LibTomMath; heap and wider operands keep the native helper. |
 
 LLVM/codegen tests should prove work was removed in accepted cases and retained
 in invalidating controls. Timing alone can mistake noise, stale artifacts or a
@@ -2321,6 +2326,32 @@ multiple current roadmaps. Local artifacts are not guaranteed to exist in a
 fresh clone; rerun the recorded harness or use Git history for full trial logs.
 Do not compare numbers across machines, builds or workload rewrites as if they
 were one before/after experiment.
+
+### Inline small-integer division, 2026-11-24
+
+Apple M1, macOS 26.1, LLVM 22.1.8, CPython 3.12.8. Both compilers were release
+builds of `af03a58`, the second adding finding 32. The workloads are the
+unchanged `tests/cases/benchmark_*.py` executables (bytecode frontend, bitcode
+AOT), with hyperfine medians of 15 runs after 3 warmups (dataset and
+string_keys: 5 runs after 1). Every output matched CPython. Before this change
+every inline `//` and `%` called LibTomMath with fresh limb allocations.
+
+| Workload | Before (ms) | After (ms) | Speedup |
+| --- | ---: | ---: | ---: |
+| dict | 263.05 | 22.52 | 11.68× |
+| generators | 1409.45 | 70.07 | 20.12× |
+| dataset | 23987.69 | 1745.86 | 13.74× |
+| strings | 147.82 | 18.70 | 7.91× |
+| objects | 208.55 | 30.71 | 6.79× |
+| gc_scan | 981.40 | 156.73 | 6.26× |
+| string_keys | 1787.19 | 525.66 | 3.40× |
+| sort | 30.05 | 27.58 | 1.09× |
+| alloc, float, knapsack, n_queens | — | — | within noise |
+
+Workloads that never divide integers are unchanged; knapsack's single 6%
+reading did not reproduce in a 40-run interleaved repeat (14.52 / 14.55 ms).
+The remaining gap to pre-exact-integer builds on sort and knapsack is the
+separate exclusion of all `Bin` instructions from whole-function i64 variants.
 
 ### NumPy performance record
 
