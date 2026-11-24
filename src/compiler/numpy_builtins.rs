@@ -154,6 +154,48 @@ pub(crate) fn emit_np_ones<'ctx>(
     emit_np_fill(state, args, names, 1.0)
 }
 
+/// `np.load(path)` of one `.npy` file, where `path` is a str or a
+/// `pathlib.Path` (both carry a string id). Read failures raise OSError and a
+/// malformed or non-`.npy` file raises ValueError, both catchable; formats pyib
+/// has no storage for (.npz, structured or unsupported dtypes, byte-swapped
+/// data) stop with a runtime message naming them. `mmap_mode`, `allow_pickle`
+/// and the other keywords are not accepted.
+pub(crate) fn emit_np_load<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let path = args[0].runtime;
+    let tag = path.tag();
+    let is = |value: u64, label: &str| {
+        state.builder.build_int_compare(inkwell::IntPredicate::EQ, tag,
+            state.i32_type.const_int(value, false), label).map_err(builder_error)
+    };
+    let string = is(TAG_STRING, "np_load_path_str")?;
+    let pathlike = is(TAG_PATH, "np_load_path_path")?;
+    let accepted = state.builder.build_or(string, pathlike, "np_load_path_ok").map_err(builder_error)?;
+    let refused = state.builder.build_int_z_extend(
+        state.builder.build_not(accepted, "np_load_path_bad").map_err(builder_error)?,
+        state.i32_type, "np_load_path_status").map_err(builder_error)?;
+    let type_error = state.exc_classes.builtin_code("TypeError").ok_or("missing TypeError")?;
+    emit_runtime_status_check(state, unit, instruction, refused, 1, type_error,
+        "np.load expects a str or pathlib.Path file name")?;
+    let status_slot = entry_alloca(state, state.i32_type, "np_load_status")?;
+    let payload = call_array(state, "pyib_numpy_load",
+        &[path.payload().into(), status_slot.into()], "np_load")?;
+    let status = state.builder.build_load(state.i32_type, status_slot, "np_load_status_value")
+        .map_err(builder_error)?.into_int_value();
+    let os_error = state.exc_classes.builtin_code("OSError").ok_or("missing OSError")?;
+    emit_runtime_status_check(state, unit, instruction, status, 1, os_error,
+        "np.load: cannot read the file")?;
+    let value_error = state.exc_classes.builtin_code("ValueError").ok_or("missing ValueError")?;
+    emit_runtime_status_check(state, unit, instruction, status, 2, value_error,
+        "np.load: not a well-formed .npy file")?;
+    Ok(RuntimeValue::new(payload, tag_const(state, TAG_ARRAY)))
+}
+
 /// `np.arange(stop)`, `np.arange(start, stop)`, `np.arange(start, stop, step)`.
 ///
 /// The one-argument form starts at zero, which is `range`'s rule and numpy's.
@@ -1250,6 +1292,7 @@ pub(crate) fn numpy_members() -> Vec<super::stdlib::StdlibMember> {
             .keywords(&["out", "dtype", "casting"])
             .with_lists(),
         function("arange", Arity::Between(1, 3), TAG_ARRAY, emit_np_arange),
+        function("load", Arity::Exactly(1), TAG_ARRAY, emit_np_load),
         function(
             "linspace",
             Arity::Between(2, 3),

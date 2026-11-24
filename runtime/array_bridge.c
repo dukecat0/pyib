@@ -131,6 +131,11 @@ static int32_t numpy_shape(double value, int32_t tag, int64_t shape[PYIB_ARRAY_M
     return ndim;
 }
 
+/* `np.load(path)`: a str and a pathlib.Path both carry a string id. */
+double pyib_numpy_load(double path, int32_t *status) {
+    return pyib_array_load_npy(pyib_str_buffer(path), status);
+}
+
 double pyib_numpy_array(double value, int32_t tag, double dtype, int32_t dtype_tag) {
     double operand = pyib_numpy_array_operand(value, tag);
     int32_t wanted = pyib_numpy_dtype_code(dtype, dtype_tag, pyib_array_dtype(operand));

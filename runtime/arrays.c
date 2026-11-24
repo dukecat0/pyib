@@ -33,6 +33,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -1913,10 +1914,194 @@ int32_t pyib_array_text(double id, char *out, int32_t cap) {
 double pyib_array_cast(double packed, int32_t dtype) {
     int32_t id = array_index(packed);
     int32_t result = array_new_shape_at(dtype, array_ndims[id], array_shapes[id]);
+    /* `np.array(x)` of a contiguous array of the same dtype is a byte copy:
+     * every element is already in flat order and needs no conversion. Bool is
+     * excluded because the element path normalizes any nonzero byte -- one a
+     * C extension wrote, say -- to 1, and a byte copy would not. */
+    if (dtype == array_dtypes[id] && dtype != PYIB_DTYPE_BOOL && array_is_contiguous(id)) {
+        size_t item = array_item_size(dtype);
+        int64_t count = array_size_at(id);
+        if (count) memcpy(array_data[result], (const char *)array_data[id] + (size_t)array_offsets[id] * item,
+                          (size_t)count * item);
+        return array_id_of(result);
+    }
     for (int64_t i = 0; i < array_size_at(id); i++) {
         if (dtype_float(array_dtypes[id])) array_set_at(result, i, array_get_at(id, i));
         else array_set_i64_at(result, i, array_get_i64_at(id, i));
     }
+    return array_id_of(result);
+}
+
+/* ------------------------------------------------------------- np.load */
+
+/* The value after `'key':` in a .npy header dict, or NULL. The header is a
+ * Python dict literal NumPy writes itself, so keys are quoted with either
+ * quote and separated from their value by optional spaces and one colon. */
+static const char *npy_header_value(const char *header, const char *key) {
+    char quoted[2][32];
+    snprintf(quoted[0], sizeof quoted[0], "'%s'", key);
+    snprintf(quoted[1], sizeof quoted[1], "\"%s\"", key);
+    for (int i = 0; i < 2; i++) {
+        const char *at = strstr(header, quoted[i]);
+        if (!at) continue;
+        at += strlen(quoted[i]);
+        while (*at == ' ') at++;
+        if (*at != ':') return NULL;
+        at++;
+        while (*at == ' ') at++;
+        return at;
+    }
+    return NULL;
+}
+
+static bool npy_little_endian_host(void) {
+    const uint16_t probe = 1;
+    return *(const uint8_t *)&probe == 1;
+}
+
+/* The pyib dtype a .npy `descr` names. Well-formed descriptors pyib has no
+ * storage for are refused by name -- NumPy would load them -- while text that
+ * is not a descriptor at all is a format error (-1). */
+static int32_t npy_dtype(const char *descr) {
+    char text[16];
+    char quote = *descr;
+    if (quote == '[') array_fail("pyib: np.load of a structured dtype is not supported");
+    if (quote != '\'' && quote != '"') return -1;
+    size_t length = 0;
+    for (const char *at = descr + 1; *at != quote; at++) {
+        if (!*at || length + 1 >= sizeof text) return -1;
+        text[length++] = *at;
+    }
+    text[length] = 0;
+    if (length < 3) return -1;
+    char order = text[0];
+    const char *kind = text + 1;
+    if (order != '<' && order != '>' && order != '|' && order != '=') return -1;
+    int32_t dtype = !strcmp(kind, "f8") ? PYIB_DTYPE_F64
+        : !strcmp(kind, "f2") ? PYIB_DTYPE_F16
+        : !strcmp(kind, "i8") ? PYIB_DTYPE_I64
+        : !strcmp(kind, "i1") ? PYIB_DTYPE_I8
+        : !strcmp(kind, "b1") ? PYIB_DTYPE_BOOL : -2;
+    if (dtype == -2) {
+        char message[96];
+        snprintf(message, sizeof message, "pyib: np.load of dtype '%s' is not supported", text);
+        array_fail(message);
+    }
+    bool little = order == '<' || (order == '=' && npy_little_endian_host());
+    if (array_item_size(dtype) > 1 && order != '|' && little != npy_little_endian_host())
+        array_fail("pyib: np.load of byte-swapped (non-native endian) data is not supported");
+    return dtype;
+}
+
+/* `np.load(path)` of one .npy file, format versions 1.0 through 3.0. The path
+ * is a C string so this file stays free of the string table; the bridge's
+ * `pyib_numpy_load` resolves a str or Path payload to it.
+ *
+ * `*status` is 0 on success, 1 when the file cannot be opened or read (the
+ * caller raises OSError) and 2 when it is not a well-formed .npy file (the
+ * caller raises ValueError, which is also what NumPy raises for a pickle when
+ * allow_pickle is off). Valid files pyib cannot represent -- .npz archives,
+ * structured, object and unsupported dtypes, byte-swapped data -- trap with a
+ * message naming the feature rather than loading something else.
+ *
+ * The data is read straight into the array's buffer: no per-element parsing.
+ * A Fortran-ordered file is read as its C-ordered transpose and returned as
+ * the transposed view, which has exactly the shape and strides NumPy gives. */
+double pyib_array_load_npy(const char *path, int32_t *status) {
+    *status = 0;
+    FILE *file = fopen(path, "rb");
+    if (!file) { *status = 1; return 0; }
+    unsigned char prefix[12];
+    size_t got = fread(prefix, 1, sizeof prefix, file);
+    if (got >= 4 && !memcmp(prefix, "PK\x03\x04", 4)) {
+        fclose(file);
+        array_fail("pyib: np.load of an .npz archive is not supported");
+    }
+    if (got < 10 || memcmp(prefix, "\x93NUMPY", 6)) {
+        int failed = ferror(file);
+        fclose(file);
+        *status = failed ? 1 : 2;
+        return 0;
+    }
+    uint8_t major = prefix[6];
+    size_t header_length, header_start;
+    if (major == 1) {
+        header_length = (size_t)prefix[8] | ((size_t)prefix[9] << 8);
+        header_start = 10;
+    } else if (major == 2 || major == 3) {
+        if (got < 12) { fclose(file); *status = 2; return 0; }
+        header_length = (size_t)prefix[8] | ((size_t)prefix[9] << 8) |
+                        ((size_t)prefix[10] << 16) | ((size_t)prefix[11] << 24);
+        header_start = 12;
+    } else {
+        fclose(file);
+        *status = 2;
+        return 0;
+    }
+    /* NumPy itself refuses headers past this size without allow_pickle-like
+     * opt-in, so a larger one is not a file it wrote. */
+    if (header_length == 0 || header_length > 1u << 20) { fclose(file); *status = 2; return 0; }
+    char *header = array_alloc(header_length + 1);
+    if (!header) { fclose(file); array_fail("array: out of memory"); }
+    size_t already = got - header_start;
+    if (already > header_length) already = header_length;
+    memcpy(header, prefix + header_start, already);
+    if (fseek(file, (long)(header_start + already), SEEK_SET) != 0 ||
+        fread(header + already, 1, header_length - already, file) != header_length - already) {
+        int failed = ferror(file);
+        array_free(header);
+        fclose(file);
+        *status = failed ? 1 : 2;
+        return 0;
+    }
+    header[header_length] = 0;
+
+    const char *descr = npy_header_value(header, "descr");
+    const char *order = npy_header_value(header, "fortran_order");
+    const char *shape_text = npy_header_value(header, "shape");
+    int32_t dtype = descr ? npy_dtype(descr) : -1;
+    bool fortran = order && !strncmp(order, "True", 4);
+    bool valid = dtype >= 0 && order && (fortran || !strncmp(order, "False", 5)) &&
+                 shape_text && *shape_text == '(';
+    int64_t shape[PYIB_ARRAY_MAX_NDIM] = {0};
+    int32_t ndim = 0;
+    if (valid) {
+        const char *at = shape_text + 1;
+        for (;;) {
+            while (*at == ' ') at++;
+            if (*at == ')') break;
+            if (*at < '0' || *at > '9' || ndim == PYIB_ARRAY_MAX_NDIM) { valid = false; break; }
+            char *end;
+            long long dim = strtoll(at, &end, 10);
+            shape[ndim++] = dim;
+            at = end;
+            while (*at == ' ') at++;
+            if (*at == ',') at++;
+            else if (*at != ')') { valid = false; break; }
+        }
+    }
+    array_free(header);
+    if (!valid) { fclose(file); *status = 2; return 0; }
+
+    int64_t stored[PYIB_ARRAY_MAX_NDIM] = {0};
+    for (int32_t axis = 0; axis < ndim; axis++) stored[axis] = fortran ? shape[ndim - 1 - axis] : shape[axis];
+    int32_t result = array_new_shape_at(dtype, ndim, stored);
+    size_t item = array_item_size(dtype);
+    size_t bytes = (size_t)array_size_at(result) * item;
+    if (bytes && fread(array_data[result], 1, bytes, file) != bytes) {
+        int failed = ferror(file);
+        fclose(file);
+        pyib_array_release(array_id_of(result));
+        *status = failed ? 1 : 2;
+        return 0;
+    }
+    fclose(file);
+    /* pyib's bool storage is 0/1; any nonzero byte is True, as NumPy reads it. */
+    if (dtype == PYIB_DTYPE_BOOL) {
+        uint8_t *flags = array_data[result];
+        for (size_t i = 0; i < bytes; i++) flags[i] = flags[i] != 0;
+    }
+    if (fortran && ndim > 1) return array_id_of(array_transpose_at(result));
     return array_id_of(result);
 }
 
@@ -2238,6 +2423,24 @@ double pyib_array_reduce(double packed, int32_t op, int32_t axis_count, const in
                 if (op == 3 ? value >= best : value <= best) best = value;
             }
             array_set_i64_at(result, cell, best);
+        } else if (pairwise && dtype == PYIB_DTYPE_F64 && array_dtypes[p.id] == PYIB_DTYPE_F64) {
+            /* The same visit order as the general loop below -- contiguous
+             * chunks of `inner` elements, as the pairwise sum reads them --
+             * and the same comparison, so ties, signed zeros and the first
+             * NaN resolve identically. Only the per-element index arithmetic
+             * is gone. */
+            const double *data = (const double *)array_data[p.id];
+            double best = 0;
+            for (int64_t start = 0; start < p.group_size; start += inner) {
+                const double *chunk = data + array_element_offset(p.id, reduction_index(&p, base, start));
+                int64_t i = 0;
+                if (start == 0) best = chunk[i++];
+                for (; i < inner; i++) {
+                    double value = chunk[i];
+                    if (isnan(value) || (op == 3 ? value >= best : value <= best)) best = value;
+                }
+            }
+            array_set_at(result, cell, best);
         } else {
             double best = array_get_at(p.id, reduction_index(&p, base, 0));
             for (int64_t i = 1; i < p.group_size; i++) {
@@ -2390,9 +2593,25 @@ double pyib_array_join(int32_t count, const double *inputs, int32_t axis,
      * preserving overlap within that operand and casting directly to out. */
     fenv_t environment;
     if (feholdexcept(&environment) != 0) array_fail("array: cannot inspect floating-point status");
+    bool result_dense = array_is_contiguous(result);
     for (int32_t k = 0; k < count; k++) {
         int64_t width = flattened ? array_size_at(ids[k]) : stack ? 1 : array_shapes[ids[k]][axis];
         int64_t block = width * inner, size = array_size_at(ids[k]);
+        /* Same dtype, both C-contiguous and no `out`: each operand is
+         * size / block runs of `block` adjacent elements landing at the same
+         * targets the element loop computes, so they copy as bytes. Bool is
+         * left to the element path, which normalizes nonzero bytes. */
+        if (out < 0 && result_dense && block > 0 && wanted != PYIB_DTYPE_BOOL &&
+            array_dtypes[ids[k]] == wanted && array_is_contiguous(ids[k])) {
+            size_t item = array_item_size(wanted);
+            char *target = (char *)array_data[result] + (size_t)array_offsets[result] * item;
+            const char *source = (const char *)array_data[ids[k]] + (size_t)array_offsets[ids[k]] * item;
+            for (int64_t start = 0; start < size; start += block)
+                memcpy(target + (size_t)((start / block) * shape[axis] * inner + offset * inner) * item,
+                       source + (size_t)start * item, (size_t)block * item);
+            offset += width;
+            continue;
+        }
         for (int64_t i = 0; i < size; i++) {
             int64_t target = (i / block) * shape[axis] * inner + offset * inner + i % block;
             array_copy_cell(result, target, ids[k], i);

@@ -117,10 +117,8 @@ def load_tensors(path):
     """Parse weights.txt into a list of ndarrays, in file order.
 
     The file is one whitespace-separated token stream, so this is read(),
-    split() and a cursor. There is no np.load, no np.frombuffer and no struct
-    in the supported subset, so a binary format would have to be decoded with
-    integer arithmetic by hand; text costs parse time and nothing else, and
-    repr() round-trips float64 exactly through float().
+    split() and a cursor; repr() round-trips float64 exactly through float().
+    It costs parse time, which load_npy_tensors() avoids for large models.
 
     The layout line is checked against this module's constants, so a weight
     file written by a different make_weights.py is rejected rather than
@@ -134,20 +132,7 @@ def load_tensors(path):
     with path.open() as handle:
         text = handle.read()
     parts = text.split()
-    if len(parts) < 7:
-        raise ValueError("weight file is empty or truncated")
-    if parts[0] != "pyib-tiny-gpt" or parts[1] != "1":
-        raise ValueError("not a pyib-tiny-gpt version 1 weight file")
-    if parts[2] != "layout":
-        raise ValueError("weight file has no layout line")
-    if int(parts[3]) != N_LAYERS:
-        raise ValueError("weight file layer count does not match this model")
-    if int(parts[4]) != N_HEADS:
-        raise ValueError("weight file head count does not match this model")
-    if int(parts[5]) != LAYER_STRIDE:
-        raise ValueError("weight file layer stride does not match this model")
-    if int(parts[6]) != N_TENSORS:
-        raise ValueError("weight file tensor count does not match this model")
+    check_layout(parts)
     cursor = 7
     tensors = []
     while cursor < len(parts):
@@ -174,6 +159,40 @@ def load_tensors(path):
             raise ValueError("only 1-D and 2-D tensors are supported: " + name)
     if len(tensors) != N_TENSORS:
         raise ValueError("weight file holds the wrong number of tensors")
+    return tensors
+
+
+def check_layout(parts):
+    """Check the layout fields shared by both weight formats against this
+    module's constants, so a file from a different make_weights.py is
+    rejected rather than silently indexed wrong."""
+    if len(parts) < 7:
+        raise ValueError("weight file is empty or truncated")
+    if parts[0] != "pyib-tiny-gpt" or parts[1] != "1":
+        raise ValueError("not a pyib-tiny-gpt version 1 weight file")
+    if parts[2] != "layout":
+        raise ValueError("weight file has no layout line")
+    if int(parts[3]) != N_LAYERS:
+        raise ValueError("weight file layer count does not match this model")
+    if int(parts[4]) != N_HEADS:
+        raise ValueError("weight file head count does not match this model")
+    if int(parts[5]) != LAYER_STRIDE:
+        raise ValueError("weight file layer stride does not match this model")
+    if int(parts[6]) != N_TENSORS:
+        raise ValueError("weight file tensor count does not match this model")
+
+
+def load_npy_tensors(directory):
+    """Load the binary form make_weights.py --npy writes: layout.txt, then one
+    .npy per tensor named by its index. np.load reads each file straight into
+    the array buffer -- no text parsing -- under CPython and pyib alike."""
+    layout = ""
+    with (directory / "layout.txt").open() as handle:
+        layout = handle.read()
+    check_layout(layout.split())
+    tensors = []
+    for index in range(N_TENSORS):
+        tensors.append(np.load(directory / (str(index) + ".npy")))
     return tensors
 
 
@@ -339,7 +358,16 @@ def main():
     if not weight_path.exists():
         sys.stderr.write("missing " + str(weight_path) + "; run make_weights.py first\n")
         return
-    tensors = load_tensors(weight_path)
+    # A directory holding layout.txt is the .npy form; anything else is the
+    # text file. Chosen here rather than in a helper returning either list:
+    # the element type ("a list of arrays") is proven per call, and a function
+    # that returns one of two calls' results does not carry it through, which
+    # would leave every weight untyped downstream.
+    tensors = []
+    if (weight_path / "layout.txt").exists():
+        tensors = load_npy_tensors(weight_path)
+    else:
+        tensors = load_tensors(weight_path)
 
     prompt = [3, 1, 4, 1, 5, 9, 2, 6]
     print("config " + str(N_LAYERS) + "L " + str(N_HEADS) + "H d_model=" + str(D_MODEL))

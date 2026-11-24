@@ -1340,6 +1340,17 @@ and `__module__`. `array`, `zeros`, `ones`, `.astype`, and typed reductions
 accept dtype instances, scalar classes, or supported names/codes such as `f2`.
 Native byte-order prefixes are accepted; other byte orders are refused.
 
+`np.load(path)` reads one `.npy` file (format 1.0, 2.0 or 3.0) whose dtype is
+one of the five stored dtypes, in C or Fortran order, given a `str` or
+`pathlib.Path`. The data is read straight into the array buffer; a Fortran file
+loads as the transposed view of its C-ordered body, so shape and strides match
+NumPy. An unreadable file raises `OSError` (NumPy's `FileNotFoundError` is a
+subclass) and a malformed or non-`.npy` file raises `ValueError`, which is also
+NumPy's answer for a pickle when `allow_pickle` is off. `.npz` archives,
+structured, object or other dtypes and byte-swapped data stop with a message
+naming them; keywords such as `mmap_mode` are not accepted.
+`tests/fuzz_numpy_load.py` checks all of this against NumPy.
+
 Public names are `negative`, `positive`, `absolute`, `abs`, `sqrt`, `exp`,
 `sin`, `cos`, `tan`, `log`, `log10`, `floor`, `ceil`, `square`, `isfinite`,
 `isnan` and `isinf`. Predicates produce bool. `floor`/`ceil` preserve integer and
@@ -1799,6 +1810,8 @@ their proof obligations; the historical section holds dated timings.
 | 31 | Reuse a valid dict entry across a read/update only while effects prove it remains valid. |
 | 32 | Divide two inline small integers for scalar `//`/`%` in i64 rather than through LibTomMath; heap and wider operands keep the native helper. |
 | 33 | Type promoting integer results as `Integer` rather than `Top` so chained arithmetic stays on the checked scalar path; the empty per-iteration region exit is an inline compare. |
+| 34 | Copy same-dtype contiguous `np.array`/`concatenate`/`stack` operands as bytes and scan contiguous f64 axis `max`/`min` chunks directly; element paths keep bool, casts and strided layouts. |
+| 35 | `np.load` reads `.npy` data directly into the array buffer; the transformer example's `.npy` weights load in 4.0 ms against 190.9 ms for its text form (medium config). |
 
 LLVM/codegen tests should prove work was removed in accepted cases and retained
 in invalidating controls. Timing alone can mistake noise, stale artifacts or a
@@ -2382,6 +2395,41 @@ slower: once its loop results became possible BigInt allocations, the loop
 gained a region whose exit was an out-of-line call every iteration. A
 three-batch interleaved repeat found dict, gc_scan and strings within noise
 after that change.
+
+### Transformer weight loading, 2026-11-24
+
+Same benchmark and machine as the forward-pass record below, after finding 35.
+Medians in milliseconds of the weight-load step alone; forward times are
+unchanged within noise.
+
+| Config | Text: NumPy | Text: pyib | `.npy`: NumPy | `.npy`: pyib |
+| --- | ---: | ---: | ---: | ---: |
+| tiny | 5.0 | 2.2 | 4.8 | 2.1 |
+| small | 223.6 | 93.8 | 10.5 | 4.6 |
+| medium | 470.5 | 190.9 | 8.4 | 4.0 |
+
+### Transformer forward pass, 2026-11-24
+
+`benchmarks/transformer/bench.py` on Apple M1, NumPy 2.5.2, five interleaved
+fresh-process samples per mode. Milliseconds per forward pass; "before" is the
+compiler with finding 33, "after" adds finding 34. All checksums matched NumPy
+within 1e-9.
+
+| Config | NumPy | Before | After | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| tiny | 0.251 | 0.132 | 0.103 | 1.28× |
+| small | 2.932 | 4.231 | 3.347 | 1.26× |
+| medium | 7.314 | 10.019 | 8.070 | 1.24× |
+
+The profile before the change attributed about 11% of the medium pass to
+`pyib_array_cast` copying `np.array(...)` re-wraps one element at a time through
+division-based index arithmetic, 8% to `max` reductions doing the same, and 5%
+to element-wise joins. After it, scalar `exp` (on par with NumPy's own on this
+platform), BLAS and dense elementwise kernels dominate. Collector safepoints
+take about 6% of the pass, and a 256x256 float64 matmul measures 0.135 ms
+against NumPy's 0.105 ms; neither is attributed further here.
+NumPy's SIMD `max`/`min` order -0.0 below 0.0 on ties while pyib keeps the later
+equal value; the fast path preserves pyib's existing result bit for bit.
 
 ### NumPy performance record
 

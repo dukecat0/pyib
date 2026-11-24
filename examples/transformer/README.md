@@ -17,6 +17,15 @@ python3.12 examples/transformer/tiny_gpt.py            # CPython + NumPy
 ./target/release/pyib --jit examples/transformer/tiny_gpt.py
 ```
 
+The same weights in binary form, one `.npy` per tensor plus `layout.txt`, load
+through `np.load` instead of a text parse. Pass the directory instead of the
+file; the output is identical:
+
+```bash
+python3.12 examples/transformer/make_weights.py --npy /tmp/weights_npy
+./target/release/pyib --jit examples/transformer/tiny_gpt.py /tmp/weights_npy
+```
+
 Executable mode, which is the point of the exercise:
 
 ```bash
@@ -195,6 +204,36 @@ contract worth stating explicitly. It is no longer a workaround -- the dict
 version compiles correctly now -- so treat it as a choice rather than a
 constraint.
 
+## Benchmark
+
+`benchmarks/transformer/bench.py` times `forward()` at three sizes derived from
+this same source -- it rewrites only the size constants at the top of
+`tiny_gpt.py` and `make_weights.py` -- and checks every sample's logits against
+NumPy within 1e-9:
+
+```bash
+python3.12 benchmarks/transformer/bench.py
+python3.12 benchmarks/transformer/bench.py --configs medium --baseline /path/to/old/pyib
+```
+
+On an Apple M1 (NumPy 2.5.2, both sides on Accelerate BLAS), median milliseconds
+per forward pass over a full context with `.npy` weights, 2026-11-24:
+
+| Config | Shape | CPython + NumPy | pyib | pyib vs NumPy | Load: NumPy / pyib |
+| --- | --- | ---: | ---: | ---: | ---: |
+| tiny | 2L 4H d32 ff64 T16 | 0.252 | 0.101 | 2.49x faster | 4.8 / 2.1 |
+| small | 4L 4H d128 ff512 T64 | 3.259 | 3.069 | 1.06x faster | 10.5 / 4.6 |
+| medium | 2L 8H d256 ff1024 T128 | 7.173 | 7.523 | 0.95x | 8.4 / 4.0 |
+
+At the toy size pyib wins on per-call overhead. At the larger sizes the time is
+BLAS, scalar `exp` (as fast as NumPy's on arm64) and elementwise temporaries;
+the profile of the remaining gap shows about 6% of the pass in collector
+safepoints (array temporaries wait for a collection, where NumPy's reference
+counting frees them at once) and a slower BLAS dispatch (`matmul_256` in
+`benchmarks/numpy/bench.py`: 0.135 ms against NumPy's 0.105 ms). Weight
+loading is about 2x faster than CPython in both formats; `--weights txt` times
+the text file instead (191 ms against 471 ms for medium).
+
 ## What this says about bigger models
 
 Nothing here is near a real model, and three gaps stand between this and one:
@@ -203,9 +242,10 @@ Nothing here is near a real model, and three gaps stand between this and one:
   float64 doubles the memory and the BLAS time against the fp32 a real model
   would use, and float16 kernels compute in float32 and round every operation.
   A 1.5B-parameter model in float64 is 12 GB of weights.
-- **No binary weight loading.** No `np.load`, no `np.frombuffer`, no `struct`,
-  and `Path.read_bytes()` gives bytes with no documented path to a float64
-  array. Text parsing is fine for 18k values and absurd for 1.5B.
+- **Binary weights are one `.npy` per tensor.** `np.load` reads each file
+  straight into the array buffer, which takes the medium benchmark config from
+  191 ms of text parsing to 4 ms. There is still no `.npz`, `np.frombuffer` or
+  memory mapping, so a large model's weights are loaded fully into float64.
 - **No KV cache without non-leading-axis slicing.** This example recomputes the
   whole prefix each step, which is O(T^2) and acceptable at T=16 only.
 

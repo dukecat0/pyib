@@ -28,6 +28,7 @@ guarded by tests/cases/dict_runtime_string_keys.py, and the integer indexing was
 kept because it is the cheaper lookup.
 """
 
+import struct
 import sys
 from pathlib import Path
 
@@ -144,16 +145,7 @@ def write(path, tensors):
             + "; tiny_gpt.py's index arithmetic would be wrong"
         )
     parts = ["pyib-tiny-gpt 1"]
-    parts.append(
-        "layout "
-        + str(N_LAYERS)
-        + " "
-        + str(N_HEADS)
-        + " "
-        + str(LAYER_STRIDE)
-        + " "
-        + str(len(tensors))
-    )
+    parts.append(layout_line(len(tensors)))
     total = 0
     for name, dims, values in tensors:
         head = [name, str(len(dims))] + [str(d) for d in dims]
@@ -166,14 +158,67 @@ def write(path, tensors):
     return total
 
 
+def layout_line(count):
+    return ("layout " + str(N_LAYERS) + " " + str(N_HEADS) + " " + str(LAYER_STRIDE)
+            + " " + str(count))
+
+
+def npy_bytes(dims, values):
+    """One tensor as a .npy file (format 1.0, little-endian float64, C order).
+
+    Written by hand with struct so this script still needs no NumPy: a magic
+    string, the version, a little-endian header length, a Python dict literal
+    padded so the data starts on a 64-byte boundary, then the raw doubles.
+    """
+    shape = "(" + "".join(str(d) + ", " for d in dims).rstrip(" ")
+    if len(dims) != 1:
+        shape = shape.rstrip(",")
+    shape += ")"
+    header = "{'descr': '<f8', 'fortran_order': False, 'shape': " + shape + ", }"
+    padding = 64 - (10 + len(header) + 1) % 64
+    header = header + " " * (padding % 64) + "\n"
+    prefix = b"\x93NUMPY\x01\x00" + struct.pack("<H", len(header))
+    return prefix + header.encode("latin1") + struct.pack("<" + str(len(values)) + "d", *values)
+
+
+def write_npy(directory, tensors):
+    """The same tensors as one .npy per tensor, named by index, plus the
+    layout line in layout.txt so the reader can check its index arithmetic
+    exactly as it does for the text format."""
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "layout.txt").write_text("pyib-tiny-gpt 1\n" + layout_line(len(tensors)) + "\n",
+                                          encoding="ascii")
+    total = 0
+    for index, (name, dims, values) in enumerate(tensors):
+        (directory / (str(index) + ".npy")).write_bytes(npy_bytes(dims, values))
+        total += len(values)
+    return total
+
+
 def main():
     here = Path(__file__).parent
-    target = here / "weights.txt"
-    if len(sys.argv) > 1:
-        target = Path(sys.argv[1])
+    arguments = sys.argv[1:]
+    npy_directory = None
+    if "--npy" in arguments:
+        at = arguments.index("--npy")
+        if at + 1 >= len(arguments):
+            raise SystemExit("--npy needs a directory")
+        npy_directory = Path(arguments[at + 1])
+        del arguments[at:at + 2]
     tensors = build()
+    if npy_directory is not None and not arguments:
+        total = write_npy(npy_directory, tensors)
+        print("wrote " + str(npy_directory) + "/: " + str(len(tensors)) + " .npy tensors, "
+              + str(total) + " values")
+        return
+    target = here / "weights.txt"
+    if arguments:
+        target = Path(arguments[0])
     total = write(target, tensors)
     print("wrote " + str(target) + ": " + str(len(tensors)) + " tensors, " + str(total) + " values")
+    if npy_directory is not None:
+        write_npy(npy_directory, tensors)
+        print("wrote " + str(npy_directory) + "/: " + str(len(tensors)) + " .npy tensors")
 
 
 main()

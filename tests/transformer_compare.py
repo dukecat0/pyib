@@ -1,7 +1,8 @@
 """Differential check for examples/transformer/tiny_gpt.py.
 
 Runs the model three ways -- CPython with real NumPy, pyib's JIT, and a pyib
-native executable -- and compares their output. Non-numeric lines must match
+native executable -- and compares their output, once with the text weight file
+and once with the same weights as .npy files loaded through np.load. Non-numeric lines must match
 exactly. Logits and the probability sum are compared with a tolerance, because
 the two float64 paths do not accumulate in the same order: pyib dispatches
 large float64 products to its own standalone OpenBLAS and reduces with its own
@@ -161,19 +162,40 @@ def main():
             print("missing " + str(PYIB) + "; run cargo build --release")
             return 1
 
-    if "jit" in modes:
-        text = run([str(PYIB), "--jit", str(SCRIPT), str(WEIGHTS)], "jit")
-        candidate = parse(text, "jit") if text is not None else None
+    def check(label, command):
+        text = run(command, label)
+        candidate = parse(text, label) if text is not None else None
         if candidate is None:
-            failures.append("jit")
-        else:
-            ok, worst = compare(reference, candidate, "jit")
-            print("jit: " + ("match" if ok else "MISMATCH") + ", worst difference " + repr(worst))
-            if not ok:
-                failures.append("jit")
+            failures.append(label)
+            return
+        ok, worst = compare(reference, candidate, label)
+        print(label + ": " + ("match" if ok else "MISMATCH") + ", worst difference " + repr(worst))
+        if not ok:
+            failures.append(label)
 
-    if "aot" in modes:
-        with tempfile.TemporaryDirectory() as scratch:
+    with tempfile.TemporaryDirectory() as scratch:
+        # The same weights as one .npy per tensor, loaded through np.load. The
+        # tensors are bit-identical to the text file's, so CPython must print
+        # exactly what it printed for the text form.
+        npy = Path(scratch) / "weights_npy"
+        made = subprocess.run([sys.executable, str(MAKE_WEIGHTS), "--npy", str(npy)],
+                              cwd=ROOT, capture_output=True, text=True)
+        if made.returncode != 0:
+            print("make_weights.py --npy failed\n" + made.stderr)
+            return 1
+        npy_reference = run([sys.executable, str(SCRIPT), str(npy)], "cpython-npy")
+        if npy_reference != reference_text:
+            print("cpython-npy: output differs from the text-weight run")
+            failures.append("cpython-npy")
+        else:
+            print("cpython-npy: identical to the text-weight run")
+        sources = (("", WEIGHTS), ("-npy", npy))
+
+        if "jit" in modes:
+            for suffix, weights in sources:
+                check("jit" + suffix, [str(PYIB), "--jit", str(SCRIPT), str(weights)])
+
+        if "aot" in modes:
             binary = Path(scratch) / "tiny_gpt"
             build = subprocess.run(
                 [str(PYIB), str(SCRIPT), str(binary)],
@@ -190,15 +212,8 @@ def main():
                 # The weight path is passed explicitly: the script defaults to
                 # looking next to sys.argv[0], which for a native executable is
                 # wherever the binary was written, not the example directory.
-                text = run([str(binary), str(WEIGHTS)], "aot")
-                candidate = parse(text, "aot") if text is not None else None
-                if candidate is None:
-                    failures.append("aot")
-                else:
-                    ok, worst = compare(reference, candidate, "aot")
-                    print("aot: " + ("match" if ok else "MISMATCH") + ", worst difference " + repr(worst))
-                    if not ok:
-                        failures.append("aot")
+                for suffix, weights in sources:
+                    check("aot" + suffix, [str(binary), str(weights)])
 
     if failures:
         print("FAIL: " + ", ".join(failures))

@@ -18,6 +18,7 @@ GC-stress testing, rather than a separate unchecked workload corpus.
 | `bench_runtime.py`, `bench_runtime.c` | Individual runtime primitives |
 | `bench_numpy_matmul.py`, `bench_numpy_matmul.c` | Native matmul / OpenBLAS / NumPy kernels |
 | `numpy/bench.py` | Identical NumPy/native float64 workloads |
+| `transformer/bench.py` | `examples/transformer` forward pass at scaled sizes: CPython+NumPy vs pyib per pass, weight load reported apart |
 | `gc/bench.py`, `gc/bench.c` | Collector tag scans |
 | `list_bulk/bench.py`, `list_bulk/bench.c` | Bulk-list primitives |
 | `scalarize/bench.py` | Preserved/current compiler comparison for virtual list updates |

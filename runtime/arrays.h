@@ -95,6 +95,10 @@ void pyib_array_copy_to_buffer(double id, void *destination, size_t bytes);
 double pyib_numpy_astype(double value, double dtype, int32_t tag);
 double pyib_numpy_array_operand(double value, int32_t tag);
 double pyib_array_cast(double id, int32_t dtype);
+/* np.load of one .npy file; *status 1 = cannot read (OSError), 2 = not a
+ * well-formed .npy file (ValueError). The bridge form takes a str/Path id. */
+double pyib_array_load_npy(const char *path, int32_t *status);
+double pyib_numpy_load(double path, int32_t *status);
 double pyib_array_unary_into(double id, int32_t op, double out, double where);
 double pyib_numpy_unary(double value, int32_t tag, int32_t op,
                         double out, int32_t out_tag, double where, int32_t where_tag);
