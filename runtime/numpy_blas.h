@@ -9,4 +9,11 @@
 bool pyib_numpy_blas_matmul(double *out, const double *a, const double *b,
                             int64_t rows, int64_t columns, int64_t k);
 
+/* Vectorized exp over `count` contiguous doubles, from the platform's vector
+ * math library (Accelerate's vvexp on macOS). Returns false, writing nothing,
+ * when none is available; the caller then uses libm. Results may differ from
+ * libm's exp by one ulp, which is why only the opt-in fast-math path calls
+ * this. */
+bool pyib_numpy_vector_exp(double *out, const double *in, int64_t count);
+
 #endif

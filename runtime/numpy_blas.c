@@ -103,3 +103,33 @@ bool pyib_numpy_blas_matmul(double *out, const double *a, const double *b,
           a, (int)k, b, (int)columns, 0.0, out, (int)columns);
     return true;
 }
+
+/* ------------------------------------------------------------ vector exp */
+
+typedef void (*VectorExp)(double *, const double *, const int *);
+static VectorExp vector_exp;
+static bool vector_exp_initialized;
+
+bool pyib_numpy_vector_exp(double *out, const double *in, int64_t count) {
+    if (!vector_exp_initialized) {
+        vector_exp_initialized = true;
+#if defined(__APPLE__)
+        void *handle = dlopen("/System/Library/Frameworks/Accelerate.framework/Accelerate",
+                              RTLD_NOW | RTLD_LOCAL);
+        if (handle) {
+            vector_exp = (VectorExp)dlsym(handle, "vvexp");
+            if (!vector_exp) dlclose(handle);
+        }
+#endif
+    }
+    if (!vector_exp) return false;
+    /* vvexp counts in int; feed it bounded chunks. */
+    while (count > 0) {
+        int chunk = count > INT_MAX ? INT_MAX : (int)count;
+        vector_exp(out, in, &chunk);
+        out += chunk;
+        in += chunk;
+        count -= chunk;
+    }
+    return true;
+}

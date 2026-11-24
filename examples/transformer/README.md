@@ -234,6 +234,16 @@ counting frees them at once) and a slower BLAS dispatch (`matmul_256` in
 loading is about 2x faster than CPython in both formats; `--weights txt` times
 the text file instead (191 ms against 471 ms for medium).
 
+Compiling with `PYIB_FAST_MATH=1` lets `np.exp` (softmax and GELU) use the
+platform's vector exp, within one ulp of NumPy instead of bit-identical; in the
+same batch it took the forward pass from 4.33 to 3.28 ms (small) and from 10.91
+to 8.67 ms (medium), 1.3x NumPy at both sizes. The logits stay well inside the
+compare harness's 1e-9 tolerance:
+
+```bash
+PYIB_FAST_MATH=1 python3.12 benchmarks/transformer/bench.py
+```
+
 ## What this says about bigger models
 
 Nothing here is near a real model, and three gaps stand between this and one:

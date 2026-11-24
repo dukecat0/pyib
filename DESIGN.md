@@ -1351,6 +1351,16 @@ structured, object or other dtypes and byte-swapped data stop with a message
 naming them; keywords such as `mmap_mode` are not accepted.
 `tests/fuzz_numpy_load.py` checks all of this against NumPy.
 
+Every ufunc is bit-identical to libm by default, and so to NumPy on the same
+platform. Compiling with `PYIB_FAST_MATH=1` (read by the compiler, not the
+built program) lets dense float64 `np.exp` use the platform's vector exp --
+Accelerate's `vvexp` on macOS, loaded with `dlopen` beside the BLAS -- whose
+results are within one ulp of libm rather than equal. Only inputs for which
+libm raises none of the refused flags take that path (all at most 709, none
+NaN), so the floating-point-warning refusal is unchanged; other inputs, other
+layouts and platforms without a vector exp keep the libm loop.
+`tests/fuzz_numpy_fast_math.py` checks both modes against NumPy.
+
 Public names are `negative`, `positive`, `absolute`, `abs`, `sqrt`, `exp`,
 `sin`, `cos`, `tan`, `log`, `log10`, `floor`, `ceil`, `square`, `isfinite`,
 `isnan` and `isinf`. Predicates produce bool. `floor`/`ceil` preserve integer and
@@ -1812,6 +1822,7 @@ their proof obligations; the historical section holds dated timings.
 | 33 | Type promoting integer results as `Integer` rather than `Top` so chained arithmetic stays on the checked scalar path; the empty per-iteration region exit is an inline compare. |
 | 34 | Copy same-dtype contiguous `np.array`/`concatenate`/`stack` operands as bytes and scan contiguous f64 axis `max`/`min` chunks directly; element paths keep bool, casts and strided layouts. |
 | 35 | `np.load` reads `.npy` data directly into the array buffer; the transformer example's `.npy` weights load in 4.0 ms against 190.9 ms for its text form (medium config). |
+| 36 | Opt-in `PYIB_FAST_MATH=1`: dense float64 `np.exp` through the platform vector exp (macOS `vvexp`), within one ulp; default stays bit-identical. |
 
 LLVM/codegen tests should prove work was removed in accepted cases and retained
 in invalidating controls. Timing alone can mistake noise, stale artifacts or a
@@ -2276,6 +2287,12 @@ then library breadth and measured performance.
 
 ### NumPy breadth
 
+- Make `np.linspace` reproduce NumPy's values exactly. `np.linspace(-30.0,
+  30.0, 4001)` differs from NumPy in 2,126 of 4,001 elements (for example
+  -27.99 where NumPy gives -27.990000000000002, and values near zero), which
+  any comparison built on it inherits. Found while writing
+  `tests/fuzz_numpy_fast_math.py`, which therefore takes its inputs from
+  `.npy` files instead.
 - Extend indexing as a shared family: newaxis/ellipsis, tuple slices, negative
   steps, fancy/boolean selection and row/fancy/boolean assignment as requested.
 - Add stored dtype families beyond bool/int8/int64/float16/float64, with explicit
@@ -2395,6 +2412,19 @@ slower: once its loop results became possible BigInt allocations, the loop
 gained a region whose exit was an out-of-line call every iteration. A
 three-batch interleaved repeat found dict, gc_scan and strings within noise
 after that change.
+
+### Opt-in vector exp, 2026-11-24
+
+Apple M1, NumPy 2.5.2; default and `PYIB_FAST_MATH=1` runs back to back in one
+batch (absolute times in this batch ran about 50% above the earlier records on
+the same machine, so compare within the table only). `vvexp` alone measured
+4.7x libm's `exp` over a million doubles, with 26% of results one ulp away.
+
+| Workload | NumPy | pyib default | pyib fast math | Fast vs default |
+| --- | ---: | ---: | ---: | ---: |
+| `exp_1m` (ms per op) | 3.934 | 4.041 | 2.415 | 1.67x |
+| transformer small (ms per pass) | 4.419 | 4.325 | 3.280 | 1.32x |
+| transformer medium (ms per pass) | 10.858 | 10.913 | 8.673 | 1.26x |
 
 ### Transformer weight loading, 2026-11-24
 

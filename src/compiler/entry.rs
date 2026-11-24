@@ -1725,6 +1725,20 @@ fn compile_units_inner<'ctx>(
         .build_store(extern_global(&state.module, argv_ptr_type, "pyib_argv"), argv)
         .map_err(builder_error)?;
     emit_string_table_init(&mut state)?;
+    // `PYIB_FAST_MATH=1` at compile time lets float64 np.exp use the
+    // platform's vector exp (within one ulp of libm, not bit-equal). Decided
+    // here, once, rather than read from the environment at run time, so a
+    // built program's numerics cannot change under it. Only a program that
+    // already reaches the array runtime is told; nothing else links it in.
+    let fast_math = std::env::var("PYIB_FAST_MATH").is_ok_and(|value| value == "1");
+    let uses_arrays = state.module.get_functions().any(|function| {
+        let name = function.get_name().to_string_lossy();
+        name.starts_with("pyib_numpy_") || name.starts_with("pyib_array_")
+    });
+    if fast_math && uses_arrays {
+        state.builder.build_call(state.rt.get("pyib_numpy_set_fast_math"),
+            &[state.context.bool_type().const_int(1, false).into()], "").map_err(builder_error)?;
+    }
     if state.uses_exceptions {
         state.builder.build_call(state.rt.get("pyib_register_exception_state"),
             &[state.exc_type_ptr.into()], "").map_err(builder_error)?;

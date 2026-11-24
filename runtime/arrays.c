@@ -1427,6 +1427,16 @@ static bool same_kind_cast(int32_t from, int32_t to) {
 
 /* Expand the shared catalog with the opcode outside the loop so contiguous
  * real-valued ufuncs can vectorize without per-element dtype/shape dispatch. */
+/* The catalog's code for exp, read from the same table every unary kernel
+ * expands, so a renumbering cannot leave the fast path on the wrong op. */
+enum {
+#define NUMPY_UNARY_OP(symbol, code, name, policy, real, integral) UNARY_##symbol##_CODE = code,
+#define NUMPY_UNARY_ALIAS(name, symbol)
+#include "numpy_unary.def"
+#undef NUMPY_UNARY_OP
+#undef NUMPY_UNARY_ALIAS
+};
+
 static void unary_strided_f64(double *restrict out, const double *source, int64_t size,
                               int64_t step, int32_t op) {
     switch (op) {
@@ -1440,6 +1450,31 @@ static void unary_strided_f64(double *restrict out, const double *source, int64_
 #undef NUMPY_UNARY_ALIAS
     default: array_fail("array: unknown unary operator");
     }
+}
+
+/* Set once, before the program runs, by code the compiler emits when the
+ * program was compiled with PYIB_FAST_MATH=1. Off, every ufunc stays
+ * bit-identical to libm and so to NumPy on the same platform. */
+static bool numpy_fast_math;
+void pyib_numpy_set_fast_math(bool enabled) { numpy_fast_math = enabled; }
+
+/* Dense float64 exp through the platform's vector exp, when fast math is on.
+ *
+ * Only inputs for which libm's exp raises none of the flags pyib refuses --
+ * invalid, divide-by-zero, overflow -- take this path: every value at most
+ * 709 and none NaN (the comparison is false for NaN and +inf; -inf is fine
+ * and gives 0). Then no warning can be lost, and whatever flags the vector
+ * library raises internally are cleared, so the caller's refusal check sees
+ * exactly what the libm loop would have left. Returns false, having written
+ * nothing, when the path does not apply. */
+static bool fast_exp_f64(double *out, const double *in, int64_t size) {
+    if (!numpy_fast_math || size < 1) return false;
+    bool quiet = true;
+    for (int64_t i = 0; i < size; i++) quiet &= in[i] <= 709.0;
+    if (!quiet) return false;
+    if (!pyib_numpy_vector_exp(out, in, size)) return false;
+    feclearexcept(FE_ALL_EXCEPT);
+    return true;
 }
 
 static int32_t ufunc_into_at(int32_t id, int32_t right, int32_t op, int32_t destination, int32_t mask) {
@@ -1486,8 +1521,10 @@ static int32_t ufunc_into_at(int32_t id, int32_t right, int32_t op, int32_t dest
             if (array_is_dense(id) && array_is_dense(right))
                 binary_dense_f64(target, id, right, ndim, shape, size, op);
             else binary_vector_f64(target, id, right, size, op);
-        } else unary_strided_f64(target, (const double *)array_data[id] + array_offsets[id],
-                                size, array_is_dense(id) ? 1 : array_strides[id][0], op);
+        } else if (!(op == UNARY_EXP_CODE && array_is_dense(id) &&
+                     fast_exp_f64(target, (const double *)array_data[id] + array_offsets[id], size)))
+            unary_strided_f64(target, (const double *)array_data[id] + array_offsets[id],
+                              size, array_is_dense(id) ? 1 : array_strides[id][0], op);
         int raised = fetestexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW);
         (void)fesetenv(&environment);
         if (raised) array_fail("array: floating-point warnings from a NumPy ufunc are not supported");

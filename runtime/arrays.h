@@ -95,6 +95,9 @@ void pyib_array_copy_to_buffer(double id, void *destination, size_t bytes);
 double pyib_numpy_astype(double value, double dtype, int32_t tag);
 double pyib_numpy_array_operand(double value, int32_t tag);
 double pyib_array_cast(double id, int32_t dtype);
+/* Opt-in fast math (compile-time PYIB_FAST_MATH=1): float64 np.exp may use
+ * the platform's vector exp, within one ulp of libm rather than bit-equal. */
+void pyib_numpy_set_fast_math(bool enabled);
 /* np.load of one .npy file; *status 1 = cannot read (OSError), 2 = not a
  * well-formed .npy file (ValueError). The bridge form takes a str/Path id. */
 double pyib_array_load_npy(const char *path, int32_t *status);
