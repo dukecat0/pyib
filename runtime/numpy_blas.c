@@ -18,9 +18,24 @@
 typedef void (*Dgemm)(int, int, int, int, int, int, double, const double *, int,
                       const double *, int, double, double *, int);
 typedef double (*Ddot)(int, const double *, int, const double *, int);
+typedef void (*Dgemv)(int, int, int, int, double, const double *, int,
+                      const double *, int, double, double *, int);
 static Dgemm dgemm;
 static Ddot ddot;
+static Dgemv dgemv;
 static bool initialized;
+
+#if defined(__linux__)
+/* `libblas.so.3` is whatever the system's BLAS alternative points at, and on
+ * Debian/Ubuntu without OpenBLAS that is netlib's reference implementation:
+ * unblocked, single-threaded, and slower than pyib's native kernel at every
+ * size measured (DESIGN.md#numpy-validation-and-kernels). Take the generic
+ * name only when the library identifies itself as an optimized one. */
+static bool optimized_blas(void *handle) {
+    return dlsym(handle, "openblas_get_config") || dlsym(handle, "bli_info_get_version_str") ||
+           dlsym(handle, "MKL_Get_Version") || dlsym(handle, "mkl_get_version");
+}
+#endif
 
 static void initialize(void) {
     if (initialized) return;
@@ -42,6 +57,12 @@ static void initialize(void) {
     for (int i = 0; custom ? i == 0 : libraries[i] != NULL; i++) {
         void *handle = dlopen(custom ? custom : libraries[i], RTLD_NOW | RTLD_LOCAL);
         if (!handle) continue;
+#if defined(__linux__)
+        if (!custom && strcmp(libraries[i], "libblas.so.3") == 0 && !optimized_blas(handle)) {
+            dlclose(handle);
+            continue;
+        }
+#endif
         /* An unsuffixed OpenBLAS symbol can still use 64-bit integers. Never
          * call that ABI with this adapter's 32-bit dimensions. */
         typedef const char *(*Config)(void);
@@ -51,6 +72,8 @@ static void initialize(void) {
             dgemm = (Dgemm)dlsym(handle, "cblas_dgemm");
         if (dgemm) {
             ddot = (Ddot)dlsym(handle, "cblas_ddot");
+            /* Optional: without it, matrix-vector products stay native. */
+            dgemv = (Dgemv)dlsym(handle, "cblas_dgemv");
             return;
         }
         dlclose(handle);
@@ -81,26 +104,37 @@ static double magnitude(const double *values, int64_t count) {
 }
 
 bool pyib_numpy_blas_matmul(double *out, const double *a, const double *b,
-                            int64_t rows, int64_t columns, int64_t k) {
+                            int64_t rows, int64_t columns, int64_t k, bool b_transposed) {
     /* Avoid library startup, dispatch and scanning for small products. Use
-     * floating work estimates so the test cannot overflow an integer. */
+     * floating work estimates so the test cannot overflow an integer. A
+     * product with one row or one column is a matrix-vector product. */
     bool dot = rows == 1 && columns == 1;
-    if ((!dot && (rows < 2 || columns < 2)) || k < 2 ||
-        rows > INT_MAX || columns > INT_MAX || k > INT_MAX ||
+    bool vector = !dot && (rows == 1 || columns == 1);
+    if (k < 2 || rows > INT_MAX || columns > INT_MAX || k > INT_MAX ||
         (double)rows * (double)columns * (double)k < 32768) return false;
     initialize();
-    if (!dgemm || (dot && !ddot)) return false;
+    if (!dgemm || (dot && !ddot) || (vector && !dgemv)) return false;
     double amax = magnitude(a, rows * k), bmax = magnitude(b, k * columns);
     if (!isfinite(amax) || !isfinite(bmax)) return false;
     if (amax > 1 && bmax > (DBL_MAX / (double)k) / amax) return false;
     if (amax <= 1 && bmax > DBL_MAX / (double)k) return false;
+    /* CblasRowMajor=101, CblasNoTrans=111, CblasTrans=112, LP64 CBLAS ABI. */
     if (dot) {
         *out = ddot((int)k, a, 1, b, 1);
-        return true;
+    } else if (columns == 1) {
+        /* (rows, k) @ (k,): either layout of a single column is contiguous. */
+        dgemv(101, 111, (int)rows, (int)k, 1.0, a, (int)k, b, 1, 0.0, out, 1);
+    } else if (rows == 1) {
+        /* (k,) @ b is b^T a over b's (k, columns) rows, or the transposed
+         * matrix's own (columns, k) rows times a. */
+        if (b_transposed)
+            dgemv(101, 111, (int)columns, (int)k, 1.0, b, (int)k, a, 1, 0.0, out, 1);
+        else
+            dgemv(101, 112, (int)k, (int)columns, 1.0, b, (int)columns, a, 1, 0.0, out, 1);
+    } else {
+        dgemm(101, 111, b_transposed ? 112 : 111, (int)rows, (int)columns, (int)k, 1.0,
+              a, (int)k, b, b_transposed ? (int)k : (int)columns, 0.0, out, (int)columns);
     }
-    /* CblasRowMajor=101, CblasNoTrans=111, standard LP64 CBLAS ABI. */
-    dgemm(101, 111, 111, (int)rows, (int)columns, (int)k, 1.0,
-          a, (int)k, b, (int)columns, 0.0, out, (int)columns);
     return true;
 }
 

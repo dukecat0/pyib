@@ -1,0 +1,280 @@
+"""GPT-2 inference on a real Hugging Face checkpoint, inside pyib's subset.
+
+    python3.12 examples/gpt2/convert.py <hf checkpoint dir> /tmp/gpt2-npy
+    python3.12 examples/gpt2/gpt2.py /tmp/gpt2-npy                # CPython + NumPy
+    ./target/release/pyib --jit examples/gpt2/gpt2.py /tmp/gpt2-npy
+
+The same file is the implementation and its own reference, as in
+examples/transformer: CPython runs it on real NumPy, pyib compiles it to native
+code on its own ndarray kernels, and tests/gpt2_compare.py diffs the two (and,
+when torch and transformers are installed, both against GPT2LMHeadModel).
+
+The model follows transformers' GPT2LMHeadModel: token + position embeddings,
+then per block LayerNorm -> causal multi-head attention -> residual and
+LayerNorm -> tanh-GELU MLP -> residual, a final LayerNorm, and logits from the
+tied embedding matrix. Classes mirror the HF module tree (GPT2Model, GPT2Block,
+GPT2Attention, GPT2MLP) and tensors keep their HF names.
+
+Everything is float64 -- pyib has no float32 -- and convert.py has already
+split the fused c_attn projection into per-head q/k/v matrices, because the
+compiled program cannot slice a non-leading axis. README.md lists every such
+workaround and what would remove it.
+"""
+
+import sys
+from pathlib import Path
+
+import numpy as np
+
+FORMAT = "pyib-gpt2"
+VERSION = "1"
+TOP_K = 10
+NEW_TOKENS = 10
+
+
+class GPT2Config:
+    def __init__(self, n_layer, n_head, n_embd, vocab_size, n_ctx, eps):
+        self.n_layer = n_layer
+        self.n_head = n_head
+        self.n_embd = n_embd
+        self.vocab_size = vocab_size
+        self.n_ctx = n_ctx
+        self.eps = eps
+        self.d_head = n_embd // n_head
+        self.scale = 1.0 / float(np.sqrt(float(n_embd // n_head)))
+
+
+def read_text(path):
+    # Bound before the `with`: a local first assigned inside a with-block and
+    # read after it compiles to LOAD_FAST_CHECK, which the bytecode frontend
+    # does not lower.
+    text = ""
+    with path.open() as handle:
+        text = handle.read()
+    return text
+
+
+def load_config(directory):
+    parts = read_text(directory / "config.txt").split()
+    if len(parts) != 14 or parts[0] != FORMAT or parts[1] != VERSION:
+        raise ValueError("not a pyib-gpt2 version 1 directory; run convert.py")
+    names = ["n_layer", "n_head", "n_embd", "vocab", "n_ctx", "eps"]
+    for i in range(6):
+        if parts[2 + 2 * i] != names[i]:
+            raise ValueError("config.txt field " + str(i) + " is not " + names[i])
+    return GPT2Config(int(parts[3]), int(parts[5]), int(parts[7]), int(parts[9]),
+                      int(parts[11]), float(parts[13]))
+
+
+def load_prompt(directory):
+    return [int(field) for field in read_text(directory / "prompt.txt").split()]
+
+
+class Loader:
+    """Reads one HF-named .npy tensor at a time from a converted directory."""
+
+    def __init__(self, directory):
+        self.directory = directory
+        self.count = 0
+
+    def get(self, name):
+        self.count += 1
+        return np.load(self.directory / (name + ".npy"))
+
+
+class LayerNorm:
+    def __init__(self, loader, prefix, eps):
+        self.weight = loader.get(prefix + ".weight")
+        self.bias = loader.get(prefix + ".bias")
+        self.eps = eps
+
+    def forward(self, x):
+        mu = np.mean(x, axis=1, keepdims=True)
+        centred = x - mu
+        var = np.mean(np.square(centred), axis=1, keepdims=True)
+        return centred / np.sqrt(var + self.eps) * self.weight + self.bias
+
+
+class Linear:
+    """HF's Conv1D: the weight is stored (in, out), so the product is x @ W."""
+
+    def __init__(self, loader, prefix):
+        self.weight = loader.get(prefix + ".weight")
+        self.bias = loader.get(prefix + ".bias")
+
+    def forward(self, x):
+        return np.matmul(x, self.weight) + self.bias
+
+
+class GPT2Attention:
+    def __init__(self, loader, prefix, config):
+        self.q = []
+        self.k = []
+        self.v = []
+        for head in range(config.n_head):
+            self.q.append(Linear(loader, prefix + ".q." + str(head)))
+            self.k.append(Linear(loader, prefix + ".k." + str(head)))
+            self.v.append(Linear(loader, prefix + ".v." + str(head)))
+        self.c_proj = Linear(loader, prefix + ".c_proj")
+        self.scale = config.scale
+
+    def forward(self, x, mask):
+        heads = []
+        for head in range(len(self.q)):
+            q = self.q[head].forward(x)
+            k = self.k[head].forward(x)
+            v = self.v[head].forward(x)
+            scores = np.matmul(q, k.T) * self.scale + mask
+            heads.append(np.matmul(softmax_rows(scores), v))
+        return self.c_proj.forward(np.concatenate(heads, axis=1))
+
+
+class GPT2MLP:
+    def __init__(self, loader, prefix):
+        self.c_fc = Linear(loader, prefix + ".c_fc")
+        self.c_proj = Linear(loader, prefix + ".c_proj")
+
+    def forward(self, x):
+        return self.c_proj.forward(gelu_new(self.c_fc.forward(x)))
+
+
+class GPT2Block:
+    def __init__(self, loader, prefix, config):
+        self.ln_1 = LayerNorm(loader, prefix + ".ln_1", config.eps)
+        self.attn = GPT2Attention(loader, prefix + ".attn", config)
+        self.ln_2 = LayerNorm(loader, prefix + ".ln_2", config.eps)
+        self.mlp = GPT2MLP(loader, prefix + ".mlp")
+
+    def forward(self, x, mask):
+        x = x + self.attn.forward(self.ln_1.forward(x), mask)
+        return x + self.mlp.forward(self.ln_2.forward(x))
+
+
+class GPT2LMHeadModel:
+    def __init__(self, directory, config):
+        loader = Loader(directory)
+        self.config = config
+        self.wte = loader.get("wte.weight")
+        self.wpe = loader.get("wpe.weight")
+        self.h = []
+        for i in range(config.n_layer):
+            self.h.append(GPT2Block(loader, "h." + str(i), config))
+        self.ln_f = LayerNorm(loader, "ln_f", config.eps)
+        self.tensor_count = loader.count
+
+    def last_logits(self, tokens):
+        """Logits for the token after `tokens`: the last position only, since
+        greedy decoding reads nothing else and the vocabulary product is the
+        largest matmul in the model."""
+        length = len(tokens)
+        if length < 1:
+            raise ValueError("need at least one token")
+        if length > self.config.n_ctx:
+            raise ValueError("sequence longer than the position table")
+        # Integer indexing yields a row; there is no fancy indexing, so the
+        # embedding lookup is a list of rows joined by np.stack.
+        rows = [self.wte[token] for token in tokens]
+        x = np.stack(rows) + self.wpe[0:length]
+        mask = causal_mask(length)
+        for block in self.h:
+            x = block.forward(x, mask)
+        x = self.ln_f.forward(x)
+        # The tied head. `.T` is a view in both runtimes, and pyib's matmul
+        # reads a transposed contiguous operand in place rather than gathering
+        # a 309 MB copy of the table on every call.
+        return np.matmul(x[length - 1], self.wte.T)
+
+
+def softmax_rows(scores):
+    peak = np.max(scores, axis=1, keepdims=True)
+    weights = np.exp(scores - peak)
+    return weights / np.sum(weights, axis=1, keepdims=True)
+
+
+def causal_mask(length):
+    """Additive mask, 0 on and below the diagonal and -1e30 above. Filled by
+    assignment: there is no np.tril or np.where."""
+    mask = np.zeros((length, length))
+    for i in range(length):
+        for j in range(i + 1, length):
+            mask[i, j] = -1.0e30
+    return mask
+
+
+def gelu_new(x):
+    """GPT-2's tanh GELU. tanh is written through exp: there is no np.tanh.
+
+    It is tanh(|z|) = (1 - e) / (1 + e) with e = exp(-2|z|), and the sign put
+    back from z >= 0. examples/transformer's 2 / (1 + exp(-2z)) - 1 is the
+    same function, but real GPT-2 activations reach |z| in the hundreds, where
+    exp(-2z) overflows: NumPy returns inf with a RuntimeWarning (and the right
+    answer), while pyib stops, since it does not implement floating-point
+    warnings. exp(-2|z|) only ever underflows to 0, which both sides ignore.
+    """
+    cubic = np.multiply(x, x) * x
+    z = (cubic * 0.044715 + x) * 0.7978845608028654
+    e = np.exp(np.abs(z) * -2.0)
+    sign = np.multiply(z >= 0.0, 2.0) - 1.0
+    tanh_z = (1.0 - e) / (1.0 + e) * sign
+    return (1.0 + tanh_z) * 0.5 * x
+
+
+def top_k(row, width, k):
+    """The k largest entries of a 1-D array as ([ids], [values]), descending,
+    ties to the lower id like np.argmax. A scan, because there is no argmax or
+    argsort; it compiles to a native loop."""
+    ids = []
+    values = []
+    for i in range(width):
+        value = float(row[i])
+        if len(values) < k or value > values[len(values) - 1]:
+            pos = len(values)
+            while pos > 0 and values[pos - 1] < value:
+                pos -= 1
+            values.insert(pos, value)
+            ids.insert(pos, i)
+            if len(values) > k:
+                values.pop()
+                ids.pop()
+    return (ids, values)
+
+
+def join_ids(ids):
+    return " ".join([str(i) for i in ids])
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.stderr.write("usage: gpt2.py <directory written by convert.py>\n")
+        return
+    directory = Path(sys.argv[1])
+    if not (directory / "config.txt").exists():
+        sys.stderr.write("missing " + str(directory / "config.txt") + "; run convert.py first\n")
+        return
+    config = load_config(directory)
+    prompt = load_prompt(directory)
+    model = GPT2LMHeadModel(directory, config)
+
+    print("config " + str(config.n_layer) + "L " + str(config.n_head) + "H n_embd="
+          + str(config.n_embd) + " vocab=" + str(config.vocab_size))
+    print("tensors " + str(model.tensor_count))
+    print("prompt " + join_ids(prompt))
+
+    best = top_k(model.last_logits(prompt), config.vocab_size, TOP_K)
+    ids = best[0]
+    values = best[1]
+    for rank in range(len(ids)):
+        print("top " + str(rank) + " " + str(ids[rank]) + " " + str(values[rank]))
+
+    tokens = []
+    for token in prompt:
+        tokens.append(token)
+    for _ in range(NEW_TOKENS):
+        if len(tokens) >= config.n_ctx:
+            break
+        step = top_k(model.last_logits(tokens), config.vocab_size, 1)
+        tokens.append(step[0][0])
+    print("greedy " + join_ids(tokens[len(prompt):]))
+
+
+main()

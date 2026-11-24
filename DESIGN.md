@@ -1533,16 +1533,29 @@ The calculation dtype follows strong promotion unless explicitly selected.
 The five stored dtypes and all five casting rules are supported. Integer
 products/sums wrap in their calculation dtype; bool uses AND products and OR
 accumulation. Half products accumulate in float32 and round once to float16.
-Float64 gathers strided inputs once and dispatches sufficiently large matrix
-products to an optional LP64 CBLAS backend. macOS uses Accelerate; Linux probes
-OpenBLAS and the system BLAS. Small matrices, unavailable libraries, nonfinite
-inputs and potentially overflowing contractions use the tiled native kernel.
+Float64 gathers strided inputs once, except a right operand that is `.T` of a
+contiguous matrix, which is read in place as its transpose: a gather would
+copy the whole matrix on every product (309 MB per call for GPT-2's
+`h @ wte.T`). Sufficiently large products go to an optional LP64 CBLAS
+backend -- `dgemm` (transposed right operand included) for matrices, `dgemv`
+for matrix-vector products when the library has it. macOS uses Accelerate;
+Linux probes OpenBLAS, then the system `libblas.so.3` only if it identifies as
+OpenBLAS, BLIS or MKL. On Debian/Ubuntu without OpenBLAS that name is netlib's
+reference BLAS, which measured slower than the native kernel at every size:
+square products of 256/512/1024 took 4/32/260 ms against 1/15/189 ms native,
+and GPT-2's (16, 768) @ (768, 64) head projections 84 ms against 25 ms per
+forward pass (2026-11-24, WSL2, x86-64). Small matrices, unavailable libraries,
+nonfinite inputs and potentially overflowing contractions use the tiled native
+kernel.
 Both paths retain float64 precision; accumulation order can differ in
 the last few bits between backends. Numerical differential tests use a tolerance
 only for non-exact float64 contraction inputs; exactly representable, integer,
-bool and half cases are compared exactly. Vector contractions use a native
-16-lane reduction, with hardware FMA where available. This avoids a separate
-input scan and keeps floating-point status on the calling thread.
+bool and half cases are compared exactly. Vector contractions -- a dot product,
+each row of a matrix-vector product, each cell against a transposed operand --
+use a native 16-lane reduction, with hardware FMA where available. This avoids
+a separate input scan and keeps floating-point status on the calling thread.
+A vector-matrix product walks the matrix by rows, each cell still accumulating
+in increasing order.
 
 `out` retains its identity, accepts a one-entry tuple, and may add broadcast
 batch dimensions. Its core dimensions must match, and it cannot reduce batch
@@ -1573,8 +1586,13 @@ blocks retain eager evaluation. Equal-shape float64 contiguous arrays and 1-D
 views compute one output in one pass. Other dtypes/layouts use the ordinary
 two-operation kernels, preserving weak scalar promotion and half rounding.
 The fused loop retains separate multiplication/addition rounding, rather than
-contracting into an FMA. `PYIB_DISABLE_NEW_OPTIMIZATIONS=1` disables this compiler
-rewrite for comparisons.
+contracting into an FMA. `float(a[i])` and `int(a[i])`, where the element is
+read by nothing else and the index is an integer, read the element straight out
+of the buffer instead of building a NumPy scalar for the conversion to read
+back; the bounds check, the refusal of a 2-D row and the int64 range check are
+unchanged. A scan over GPT-2's 50,257 logits went from 14 ms to 0.2 ms.
+`PYIB_DISABLE_NEW_OPTIMIZATIONS=1` disables both compiler rewrites for
+comparisons.
 
 The default `PYIB_NUMPY_BACKEND=auto` discovers BLAS once on the first eligible
 matrix product and falls back to native kernels if none is available.

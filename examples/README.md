@@ -10,6 +10,10 @@ Run commands from the repository root. Build the compiler first with
   forward pass that compiles to a native executable, checked against CPython
   and NumPy by `tests/transformer_compare.py`. Run
   `python3.12 examples/transformer/make_weights.py` first.
+- [GPT-2 from a Hugging Face checkpoint](gpt2/README.md): OpenAI's 124M
+  GPT-2, converted from the Hub's safetensors file and run natively, matching
+  transformers' `GPT2LMHeadModel`. `python3.12 tests/gpt2_compare.py` checks it
+  on a synthetic checkpoint with no download.
 - `tk_hello.py`: small Tk example, requiring a working desktop display and
   native Tcl/Tk support in the compiler build.
 - `tk_widgets_window.py`: interactive widget window with the same prerequisites.

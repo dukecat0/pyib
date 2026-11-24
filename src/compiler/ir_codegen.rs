@@ -3160,8 +3160,20 @@ pub(crate) fn emit_func_from_ir<'ctx>(
             ir::numpy_fusion::plan(&block.insts, |value| tags.tag(value), block.term.used_values())
         } else { HashMap::new() };
         let fused_products: HashSet<_> = array_fusions.values().map(|plan| plan.multiply_at).collect();
+        let element_reads = if state.new_optimizations && !func.is_generator && block.handler.is_none() {
+            ir::numpy_fusion::plan_elements(&block.insts, |value| tags.tag(value), block.term.used_values())
+        } else { HashMap::new() };
+        let fused_subscripts: HashSet<_> = element_reads.values().map(|plan| plan.subscript_at).collect();
         for (at, inst) in block.insts.iter().enumerate() {
-            if fused_products.contains(&at) { continue; }
+            if fused_products.contains(&at) || fused_subscripts.contains(&at) { continue; }
+            if let Some(plan) = element_reads.get(&at) {
+                let array = lookup(&values, plan.array, &func.name)?;
+                let index = lookup(&values, plan.index, &func.name)?;
+                refuse_bigint(state, index, "indexing")?;
+                let result = emit_array_element_number(state, &mut scratch, array, index, plan.want_int)?;
+                values.insert(plan.dst, result);
+                continue;
+            }
             if let Some(plan) = array_fusions.get(&at) {
                 let array = lookup(&values, plan.array, &func.name)?;
                 let scale = lookup(&values, plan.scale, &func.name)?;

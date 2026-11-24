@@ -2290,6 +2290,17 @@ double pyib_array_scalar_element(double packed, double index) {
     return array_id_of(result);
 }
 
+/* `float(a[i])` without building the NumPy scalar `a[i]` would be. The index
+ * is already wrapped and bounds-checked. The unfused path converts a 2-D
+ * array's row through `pyib_array_scalar_value`, which refuses it, so this
+ * refuses it with the same message; the element itself goes through
+ * `pyib_array_get`, which is what the scalar's conversion would have used. */
+double pyib_array_element_number(double packed, double index) {
+    if (array_ndims[array_index(packed)] != 1)
+        array_fail("numpy: only 0-D arrays can convert to a Python scalar");
+    return pyib_array_get(packed, index);
+}
+
 double pyib_array_binary_into(double left, double right, int32_t op, double out, double mask) {
     return array_id_of(ufunc_into_at(array_index(left), array_index(right), op,
         out < 0 ? -1 : array_index(out), mask < 0 ? -1 : array_index(mask)));
@@ -2724,30 +2735,49 @@ static void matmul_layout(int32_t result, int32_t a, int32_t b, int32_t batch_ra
     }
 }
 
+/* Sum of a[j] * b[j] over two contiguous vectors.
+ *
+ * Independent lanes expose SIMD without fast-math or a second scan. All
+ * arithmetic runs on this thread, so the caller can still inspect
+ * invalid/overflow flags. A contraction shorter than 16 never enters the lanes
+ * and keeps the plain increasing-j order of the scalar loop. */
+static double dot_f64(const double *a, const double *b, int64_t k) {
+    double lanes[16] = {0};
+    int64_t j = 0;
+    for (; j <= k - 16; j += 16)
+        for (int lane = 0; lane < 16; lane++)
+#if defined(__aarch64__) || defined(__FMA__)
+            lanes[lane] = fma(a[j + lane], b[j + lane], lanes[lane]);
+#else
+            lanes[lane] += a[j + lane] * b[j + lane];
+#endif
+    double total = ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3])) +
+                   ((lanes[4] + lanes[5]) + (lanes[6] + lanes[7]));
+    total += ((lanes[8] + lanes[9]) + (lanes[10] + lanes[11])) +
+             ((lanes[12] + lanes[13]) + (lanes[14] + lanes[15]));
+    for (; j < k; j++) total += a[j] * b[j];
+    return total;
+}
+
+/* out = a @ bt^T, where `bt` is the (columns, k) row-major matrix whose
+ * transpose is the right operand -- the layout `.T` of a contiguous matrix
+ * has. Every cell is then a dot product of two contiguous rows, so `x @ w.T`
+ * reads `w` where it lies instead of gathering a transposed copy of it. */
+static void matmul_dense_bt_f64(double *restrict out, const double *a, const double *bt,
+                                int64_t rows, int64_t columns, int64_t k) {
+    for (int64_t row = 0; row < rows; row++)
+        for (int64_t column = 0; column < columns; column++)
+            out[row * columns + column] = dot_f64(a + row * k, bt + column * k, k);
+}
+
 /* Four rows by four columns keep independent accumulators in registers and
  * reuse each input load. Matrix cells accumulate in increasing k order;
  * vector contractions use independent SIMD lanes, all in float64. */
 static void matmul_dense_f64(double *restrict out, const double *a, const double *b,
                               int64_t rows, int64_t columns, int64_t k) {
-    if (rows == 1 && columns == 1 && k >= 16) {
-        /* Independent lanes expose SIMD without fast-math or a second scan.
-         * All arithmetic runs on this thread, so the caller can still inspect
-         * invalid/overflow flags. Small contractions retain their old order. */
-        double lanes[16] = {0};
-        int64_t j = 0;
-        for (; j <= k - 16; j += 16)
-            for (int lane = 0; lane < 16; lane++)
-#if defined(__aarch64__) || defined(__FMA__)
-                lanes[lane] = fma(a[j + lane], b[j + lane], lanes[lane]);
-#else
-                lanes[lane] += a[j + lane] * b[j + lane];
-#endif
-        double total = ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3])) +
-                       ((lanes[4] + lanes[5]) + (lanes[6] + lanes[7]));
-        total += ((lanes[8] + lanes[9]) + (lanes[10] + lanes[11])) +
-                 ((lanes[12] + lanes[13]) + (lanes[14] + lanes[15]));
-        for (; j < k; j++) total += a[j] * b[j];
-        *out = total;
+    if (columns == 1 && k >= 16) {
+        /* Matrix @ vector: each output is a contiguous row dotted with b. */
+        for (int64_t row = 0; row < rows; row++) out[row] = dot_f64(a + row * k, b, k);
         return;
     }
     int64_t full_rows = rows - rows % 4, full_columns = columns - columns % 4;
@@ -2765,12 +2795,25 @@ static void matmul_dense_f64(double *restrict out, const double *a, const double
                 memcpy(out + (row + i) * columns + column, sums[i], sizeof sums[i]);
         }
     }
-    /* Covers vectors, small matrices and the incomplete edge tiles. */
-    for (int64_t row = 0; row < rows; row++) {
-        for (int64_t column = row < full_rows ? full_columns : 0; column < columns; column++) {
+    /* The incomplete edge columns of the full row tiles. */
+    for (int64_t row = 0; row < full_rows; row++) {
+        for (int64_t column = full_columns; column < columns; column++) {
             double total = 0;
             for (int64_t j = 0; j < k; j++) total += a[row * k + j] * b[j * columns + column];
             out[row * columns + column] = total;
+        }
+    }
+    /* The remaining rows, vector @ matrix among them, walk b by rows rather
+     * than down its columns, which for a wide b is one cache line per term.
+     * Every cell still accumulates from 0 in increasing j order, so the
+     * results are bit-identical to the column-wise loop this replaces. */
+    for (int64_t row = full_rows; row < rows; row++) {
+        double *cells = out + row * columns;
+        for (int64_t column = 0; column < columns; column++) cells[column] = 0;
+        for (int64_t j = 0; j < k; j++) {
+            double x = a[row * k + j];
+            const double *y = b + j * columns;
+            for (int64_t column = 0; column < columns; column++) cells[column] += x * y[column];
         }
     }
 }
@@ -2835,14 +2878,25 @@ double pyib_array_matmul(double left, double right, double destination, int32_t 
          * every multiply. The fresh result also protects overlapping out. */
         void *a_owned = NULL, *b_owned = NULL;
         const double *x = operand_f64(a, array_size_at(a), &a_owned);
-        const double *y = operand_f64(b, array_size_at(b), &b_owned);
+        /* A right operand that is `.T` of a contiguous matrix -- shape
+         * (k, columns), strides (1, k) -- is used where it lies, as its
+         * row-major (columns, k) transpose. Gathering it instead would copy
+         * the whole matrix on every product: 309 MB per call for `h @ wte.T`
+         * at GPT-2's vocabulary size. */
+        bool b_transposed = batch_rank == 0 && br == 2 && array_dtypes[b] == PYIB_DTYPE_F64 &&
+                            k > 1 && columns > 1 && array_strides[b][0] == 1 && array_strides[b][1] == k;
+        const double *y = b_transposed ? (const double *)array_data[b] + array_offsets[b]
+                                       : operand_f64(b, array_size_at(b), &b_owned);
         for (int64_t batch = 0; batch < result_size / rows / columns; batch++) {
             int64_t ai = matmul_batch_index(a, batch_rank, shape, batch) * rows * k;
             int64_t bi = matmul_batch_index(b, batch_rank, shape, batch) * k * columns;
             int64_t target = array_element_offset(result, batch * rows * columns);
             double *output = (double *)array_data[result] + target;
-            if ((rows == 1 && columns == 1) ||
-                !pyib_numpy_blas_matmul(output, x + ai, y + bi, rows, columns, k))
+            if (b_transposed) {
+                if (!pyib_numpy_blas_matmul(output, x, y, rows, columns, k, true))
+                    matmul_dense_bt_f64(output, x, y, rows, columns, k);
+            } else if ((rows == 1 && columns == 1) ||
+                !pyib_numpy_blas_matmul(output, x + ai, y + bi, rows, columns, k, false))
                 matmul_dense_f64(output, x + ai, y + bi, rows, columns, k);
         }
         array_free(a_owned);

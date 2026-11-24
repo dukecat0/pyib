@@ -1706,6 +1706,38 @@ pub(crate) fn emit_array_scale_add<'ctx>(
     Ok(array_value(state, id))
 }
 
+/// `float(a[i])` / `int(a[i])` with no NumPy scalar in between; the plan is
+/// `ir::numpy_fusion::ElementNumber`. The index is wrapped and bounds-checked
+/// exactly as `emit_array_subscript` does it, the runtime read refuses what
+/// the unfused conversion would refuse (a row of a 2-D array, an int64 above
+/// 2^53), and the conversion itself is the ordinary one applied to a float.
+pub(crate) fn emit_array_element_number<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    array: RuntimeValue<'ctx>,
+    index: RuntimeValue<'ctx>,
+    want_int: bool,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let instruction = placeholder_instruction("BINARY_SUBSCR", 0);
+    let id = array.payload();
+    let position = emit_array_index(state, unit, &instruction, id, index.payload())?;
+    let position_f64 = state
+        .builder
+        .build_signed_int_to_float(position, state.f64_type, "array_element_index")
+        .map_err(builder_error)?;
+    let element = call_number(state, "pyib_array_element_number",
+        &[id.into(), position_f64.into()], "array_element")?;
+    let float_tag = tag_const(state, TAG_FLOAT);
+    let converted = emit_numeric_conversion(state, unit, &instruction, StackValueInfo {
+        runtime: RuntimeValue::new(element, float_tag),
+        known_string_id: None,
+        known_tag: Some(TAG_FLOAT),
+        known_argparser_id: None,
+        known_global_name: None,
+    }, want_int)?;
+    Ok(RuntimeValue::new(converted, tag_const(state, if want_int { TAG_INT } else { TAG_FLOAT })))
+}
+
 /// `a + b` and friends, where at least one side is an array.
 /// Returns None for operators handled by the ordinary diagnostic path.
 pub(crate) fn emit_array_binary<'ctx>(

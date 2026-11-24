@@ -593,6 +593,7 @@ runtime_api! {
     fn pyib_array_item_value(id: F64) -> F64;
     fn pyib_array_scalar_copy(id: F64) -> F64;
     fn pyib_array_scalar_element(id: F64, index: F64) -> F64;
+    fn pyib_array_element_number(id: F64, index: F64) -> F64;
     fn pyib_numpy_scalar_number(value: F64, tag: I32) -> F64;
     fn pyib_numpy_scalar_index(id: F64, index: F64, tag: I32) -> F64;
     fn pyib_numpy_scalar_set(id: F64, index: F64, tag: I32, value: F64, value_tag: I32) -> Void;

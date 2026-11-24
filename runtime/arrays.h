@@ -116,6 +116,7 @@ double pyib_array_scalar_value(double id);
 double pyib_array_item_value(double id);
 double pyib_array_scalar_copy(double id);
 double pyib_array_scalar_element(double id, double index);
+double pyib_array_element_number(double id, double index);
 double pyib_numpy_scalar_number(double value, int32_t tag);
 double pyib_numpy_scalar_index(double id, double index, int32_t tag);
 void pyib_numpy_scalar_set(double id, double index, int32_t tag, double value, int32_t value_tag);

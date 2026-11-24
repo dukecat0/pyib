@@ -19,17 +19,18 @@ PROBE = r'''
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <stdbool.h>
 void pyib_array_trap(const char *message) { fprintf(stderr, "%s\n", message); exit(2); }
 int main(int argc, char **argv) {
-    double a[4096], b[4096], out[4096];
-    for (int i = 0; i < 4096; i++) { a[i] = (i % 7 - 3) / 4.0; b[i] = (i % 13 - 6) / 8.0; }
+    static double a[65536], b[65536], out[65536];
+    for (int i = 0; i < 65536; i++) { a[i] = (i % 7 - 3) / 4.0; b[i] = (i % 13 - 6) / 8.0; }
     int64_t rows = 32, columns = 33, k = 34;
     if (argc > 1 && !strcmp(argv[1], "dot")) { rows = columns = 1; k = 32768; }
     /* Dot uses separate larger buffers to exercise the long-vector threshold. */
     if (k == 32768) {
         double *x = calloc(k, sizeof(double)), *y = calloc(k, sizeof(double));
         for (int i = 0; i < k; i++) { x[i] = i % 5 / 4.0; y[i] = i % 7 / 8.0; }
-        int used = pyib_numpy_blas_matmul(out, x, y, 1, 1, k);
+        int used = pyib_numpy_blas_matmul(out, x, y, 1, 1, k, false);
         double expected = 0;
         for (int i = 0; i < k; i++) expected += x[i] * y[i];
         if (used && out[0] != expected) return 3;
@@ -39,10 +40,17 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "overflow")) a[0] = b[0] = 1e300;
     if (argc > 1 && !strcmp(argv[1], "small")) rows = columns = k = 2;
     if (argc > 1 && !strcmp(argv[1], "wide")) rows = INT64_C(2147483648);
-    int used = pyib_numpy_blas_matmul(out, a, b, rows, columns, k);
+    /* Matrix-vector shapes, sized past the work threshold within the buffers. */
+    if (argc > 1 && !strcmp(argv[1], "matvec")) { rows = 256; columns = 1; k = 256; }
+    if (argc > 1 && !strcmp(argv[1], "vecmat")) { rows = 1; columns = 256; k = 256; }
+    if (argc > 1 && !strcmp(argv[1], "vecmat_t")) { rows = 1; columns = 256; k = 256; }
+    /* `transposed` passes b as the (columns, k) matrix whose transpose is used. */
+    bool transposed = argc > 1 && (!strcmp(argv[1], "transposed") || !strcmp(argv[1], "vecmat_t"));
+    int used = pyib_numpy_blas_matmul(out, a, b, rows, columns, k, transposed);
     if (used) for (int i = 0; i < rows; i++) for (int j = 0; j < columns; j++) {
         double expected = 0;
-        for (int t = 0; t < k; t++) expected += a[i*k+t] * b[t*columns+j];
+        for (int t = 0; t < k; t++)
+            expected += a[i*k+t] * (transposed ? b[j*k+t] : b[t*columns+j]);
         if (out[i*columns+j] != expected) return 3;
     }
     printf("%d\n", used);
@@ -53,12 +61,24 @@ MOCK = r'''
 void cblas_dgemm(int layout, int ta, int tb, int m, int n, int k,
                  double alpha, const double *a, int lda, const double *b,
                  int ldb, double beta, double *c, int ldc) {
-    assert(layout == 101 && ta == 111 && tb == 111);
-    assert(lda == k && ldb == n && ldc == n && alpha == 1 && beta == 0);
+    assert(layout == 101 && ta == 111 && (tb == 111 || tb == 112));
+    assert(lda == k && ldb == (tb == 111 ? n : k) && ldc == n && alpha == 1 && beta == 0);
     for (int i = 0; i < m; i++) for (int j = 0; j < n; j++) {
         double total = 0;
-        for (int t = 0; t < k; t++) total += a[i*lda+t] * b[t*ldb+j];
+        for (int t = 0; t < k; t++) total += a[i*lda+t] * (tb == 111 ? b[t*ldb+j] : b[j*ldb+t]);
         c[i*ldc+j] = total;
+    }
+}
+/* y = op(A) x for a row-major (m, n) A: NoTrans gives m outputs, Trans n. */
+void cblas_dgemv(int layout, int trans, int m, int n, double alpha, const double *a,
+                 int lda, const double *x, int sx, double beta, double *y, int sy) {
+    assert(layout == 101 && (trans == 111 || trans == 112));
+    assert(lda == n && sx == 1 && sy == 1 && alpha == 1 && beta == 0);
+    int outputs = trans == 111 ? m : n, terms = trans == 111 ? n : m;
+    for (int i = 0; i < outputs; i++) {
+        double total = 0;
+        for (int t = 0; t < terms; t++) total += (trans == 111 ? a[i*lda+t] : a[t*lda+i]) * x[t];
+        y[i] = total;
     }
 }
 double cblas_ddot(int n, const double *a, int sa, const double *b, int sb) {
@@ -128,7 +148,7 @@ class BackendTests(unittest.TestCase):
         return subprocess.run([str(self.probe), argument], env=env, capture_output=True, text=True, timeout=30)
 
     def test_matrix_and_dot_abi(self):
-        for argument in ("finite", "dot"):
+        for argument in ("finite", "dot", "transposed", "matvec", "vecmat", "vecmat_t"):
             result = self.probe_result(argument)
             self.assertEqual((result.returncode, result.stdout), (0, "1\n"), result.stderr)
 
