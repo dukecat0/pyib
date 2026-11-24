@@ -58,9 +58,12 @@ int main(int argc, char **argv) {
 '''
 MOCK = r'''
 #include <assert.h>
+#include <stdio.h>
 void cblas_dgemm(int layout, int ta, int tb, int m, int n, int k,
                  double alpha, const double *a, int lda, const double *b,
                  int ldb, double beta, double *c, int ldc) {
+    /* Lets a test tell "BLAS ran and was rejected" from "BLAS never ran". */
+    fputs("mock dgemm\n", stderr);
     assert(layout == 101 && ta == 111 && (tb == 111 || tb == 112));
     assert(lda == k && ldb == (tb == 111 ? n : k) && ldc == n && alpha == 1 && beta == 0);
     for (int i = 0; i < m; i++) for (int j = 0; j < n; j++) {
@@ -125,6 +128,8 @@ class BackendTests(unittest.TestCase):
         cls.debt = cls.compile("debt", DEBT, ["arrays.c", "numpy_blas.c", "array_format.c", "shortest_float.c"])
         cls.mock = cls.compile("mock", MOCK, shared=True)
         cls.ilp64 = cls.compile("ilp64", MOCK + '\nconst char *openblas_get_config(void) { return "OpenBLAS USE64BITINT"; }', shared=True)
+        # Identifies as LP64 OpenBLAS, so its output is checked instead of its inputs scanned.
+        cls.openblas = cls.compile("openblas", MOCK + '\nconst char *openblas_get_config(void) { return "OpenBLAS mock"; }', shared=True)
         cls.missing = cls.compile("missing", "void unrelated(void) {}", shared=True)
 
     @classmethod
@@ -143,20 +148,33 @@ class BackendTests(unittest.TestCase):
             raise RuntimeError(result.stderr)
         return output
 
-    def probe_result(self, argument="finite", **settings):
-        env = dict(self.env, PYIB_BLAS_LIBRARY=str(self.mock), **settings)
+    def probe_result(self, argument="finite", library=None, **settings):
+        env = dict(self.env, PYIB_BLAS_LIBRARY=str(library or self.mock), **settings)
         return subprocess.run([str(self.probe), argument], env=env, capture_output=True, text=True, timeout=30)
 
     def test_matrix_and_dot_abi(self):
-        for argument in ("finite", "dot", "transposed", "matvec", "vecmat", "vecmat_t"):
-            result = self.probe_result(argument)
-            self.assertEqual((result.returncode, result.stdout), (0, "1\n"), result.stderr)
+        for library in (self.mock, self.openblas):
+            for argument in ("finite", "dot", "transposed", "matvec", "vecmat", "vecmat_t"):
+                result = self.probe_result(argument, library)
+                self.assertEqual((result.returncode, result.stdout), (0, "1\n"), result.stderr)
 
     def test_native_and_small_products(self):
-        for argument, settings in [("finite", {"PYIB_NUMPY_BACKEND": "native"}),
-                                   ("small", {}), ("wide", {}), ("nonfinite", {}), ("overflow", {})]:
-            result = self.probe_result(argument, **settings)
-            self.assertEqual((result.returncode, result.stdout), (0, "0\n"), result.stderr)
+        for library in (self.mock, self.openblas):
+            for argument, settings in [("finite", {"PYIB_NUMPY_BACKEND": "native"}),
+                                       ("small", {}), ("wide", {}), ("nonfinite", {}), ("overflow", {})]:
+                result = self.probe_result(argument, library, **settings)
+                self.assertEqual((result.returncode, result.stdout), (0, "0\n"), result.stderr)
+
+    def test_nonfinite_guard_by_library(self):
+        """An unverified library never sees non-finite or overflowing inputs:
+        they are scanned for first. OpenBLAS runs, and its non-finite output
+        sends the product back to the native kernel."""
+        for argument in ("nonfinite", "overflow"):
+            scanned = self.probe_result(argument, self.mock)
+            self.assertNotIn("mock dgemm", scanned.stderr)
+            checked = self.probe_result(argument, self.openblas)
+            self.assertIn("mock dgemm", checked.stderr)
+            self.assertEqual(checked.stdout, "0\n")
 
     def test_invalid_configuration(self):
         for library in (self.missing, self.ilp64, self.directory / "absent.so"):

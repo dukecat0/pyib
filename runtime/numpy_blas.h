@@ -5,7 +5,9 @@
 #include <stdint.h>
 
 /* Row-major inputs and a fresh, disjoint row-major output. Returns false when
- * the native kernel should handle this product. No array descriptors escape.
+ * the native kernel should handle this product, which then overwrites every
+ * cell of `out` -- a library checked after the call may already have written
+ * there. No array descriptors escape.
  * `b` is (k, columns), or with `b_transposed` the (columns, k) matrix whose
  * transpose is the right operand. */
 bool pyib_numpy_blas_matmul(double *out, const double *a, const double *b,

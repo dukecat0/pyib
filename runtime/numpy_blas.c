@@ -6,6 +6,7 @@
 #include "numpy_blas.h"
 #include "arrays.h"
 
+#include <fenv.h>
 #include <float.h>
 #include <limits.h>
 #include <math.h>
@@ -24,6 +25,15 @@ static Dgemm dgemm;
 static Ddot ddot;
 static Dgemv dgemv;
 static bool initialized;
+/* Whether the library is known to carry NaN and inf through every term the
+ * way IEEE arithmetic does, including terms with an exact zero factor (NaN *
+ * 0 and inf * 0 are NaN). Then a non-finite input always shows up as a
+ * non-finite output, and checking the output replaces scanning the inputs.
+ * Verified for OpenBLAS 0.3.26 (dgemm with and without a transposed operand,
+ * both dgemv orientations, ddot; 1 and 12 threads). Not every BLAS does it:
+ * netlib's reference dgemv skips a column whose multiplier is zero, so a NaN
+ * there disappears. Unverified libraries keep the input scan. */
+static bool ieee_propagation;
 
 #if defined(__linux__)
 /* `libblas.so.3` is whatever the system's BLAS alternative points at, and on
@@ -71,6 +81,7 @@ static void initialize(void) {
         if (!description || !strstr(description, "USE64BITINT"))
             dgemm = (Dgemm)dlsym(handle, "cblas_dgemm");
         if (dgemm) {
+            ieee_propagation = description != NULL;
             ddot = (Ddot)dlsym(handle, "cblas_ddot");
             /* Optional: without it, matrix-vector products stay native. */
             dgemv = (Dgemv)dlsym(handle, "cblas_dgemv");
@@ -82,10 +93,20 @@ static void initialize(void) {
 #endif
 }
 
-/* Worker-thread floating-point flags need not reach the calling thread.
- * Nonfinite inputs and products which could overflow retain the native path,
- * where pyib's existing warning refusal is observable. This O(mk + kn) scan
- * is small beside a matrix product and does not change contraction precision.
+/* Worker-thread floating-point flags need not reach the calling thread, so a
+ * BLAS product cannot report overflow or an invalid operation the way the
+ * native kernel does. Non-finite inputs and products that overflow must
+ * therefore take the native path, where pyib's warning refusal is observable.
+ *
+ * Two ways to arrange that. A library with `ieee_propagation` runs first and
+ * its output is checked: any NaN or inf there -- from a non-finite input or
+ * an overflow -- sends the product to the native kernel, which recomputes it
+ * from scratch. That costs a pass over the rows x columns result. Any other
+ * library has its inputs scanned first, an O(mk + kn) pass: for a large
+ * matrix-vector product it reads the whole matrix a second time, as much
+ * memory traffic as the product itself.
+ *
+ * `magnitude` is the largest absolute value, or NaN/inf if there is one.
  */
 static double magnitude(const double *values, int64_t count) {
     /* IEEE float64's absolute bit patterns have the same order as magnitudes.
@@ -114,10 +135,19 @@ bool pyib_numpy_blas_matmul(double *out, const double *a, const double *b,
         (double)rows * (double)columns * (double)k < 32768) return false;
     initialize();
     if (!dgemm || (dot && !ddot) || (vector && !dgemv)) return false;
-    double amax = magnitude(a, rows * k), bmax = magnitude(b, k * columns);
-    if (!isfinite(amax) || !isfinite(bmax)) return false;
-    if (amax > 1 && bmax > (DBL_MAX / (double)k) / amax) return false;
-    if (amax <= 1 && bmax > DBL_MAX / (double)k) return false;
+    if (!ieee_propagation) {
+        double amax = magnitude(a, rows * k), bmax = magnitude(b, k * columns);
+        if (!isfinite(amax) || !isfinite(bmax)) return false;
+        if (amax > 1 && bmax > (DBL_MAX / (double)k) / amax) return false;
+        if (amax <= 1 && bmax > DBL_MAX / (double)k) return false;
+    }
+    /* A single-threaded BLAS runs on this thread and may leave its own flags
+     * here. The output check below is what decides, so the call is made flag
+     * neutral: a finite result keeps none, and a non-finite one is recomputed
+     * natively, which raises its own. */
+    fexcept_t flags;
+    memset(&flags, 0, sizeof flags);
+    if (ieee_propagation) fegetexceptflag(&flags, FE_ALL_EXCEPT);
     /* CblasRowMajor=101, CblasNoTrans=111, CblasTrans=112, LP64 CBLAS ABI. */
     if (dot) {
         *out = ddot((int)k, a, 1, b, 1);
@@ -135,7 +165,10 @@ bool pyib_numpy_blas_matmul(double *out, const double *a, const double *b,
         dgemm(101, 111, b_transposed ? 112 : 111, (int)rows, (int)columns, (int)k, 1.0,
               a, (int)k, b, b_transposed ? (int)k : (int)columns, 0.0, out, (int)columns);
     }
-    return true;
+    if (!ieee_propagation) return true;
+    bool finite = isfinite(magnitude(out, rows * columns));
+    fesetexceptflag(&flags, FE_ALL_EXCEPT);
+    return finite;
 }
 
 /* ------------------------------------------------------------ vector exp */

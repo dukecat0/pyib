@@ -1546,7 +1546,18 @@ square products of 256/512/1024 took 4/32/260 ms against 1/15/189 ms native,
 and GPT-2's (16, 768) @ (768, 64) head projections 84 ms against 25 ms per
 forward pass (2026-11-24, WSL2, x86-64). Small matrices, unavailable libraries,
 nonfinite inputs and potentially overflowing contractions use the tiled native
-kernel.
+kernel. BLAS worker threads cannot report floating-point flags, so how a
+nonfinite or overflowing product is kept off BLAS depends on the library. For
+OpenBLAS the product runs first, and a NaN or inf anywhere in its output sends
+it to the native kernel, which recomputes it and raises the usual refusal; the
+call itself is made flag-neutral. This relies on the library carrying NaN and
+inf through every term, `x * 0` included, which was verified for OpenBLAS
+0.3.26 and which netlib's reference `dgemv` does not do. Every other library
+has both inputs scanned for their largest magnitude before the call. That
+scan is an extra full pass over the matrix: for GPT-2's (50257, 768) @ (768,)
+vocabulary product it made pyib 1.9x NumPy's time, and checking the output
+instead brought it to parity. `tests/numpy_support/check_backend.py` covers
+both guards.
 Both paths retain float64 precision; accumulation order can differ in
 the last few bits between backends. Numerical differential tests use a tolerance
 only for non-exact float64 contraction inputs; exactly representable, integer,

@@ -85,21 +85,53 @@ binary were copied to ext4 first (see the note in
 
 | Run | Time | Peak RSS |
 | --- | ---: | ---: |
-| CPython + NumPy 2.5.2, `OPENBLAS_NUM_THREADS=1` | 0.8–1.1 s | 1.01 GB |
-| CPython + NumPy 2.5.2, default threads | 0.9–2.1 s | 1.06 GB |
+| CPython + NumPy 2.5.2, `OPENBLAS_NUM_THREADS=1` | 0.80 s | 0.99 GB |
+| CPython + NumPy 2.5.2, default threads | 1.02 s | 1.03 GB |
 | transformers 5.24 + torch 2.15 CPU, float32 (2.0 s of it is `import`) | 2.8 s | n/a |
-| pyib executable | 1.75 s | 1.09 GB |
+| pyib executable, system OpenBLAS 0.3.26, `OPENBLAS_NUM_THREADS=1`, input scan | 0.92 s | 1.07 GB |
+| pyib executable, system OpenBLAS 0.3.26, default threads, input scan | 1.10 s | 1.09 GB |
+| pyib executable, no system BLAS (`PYIB_NUMPY_BACKEND=native`) | 1.71 s | 1.06 GB |
 | pyib executable, before the fixes below | 3.3 s | 1.12 GB |
 | pyib executable, before the fixes, with `h @ wte.T` | 5.7 s | 1.42 GB |
 
-pyib is still about 2x slower than CPython here. NumPy brings its own
-OpenBLAS, and this machine's only system BLAS is netlib's reference
-implementation. pyib now declines that library and runs its native kernels.
-Those kernels are competitive below about 256 wide but 10–20x behind OpenBLAS
-for large square products (1024: 189 ms native, 19 ms NumPy single-threaded).
-Installing OpenBLAS (`apt install libopenblas0-pthread`), which pyib loads
-automatically, is the next thing to measure. Loading weights is not the
-problem: 0.2 s in pyib, 0.37 s in CPython.
+Medians of 5 runs on an otherwise idle machine. pyib loads OpenBLAS by
+itself once it is installed (`apt install libopenblas0-pthread`). Single
+threaded and piece by piece, with the input scan described below:
+
+| Piece | pyib | NumPy |
+| --- | ---: | ---: |
+| 1024 x 1024 product | 17 ms | 18 ms |
+| Weight loading | 0.11 s | 0.20 s |
+| 11 scans of the 50,257 logits | 1 ms | 22 ms |
+| 432 head projections (one forward) | 11 ms | 7 ms |
+| 12 MLPs (one forward) | 62 ms | 38 ms |
+| 11 vocabulary products, (50257, 768) @ (768,) | 147 ms | 78 ms |
+
+pyib was at parity on large products and faster on loading and scalar loops,
+and lost only on BLAS calls whose cost is reading the weights. Before every
+BLAS call, `pyib_numpy_blas_matmul` scanned both inputs for their largest
+magnitude. That is the overflow guard which keeps floating-point warnings
+observable when BLAS worker threads cannot report them. For the vocabulary
+product it read the 309 MB table a second time.
+
+For OpenBLAS, the guard now checks the output instead: any NaN or inf there
+sends the product back to the native kernel, which recomputes it and raises
+the same refusal as before. That only holds for a library that carries NaN and
+inf through zero terms as IEEE arithmetic does, which netlib's reference
+`dgemv` does not. It was verified for OpenBLAS 0.3.26 before relying on it,
+and other libraries keep the input scan. NaN, inf, `inf * 0` and overflowing
+inputs give the same results and the same refusals on OpenBLAS (1 and 12
+threads) as on the native kernel.
+
+After the change, 15 alternating pyib/CPython pairs, single-threaded, put pyib
+at **0.93x CPython's time** (median per-pair ratio). Before, it was 1.15x.
+Those pairs ran while a game was using the machine. The ratio within each pair
+holds up, but the absolute times (about 1.0 s each) do not, so they are not in
+the table. The vocabulary products, measured the same way, went from 1.9x
+NumPy's time to parity (110–117 ms against 112–113 ms).
+
+Without a system BLAS, the native kernels are competitive below about 256
+wide and 10x behind OpenBLAS on large products (1024: 189 ms).
 
 What this example found and fixed in the compiler and runtime, timed at GPT-2's
 real shapes:
@@ -110,6 +142,7 @@ real shapes:
 | `h @ wte.T` gathered a 309 MB transposed copy per call; now read in place | 5.7 s whole run | 1.75 s |
 | Matrix-vector products ran a scalar edge loop; now a 16-lane dot per row, or `dgemv` | 28 ms per call | 9 ms (NumPy: 14 ms) |
 | `libblas.so.3` was netlib's reference BLAS; now used only if it is OpenBLAS, BLIS or MKL | 84 ms head projections per forward | 25 ms |
+| BLAS calls scanned both inputs first; OpenBLAS's output is checked instead | 1.15x CPython whole run | 0.93x |
 
 Multithreaded BLAS also loses at these sizes: NumPy is often faster with one
 thread. pyib's BLAS follows the library's own thread settings.
@@ -162,8 +195,10 @@ The reachable target is the one this example starts on: Hugging Face
 checkpoints and tokenizers read and run natively, with `convert.py` removed one
 row at a time. In order of what it unlocks:
 
-1. Speed: re-time against an installed OpenBLAS. Without one, the native
-   GEMM kernel needs cache blocking and packing to approach it at large sizes.
+1. Speed: re-time on an idle machine. Check that the output-check guard is
+   safe on Accelerate, BLIS and MKL before extending it to them. Without a
+   system BLAS, the native GEMM kernel needs cache blocking and packing to
+   approach OpenBLAS at large sizes.
 2. `json`, `struct`/`int.from_bytes`, `np.frombuffer` and float32, so the
    program reads `config.json` and `model.safetensors` itself.
 3. The NumPy indexing family (other axes, transpose permutations, fancy
