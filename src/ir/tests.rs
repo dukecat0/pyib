@@ -3608,3 +3608,55 @@ fn list_length_and_same_kind_stores_preserve_element_facts() {
         assert_eq!(infer_tags(&func).tag(read), expected);
     }
 }
+
+/// `w[:, a:b]` as CPython 3.12 emits it: two `BUILD_SLICE`s, a `BUILD_TUPLE`
+/// of them, then the subscript.
+fn multi_axis_index(store: bool) -> crate::compiler::CodeUnit {
+    let mut ops = vec![instruction("LOAD_FAST").val(json!("w"))];
+    if store {
+        ops.insert(0, instruction("LOAD_FAST").val(json!("v")));
+    }
+    ops.extend([
+        instruction("LOAD_CONST").val(json!(null)),
+        instruction("LOAD_CONST").val(json!(null)),
+        instruction("BUILD_SLICE").count(2),
+        instruction("LOAD_FAST").val(json!("a")),
+        instruction("LOAD_FAST").val(json!("b")),
+        instruction("BUILD_SLICE").count(2),
+        instruction("BUILD_TUPLE").count(2),
+    ]);
+    if store {
+        ops.push(instruction("STORE_SUBSCR"));
+        ops.push(instruction("LOAD_CONST").val(json!(null)));
+    } else {
+        ops.push(instruction("BINARY_SUBSCR"));
+    }
+    ops.push(instruction("RETURN_VALUE"));
+    function("f", ops).with_params(&["w", "a", "b", "v"])
+}
+
+#[test]
+fn a_tuple_of_slices_lowers_to_one_index_tuple() {
+    let func = lower_unit(&multi_axis_index(false), &no_functions(), &no_classes(), &symbols())
+        .expect("should lower");
+    verify_func(&func).expect("should verify");
+    let insts: Vec<&Inst> = func.blocks.iter().flat_map(|block| block.insts.iter()).collect();
+    let index = insts
+        .iter()
+        .find_map(|inst| match inst {
+            Inst::IndexTuple { items, slices, .. } => Some((items.len(), slices.clone())),
+            _ => None,
+        })
+        .expect("an IndexTuple");
+    assert_eq!(index, (6, vec![true, true]));
+    // Neither the tuple nor a lone slice survives as a value of its own.
+    assert!(!insts.iter().any(|inst| matches!(inst, Inst::BuildSeq { .. } | Inst::Slice { .. })));
+    assert!(print_func(&func).contains("[%"), "{}", print_func(&func));
+}
+
+#[test]
+fn assigning_through_a_multi_axis_slice_is_refused() {
+    let error = lower_unit(&multi_axis_index(true), &no_functions(), &no_classes(), &symbols())
+        .expect_err("a store through the placeholder would write element zero");
+    assert!(format!("{error:?}").contains("multi-axis slice"), "{error:?}");
+}

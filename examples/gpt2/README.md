@@ -6,9 +6,12 @@ compiles to a standalone executable with no Python interpreter in it. Its
 next-token logits and greedy continuation are checked against CPython + NumPy
 running the same file, and against `transformers`' `GPT2LMHeadModel` itself.
 
-This is phase 0 of Hugging Face support: it runs a real model by moving
-everything pyib cannot do yet into a one-time CPython conversion step. It does
-not import `transformers`, and nothing here is a step towards that; `transformers`
+The compiled program reads the weights straight from the checkpoint's
+`model.safetensors` through `safetensors.numpy.load_file`, which is native in
+pyib, and splits the fused attention projection per head with `qkv[:, a:b]`,
+as transformers does. What it cannot do yet -- read `config.json` and tokenize
+the prompt -- happens once in a small CPython step, `prepare.py`. It does not
+import `transformers`, and nothing here is a step towards that; `transformers`
 is built on torch, a prebuilt C++ extension that pyib's native model rules out
 (see [What remains](#what-remains)).
 
@@ -16,16 +19,20 @@ is built on torch, a prebuilt C++ extension that pyib's native model rules out
 
 | File | Runs under | Job |
 | --- | --- | --- |
-| `convert.py` | CPython + NumPy | Reads `config.json`, `model.safetensors`, `vocab.json`, `merges.txt`; writes `config.txt`, `prompt.txt` and one float64 `.npy` per tensor |
-| `gpt2.py` | CPython **and** pyib | The model. Prints the top-10 next tokens and a 10-token greedy continuation |
+| `prepare.py` | CPython, standard library only | Reads `config.json`, `vocab.json`, `merges.txt`; writes `config.txt` and `prompt.txt` |
+| `gpt2.py` | CPython **and** pyib | The model. Loads `model.safetensors`, prints the top-10 next tokens and a 10-token greedy continuation |
 | `make_synthetic.py` | CPython + NumPy | A small random checkpoint in the Hub's exact file format, for testing without the download |
-| `../../tests/gpt2_compare.py` | CPython | Converts, runs every mode and diffs them |
+| `../../tests/gpt2_compare.py` | CPython | Prepares, runs every mode and diffs them |
 
-`convert.py` needs NumPy and nothing from the Hugging Face stack: a safetensors
-file is an 8-byte header length, a JSON header and raw bytes, so it is parsed
-with `struct`, `json` and `np.memmap`. The byte-level BPE tokenizer is the
-GPT-2 algorithm in plain Python; it uses the `regex` module when installed and
-an equivalent stdlib pattern otherwise.
+The byte-level BPE tokenizer in `prepare.py` is the GPT-2 algorithm in plain
+Python; it uses the `regex` module when installed and an equivalent stdlib
+pattern otherwise.
+
+Under CPython, `gpt2.py` needs NumPy and the `safetensors` package. That
+package returns float32 tensors as float32, while pyib -- which has no float32
+yet -- widens them to float64, so the two runs compute at different precisions.
+`gpt2_compare.py` therefore gives the CPython run the pure-Python reader that
+`tests/fuzz_safetensors.py` holds pyib to, which widens the same way.
 
 ## Run it
 
@@ -37,10 +44,10 @@ for f in config.json vocab.json merges.txt model.safetensors; do
 done
 cd -
 
-python3.12 examples/gpt2/convert.py ~/gpt2 ~/gpt2-npy --prompt "Hello, my dog is cute"
-python3.12 examples/gpt2/gpt2.py ~/gpt2-npy                     # CPython + NumPy
-./target/release/pyib --jit examples/gpt2/gpt2.py ~/gpt2-npy    # pyib JIT
-./target/release/pyib examples/gpt2/gpt2.py ~/gpt2-bin && ~/gpt2-bin ~/gpt2-npy
+python3.12 examples/gpt2/prepare.py ~/gpt2 ~/gpt2-prep --prompt "Hello, my dog is cute"
+python3.12 examples/gpt2/gpt2.py ~/gpt2 ~/gpt2-prep                     # CPython (float32 weights)
+./target/release/pyib --jit examples/gpt2/gpt2.py ~/gpt2 ~/gpt2-prep    # pyib JIT
+./target/release/pyib examples/gpt2/gpt2.py ~/gpt2-bin && ~/gpt2-bin ~/gpt2 ~/gpt2-prep
 ```
 
 The differential check, on a synthetic checkpoint (no download) or the real one:
@@ -57,15 +64,15 @@ with a message when torch or transformers is not installed.
 ## What it produced
 
 GPT-2 124M from `openai-community/gpt2`, prompt `"Hello, my dog is cute"`,
-2026-11-24, WSL2 on a 12-thread x86-64:
+2026-11-25, WSL2 on a 12-thread x86-64, weights read from `model.safetensors`:
 
 ```
 prompt 'Hello, my dog is cute' -> 15496 11 616 3290 318 13779
 text: "Hello, my dog is cute. I'm not sure if she's a puppy"
 hf: tokenizer agrees on 'Hello, my dog is cute'
-hf: match, worst relative difference 1.481432838410342e-15
-jit: match, worst relative difference 3.248503184707146e-15
-aot: match, worst relative difference 2.165668789804764e-15
+hf: match, worst relative difference 2.036970152814219e-15
+jit: match, worst relative difference 3.728578809988564e-16
+aot: match, worst relative difference 5.414171974511909e-16
 PASS
 ```
 
@@ -130,6 +137,17 @@ holds up, but the absolute times (about 1.0 s each) do not, so they are not in
 the table. The vocabulary products, measured the same way, went from 1.9x
 NumPy's time to parity (110–117 ms against 112–113 ms).
 
+Reading `model.safetensors` directly, with the fused `c_attn` product sliced
+per head, the pyib executable takes **0.89 s**. The committed
+`.npy`/per-head version of the script under CPython also takes 0.89 s (median
+per-pair ratio 0.97, 9 alternating single-threaded pairs on an idle machine,
+2026-11-25). Loading costs 0.13 s from safetensors against 0.11 s from
+per-tensor `.npy` files, and peak memory is 1.2 GB. The two runs do slightly
+different work: pyib does one (T, 768) @ (768, 2304) product per layer and
+slices it, where the `.npy` version does 36 per-head products. Under CPython,
+the pure-Python reader `gpt2_compare.py` uses copies the whole file (2.5 GB
+peak, 1.29 s), so it is a correctness reference, not a speed one.
+
 Without a system BLAS, the native kernels are competitive below about 256
 wide and 10x behind OpenBLAS on large products (1024: 189 ms).
 
@@ -150,16 +168,25 @@ thread. pyib's BLAS follows the library's own thread settings.
 ## Where the code is shaped by the compiler
 
 Each workaround below names the gap behind it. Together they are the work
-list for running a Hugging Face model without `convert.py`.
+list for running a Hugging Face model with nothing but the compiled program.
 
-**Done in `convert.py`, because the compiled program cannot do it:**
+**Done in `prepare.py`, because the compiled program cannot do it:**
 
 | Step | Missing in pyib |
 | --- | --- |
-| Parse `config.json` and the safetensors header | `json` and `struct` modules, `int.from_bytes`, `np.frombuffer` |
-| Store float32 | the float32 dtype: everything is converted to float64, so the weights take 1 GB |
-| Split the fused `c_attn` (768, 2304) weight into per-head q/k/v | slicing a non-leading axis (`w[:, a:b]`), `transpose(0, 2, 1, 3)` |
+| Read `config.json` | the `json` module |
 | Tokenize the prompt (byte-level BPE) | `str.encode`, `bytes(...)`, keyword arguments to built-ins (`min(key=)`; `sorted(key=len)` fails with a misleading "call has too few arguments"), `re` lookahead (`\s+(?!\S)`) |
+
+**No longer workarounds.** Earlier versions converted the checkpoint to one
+`.npy` per tensor and split `c_attn` into per-head matrices on the CPython
+side. Neither was needed. `load_file` was already native (the first version of
+this README wrongly listed it as a gap), and slicing a non-leading axis --
+`qkv[:, a:b]` -- now compiles to a view (`Inst::IndexTuple`). Slicing an
+untyped value such as a `load_file` tensor (`wpe[0:T]`) now takes the array
+path too; before, it reached the list machinery.
+
+**Still converted, inside the program:** float32 tensors load as float64,
+since there is no float32 dtype. The weights take 1 GB rather than 0.5 GB.
 
 **In `gpt2.py` itself:**
 
@@ -179,8 +206,12 @@ list for running a Hugging Face model without `convert.py`.
 - **The embedding lookup is `np.stack([wte[t] for t in tokens])`.** There is
   no list-of-ints (fancy) indexing.
 - **Top-k is a scan.** There is no `np.argmax` or `np.argsort`.
-- **No KV cache.** Each new token recomputes the whole prefix, because
-  appending along a non-leading axis is not available.
+- **No KV cache.** Each new token recomputes the whole prefix. Reading a
+  cache's slices works now; growing one needs `np.concatenate` along axis 0
+  of a per-head cache, which exists, or slice assignment, which does not.
+- **Heads are a loop with `np.concatenate`.** transformers reshapes to
+  (T, heads, d_head) and transposes; `transpose(0, 2, 1, 3)` is not
+  available, so each head's columns are sliced and the results joined.
 
 ## What remains
 
@@ -191,17 +222,17 @@ library also leans on runtime machinery pyib has not reached even for Rich:
 lazy modules with `__getattr__`, `importlib`, `getattr`/`setattr`, `**kwargs`
 configs and `inspect`.
 
-The reachable target is the one this example starts on: Hugging Face
-checkpoints and tokenizers read and run natively, with `convert.py` removed one
+The reachable target is the one this example works towards: Hugging Face
+checkpoints and tokenizers read and run natively, with `prepare.py` removed one
 row at a time. In order of what it unlocks:
 
-1. Speed: re-time on an idle machine. Check that the output-check guard is
+1. The `json` module, so the program reads `config.json` itself. Then float32,
+   which halves the weights' memory and BLAS time.
+2. The rest of the NumPy indexing family: transpose permutations, fancy
+   indexing (`wte[ids]`), slice assignment, which also give a KV cache.
+3. `np.tanh`, `np.where`, `np.tril`, `np.argmax`, `np.maximum` and `np.var`.
+4. The tokenizer's string and `re` pieces, and calls through module attributes.
+5. Speed: re-time on an idle machine. Check that the output-check guard is
    safe on Accelerate, BLIS and MKL before extending it to them. Without a
    system BLAS, the native GEMM kernel needs cache blocking and packing to
    approach OpenBLAS at large sizes.
-2. `json`, `struct`/`int.from_bytes`, `np.frombuffer` and float32, so the
-   program reads `config.json` and `model.safetensors` itself.
-3. The NumPy indexing family (other axes, transpose permutations, fancy
-   indexing), which also enables a KV cache.
-4. `np.tanh`, `np.where`, `np.tril`, `np.argmax`, `np.maximum` and `np.var`.
-5. The tokenizer's string and `re` pieces, and calls through module attributes.

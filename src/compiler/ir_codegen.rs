@@ -3513,6 +3513,8 @@ fn inst_can_allocate(tags: &ir::tags::TagInfo, inst: &ir::Inst) -> bool {
         | ir::Inst::FormatValue { .. }
         | ir::Inst::BuildString { .. }
         | ir::Inst::Slice { .. }
+        // A view is a fresh descriptor row.
+        | ir::Inst::IndexTuple { .. }
         // `raise ValueError` with no call constructs an instance at the site.
         | ir::Inst::Raise { .. }
         // A call to anything but a proved-non-allocating builtin may allocate
@@ -7988,6 +7990,23 @@ fn emit_inst<'ctx>(
         // `xs[a:b]`. Step is always 1 and never omitted: `BINARY_SLICE` is the
         // two-bound form, and a third bound comes through `BUILD_SLICE`, which
         // the lowerer does not accept.
+        ir::Inst::IndexTuple { dst, container, items, slices } => {
+            let source = lookup(values, *container, &func.name)?;
+            if !matches!(tags.tag(*container), ir::tags::Tag::Array | ir::tags::Tag::Top | ir::tags::Tag::Bottom) {
+                return Err(format!(
+                    "{}: indexing with a slice and another axis needs an ndarray",
+                    func.name
+                ));
+            }
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                let value = lookup(values, *item, &func.name)?;
+                refuse_bigint(state, value, "an index")?;
+                parts.push(value);
+            }
+            let result = emit_array_index_parts(state, source, &parts, slices)?;
+            values.insert(*dst, result);
+        }
         ir::Inst::Slice {
             dst,
             container,
@@ -8066,6 +8085,9 @@ fn emit_inst<'ctx>(
                         .ok_or_else(|| "pyib_str_slice returned void".to_owned())?
                         .into_float_value();
                     RuntimeValue::new(id, tag_const(state, TAG_STRING))
+                }
+                ir::tags::Tag::Top | ir::tags::Tag::Bottom if state.uses_arrays() => {
+                    emit_untyped_slice(state, scratch, &instruction, source, operands)?
                 }
                 _ => emit_list_slice_operands(state, scratch, &instruction, source, operands)?,
             };

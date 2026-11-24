@@ -3,8 +3,9 @@ CPython + NumPy, pyib's JIT and a pyib executable, and optionally by
 transformers itself.
 
 With no --checkpoint it builds a small random checkpoint in the Hub's own file
-format (examples/gpt2/make_synthetic.py), so the whole path -- safetensors
-parse, conversion, compiled inference -- is checked without a download. Point
+format (examples/gpt2/make_synthetic.py), so the whole path -- prepare.py,
+loading model.safetensors, compiled inference -- is checked without a
+download. Point
 --checkpoint at a real GPT-2 directory (config.json, model.safetensors,
 vocab.json, merges.txt) to run the 124M model.
 
@@ -19,22 +20,25 @@ NumPy's (DESIGN.md#matrix-products).
 
 The `hf` mode runs transformers' GPT2LMHeadModel on the original checkpoint,
 in float64 so it is held to the same tolerance. It checks what the other modes
-cannot: that gpt2.py and convert.py are GPT-2 and not merely self-consistent.
+cannot: that gpt2.py and prepare.py are GPT-2 and not merely self-consistent.
 It needs torch and transformers, and is skipped with a message when they are
 not importable.
 """
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
+from fuzz_safetensors import REFERENCE as SAFETENSORS_REFERENCE
+
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "examples" / "gpt2"
 SCRIPT = EXAMPLE / "gpt2.py"
-CONVERT = EXAMPLE / "convert.py"
+PREPARE = EXAMPLE / "prepare.py"
 SYNTHETIC = EXAMPLE / "make_synthetic.py"
 PYIB = ROOT / "target" / "release" / "pyib"
 
@@ -48,8 +52,8 @@ TOLERANCE = 1e-9
 PROMPT = "Hello, my dog is cute"
 
 
-def run(command, label, timeout=1800):
-    result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=timeout)
+def run(command, label, timeout=1800, env=None):
+    result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=timeout, env=env)
     if result.returncode != 0:
         print(label + ": exited " + str(result.returncode))
         if result.stderr.strip():
@@ -110,7 +114,7 @@ def compare(reference, candidate, label):
     return (ok, worst)
 
 
-def hf_reference(checkpoint, converted):
+def hf_reference(checkpoint, prepared):
     """Run transformers' GPT2LMHeadModel in float64 and print the same lines as
     gpt2.py. Returns None when torch or transformers is missing."""
     try:
@@ -119,14 +123,14 @@ def hf_reference(checkpoint, converted):
     except ImportError as error:
         print("hf: skipped (" + str(error) + ")")
         return None
-    fields = (converted / "config.txt").read_text().split()
-    prompt = [int(i) for i in (converted / "prompt.txt").read_text().split()]
+    fields = (prepared / "config.txt").read_text().split()
+    prompt = [int(i) for i in (prepared / "prompt.txt").read_text().split()]
     if (checkpoint / "vocab.json").exists() and (checkpoint / "merges.txt").exists():
         from transformers import GPT2TokenizerFast
 
         expected = GPT2TokenizerFast.from_pretrained(str(checkpoint))(PROMPT)["input_ids"]
         if expected != prompt:
-            print("hf: convert.py tokenized the prompt as " + str(prompt) + ", transformers as " + str(expected))
+            print("hf: prepare.py tokenized the prompt as " + str(prompt) + ", transformers as " + str(expected))
             return "tokenizer mismatch\n"
         print("hf: tokenizer agrees on " + repr(PROMPT))
     model =GPT2LMHeadModel.from_pretrained(str(checkpoint), torch_dtype=torch.float64)
@@ -134,7 +138,7 @@ def hf_reference(checkpoint, converted):
     n_ctx = int(fields[11])
     lines = [
         "config " + fields[3] + "L " + fields[5] + "H n_embd=" + fields[7] + " vocab=" + fields[9],
-        "tensors " + str(4 + int(fields[3]) * (10 + 6 * int(fields[5]))),
+        "tensors " + str(4 + int(fields[3]) * 12),
         "prompt " + " ".join(str(i) for i in prompt),
     ]
     with torch.no_grad():
@@ -187,7 +191,7 @@ def main():
     parser.add_argument("--modes", default="cpython,jit,aot,hf",
                         help="comma-separated subset of cpython,jit,aot,hf (cpython always runs)")
     parser.add_argument("--work", type=Path,
-                        help="keep converted tensors here instead of a temporary directory")
+                        help="keep prepared files here instead of a temporary directory")
     args = parser.parse_args()
     modes = [m.strip() for m in args.modes.split(",") if m.strip()]
     if ("jit" in modes or "aot" in modes) and not PYIB.exists():
@@ -202,14 +206,26 @@ def main():
             checkpoint = work / "synthetic"
             if run([sys.executable, str(SYNTHETIC), str(checkpoint)], "make_synthetic") is None:
                 return 1
-        converted = work / "converted"
-        made = run([sys.executable, str(CONVERT), str(checkpoint), str(converted), "--prompt", PROMPT],
-                   "convert")
+        prepared = work / "prepared"
+        made = run([sys.executable, str(PREPARE), str(checkpoint), str(prepared), "--prompt", PROMPT],
+                   "prepare")
         if made is None:
             return 1
         print(made.rstrip())
 
-        reference_text = run([sys.executable, str(SCRIPT), str(converted)], "cpython")
+        # The CPython run reads model.safetensors through the pure-Python
+        # reader fuzz_safetensors.py checks pyib against, not the installed
+        # package: the package hands back float32 for F32 tensors, so the
+        # reference would compute in float32 while pyib -- which has no float32
+        # -- computes in float64, and they would differ by far more than the
+        # tolerance. The reader widens F32 exactly as pyib does.
+        shim = scratch / "shim" / "safetensors"
+        shim.mkdir(parents=True)
+        (shim / "__init__.py").write_text("")
+        (shim / "numpy.py").write_text(SAFETENSORS_REFERENCE)
+        reference_env = dict(os.environ, PYTHONPATH=str(scratch / "shim"))
+        reference_text = run([sys.executable, str(SCRIPT), str(checkpoint), str(prepared)], "cpython",
+                             env=reference_env)
         if reference_text is None:
             return 1
         reference = parse(reference_text, "cpython")
@@ -231,17 +247,17 @@ def main():
                 failures.append(label)
 
         if "hf" in modes:
-            hf_text = hf_reference(checkpoint, converted)
+            hf_text = hf_reference(checkpoint, prepared)
             if hf_text is not None:
                 check("hf", hf_text)
         if "jit" in modes:
-            check("jit", run([str(PYIB), "--jit", str(SCRIPT), str(converted)], "jit"))
+            check("jit", run([str(PYIB), "--jit", str(SCRIPT), str(checkpoint), str(prepared)], "jit"))
         if "aot" in modes:
             binary = scratch / "gpt2"
             if run([str(PYIB), str(SCRIPT), str(binary)], "aot build") is None:
                 failures.append("aot")
             else:
-                check("aot", run([str(binary), str(converted)], "aot"))
+                check("aot", run([str(binary), str(checkpoint), str(prepared)], "aot"))
 
     if failures:
         print("FAIL: " + ", ".join(failures))

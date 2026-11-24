@@ -47,6 +47,10 @@ def use_dict(weights):
     print(m.T)
     print(m.shape, v.shape, m.ndim, v.size, m.dtype)
     print(np.sum(m.T @ m))
+    # Slicing branches on the runtime tag as well: an array slice is a view,
+    # not a list row; and a slice with another axis needs no type at all.
+    print(m[0:1], v[1:], v[::2], m[1:][0])
+    print(m[:, 1:], m[1, :2], m[:, ::2].shape)
 
 
 for flag in (True, False):

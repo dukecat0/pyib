@@ -49,7 +49,8 @@ Set these when compiling, e.g. `PYIB_STRICT=1 ./target/release/pyib app.py app`.
 
 `import numpy as np` compiles to pyib's own arrays. NumPy does not need to be
 installed, to compile or to run. Supported: array creation, arithmetic and broadcasting,
-`matmul`, reductions, the common ufuncs, `concatenate`/`stack`, and `np.load`.
+`matmul`, reductions, the common ufuncs, `concatenate`/`stack`, `np.load`, and
+slicing views on any axes (`a[1:3]`, `w[:, 2:4]`, `x[i, ::2]`; positive steps).
 
 Load data saved by real NumPy:
 

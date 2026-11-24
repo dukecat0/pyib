@@ -1521,6 +1521,14 @@ fn escaping_values_with_aliases(
                 Inst::Slice { dst, container, .. } if tags.tag(*container) == Tag::Array => {
                     views.push((*container, *dst));
                 }
+                // `w[:, a:b]` is always a view, of an array or -- for an
+                // untyped container, such as a `load_file` dict value -- of
+                // whatever the runtime check finds is one. Recorded for any
+                // container: claiming an alias costs a report, missing one
+                // frees a buffer the view still reads.
+                Inst::IndexTuple { dst, container, .. } => {
+                    views.push((*container, *dst));
+                }
                 // `grid[1]` is a row *view* of a 2-D array. On a 1-D array the
                 // same syntax reads an element, which aliases nothing -- the
                 // pair is recorded either way, because which one it is depends

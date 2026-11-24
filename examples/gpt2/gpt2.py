@@ -1,8 +1,8 @@
 """GPT-2 inference on a real Hugging Face checkpoint, inside pyib's subset.
 
-    python3.12 examples/gpt2/convert.py <hf checkpoint dir> /tmp/gpt2-npy
-    python3.12 examples/gpt2/gpt2.py /tmp/gpt2-npy                # CPython + NumPy
-    ./target/release/pyib --jit examples/gpt2/gpt2.py /tmp/gpt2-npy
+    python3.12 examples/gpt2/prepare.py <checkpoint> /tmp/gpt2-prep
+    python3.12 examples/gpt2/gpt2.py <checkpoint> /tmp/gpt2-prep        # CPython
+    ./target/release/pyib --jit examples/gpt2/gpt2.py <checkpoint> /tmp/gpt2-prep
 
 The same file is the implementation and its own reference, as in
 examples/transformer: CPython runs it on real NumPy, pyib compiles it to native
@@ -15,9 +15,11 @@ LayerNorm -> tanh-GELU MLP -> residual, a final LayerNorm, and logits from the
 tied embedding matrix. Classes mirror the HF module tree (GPT2Model, GPT2Block,
 GPT2Attention, GPT2MLP) and tensors keep their HF names.
 
-Everything is float64 -- pyib has no float32 -- and convert.py has already
-split the fused c_attn projection into per-head q/k/v matrices, because the
-compiled program cannot slice a non-leading axis. README.md lists every such
+The weights come straight from the checkpoint's model.safetensors, through
+safetensors.numpy.load_file -- native in pyib, the real package under CPython.
+float32 tensors load as float64, since pyib has no float32 yet. prepare.py
+supplies the two things the program cannot read for itself yet: config.json
+(no json module) and the tokenized prompt. README.md lists every such
 workaround and what would remove it.
 """
 
@@ -25,6 +27,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+from safetensors.numpy import load_file
 
 FORMAT = "pyib-gpt2"
 VERSION = "1"
@@ -57,7 +60,7 @@ def read_text(path):
 def load_config(directory):
     parts = read_text(directory / "config.txt").split()
     if len(parts) != 14 or parts[0] != FORMAT or parts[1] != VERSION:
-        raise ValueError("not a pyib-gpt2 version 1 directory; run convert.py")
+        raise ValueError("not a pyib-gpt2 version 1 directory; run prepare.py")
     names = ["n_layer", "n_head", "n_embd", "vocab", "n_ctx", "eps"]
     for i in range(6):
         if parts[2 + 2 * i] != names[i]:
@@ -71,15 +74,26 @@ def load_prompt(directory):
 
 
 class Loader:
-    """Reads one HF-named .npy tensor at a time from a converted directory."""
+    """Hands out a checkpoint's tensors by their HF names.
 
-    def __init__(self, directory):
-        self.directory = directory
+    GPT2LMHeadModel checkpoints prefix every name with `transformer.`; the ones
+    on the Hub for openai-community/gpt2 do not. Both work. Only a tied output
+    head is implemented, which is GPT-2's: an `lm_head.weight` of its own is
+    refused rather than ignored.
+    """
+
+    def __init__(self, path):
+        self.weights = load_file(str(path))
+        self.prefix = ""
+        if "transformer.wte.weight" in self.weights:
+            self.prefix = "transformer."
+        if "lm_head.weight" in self.weights:
+            raise ValueError("an untied lm_head.weight is not supported")
         self.count = 0
 
     def get(self, name):
         self.count += 1
-        return np.load(self.directory / (name + ".npy"))
+        return self.weights[self.prefix + name]
 
 
 class LayerNorm:
@@ -107,23 +121,26 @@ class Linear:
 
 
 class GPT2Attention:
+    """One fused projection to q, k and v, as HF stores and runs it, then each
+    head's columns sliced out of the (T, 3 * n_embd) result."""
+
     def __init__(self, loader, prefix, config):
-        self.q = []
-        self.k = []
-        self.v = []
-        for head in range(config.n_head):
-            self.q.append(Linear(loader, prefix + ".q." + str(head)))
-            self.k.append(Linear(loader, prefix + ".k." + str(head)))
-            self.v.append(Linear(loader, prefix + ".v." + str(head)))
+        self.c_attn = Linear(loader, prefix + ".c_attn")
         self.c_proj = Linear(loader, prefix + ".c_proj")
+        self.n_head = config.n_head
+        self.n_embd = config.n_embd
+        self.d_head = config.d_head
         self.scale = config.scale
 
     def forward(self, x, mask):
+        qkv = self.c_attn.forward(x)
         heads = []
-        for head in range(len(self.q)):
-            q = self.q[head].forward(x)
-            k = self.k[head].forward(x)
-            v = self.v[head].forward(x)
+        for head in range(self.n_head):
+            lo = head * self.d_head
+            hi = lo + self.d_head
+            q = qkv[:, lo:hi]
+            k = qkv[:, self.n_embd + lo:self.n_embd + hi]
+            v = qkv[:, 2 * self.n_embd + lo:2 * self.n_embd + hi]
             scores = np.matmul(q, k.T) * self.scale + mask
             heads.append(np.matmul(softmax_rows(scores), v))
         return self.c_proj.forward(np.concatenate(heads, axis=1))
@@ -151,8 +168,8 @@ class GPT2Block:
 
 
 class GPT2LMHeadModel:
-    def __init__(self, directory, config):
-        loader = Loader(directory)
+    def __init__(self, checkpoint, config):
+        loader = Loader(checkpoint / "model.safetensors")
         self.config = config
         self.wte = loader.get("wte.weight")
         self.wpe = loader.get("wpe.weight")
@@ -244,16 +261,17 @@ def join_ids(ids):
 
 
 def main():
-    if len(sys.argv) < 2:
-        sys.stderr.write("usage: gpt2.py <directory written by convert.py>\n")
+    if len(sys.argv) < 3:
+        sys.stderr.write("usage: gpt2.py <checkpoint dir> <directory written by prepare.py>\n")
         return
-    directory = Path(sys.argv[1])
-    if not (directory / "config.txt").exists():
-        sys.stderr.write("missing " + str(directory / "config.txt") + "; run convert.py first\n")
+    checkpoint = Path(sys.argv[1])
+    prepared = Path(sys.argv[2])
+    if not (prepared / "config.txt").exists():
+        sys.stderr.write("missing " + str(prepared / "config.txt") + "; run prepare.py first\n")
         return
-    config = load_config(directory)
-    prompt = load_prompt(directory)
-    model = GPT2LMHeadModel(directory, config)
+    config = load_config(prepared)
+    prompt = load_prompt(prepared)
+    model = GPT2LMHeadModel(checkpoint, config)
 
     print("config " + str(config.n_layer) + "L " + str(config.n_head) + "H n_embd="
           + str(config.n_embd) + " vocab=" + str(config.vocab_size))

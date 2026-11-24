@@ -369,6 +369,14 @@ struct Lowering<'a> {
     /// that goes anywhere *other* than straight into a subscript is refused
     /// rather than silently read as a number.
     pending_slice: Option<(ValueId, PendingSlice)>,
+    /// Every `BUILD_SLICE` placeholder in this block, so a `BUILD_TUPLE` of
+    /// them -- the `w[:, a:b]` shape, where the slices are built one after
+    /// another and only then joined -- can recover each one's parts.
+    slice_parts: HashMap<ValueId, PendingSlice>,
+    /// A tuple index that holds at least one slice, by the placeholder pushed
+    /// in its place: the `items`/`slices` of the `IndexTuple` the subscript
+    /// after it becomes. Any other consumer of the placeholder is refused.
+    index_tuples: HashMap<ValueId, (Vec<ValueId>, Vec<bool>)>,
     /// Names this unit made a *cell* for, with `MAKE_CELL`.
     ///
     /// A cell is a one-element list living in the ordinary local slot of that
@@ -1298,6 +1306,8 @@ pub fn lower_unit(
         entry_callees,
         pending_kwnames: None,
         pending_slice: None,
+        slice_parts: HashMap::new(),
+        index_tuples: HashMap::new(),
         cells: HashSet::new(),
         pending_genexp: Vec::new(),
         iter_values: BTreeSet::new(),
@@ -1345,6 +1355,8 @@ pub fn lower_unit(
         // block, and one that tried to would be refused before reaching here.
         lowering.pending_kwnames = None;
         lowering.pending_slice = None;
+        lowering.slice_parts.clear();
+        lowering.index_tuples.clear();
         // Seeded rather than cleared: a call whose arguments contain a branch
         // has its callee pushed in one block and consumed in another.
         lowering.callees = match &lowering.entry_callees[index] {
@@ -3161,6 +3173,40 @@ fn lower_inst(
                 return Err(lowering.refuse(Some(instruction), "sequence has too few elements"));
             }
             let items = lowering.stack.split_off(lowering.stack.len() - count);
+            // `w[:, a:b]`: a tuple holding slice placeholders is an index,
+            // not a value. Nothing is built; the subscript after it takes the
+            // parts, three per axis.
+            if instruction.opname == "BUILD_TUPLE"
+                && items.iter().any(|item| lowering.slice_parts.contains_key(item))
+            {
+                let mut parts = Vec::with_capacity(items.len() * 3);
+                let mut slices = Vec::with_capacity(items.len());
+                for item in &items {
+                    match lowering.slice_parts.get(item) {
+                        Some(slice) => {
+                            parts.extend([slice.start, slice.end, slice.step]);
+                            slices.push(true);
+                        }
+                        None => {
+                            parts.extend([*item, *item, *item]);
+                            slices.push(false);
+                        }
+                    }
+                }
+                // The last slice of the tuple is still `pending_slice`; it is
+                // consumed here, not by the subscript that follows.
+                if lowering.pending_slice.as_ref().is_some_and(|(marker, _)| items.contains(marker)) {
+                    lowering.pending_slice = None;
+                }
+                let marker = lowering.func.new_value();
+                lowering.func.block_mut(block).insts.push(Inst::Const {
+                    dst: marker,
+                    value: Const::None,
+                });
+                lowering.index_tuples.insert(marker, (parts, slices));
+                lowering.push(marker);
+                return Ok(());
+            }
             let dst = lowering.func.new_value();
             lowering.func.block_mut(block).insts.push(Inst::BuildSeq {
                 dst,
@@ -3453,16 +3499,25 @@ fn lower_inst(
                 dst: marker,
                 value: Const::None,
             });
-            lowering.pending_slice = Some((
-                marker,
-                PendingSlice { start, end, step, start_none, end_none, step_none },
-            ));
+            let slice = PendingSlice { start, end, step, start_none, end_none, step_none };
+            lowering.pending_slice = Some((marker, slice));
+            lowering.slice_parts.insert(marker, slice);
             lowering.push(marker);
         }
         "BINARY_SUBSCR" => {
             let index = lowering.pop(instruction)?;
             let container = lowering.pop(instruction)?;
             let dst = lowering.func.new_value();
+            if let Some((items, slices)) = lowering.index_tuples.get(&index).cloned() {
+                lowering.func.block_mut(block).insts.push(Inst::IndexTuple {
+                    dst,
+                    container,
+                    items,
+                    slices,
+                });
+                lowering.push(dst);
+                return Ok(());
+            }
             // A `BUILD_SLICE` immediately before this one leaves its parts
             // rather than a value, and this is where they land.
             match lowering.pending_slice.take() {
@@ -3511,6 +3566,14 @@ fn lower_inst(
                         "a stepped slice assignment is not supported",
                     ));
                 }
+            }
+            // `w[:, 0] = v`, and the store half of `w[:, 0] += v`. The index is
+            // a placeholder, so storing through it would write element zero.
+            if lowering.index_tuples.contains_key(&index) {
+                return Err(lowering.refuse(
+                    Some(instruction),
+                    "assignment through a multi-axis slice is not supported",
+                ));
             }
             lowering.func.block_mut(block).insts.push(Inst::SetSubscript {
                 container,

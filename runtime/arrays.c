@@ -2281,6 +2281,54 @@ double pyib_array_index_tuple(double packed, int32_t count, const int64_t *indic
     return array_id_of(view);
 }
 
+/* `a[i, j:k, ::s]`: NumPy basic indexing with integers and slices, as a view.
+ *
+ * `count` axes are indexed from the front; the rest are kept whole. An integer
+ * (`slice[axis]` false, the index in `start[axis]`) selects one position and
+ * drops the axis. A slice keeps it, with `omitted[axis]` bits 1/2/4 marking an
+ * absent start/stop/step, clamped the way Python clamps a slice of a
+ * sequence. A negative step is refused, as the one-axis slice refuses it. */
+double pyib_array_basic_index(double packed, int32_t count, const bool *slice, const int64_t *start,
+                              const int64_t *stop, const int64_t *step, const uint8_t *omitted) {
+    int32_t id = array_index(packed);
+    int32_t rank = array_ndims[id];
+    if (count > rank) array_fail("array: too many indices");
+    int64_t offset = array_offsets[id];
+    int64_t shape[PYIB_ARRAY_MAX_NDIM], strides[PYIB_ARRAY_MAX_NDIM];
+    int32_t kept = 0;
+    for (int32_t axis = 0; axis < count; axis++) {
+        int64_t length = array_shapes[id][axis], stride = array_strides[id][axis];
+        if (!slice[axis]) {
+            int64_t index = start[axis];
+            if (index < 0) index += length;
+            if (index < 0 || index >= length) array_fail("array: index out of bounds");
+            offset += index * stride;
+            continue;
+        }
+        int64_t by = omitted[axis] & 4 ? 1 : step[axis];
+        if (by == 0) array_fail("slice step cannot be zero");
+        if (by < 0) array_fail("array: a negative slice step is not supported");
+        int64_t lo = omitted[axis] & 1 ? 0 : start[axis];
+        int64_t hi = omitted[axis] & 2 ? length : stop[axis];
+        if (lo < 0) { lo += length; if (lo < 0) lo = 0; } else if (lo > length) lo = length;
+        if (hi < 0) { hi += length; if (hi < 0) hi = 0; } else if (hi > length) hi = length;
+        shape[kept] = hi > lo ? (hi - lo + by - 1) / by : 0;
+        strides[kept] = stride * by;
+        offset += lo * stride;
+        kept++;
+    }
+    for (int32_t axis = count; axis < rank; axis++) {
+        shape[kept] = array_shapes[id][axis];
+        strides[kept] = array_strides[id][axis];
+        kept++;
+    }
+    int32_t view = array_new_view(id, kept);
+    memcpy(array_shapes[view], shape, (size_t)kept * sizeof shape[0]);
+    memcpy(array_strides[view], strides, (size_t)kept * sizeof strides[0]);
+    array_offsets[view] = offset;
+    return array_id_of(view);
+}
+
 double pyib_array_scalar_element(double packed, double index) {
     int32_t id = array_index(packed);
     int32_t result = array_new_at(array_dtypes[id], 0, 1, 0);

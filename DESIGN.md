@@ -1377,7 +1377,8 @@ In a program that uses arrays, arithmetic operators and `@` on such a value
 test the operands' runtime tags and send arrays to the same entry `np.add` uses;
 array attributes (`.T`, `.shape`, `.dtype`, ...) and methods (`.reshape`,
 `.sum`, `.copy`, ...) branch the same way, with other values keeping their own
-path. A method name another builtin also has (`copy` is a set's too) checks the
+path. So does a slice, `x[a:b]`: an array takes the array view, where before
+it reached the list machinery and was sliced as a list row. A method name another builtin also has (`copy` is a set's too) checks the
 tag before using that builtin, so a wrong type stops with a message instead of
 reading another table. Comparisons are the exception: the lattice types an
 untyped comparison as a bool, so one that meets an array at run time stops with
@@ -1474,13 +1475,26 @@ Shapes and element strides cover 64 axes. `.shape`, `.strides` (in bytes),
 without copying. `.reshape` accepts a shape tuple/list or separate dimensions,
 including one inferred `-1`. Compatible contiguous or strided blocks share
 storage; incompatible views are gathered into a copy. Positive-step slicing selects the leading axis.
+A tuple of integers and positive-step slices -- `w[:, a:b]`, `x[i, j:k, ::2]`
+-- is NumPy basic indexing and returns a view: an integer drops its axis, a
+slice keeps it clamped as Python clamps a sequence slice, and axes past the
+tuple are kept whole (`pyib_array_basic_index`). It lowers to one
+`Inst::IndexTuple`, three values per axis, and omitted bounds are recognised
+by their runtime `None` tag, so a `None` held in a variable is omitted too.
+Because the result is always a view or a stop, the container may be untyped
+(a `load_file` value) and is checked at run time; escape analysis records the
+view against its container. A negative step, a boolean or non-integer index,
+too many indices, and assignment through such an index (`w[:, 0] = v`) are
+refused by name. `tests/cases/numpy_multi_axis_slices.py` checks them against
+NumPy.
 All elementwise broadcasting aligns trailing axes, including singleton and
 empty dimensions. Array text retains NumPy's spacing, row wrapping and corner
 summaries at higher ranks.
 
 Structured, complex, object, float32 and other stored dtypes, newaxis/ellipsis,
-tuple slices, fancy indexing, custom transpose permutations, other linear algebra,
-and reductions with `initial`/`where` remain future families.
+negative-step and assigning slices, fancy indexing, custom transpose
+permutations, other linear algebra, and reductions with `initial`/`where`
+remain future families.
 Their shape or iterator behavior should get a dedicated shared operation rather
 than be squeezed into elementwise kernels.
 
@@ -2352,8 +2366,9 @@ then library breadth and measured performance.
   any comparison built on it inherits. Found while writing
   `tests/fuzz_numpy_fast_math.py`, which therefore takes its inputs from
   `.npy` files instead.
-- Extend indexing as a shared family: newaxis/ellipsis, tuple slices, negative
-  steps, fancy/boolean selection and row/fancy/boolean assignment as requested.
+- Extend indexing as a shared family: newaxis/ellipsis, negative steps,
+  fancy/boolean selection and row/slice/fancy/boolean assignment as requested.
+  Reading tuples of integers and slices is done (`Inst::IndexTuple`).
 - Add stored dtype families beyond bool/int8/int64/float16/float64, with explicit
   casting, scalar extraction and representation behavior. Structured/object and
   complex arrays require their own ownership/arithmetic contracts.

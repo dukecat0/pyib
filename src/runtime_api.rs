@@ -596,6 +596,7 @@ runtime_api! {
     fn pyib_array_element_number(id: F64, index: F64) -> F64;
     fn pyib_numpy_scalar_number(value: F64, tag: I32) -> F64;
     fn pyib_numpy_scalar_index(id: F64, index: F64, tag: I32) -> F64;
+    fn pyib_numpy_index_parts(id: F64, id_tag: I32, count: I32, slices: Ptr, values: Ptr, tags: Ptr) -> F64;
     fn pyib_numpy_scalar_set(id: F64, index: F64, tag: I32, value: F64, value_tag: I32) -> Void;
     fn pyib_numpy_binop_scalar(array: F64, value: F64, tag: I32, op: I32, left: Bool) -> F64;
     fn pyib_array_scalar_text(id: F64, repr: Bool, out: Ptr, cap: I32) -> I32;

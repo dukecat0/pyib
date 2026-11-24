@@ -3,7 +3,7 @@
 Produces `config.json` and `model.safetensors` exactly as a GPT-2 checkpoint
 on the Hub lays them out -- tensor names, Conv1D (in, out) weight shapes, the
 fused `c_attn` projection, the `attn.bias` causal-mask buffer -- but at a size
-that converts and runs in well under a second. It exists so that `convert.py`
+that loads and runs in well under a second. It exists so that `prepare.py`
 and `gpt2.py` can be checked end to end, by `tests/gpt2_compare.py`, on a
 machine that has not downloaded the real 548 MB checkpoint.
 

@@ -445,6 +445,22 @@ pub enum Inst {
         end_none: bool,
         step_none: bool,
     },
+    /// `array[i, a:b, ::c]`: a NumPy basic index of integers and slices,
+    /// at least one of them a slice (an all-integer tuple stays a `Subscript`
+    /// whose index is the tuple).
+    ///
+    /// Three values per axis in `items`, and `slices[axis]` says which shape
+    /// they have: a slice's start, end and step, or for an integer the index
+    /// three times over. Kept as two flat vectors rather than a vector of an
+    /// enum so the snapshot codec stays generated. An omitted bound is a
+    /// `None` value and is recognised by its runtime tag, so a `None` that
+    /// arrives through a variable is omitted too.
+    IndexTuple {
+        dst: ValueId,
+        container: ValueId,
+        items: Vec<ValueId>,
+        slices: Vec<bool>,
+    },
     /// `container[index] = value`.
     SetSubscript {
         container: ValueId,
@@ -1035,6 +1051,7 @@ impl Inst {
             | Inst::BuildSeq { dst, .. }
             | Inst::Subscript { dst, .. }
             | Inst::Slice { dst, .. }
+            | Inst::IndexTuple { dst, .. }
             | Inst::BuildMap { dst, .. }
             | Inst::BuildSet { dst, .. }
             | Inst::BuildConstKeyMap { dst, .. }
@@ -1179,6 +1196,11 @@ impl Inst {
             Inst::Subscript { container, index, .. } => vec![container, index],
             Inst::Slice { container, start, end, step, .. } => {
                 vec![container, start, end, step]
+            }
+            Inst::IndexTuple { container, items, .. } => {
+                let mut used = vec![container];
+                used.extend(items.iter_mut());
+                used
             }
             Inst::SetSubscript { container, index, value } => vec![container, index, value],
             Inst::SetSlice { container, start, end, value, .. } => {

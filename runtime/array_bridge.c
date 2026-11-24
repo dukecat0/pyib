@@ -241,6 +241,40 @@ static double tuple_index(double id, double index, int32_t tag) {
     }
     return pyib_array_index_tuple(id, count, indices);
 }
+/* `w[:, a:b]` from generated code: three tagged values per axis, a slice's
+ * start/stop/step or an integer repeated. Tags are checked here, where the
+ * table constants live; the view itself is `pyib_array_basic_index`. */
+double pyib_numpy_index_parts(double id, int32_t id_tag, int32_t count, const uint8_t *slices,
+                              const double *values, const int32_t *tags) {
+    if (id_tag != PYIB_TAG_ARRAY) pyib_array_trap("numpy: indexing with a slice and another axis needs an ndarray");
+    if (count > PYIB_ARRAY_MAX_NDIM) pyib_array_trap("numpy: too many indices");
+    bool slice[PYIB_ARRAY_MAX_NDIM];
+    int64_t start[PYIB_ARRAY_MAX_NDIM], stop[PYIB_ARRAY_MAX_NDIM], step[PYIB_ARRAY_MAX_NDIM];
+    uint8_t omitted[PYIB_ARRAY_MAX_NDIM];
+    for (int32_t axis = 0; axis < count; axis++) {
+        slice[axis] = slices[axis] != 0;
+        omitted[axis] = 0;
+        int64_t *bounds[3] = {&start[axis], &stop[axis], &step[axis]};
+        for (int32_t part = 0; part < 3; part++) {
+            int32_t tag = tags[axis * 3 + part];
+            *bounds[part] = 0;
+            if (!slice[axis]) {
+                /* NumPy reads a bool here as a mask, not as 0/1. */
+                if (tag == PYIB_TAG_BOOL) pyib_array_trap("numpy: a boolean index is not supported");
+                if (tag != PYIB_TAG_INT) pyib_array_trap("numpy: only integers and slices are valid indices");
+                *bounds[part] = (int64_t)values[axis * 3 + part];
+            } else if (tag == PYIB_TAG_NONE) {
+                omitted[axis] |= (uint8_t)(1 << part);
+            } else if (tag == PYIB_TAG_INT || tag == PYIB_TAG_BOOL) {
+                *bounds[part] = (int64_t)values[axis * 3 + part];
+            } else {
+                pyib_array_trap("numpy: slice indices must be integers or None");
+            }
+        }
+    }
+    return pyib_array_basic_index(id, count, slice, start, stop, step, omitted);
+}
+
 double pyib_numpy_scalar_index(double id, double index, int32_t tag) {
     double view = tuple_index(id, index, tag);
     if (pyib_array_ndim(view) != 0) return view;

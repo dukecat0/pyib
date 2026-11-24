@@ -61,6 +61,17 @@ fn render_inst(func: &Func, inst: &Inst) -> String {
         Inst::GetAttr { dst, obj, name } => format!("{dst} = {obj}.{name}"),
         Inst::GetIter { dst, iterable } => format!("{dst} = getiter {iterable}"),
         Inst::Subscript { dst, container, index } => format!("{dst} = {container}[{index}]"),
+        Inst::IndexTuple { dst, container, items, slices } => {
+            let axes: Vec<String> = slices
+                .iter()
+                .zip(items.chunks(3))
+                .map(|(slice, parts)| match slice {
+                    true => format!("{}:{}:{}", parts[0], parts[1], parts[2]),
+                    false => parts[0].to_string(),
+                })
+                .collect();
+            format!("{dst} = {container}[{}]", axes.join(", "))
+        }
         Inst::Slice { dst, container, start, end, step, start_none, end_none, step_none } => {
             let bound = |value: &super::types::ValueId, omitted: &bool| match omitted {
                 true => String::new(),

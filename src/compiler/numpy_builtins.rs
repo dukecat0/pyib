@@ -1738,6 +1738,54 @@ pub(crate) fn emit_array_element_number<'ctx>(
     Ok(RuntimeValue::new(converted, tag_const(state, if want_int { TAG_INT } else { TAG_FLOAT })))
 }
 
+/// `w[:, a:b]`: a NumPy basic index with at least one slice, as a view. Three
+/// tagged values per axis go to the runtime in stack arrays, with the
+/// container's runtime tag -- a `load_file` dict value is untyped here and is
+/// checked there. See `ir::Inst::IndexTuple` for the layout.
+pub(crate) fn emit_array_index_parts<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    container: RuntimeValue<'ctx>,
+    items: &[RuntimeValue<'ctx>],
+    slices: &[bool],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let count = slices.len() as u32;
+    let i8_type = state.context.i8_type();
+    let flags = entry_alloca(state, i8_type.array_type(count.max(1)), "index_slices")?;
+    let values = entry_alloca(state, state.f64_type.array_type((count * 3).max(1)), "index_values")?;
+    let tags = entry_alloca(state, state.i32_type.array_type((count * 3).max(1)), "index_tags")?;
+    for (axis, slice) in slices.iter().enumerate() {
+        let at = state.i32_type.const_int(axis as u64, false);
+        let flag = unsafe {
+            state.builder.build_in_bounds_gep(i8_type, flags, &[at], "index_slice_ptr")
+                .map_err(builder_error)?
+        };
+        state.builder.build_store(flag, i8_type.const_int(u64::from(*slice), false))
+            .map_err(builder_error)?;
+    }
+    for (position, item) in items.iter().enumerate() {
+        let at = state.i32_type.const_int(position as u64, false);
+        let value = unsafe {
+            state.builder.build_in_bounds_gep(state.f64_type, values, &[at], "index_value_ptr")
+                .map_err(builder_error)?
+        };
+        state.builder.build_store(value, item.payload()).map_err(builder_error)?;
+        let tag = unsafe {
+            state.builder.build_in_bounds_gep(state.i32_type, tags, &[at], "index_tag_ptr")
+                .map_err(builder_error)?
+        };
+        state.builder.build_store(tag, item.tag()).map_err(builder_error)?;
+    }
+    let id = call_array(state, "pyib_numpy_index_parts", &[
+        container.payload().into(),
+        container.tag().into(),
+        state.i32_type.const_int(u64::from(count), false).into(),
+        flags.into(),
+        values.into(),
+        tags.into(),
+    ], "array_index_parts")?;
+    Ok(array_value(state, id))
+}
+
 /// `a + b` and friends, where at least one side is an array.
 /// Returns None for operators handled by the ordinary diagnostic path.
 pub(crate) fn emit_array_binary<'ctx>(
@@ -1880,6 +1928,43 @@ pub(crate) fn emit_untyped_array_attribute<'ctx>(
     let payload = state.builder.build_phi(state.f64_type, "untyped_attr_value").map_err(builder_error)?;
     payload.add_incoming(&[(&array.payload(), array_end), (&other.payload(), other_end)]);
     let tag = state.builder.build_phi(state.i32_type, "untyped_attr_tag").map_err(builder_error)?;
+    tag.add_incoming(&[(&array.tag(), array_end), (&other.tag(), other_end)]);
+    Ok(RuntimeValue::new(payload.as_basic_value().into_float_value(),
+        tag.as_basic_value().into_int_value()))
+}
+
+/// `x[a:b]` on a value the compiler could not type, in a program with arrays --
+/// a `load_file` dict value, say. Arrays take the array slice, which is a view;
+/// anything else keeps the sequence path, which picks list, tuple, string or
+/// bytes from the runtime tag itself. Without this branch an array reached the
+/// list machinery and was sliced as a list row.
+pub(crate) fn emit_untyped_slice<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    source: RuntimeValue<'ctx>,
+    operands: SliceOperands<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let function = state.builder.get_insert_block().and_then(|b| b.get_parent())
+        .ok_or("slice outside a function")?;
+    let array_bb = state.context.append_basic_block(function, "untyped_slice_array");
+    let other_bb = state.context.append_basic_block(function, "untyped_slice_other");
+    let after_bb = state.context.append_basic_block(function, "untyped_slice_after");
+    let is_array = state.builder.build_int_compare(inkwell::IntPredicate::EQ, source.tag(),
+        tag_const(state, TAG_ARRAY), "untyped_slice_is_array").map_err(builder_error)?;
+    state.builder.build_conditional_branch(is_array, array_bb, other_bb).map_err(builder_error)?;
+    state.builder.position_at_end(array_bb);
+    let array = emit_array_slice(state, unit, instruction, source, operands)?;
+    let array_end = state.builder.get_insert_block().ok_or("no block after array slice")?;
+    state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+    state.builder.position_at_end(other_bb);
+    let other = emit_list_slice_operands(state, unit, instruction, source, operands)?;
+    let other_end = state.builder.get_insert_block().ok_or("no block after slice")?;
+    state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+    state.builder.position_at_end(after_bb);
+    let payload = state.builder.build_phi(state.f64_type, "untyped_slice_value").map_err(builder_error)?;
+    payload.add_incoming(&[(&array.payload(), array_end), (&other.payload(), other_end)]);
+    let tag = state.builder.build_phi(state.i32_type, "untyped_slice_tag").map_err(builder_error)?;
     tag.add_incoming(&[(&array.tag(), array_end), (&other.tag(), other_end)]);
     Ok(RuntimeValue::new(payload.as_basic_value().into_float_value(),
         tag.as_basic_value().into_int_value()))

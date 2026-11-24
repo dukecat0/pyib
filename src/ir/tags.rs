@@ -1784,6 +1784,12 @@ pub fn infer_tags_full_with_symbols(
                             }
                         }
                     }
+                    // `w[:, a:b]` is an array view, or a trap: the emitter
+                    // checks the container's runtime tag, so nothing else
+                    // can come out of it.
+                    Inst::IndexTuple { dst, .. } => {
+                        changed |= widen(&mut values, *dst, Tag::Array);
+                    }
                     // A slice of a list is a list and of a tuple a tuple --
                     // `BINARY_SLICE` selects the result tag from the source at
                     // runtime, which is what keeps `args[1:]` a tuple. Anything
