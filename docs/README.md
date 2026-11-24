@@ -1,9 +1,11 @@
 # Documentation
 
-Start with the repository [README](../README.md) for build/run commands.
+Start with the [usage guide](usage.md) to build, run and benchmark pyib; the
+repository [README](../README.md) has the full build notes.
 
 | Reference | Owns |
 | --- | --- |
+| [Usage guide](usage.md) | Build, run, options, NumPy and `np.load`, benchmarks, common errors |
 | [Design and roadmap](../DESIGN.md) | Architecture, IR contracts, runtime ownership, native library APIs, contributor procedures, open work and dated performance records |
 | [Python support](python-support.md) | Supported language surface, exact numeric/text limits, package prerequisites and the remaining Rich compatibility work |
 | [NumPy benchmarks](numpy-benchmarks.md) | Separate WSL/Ryzen matmul measurements, methodology, historical source hashes and reproduction |

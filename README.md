@@ -28,6 +28,7 @@ Python script, but in binary
 
 ## Documentation
 
+- [Usage guide](docs/usage.md): build, run, options and common errors, on one page.
 - [Documentation index](docs/README.md): canonical references and maintenance boundaries.
 - [Design and roadmap](DESIGN.md): architecture, runtime ownership and contributor procedures.
 - [Python support](docs/python-support.md): language/package behavior and exact limits.
