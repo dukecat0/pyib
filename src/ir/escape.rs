@@ -663,8 +663,8 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
         Inst::Bin { op, lhs, rhs, .. }
             if matches!(op.base(), super::types::BinOp::Add | super::types::BinOp::Sub | super::types::BinOp::Mul
                 | super::types::BinOp::FloorDiv | super::types::BinOp::Mod)
-                && matches!(tags.tag(*lhs), Tag::Int | Tag::Bool | Tag::BigInt)
-                && matches!(tags.tag(*rhs), Tag::Int | Tag::Bool | Tag::BigInt) => Some("bigint"),
+                && matches!(tags.tag(*lhs), Tag::Int | Tag::Bool | Tag::BigInt | Tag::Integer)
+                && matches!(tags.tag(*rhs), Tag::Int | Tag::Bool | Tag::BigInt | Tag::Integer) => Some("bigint"),
         Inst::Bin { dst, .. } => match tags.tag(*dst) {
             Tag::List => Some("list"),
             // `a | b`, `a & b`, `a - b`, `a ^ b` between sets each build a
@@ -686,7 +686,8 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
         // element, and every other builtin returns a number or None, so those
         // allocate nothing here.
         Inst::CallBuiltin { builtin, args, .. } => match builtin {
-            Builtin::Str => (tags.tag(args[0]).is_number() || tags.tag(args[0]) == Tag::BigInt).then_some("string"),
+            Builtin::Str => (tags.tag(args[0]).is_number()
+                || matches!(tags.tag(args[0]), Tag::BigInt | Tag::Integer)).then_some("string"),
             Builtin::Sum => Some("bigint"),
             Builtin::List | Builtin::Reversed => Some("list"),
             // Exact tuple inputs are returned unchanged; an unsettled input
@@ -787,6 +788,7 @@ fn method_can_retain_receiver(tag: Tag) -> bool {
             | Tag::Argparser
             | Tag::Int
             | Tag::BigInt
+            | Tag::Integer
             | Tag::Float
             | Tag::Number
             | Tag::Bool
@@ -2563,10 +2565,18 @@ mod tests {
             Inst::Const { dst: rhs, value: Const::Int(1) },
             Inst::Bin { dst, op: super::super::types::BinOp::Add, lhs, rhs, offset: 0 },
         ]);
-        func.block_mut(block).term = Terminator::Return(dst);
+        // A second operation on the possibly-promoted result: still an
+        // integer of either representation, and still a possible allocation.
+        let chained = func.new_value();
+        func.block_mut(block).insts.push(
+            Inst::Bin { dst: chained, op: super::super::types::BinOp::Mul, lhs: dst, rhs, offset: 0 },
+        );
+        func.block_mut(block).term = Terminator::Return(chained);
         let tags = super::super::tags::infer_tags(&func);
-        assert_eq!(tags.tag(dst), Tag::Top);
+        assert_eq!(tags.tag(dst), Tag::Integer);
+        assert_eq!(tags.tag(chained), Tag::Integer);
         assert_eq!(allocates(&func.block(block).insts[2], &tags), Some("bigint"));
+        assert_eq!(allocates(&func.block(block).insts[3], &tags), Some("bigint"));
     }
 
     #[test]

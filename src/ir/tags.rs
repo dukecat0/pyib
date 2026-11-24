@@ -195,6 +195,13 @@ pub enum Tag {
     Float,
     /// Machine `Int` joined with `Float`, never a heap integer.
     Number,
+    /// A Python `int` of either representation: an inline `Int` or a heap
+    /// `BigInt`. What integer arithmetic produces, since even two small
+    /// operands can promote. Not under `Number` -- the payload may be a heap
+    /// handle, not a number -- and not a raw-f64 proof for any consumer; its
+    /// use is ruling out every non-integer runtime tag, so an emitter can
+    /// keep only the inline-integer and BigInt arms of its dispatch.
+    Integer,
     Bool,
     Str,
     Bytes,
@@ -327,6 +334,9 @@ impl Tag {
             // The one non-trivial edge in the lattice.
             (Int, Float) | (Float, Int) | (Number, Int) | (Int, Number) | (Number, Float)
             | (Float, Number) => Number,
+            // Either integer representation. `Bool` stays apart: its runtime
+            // tag is what prints `True`, so a join with it keeps `Top`.
+            (Int | BigInt | Integer, Int | BigInt | Integer) => Integer,
             _ => Top,
         }
     }
@@ -975,11 +985,16 @@ pub(crate) fn binary_tag(op: BinOp, lhs: Tag, rhs: Tag) -> Tag {
         // this too and are refused at emission, which is where the message can
         // name the operator.
         _ if lhs == Tag::Complex || rhs == Tag::Complex => Tag::Complex,
-        // Even two machine-small integers can promote. `Number` is reserved
-        // for raw numeric payloads, so it would be an unsound result proof.
+        // Even two machine-small integers can promote, so the result is an
+        // `Integer` of either representation -- never `Int`, and never
+        // `Number`, which is reserved for raw numeric payloads. A `Number`
+        // operand may be a float at runtime, so that result stays `Top`.
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::FloorDiv | BinOp::Mod
-            if matches!(lhs, Tag::Int | Tag::Bool | Tag::BigInt | Tag::Number)
-                && matches!(rhs, Tag::Int | Tag::Bool | Tag::BigInt | Tag::Number) => Tag::Top,
+            if matches!(lhs, Tag::Int | Tag::Bool | Tag::BigInt | Tag::Integer)
+                && matches!(rhs, Tag::Int | Tag::Bool | Tag::BigInt | Tag::Integer) => Tag::Integer,
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::FloorDiv | BinOp::Mod
+            if matches!(lhs, Tag::Int | Tag::Bool | Tag::BigInt | Tag::Integer | Tag::Number)
+                && matches!(rhs, Tag::Int | Tag::Bool | Tag::BigInt | Tag::Integer | Tag::Number) => Tag::Top,
         BinOp::FloorDiv | BinOp::Mod
             if matches!(lhs, Tag::Int | Tag::Bool | Tag::Float | Tag::Number)
                 && matches!(rhs, Tag::Int | Tag::Bool | Tag::Float | Tag::Number)
@@ -997,11 +1012,15 @@ mod division_facts_tests {
     #[test]
     fn integer_division_results_are_not_raw_numeric_payloads() {
         for op in [BinOp::FloorDiv, BinOp::Mod, BinOp::InPlace("//="), BinOp::InPlace("%=")] {
-            for left in [Tag::Int, Tag::Bool, Tag::BigInt, Tag::Number] {
-                for right in [Tag::Int, Tag::Bool, Tag::BigInt, Tag::Number] {
-                    assert_eq!(binary_tag(op, left, right), Tag::Top, "{left:?} {op:?} {right:?}");
+            let integers = [Tag::Int, Tag::Bool, Tag::BigInt, Tag::Integer];
+            for left in integers {
+                for right in integers {
+                    assert_eq!(binary_tag(op, left, right), Tag::Integer, "{left:?} {op:?} {right:?}");
                 }
+                assert_eq!(binary_tag(op, left, Tag::Number), Tag::Top, "{left:?} {op:?} Number");
+                assert_eq!(binary_tag(op, Tag::Number, left), Tag::Top, "Number {op:?} {left:?}");
             }
+            assert_eq!(binary_tag(op, Tag::Integer, Tag::Float), Tag::Top);
             for other in [Tag::Int, Tag::Bool, Tag::Float, Tag::Number] {
                 assert_eq!(binary_tag(op, Tag::Float, other), Tag::Float);
                 assert_eq!(binary_tag(op, other, Tag::Float), Tag::Float);
@@ -1447,7 +1466,10 @@ pub fn infer_tags_full_with_symbols(
                                 match values.get(val).copied().unwrap_or(Tag::Bottom) {
                                     Tag::Array if *op == UnOp::Neg => Tag::Array,
                                     Tag::Complex => Tag::Complex,
-                                    Tag::Int | Tag::Number if *op == UnOp::Neg => Tag::Top,
+                                    // `-x` can promote the one inline value
+                                    // whose negation leaves the small range.
+                                    Tag::Int | Tag::Integer if *op == UnOp::Neg => Tag::Integer,
+                                    Tag::Number if *op == UnOp::Neg => Tag::Top,
                                     Tag::BigInt if *op == UnOp::Neg => Tag::BigInt,
                                     other if other.is_number() => other,
                                     Tag::Bottom => Tag::Bottom,

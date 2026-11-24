@@ -938,8 +938,9 @@ fn the_lattice_puts_int_and_float_under_number_but_not_bool() {
 
 #[test]
 fn arithmetic_keeps_int_and_float_apart() {
-    assert_eq!(binary_of(json!(1), "+", json!(2)), Tag::Top);
-    assert_eq!(binary_of(json!(1), "*", json!(2)), Tag::Top);
+    // An int of either representation: two small operands can promote.
+    assert_eq!(binary_of(json!(1), "+", json!(2)), Tag::Integer);
+    assert_eq!(binary_of(json!(1), "*", json!(2)), Tag::Integer);
     assert_eq!(binary_of(json!(1.5), "+", json!(2)), Tag::Number);
     // True division is float even when it divides evenly -- `4 / 2` is `2.0`.
     assert_eq!(binary_of(json!(4), "/", json!(2)), Tag::Float);
@@ -951,7 +952,16 @@ fn arithmetic_keeps_int_and_float_apart() {
 #[test]
 fn promoting_integer_arithmetic_never_proves_a_machine_numeric_payload() {
     use super::tags::binary_tag;
-    assert_eq!(Tag::BigInt.join(Tag::Int), Tag::Top);
+    // Joining the two integer representations is an `Integer`, which is
+    // neither a number (no raw payload proof) nor anything else.
+    assert_eq!(Tag::BigInt.join(Tag::Int), Tag::Integer);
+    assert_eq!(Tag::Integer.join(Tag::Int), Tag::Integer);
+    assert_eq!(Tag::Integer.join(Tag::BigInt), Tag::Integer);
+    assert_eq!(Tag::Integer.join(Tag::Float), Tag::Top);
+    assert_eq!(Tag::Integer.join(Tag::Number), Tag::Top);
+    assert_eq!(Tag::Integer.join(Tag::Bool), Tag::Top);
+    assert!(!Tag::Integer.is_number());
+    assert!(!Tag::Integer.could_be_object());
     assert_eq!(Tag::BigInt.join(Tag::Float), Tag::Top);
     assert_eq!(Tag::BigInt.join(Tag::Number), Tag::Top);
     assert_eq!(Tag::BigInt.join(Tag::BigInt), Tag::BigInt);
@@ -960,15 +970,23 @@ fn promoting_integer_arithmetic_never_proves_a_machine_numeric_payload() {
     for op in [BinOp::Add, BinOp::Sub, BinOp::Mul, BinOp::FloorDiv, BinOp::Mod,
                BinOp::InPlace("+="), BinOp::InPlace("-="), BinOp::InPlace("*="),
                BinOp::InPlace("//="), BinOp::InPlace("%=")] {
-        for lhs in [Tag::Int, Tag::Bool, Tag::BigInt, Tag::Number] {
-            for rhs in [Tag::Int, Tag::Bool, Tag::BigInt, Tag::Number] {
-                assert_eq!(binary_tag(op, lhs, rhs), Tag::Top, "{lhs:?} {op:?} {rhs:?}");
+        for lhs in [Tag::Int, Tag::Bool, Tag::BigInt, Tag::Integer, Tag::Number] {
+            for rhs in [Tag::Int, Tag::Bool, Tag::BigInt, Tag::Integer, Tag::Number] {
+                let result = binary_tag(op, lhs, rhs);
+                // Never a raw machine payload, whatever the operands.
+                assert!(!result.is_number(), "{lhs:?} {op:?} {rhs:?} gave {result:?}");
+                let expected = if lhs == Tag::Number || rhs == Tag::Number {
+                    Tag::Top
+                } else {
+                    Tag::Integer
+                };
+                assert_eq!(result, expected, "{lhs:?} {op:?} {rhs:?}");
             }
         }
     }
     // Existing numeric and nonnumeric shape proofs remain unchanged.
     // Floor division can promote too (including i64::MIN // -1).
-    assert_eq!(binary_tag(BinOp::FloorDiv, Tag::Int, Tag::Int), Tag::Top);
+    assert_eq!(binary_tag(BinOp::FloorDiv, Tag::Int, Tag::Int), Tag::Integer);
     assert_eq!(binary_tag(BinOp::TrueDiv, Tag::Int, Tag::Int), Tag::Float);
     assert_eq!(binary_tag(BinOp::Mul, Tag::Float, Tag::Float), Tag::Number);
     assert_eq!(binary_tag(BinOp::Mul, Tag::List, Tag::Int), Tag::List);
@@ -1157,7 +1175,8 @@ fn a_loop_reaches_a_fixpoint_through_its_back_edge() {
     // total = 0; while c: total = total + 1; return total
     //
     // The accumulator's promoting result has to survive the back edge: the
-    // small initializer cannot prove that repeated addition stays small.
+    // small initializer cannot prove that repeated addition stays small, so
+    // the fixpoint settles on an int of either representation, not `Int`.
     let unit = function(
         "f",
         vec![
@@ -1175,7 +1194,7 @@ fn a_loop_reaches_a_fixpoint_through_its_back_edge() {
         ],
     )
     .with_params(&["c"]);
-    assert_eq!(returned_tag(&unit), Tag::Top);
+    assert_eq!(returned_tag(&unit), Tag::Integer);
 }
 
 #[test]

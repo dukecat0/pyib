@@ -693,7 +693,8 @@ fn known_tag_of(tag: ir::tags::Tag) -> Option<u64> {
         Tag::Var => Some(TAG_VAR),
         Tag::Enum => Some(TAG_ENUM),
         Tag::Image => Some(TAG_IMAGE),
-        Tag::Top | Tag::Bottom => None,
+        // Either an inline int or a heap BigInt: the tag is read at runtime.
+        Tag::Integer | Tag::Top | Tag::Bottom => None,
     }
 }
 
@@ -1932,7 +1933,7 @@ ir::Inst::GetIter { iterable, .. } => {
                     if matches!(builtin, ir::Builtin::DivMod) {
                         for arg in args {
                             if !matches!(tags.tag(*arg), ir::tags::Tag::Int | ir::tags::Tag::Bool
-                                | ir::tags::Tag::BigInt | ir::tags::Tag::Float | ir::tags::Tag::Number
+                                | ir::tags::Tag::BigInt | ir::tags::Tag::Integer | ir::tags::Tag::Float | ir::tags::Tag::Number
                                 | ir::tags::Tag::Top | ir::tags::Tag::Bottom) {
                                 return Err(format!("divmod() of a {:?}", tags.tag(*arg)));
                             }
@@ -3459,7 +3460,7 @@ fn inst_can_allocate(tags: &ir::tags::TagInfo, inst: &ir::Inst) -> bool {
             )
         }
         ir::Inst::Un { op: ir::UnOp::Neg, val, .. } => matches!(
-            tags.tag(*val), ir::tags::Tag::Array | ir::tags::Tag::Complex | ir::tags::Tag::BigInt | ir::tags::Tag::Int | ir::tags::Tag::Number | ir::tags::Tag::Top | ir::tags::Tag::Bottom
+            tags.tag(*val), ir::tags::Tag::Array | ir::tags::Tag::Complex | ir::tags::Tag::BigInt | ir::tags::Tag::Integer | ir::tags::Tag::Int | ir::tags::Tag::Number | ir::tags::Tag::Top | ir::tags::Tag::Bottom
         ),
         // An array comparison yields an array of bools.
         ir::Inst::Cmp { lhs, rhs, .. } => {
@@ -4752,9 +4753,16 @@ fn emit_inst<'ctx>(
         } => {
             let lhs_id = *lhs;
             let rhs_id = *rhs;
+            // Scalar operands the checked helper dispatches on by runtime tag:
+            // machine numbers, or integers of either representation. A float
+            // never meets a heap integer here -- that mix stays on the
+            // generic path, which refuses it by name.
+            let machine = |tag| matches!(tag, ir::tags::Tag::Int | ir::tags::Tag::Float | ir::tags::Tag::Bool);
+            let integer = |tag| matches!(tag, ir::tags::Tag::Int | ir::tags::Tag::Bool
+                | ir::tags::Tag::BigInt | ir::tags::Tag::Integer);
+            let (lhs_tag, rhs_tag) = (tags.tag(lhs_id), tags.tag(rhs_id));
             if state.new_optimizations && matches!(op.base(), ir::types::BinOp::Add | ir::types::BinOp::Sub | ir::types::BinOp::Mul)
-                && matches!(tags.tag(lhs_id), ir::tags::Tag::Int | ir::tags::Tag::Float | ir::tags::Tag::Bool)
-                && matches!(tags.tag(rhs_id), ir::tags::Tag::Int | ir::tags::Tag::Float | ir::tags::Tag::Bool)
+                && ((machine(lhs_tag) && machine(rhs_tag)) || (integer(lhs_tag) && integer(rhs_tag)))
             {
                 let l = lookup(values, lhs_id, &func.name)?;
                 let r = lookup(values, rhs_id, &func.name)?;

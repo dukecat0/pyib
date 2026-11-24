@@ -283,7 +283,7 @@ pub(crate) fn emit_native_class_name<'ctx>(
 
 pub(crate) fn native_class_attribute(state: &CompilerState<'_>, tag: crate::ir::tags::Tag, name: &str) -> bool {
     use crate::ir::tags::Tag;
-    name == "__class__" && matches!(tag, Tag::Str | Tag::Int | Tag::BigInt | Tag::Float | Tag::Bool
+    name == "__class__" && matches!(tag, Tag::Str | Tag::Int | Tag::BigInt | Tag::Integer | Tag::Float | Tag::Bool
         | Tag::Object | Tag::Enum | Tag::Tuple | Tag::Top | Tag::Bottom)
         && (matches!(tag, Tag::Str | Tag::Tuple) || !state.classes.values().any(|info| {
             info.methods.contains_key(name) || info.properties.contains_key(name)

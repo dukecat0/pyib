@@ -94,6 +94,7 @@ enum IRTag {
  V_BigInt,
  V_Float,
  V_Number,
+ V_Integer,
  V_Bool,
  V_Str,
  V_Bytes,
@@ -200,6 +201,6 @@ enum IRTerminator {
 struct IRHandler { f_block: u32, f_args: u32[varint] }
 struct IRBlock { f_params: u32[varint], f_insts: IRInst..[varint], f_term: IRTerminator.., f_handler: Maybe_Handler.. }
 struct IRFunc { f_name: u8[varint], f_param_count: u64, f_locals: u8[varint][varint], f_blocks: IRBlock[varint], f_block_offsets: u64[varint], f_vararg: Maybe_LocalId.., f_kwarg: Maybe_LocalId.., f_is_generator: bool, f_is_module_body: bool, f_next_value: u32 }
-export fn pyib_snapshot_schema() -> u64 { return 32597100760452706; }
+export fn pyib_snapshot_schema() -> u64 { return 22683590991470060; }
 fn snapshot_kind(inst: const IRInst..&) -> i64 { return match inst { V_Const => 0, V_Bin => 1, V_Un => 2, V_Cmp => 3, V_LoadLocal => 4, V_StoreLocal => 5, V_LoadGlobal => 6, V_CheckBound => 7, V_StoreGlobal => 8, V_MakeFunction => 9, V_CallSuper => 10, V_MakeClosure => 11, V_BindClosure => 12, V_FunctionRef => 13, V_GetAttr => 14, V_SetAttr => 15, V_Construct => 16, V_ClassRef => 17, V_Subscript => 18, V_Slice => 19, V_SetSubscript => 20, V_SetSlice => 21, V_BuildSeq => 22, V_BuildConstKeyMap => 23, V_BuildMap => 24, V_BuildSet => 25, V_SetAdd => 26, V_SetUpdate => 27, V_ListExtend => 28, V_ListAppend => 29, V_MakeRange => 30, V_GetIter => 31, V_CallMethod => 32, V_CallStatic => 33, V_CallValue => 34, V_ContextExit => 35, V_CallStar => 36, V_MakeGenerator => 37, V_SetSent => 38, V_SentValue => 39, V_CallBuiltin => 40, V_FormatValue => 41, V_Import => 42, V_ModuleMember => 43, V_CallStdlib => 44, V_ImportFrom => 45, V_Catch => 46, V_ExcClass => 47, V_MakeExc => 48, V_SetCause => 49, V_Raise => 50, V_Reraise => 51, V_ExcPush => 52, V_ExcMatches => 53, V_ExcHandled => 54, V_BuildString => 55 }; }
 struct ConstTree { nodes: IRFlatConst..[varint] }

@@ -196,10 +196,9 @@ static void pyib_release_deep(double id) {
     pyib_list_release(id);
 }
 
-void pyib_region_exit(int32_t mark) {
-    if (mark < 0 || mark > pyib_region_log_len) {
-        return;
-    }
+/* The walk, kept out of line so the check below stays small enough to inline
+ * when the runtime is linked as bitcode. */
+__attribute__((noinline)) static void region_release_from(int32_t mark) {
     for (int32_t index = pyib_region_log_len - 1; index >= mark; index--) {
         if (pyib_region_log[index].deep) {
             pyib_release_deep(pyib_region_log[index].id);
@@ -208,4 +207,15 @@ void pyib_region_exit(int32_t mark) {
         pyib_release(pyib_region_log[index].id, pyib_region_log[index].kind);
     }
     pyib_region_log_len = mark;
+}
+
+/* A loop region exits once per iteration, and most iterations log nothing:
+ * promoting arithmetic is tracked but only its BigInt branch is logged. So the
+ * common case is a compare, not a call. `mark == len` releases nothing, which
+ * is why it may return before the walk. */
+void pyib_region_exit(int32_t mark) {
+    if (mark < 0 || mark >= pyib_region_log_len) {
+        return;
+    }
+    region_release_from(mark);
 }

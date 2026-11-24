@@ -60,8 +60,13 @@ Both identify as Python `int`; a handle is never a raw numeric double.
 Scalar integer `+`, `-` and `*` share checked i64 overflow/range lowering and
 fall back, with the original evaluated tagged operands, to the vendored
 LibTomMath backend. Results within `±(2**53-1)` are inline; other results
-promote. Potentially promoting SSA/return facts are `Top`, not raw-f64-safe
+promote. Potentially promoting SSA/return facts are `Integer` -- an int of
+either representation, joined from `Int` and `BigInt` -- never raw-f64-safe
 `Number`, and unbounded i64-only function/loop shortcuts are excluded.
+`Integer` rules out every non-integer runtime tag, so chained arithmetic keeps
+the checked scalar lowering instead of the generic sequence/float dispatch;
+consumers still read the runtime tag, and escape analysis treats each such
+result as a possible BigInt allocation.
 Literal construction and arithmetic participate in allocation/root analysis;
 the collector marks/sweeps BigInt leaves, regions release owned rows, and
 allocation debt never collects before generated root spills. Module startup
@@ -1793,6 +1798,7 @@ their proof obligations; the historical section holds dated timings.
 | 30 | Bulk-copy known-length list operations; reserve, re-read moved pointers, preserve self-extension and tags. |
 | 31 | Reuse a valid dict entry across a read/update only while effects prove it remains valid. |
 | 32 | Divide two inline small integers for scalar `//`/`%` in i64 rather than through LibTomMath; heap and wider operands keep the native helper. |
+| 33 | Type promoting integer results as `Integer` rather than `Top` so chained arithmetic stays on the checked scalar path; the empty per-iteration region exit is an inline compare. |
 
 LLVM/codegen tests should prove work was removed in accepted cases and retained
 in invalidating controls. Timing alone can mistake noise, stale artifacts or a
@@ -2352,6 +2358,30 @@ Workloads that never divide integers are unchanged; knapsack's single 6%
 reading did not reproduce in a 40-run interleaved repeat (14.52 / 14.55 ms).
 The remaining gap to pre-exact-integer builds on sort and knapsack is the
 separate exclusion of all `Bin` instructions from whole-function i64 variants.
+
+### Integer facts for promoting arithmetic, 2026-11-24
+
+Same machine and method as the division record above; the baseline is the
+compiler with finding 32. Medians of two interleaved 20-run batches (dataset
+and string_keys: 6 runs after 1 warmup). Every output matched CPython.
+
+| Workload | Before (ms) | After (ms) | Speedup |
+| --- | ---: | ---: | ---: |
+| alloc | 7.78 | 5.66 | 1.37× |
+| n_queens | 39.73 | 30.55 | 1.30× |
+| string_keys | 372.4 | 318.5 | 1.17× |
+| sort | 18.70 | 16.22 | 1.15× |
+| knapsack | 9.24 | 8.01 | 1.15× |
+| dataset | 1095.9 | 991.8 | 1.10× |
+| generators | 43.40 | 40.07 | 1.08× |
+| objects | 19.26 | 18.02 | 1.07× |
+| dict, float, gc_scan, strings | — | — | within noise |
+
+The first build without the inline region-exit compare made dict about 5%
+slower: once its loop results became possible BigInt allocations, the loop
+gained a region whose exit was an out-of-line call every iteration. A
+three-batch interleaved repeat found dict, gc_scan and strings within noise
+after that change.
 
 ### NumPy performance record
 
