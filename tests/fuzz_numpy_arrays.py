@@ -50,6 +50,34 @@ ARITH = [ADD, SUB, MUL, TRUEDIV, FLOORDIV, POW]
 COMPARE = [EQ, NE, LT, LE, GT, GE]
 
 
+def numpy_uses_simd_math(np) -> bool:
+    """Whether NumPy computes exp, log, log10, tan and pow with its own vector
+    kernels here rather than the C library's functions, which pyib calls.
+
+    On x86 with AVX2 or AVX-512, NumPy dispatches these to its SIMD loops (its
+    own exp/log, and SVML for the rest); they differ from glibc's -- which are
+    the correctly rounded ones in the cases seen -- by up to one ulp. On macOS
+    arm64 NumPy uses the system functions and matches pyib bit for bit. Those
+    results are compared exactly where they can be and within one ulp where
+    NumPy's own kernels make bit identity unavailable."""
+    import platform
+    if platform.machine().lower() not in ("x86_64", "amd64"):
+        return False
+    try:
+        from numpy._core._multiarray_umath import __cpu_features__ as features
+    except ImportError:  # NumPy 1.x
+        from numpy.core._multiarray_umath import __cpu_features__ as features
+    return bool(features.get("AVX2") or features.get("AVX512F"))
+
+
+def single_ulp_names(np) -> tuple:
+    """float32 unary ufuncs compared within one ulp rather than exactly."""
+    names = ("sin", "cos")
+    if numpy_uses_simd_math(np):
+        names += ("exp", "log", "log10", "tan")
+    return names
+
+
 def build(tmp: Path) -> Path:
     binary = tmp / "array_check"
     compiler = compiler_command(default="cc")
@@ -274,6 +302,12 @@ class Program:
     def elements(self, a):
         self.commands.append(f"values {a}")
         self.expected.append("values: " + " ".join(repr(float(x)) for x in self.values[a].flat))
+
+    def ulp_elements(self, a):
+        # float64 exp/pow where NumPy uses its own SIMD kernels; see
+        # numpy_uses_simd_math. Every other float64 result stays exact.
+        self.commands.append(f"values {a}")
+        self.expected.append("ulp-values: " + " ".join(repr(float(x)) for x in self.values[a].flat))
 
     def total(self, a: int) -> None:
         self.commands.append(f"sum {a}")
@@ -515,9 +549,10 @@ def ufunc_programs(np) -> list[Program]:
         for dtype in (F64, I64, BOOL, F16, I8, F32):
             if dtype == BOOL and policy == 'NUMERIC':
                 continue
-            # NumPy's float32 sin/cos are its own SIMD kernels, within one ulp
-            # of libm's; `single_trig_check` compares those with that bound.
-            if dtype == F32 and name in ('sin', 'cos'):
+            # NumPy's float32 sin/cos -- and on x86, exp/log/log10/tan -- are its
+            # own SIMD kernels, within one ulp of libm's; `single_ulp_check`
+            # compares those with that bound.
+            if dtype == F32 and name in single_ulp_names(np):
                 continue
             for count in (0, 1, 6, 24):
                 p = Program(np)
@@ -563,7 +598,7 @@ def masked_programs(np):
         for dtype in (F64, I64, BOOL, F16, I8, F32):
             if dtype == BOOL and policy == 'NUMERIC':
                 continue
-            if dtype == F32 and name in ('sin', 'cos'):
+            if dtype == F32 and name in single_ulp_names(np):
                 continue
             p = Program(np)
             source = p.fromlist([1, 2, 3, 4, 5, 6], dtype)
@@ -632,28 +667,42 @@ def single_repr_programs(np, count=24000, seed=61):
     return programs
 
 
-def single_trig_check(np, binary):
-    # The one place float32 is allowed to differ from numpy: sin and cos, by at
-    # most one ulp. Returns failure strings; run by main beside the programs.
+def single_ulp_check(np, binary):
+    # The one place float32 is allowed to differ from numpy: the unary ufuncs
+    # in single_ulp_names. Returns failure strings; run by main beside the
+    # programs.
+    #
+    # The reference is the float64 result rounded to float32, not NumPy's own
+    # float32 kernel: those SIMD kernels are themselves up to 2 ulp (exp, log,
+    # log10) and 3 ulp (tan) from it on x86, so a bound against them would
+    # measure NumPy's error rather than pyib's. pyib must be within one ulp of
+    # the rounded float64 value -- two for log10, because pyib calls the C
+    # library's log10f and glibc's is not correctly rounded (measured up to 2
+    # ulp from the reference here).
+    bounds = {"log10": 2}
     import struct
     rng = random.Random(83)
     xs = [rng.uniform(-50, 50) for _ in range(4000)] + [rng.uniform(-1e5, 1e5) for _ in range(500)]
-    values = np.array(xs, dtype=np.float32)
+    signed = np.array(xs, dtype=np.float32)
+    # log and log10 need a positive domain; exp one that stays finite.
+    positive = np.abs(signed) + np.float32(1e-3)
+    bounded = np.array([rng.uniform(-80, 80) for _ in range(4500)], dtype=np.float32)
     failures = []
     for op, name, _ in UNARY_CATALOG:
-        if name not in ('sin', 'cos'):
+        if name not in single_ulp_names(np):
             continue
+        values = positive if name in ('log', 'log10') else bounded if name == 'exp' else signed
         p = Program(np)
         source = p.fromlist([float(v) for v in values], F32)
         p.elements(p.unary(source, op))
         produced = run(binary, p)
         got = [float(v) for v in produced[0].split()[1:]]
-        want = [float(v) for v in getattr(np, name)(values)]
+        want = [float(v) for v in getattr(np, name)(values.astype(np.float64)).astype(np.float32)]
         def ulps(a, b):
             ia = struct.unpack('<i', struct.pack('<f', a))[0]; ib = struct.unpack('<i', struct.pack('<f', b))[0]
             return abs(ia - ib)
         worst = max(ulps(a, b) for a, b in zip(got, want)) if got else 99
-        if len(got) != len(want) or worst > 1:
+        if len(got) != len(want) or worst > bounds.get(name, 1):
             failures.append(f"float32 {name}: worst {worst} ulp over {len(got)}/{len(want)} values")
     return failures
 
@@ -960,16 +1009,19 @@ def dense_kernel_programs(np):
     p.approximate_elements(p.matmul(a, b))
     programs.append(p)
     # Direct strided ufuncs must preserve masks and snapshot an aliased out.
+    simd = numpy_uses_simd_math(np)
     for step in [2, 3, 7]:
         p = Program(np)
         base = p.linspace(.25, 1.25, 8193)
         a = p.slice(base, 1, 8192, step)
         out = p.copy(a)
         for op in [ADD, SUB, MUL, TRUEDIV, FLOORDIV, POW]:
-            p.elements(p.binop(a, a, op))
-            p.elements(p.binary_into(a, a, op, out=out))
+            check = p.ulp_elements if simd and op == POW else p.elements
+            check(p.binop(a, a, op))
+            check(p.binary_into(a, a, op, out=out))
         for op in [NEG, SQRT, EXP]:
-            p.elements(p.unary_into(a, op, out, -1))
+            check = p.ulp_elements if simd and op == EXP else p.elements
+            check(p.unary_into(a, op, out, -1))
         p.elements(p.binary_into(a, a, ADD, out=a)); p.elements(base)
         programs.append(p)
     # Fused loops retain separate multiplication rounding and dtype/layout
@@ -1117,7 +1169,10 @@ def compare(program: Program, produced: list[str]) -> list[str]:
         span = expected.count("\n") + 1
         actual = "\n".join(produced[cursor : cursor + span])
         cursor += span
-        if expected.startswith("matmul-values:"):
+        if expected.startswith("ulp-values:"):
+            a, b = expected.split()[1:], actual.split()[1:]
+            same = len(a) == len(b) and all(_within_one_ulp(x, y) for x, y in zip(a, b))
+        elif expected.startswith("matmul-values:"):
             a, b = expected.split()[1:], actual.split()[1:]
             same = len(a) == len(b) and all(math.isclose(float(x), float(y), rel_tol=5e-13, abs_tol=5e-13) for x, y in zip(a, b))
         elif expected.startswith("values:"):
@@ -1130,6 +1185,20 @@ def compare(program: Program, produced: list[str]) -> list[str]:
         if not same:
             failures.append(f"   numpy {expected!r}\n   pyib  {actual!r}")
     return failures
+
+
+def _within_one_ulp(expected: str, actual: str) -> bool:
+    """float64 values at most one ulp apart, both NaN, or the same infinity."""
+    import struct
+    left, right = float(expected), float(actual)
+    if left != left or right != right:
+        return left != left and right != right
+    if left == right:
+        return True
+    if math.isinf(left) or math.isinf(right) or (left < 0) != (right < 0):
+        return False
+    bits = lambda value: struct.unpack('<q', struct.pack('<d', abs(value)))[0]
+    return abs(bits(left) - bits(right)) <= 1
 
 
 def _numeric(text: str) -> bool:
@@ -1180,7 +1249,7 @@ def main() -> int:
                 raise AssertionError((command, refused.returncode, refused.stderr))
         failures = 0
         checks = 0
-        for failure in single_trig_check(np, binary):
+        for failure in single_ulp_check(np, binary):
             failures += 1
             print("MISMATCH")
             print(failure)

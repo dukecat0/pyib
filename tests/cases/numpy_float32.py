@@ -18,9 +18,19 @@ print((a * 2.0).dtype, (a + 1).dtype, (a + np.ones(4)).dtype)
 print((a + np.array([1, 2, 3, 4], dtype=np.int8)).dtype, (a + np.array([1, 2, 3, 4], dtype=np.float16)).dtype)
 print((a + np.arange(4)).dtype)
 
-# Unary ufuncs: libm's float functions, as numpy's float32 loops.
+# Unary ufuncs: libm's float functions. sqrt, floor and square are exactly
+# rounded, so they print exactly. exp, log, tan and log10 match NumPy bit for
+# bit where NumPy uses the system functions (macOS arm64) and differ by up to
+# one ulp where it uses its own SIMD kernels (x86 with AVX2/AVX-512), so they
+# are checked against float64 within two float32 ulps instead of printed.
 x = np.array([0.5, 1.25, 2.0, 3.5], dtype=np.float32)
-print(np.exp(x), np.log(x), np.sqrt(x), np.tan(x), np.log10(x), np.floor(x * 3), np.square(x))
+print(np.sqrt(x), np.floor(x * 3), np.square(x))
+wide = x.astype(np.float64)
+print(np.exp(x).dtype, np.log(x).dtype, np.tan(x).dtype, np.log10(x).dtype)
+print(np.all(np.abs(np.exp(x) - np.exp(wide)) <= np.abs(np.exp(wide)) * 2.4e-7),
+      np.all(np.abs(np.log(x) - np.log(wide)) <= np.abs(np.log(wide)) * 2.4e-7),
+      np.all(np.abs(np.tan(x) - np.tan(wide)) <= np.abs(np.tan(wide)) * 2.4e-7),
+      np.all(np.abs(np.log10(x) - np.log10(wide)) <= np.abs(np.log10(wide)) * 2.4e-7))
 
 # Scalars.
 s = a[2]

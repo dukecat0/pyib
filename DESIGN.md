@@ -1358,7 +1358,14 @@ float16, int8 or bool stays float32, with int64 or float64 becomes float64, and
 a Python float or int scalar does not upcast it. Unary ufuncs call libm's
 float functions, which NumPy's float32 loops match bit for bit on macOS arm64
 for `exp`, `log`, `log10`, `tan`, `sqrt` and `power`; NumPy's own SIMD `sin`
-and `cos` are within one ulp of libm's, and pyib keeps libm's. Reductions are
+and `cos` are within one ulp of libm's, and pyib keeps libm's. On x86 with
+AVX2 or AVX-512, NumPy also takes `exp`, `log`, `log10` and `tan` (float32) and
+`exp` and `power` (float64) to its own SIMD kernels, which differ from glibc's
+by up to 3 ulp in float32 and 1 ulp in float64; glibc's are the closer ones.
+`tests/fuzz_numpy_arrays.py` (`numpy_uses_simd_math`) therefore checks those
+against the float64 result rounded to float32 -- within one ulp, two for
+glibc's `log10f` -- and float64 `exp`/`power` within one ulp of NumPy, where
+NumPy's kernels are in use; elsewhere they stay exact. Reductions are
 single-precision pairwise sums; a reduction that casts (`dtype=np.float32` on
 float64) sums each 8192-element iterator buffer pairwise and accumulates the
 buffers, as NumPy's buffered iterator does. Printing measures shortest digits

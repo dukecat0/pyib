@@ -20,7 +20,7 @@ is built on torch, a prebuilt C++ extension that pyib's native model rules out
 | File | Runs under | Job |
 | --- | --- | --- |
 | `prepare.py` | CPython, standard library only | Reads `config.json`, `vocab.json`, `merges.txt`; writes `config.txt` and `prompt.txt` |
-| `gpt2.py` | CPython **and** pyib | The model. Loads `model.safetensors`, prints the top-10 next tokens and a 10-token greedy continuation |
+| `gpt2.py` | CPython **and** pyib | The model. Loads `model.safetensors`, prints the top-10 next tokens and a greedy continuation (10 tokens, or the optional third argument) generated through a KV cache |
 | `make_synthetic.py` | CPython + NumPy | A small random checkpoint in the Hub's exact file format, for testing without the download |
 | `../../tests/gpt2_compare.py` | CPython | Prepares, runs every mode and diffs them |
 
@@ -90,8 +90,24 @@ ones transformers' own docs give for this sentence.
 
 ## Speed
 
-**float32**, as the Hub ships the weights: 9 alternating single-threaded
-pairs on an idle machine, 2026-11-25.
+**Generation with the KV cache.** Each layer keeps every head's keys and
+values, so after the prompt each new token runs one position through the
+model instead of the whole sequence. Best of 3, single-threaded, float32,
+2026-11-25; the cached and recomputing runs produce the same tokens:
+
+| New tokens | pyib, cached | pyib, recomputing | CPython, cached | CPython, recomputing |
+| ---: | ---: | ---: | ---: | ---: |
+| 10 | 0.22 s | 0.54 s | 0.29 s | 0.54 s |
+| 100 | 1.41 s | 12.68 s | 1.76 s | 7.54 s |
+
+pyib is 1.25x faster than CPython on cached generation. Recomputing, it falls
+behind as the sequence grows -- 12.7 s against 7.5 s at 100 tokens --
+because something in its whole-sequence pass scales worse with T than
+NumPy's does; the cached path no longer takes that pass per token.
+
+**Before the cache**, float32 as the Hub ships the weights, the prompt plus
+10 recomputed tokens: 9 alternating single-threaded pairs on an idle machine,
+2026-11-25.
 
 | Run | Time | Peak RSS |
 | --- | ---: | ---: |
@@ -233,9 +249,23 @@ float32, and the pass stays float32 throughout (see [Speed](#speed)).
 - **The embedding lookup is `np.stack([wte[t] for t in tokens])`.** There is
   no list-of-ints (fancy) indexing.
 - **Top-k is a scan.** There is no `np.argmax` or `np.argsort`.
-- **No KV cache.** Each new token recomputes the whole prefix. Reading a
-  cache's slices works now; growing one needs `np.concatenate` along axis 0
-  of a per-head cache, which exists, or slice assignment, which does not.
+- **The KV cache grows by `np.concatenate`.** Each head's keys and values
+  are a (T, d_head) array that gains a row per token, copied each time --
+  O(T) per token, which is small beside the projections at GPT-2's sizes.
+  transformers preallocates or concatenates along a head axis; slice
+  assignment into a preallocated cache is not available.
+- **Model methods are named for the compiler too.** Writing the cache exposed
+  a compiler bug: `block.step(x)`, on a receiver whose class the compiler
+  could not prove, sent the array `x` into every class's `step` parameter --
+  including the model's own `step(token)` -- and the real call site, passing a
+  list element of unproven type, was skipped instead of widening the
+  parameter. `token` was typed as an array. In a smaller program
+  (`tests/cases/unsettled_argument_param.py`) the same thing turned
+  `count + 1` on the int 3 into array arithmetic on an unrelated array. Fixed
+  in `infer_param_tags`; nothing in `gpt2.py` works around it. Typing such
+  parameters soundly then exposed a second bug: a range iterated without a
+  compile-time type counted from 0 by 1 to its stop, ignoring its start and
+  step (`tests/cases/untyped_range_iteration.py`). Also fixed.
 - **Heads are a loop with `np.concatenate`.** transformers reshapes to
   (T, heads, d_head) and transposes; `transpose(0, 2, 1, 3)` is not
   available, so each head's columns are sliced and the results joined.
@@ -255,7 +285,8 @@ row at a time. In order of what it unlocks:
 
 1. The `json` module, so the program reads `config.json` itself.
 2. The rest of the NumPy indexing family: transpose permutations, fancy
-   indexing (`wte[ids]`), slice assignment, which also give a KV cache.
+   indexing (`wte[ids]`), and slice assignment for a preallocated KV cache.
+   And find what makes pyib's whole-sequence pass scale worse than NumPy's.
 3. `np.tanh`, `np.where`, `np.tril`, `np.argmax`, `np.maximum` and `np.var`.
 4. The tokenizer's string and `re` pieces, and calls through module attributes.
 5. Speed: re-time on an idle machine. Check that the output-check guard is

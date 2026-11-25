@@ -123,7 +123,10 @@ class Linear:
 
 class GPT2Attention:
     """One fused projection to q, k and v, as HF stores and runs it, then each
-    head's columns sliced out of the (T, 3 * n_embd) result."""
+    head's columns sliced out of the (T, 3 * n_embd) result.
+
+    Each head's keys and values are kept (a KV cache), so generating a token
+    runs one new position through the model instead of the whole sequence."""
 
     def __init__(self, loader, prefix, config):
         self.c_attn = Linear(loader, prefix + ".c_attn")
@@ -132,9 +135,14 @@ class GPT2Attention:
         self.n_embd = config.n_embd
         self.d_head = config.d_head
         self.scale = config.scale
+        self.k_cache = []
+        self.v_cache = []
 
     def forward(self, x, mask):
+        """Causal attention over a whole prompt; starts a fresh cache."""
         qkv = self.c_attn.forward(x)
+        self.k_cache = []
+        self.v_cache = []
         heads = []
         for head in range(self.n_head):
             lo = head * self.d_head
@@ -142,7 +150,28 @@ class GPT2Attention:
             q = qkv[:, lo:hi]
             k = qkv[:, self.n_embd + lo:self.n_embd + hi]
             v = qkv[:, 2 * self.n_embd + lo:2 * self.n_embd + hi]
+            self.k_cache.append(k)
+            self.v_cache.append(v)
             scores = np.matmul(q, k.T) * self.scale + mask
+            heads.append(np.matmul(softmax_rows(scores), v))
+        return self.c_proj.forward(np.concatenate(heads, axis=1))
+
+    def step(self, x):
+        """Attention for one new position, x of shape (1, n_embd). Its key and
+        value join the cache, and its query attends to every cached position
+        -- all of them at or before it, so there is nothing to mask."""
+        qkv = self.c_attn.forward(x)
+        heads = []
+        for head in range(self.n_head):
+            lo = head * self.d_head
+            hi = lo + self.d_head
+            q = qkv[:, lo:hi]
+            k = np.concatenate([self.k_cache[head], qkv[:, self.n_embd + lo:self.n_embd + hi]], axis=0)
+            v = np.concatenate([self.v_cache[head], qkv[:, 2 * self.n_embd + lo:2 * self.n_embd + hi]],
+                               axis=0)
+            self.k_cache[head] = k
+            self.v_cache[head] = v
+            scores = np.matmul(q, k.T) * self.scale
             heads.append(np.matmul(softmax_rows(scores), v))
         return self.c_proj.forward(np.concatenate(heads, axis=1))
 
@@ -167,6 +196,10 @@ class GPT2Block:
         x = x + self.attn.forward(self.ln_1.forward(x), mask)
         return x + self.mlp.forward(self.ln_2.forward(x))
 
+    def step(self, x):
+        x = x + self.attn.step(self.ln_1.forward(x))
+        return x + self.mlp.forward(self.ln_2.forward(x))
+
 
 class GPT2LMHeadModel:
     def __init__(self, checkpoint, config):
@@ -179,11 +212,13 @@ class GPT2LMHeadModel:
             self.h.append(GPT2Block(loader, "h." + str(i), config))
         self.ln_f = LayerNorm(loader, "ln_f", config.eps)
         self.tensor_count = loader.count
+        self.length = 0
 
-    def last_logits(self, tokens):
-        """Logits for the token after `tokens`: the last position only, since
-        greedy decoding reads nothing else and the vocabulary product is the
-        largest matmul in the model."""
+    def prefill(self, tokens):
+        """Run the prompt, filling every layer's KV cache, and return the
+        logits for the token after it: the last position only, since greedy
+        decoding reads nothing else and the vocabulary product is the largest
+        matmul in the model."""
         length = len(tokens)
         if length < 1:
             raise ValueError("need at least one token")
@@ -196,11 +231,25 @@ class GPT2LMHeadModel:
         mask = causal_mask(length)
         for block in self.h:
             x = block.forward(x, mask)
-        x = self.ln_f.forward(x)
+        self.length = length
+        return self.logits(self.ln_f.forward(x), length - 1)
+
+    def step(self, token):
+        """Append one token after a prefill and return the logits for the one
+        after it. Only the new position runs through the model."""
+        if self.length >= self.config.n_ctx:
+            raise ValueError("sequence longer than the position table")
+        x = np.stack([self.wte[token]]) + self.wpe[self.length:self.length + 1]
+        for block in self.h:
+            x = block.step(x)
+        self.length += 1
+        return self.logits(self.ln_f.forward(x), 0)
+
+    def logits(self, x, row):
         # The tied head. `.T` is a view in both runtimes, and pyib's matmul
         # reads a transposed contiguous operand in place rather than gathering
         # a 309 MB copy of the table on every call.
-        return np.matmul(x[length - 1], self.wte.T)
+        return np.matmul(x[row], self.wte.T)
 
 
 def softmax_rows(scores):
@@ -274,7 +323,7 @@ def join_ids(ids):
 
 def main():
     if len(sys.argv) < 3:
-        sys.stderr.write("usage: gpt2.py <checkpoint dir> <directory written by prepare.py>\n")
+        sys.stderr.write("usage: gpt2.py <checkpoint dir> <directory written by prepare.py> [new tokens]\n")
         return
     checkpoint = Path(sys.argv[1])
     prepared = Path(sys.argv[2])
@@ -290,21 +339,25 @@ def main():
     print("tensors " + str(model.tensor_count))
     print("prompt " + join_ids(prompt))
 
-    best = top_k(model.last_logits(prompt), config.vocab_size, TOP_K)
+    new_tokens = NEW_TOKENS
+    if len(sys.argv) > 3:
+        new_tokens = int(sys.argv[3])
+
+    best = top_k(model.prefill(prompt), config.vocab_size, TOP_K)
     ids = best[0]
     values = best[1]
     for rank in range(len(ids)):
         print("top " + str(rank) + " " + str(ids[rank]) + " " + str(values[rank]))
 
-    tokens = []
-    for token in prompt:
-        tokens.append(token)
-    for _ in range(NEW_TOKENS):
-        if len(tokens) >= config.n_ctx:
-            break
-        step = top_k(model.last_logits(tokens), config.vocab_size, 1)
-        tokens.append(step[0][0])
-    print("greedy " + join_ids(tokens[len(prompt):]))
+    # Greedy decoding through the cache: the prefill's best token first, then
+    # one step per token, each feeding the token just chosen.
+    generated = []
+    if new_tokens > 0 and len(prompt) < config.n_ctx:
+        generated.append(ids[0])
+    while len(generated) < new_tokens and len(prompt) + len(generated) < config.n_ctx:
+        step = top_k(model.step(generated[len(generated) - 1]), config.vocab_size, 1)
+        generated.append(step[0][0])
+    print("greedy " + join_ids(generated))
 
 
 main()

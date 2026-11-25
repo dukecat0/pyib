@@ -471,6 +471,9 @@ impl Program {
         // a name one round gave up on could never come back.
         let attr_names = tags::attr_seed(&lowered, symbols);
         program.attrs = attr_names.clone();
+        // Parameters a call site passes a value whose tag never settles; see
+        // `infer_param_tags`. Grows only, so the fixpoint still terminates.
+        let mut forced_top: HashSet<(String, usize)> = HashSet::new();
         // Returns and parameters are mutually dependent and have to be solved
         // together, not in sequence. `def child_of(p, name): return p / name`
         // returns a path only once `p` is known to be one, and `p` is known only
@@ -502,7 +505,7 @@ impl Program {
                 &ReturnElems::new(),
                 symbols,
             );
-            let (params, param_elems, param_tuples, param_callees) = infer_param_tags(
+            let (params, param_elems, param_tuples, param_callees, unsettled) = infer_param_tags(
                 &lowered,
                 &positional_counts,
                 &program.globals,
@@ -514,6 +517,7 @@ impl Program {
                 &closed,
                 &program.attrs,
                 symbols,
+                &forced_top,
             );
             // Globals are in the fixpoint for the same reason returns and
             // parameters are, and it took a closure in a module global to show
@@ -552,6 +556,13 @@ impl Program {
                 &closed,
                 symbols,
             );
+            // Settled only when no call site is still passing a value with no
+            // tag. One that is, once everything else has stopped moving, will
+            // never get one: its parameter is forced to `Top` and the rounds
+            // go on, because what that parameter holds feeds back into returns,
+            // attributes and other call sites.
+            let fresh: Vec<(String, usize)> =
+                unsettled.into_iter().filter(|key| !forced_top.contains(key)).collect();
             if returns == program.returns
                 && params == program.params
                 && param_elems == program.param_elems
@@ -562,8 +573,11 @@ impl Program {
                 && global_elems == program.global_elems
                 && attrs == program.attrs
             {
-                program.analysis.converged = true;
-                break;
+                if fresh.is_empty() {
+                    program.analysis.converged = true;
+                    break;
+                }
+                forced_top.extend(fresh);
             }
             program.returns = returns;
             program.return_elems = return_elems;
@@ -1493,7 +1507,8 @@ fn infer_param_tags(
     methods: &tags::MethodTargets,
     attrs: &tags::AttrTags,
     symbols: &Symbols,
-) -> (ParamTags, ParamElems, ParamTupleElems, ParamCallees) {
+    forced_top: &HashSet<(String, usize)>,
+) -> (ParamTags, ParamElems, ParamTupleElems, ParamCallees, HashSet<(String, usize)>) {
     // The lattice has finite height; the bound only stops a malformed graph
     // spinning, matching the inner pass's `MAX_PASSES`.
     const MAX_PASSES: usize = 64;
@@ -1551,6 +1566,24 @@ fn infer_param_tags(
             }
         }
     }
+    // Parameters some call site passes a value whose tag never settled -- see
+    // `unsettled` below. Their callers can pass anything, so, like a hidden
+    // callee's, they start and stay `Top`.
+    for key in forced_top {
+        if params.contains_key(key) {
+            params.insert(key.clone(), Tag::Top);
+        }
+    }
+    // The parameters a call site handed a `Bottom` argument in the last round:
+    // a value whose tag has not settled. Within the fixpoint that means "not
+    // known yet", and the observation waits for a later round. A `Bottom`
+    // that survives to the end means "unknown", which is `Top` to codegen --
+    // so the caller, `Program::analyze`, forces these parameters to `Top` and
+    // runs again. Skipping them for good is what let `b.step(xs[0])`, with
+    // `xs`'s elements unknown, leave `step`'s parameter holding only what a
+    // by-name dispatch from another class's call site put there -- an array --
+    // and compile `count + 1` on an int as array arithmetic.
+    let mut unsettled: HashSet<(String, usize)> = HashSet::new();
     let mut progress = crate::telemetry::Analysis::new("parameter_tags");
     for _ in 0..MAX_PASSES.max(lowered.len().saturating_mul(4)) {
         progress.step();
@@ -1569,6 +1602,7 @@ fn infer_param_tags(
         let mut round_elems: HashMap<(String, usize), Option<Tag>> = HashMap::new();
         let mut round_tuples: HashMap<(String, usize), Option<Vec<Tag>>> = HashMap::new();
         let mut round_callees: HashMap<(String, usize), Option<BTreeSet<String>>> = HashMap::new();
+        let mut round_bottoms: HashSet<(String, usize)> = HashSet::new();
         for (_, func) in lowered {
             if hidden_callees.contains(&func.name) {
                 for index in 0..func.param_count {
@@ -1737,8 +1771,11 @@ fn infer_param_tags(
                             }
                         }
                         // Tag, element-type and tuple-shape inference still
-                        // defers Bottom observations until a later round.
+                        // defers Bottom observations until a later round --
+                        // and reports them, in case no later round settles
+                        // them (see `unsettled`).
                         if tag == Tag::Bottom {
+                            round_bottoms.insert(key);
                             continue;
                         }
                         let existing = params.get(&key).copied().unwrap_or(Tag::Bottom);
@@ -1799,14 +1836,18 @@ fn infer_param_tags(
             callee_seen = round_callees;
             changed = true;
         }
+        unsettled = round_bottoms;
         if !changed {
             progress.settled();
             break;
         }
     }
     if !progress.converged() {
-        return (ParamTags::new(), ParamElems::new(), ParamTupleElems::new(), ParamCallees::new());
+        return (ParamTags::new(), ParamElems::new(), ParamTupleElems::new(), ParamCallees::new(),
+                HashSet::new());
     }
+    // A parameter already `Top` gains nothing from being forced there.
+    unsettled.retain(|key| params.get(key).is_some_and(|tag| *tag != Tag::Top));
     // A parameter still `Bottom` is one no call site has reached *yet*. It is
     // kept as `Bottom` rather than dropped, because this pass runs inside the
     // interprocedural fixpoint and a dropped entry reads `Top` -- which is a
@@ -1828,7 +1869,7 @@ fn infer_param_tags(
     param_tuples.retain(|key, _| settled.contains(key));
     let mut param_callees = callee_sets_of(&callee_seen);
     param_callees.retain(|key, _| settled.contains(key));
-    (params, param_elems, param_tuples, param_callees)
+    (params, param_elems, param_tuples, param_callees, unsettled)
 }
 
 /// The callee sets every caller agreed on, as the map the tag pass reads.

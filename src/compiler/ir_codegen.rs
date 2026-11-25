@@ -6319,11 +6319,7 @@ fn emit_inst<'ctx>(
                 None if tags.tag(*iterable) == ir::tags::Tag::Range => {
                     emit_range_bounds(state, value)?
                 }
-                None => (
-                    state.f64_type.const_float(0.0),
-                    emit_runtime_iter_end(state, scratch, value)?,
-                    state.f64_type.const_float(1.0),
-                ),
+                None => emit_untyped_iter_bounds(state, scratch, value)?,
             };
             // An index-loop `zip(xs, ys)` iterates to the *shorter* source,
             // which is what `pyib_zip2` would have built. The first source
@@ -8399,6 +8395,43 @@ fn emit_range_bounds<'ctx>(
         read(state.range_ends_ptr, "range_end_value")?,
         read(state.range_steps_ptr, "range_step_value")?,
     ))
+}
+
+/// The bounds of an iterable whose tag is only known at runtime: a range's own
+/// start, end and step out of its table row, and for everything else 0, the
+/// length `emit_runtime_iter_end` works out, and 1.
+///
+/// The start and step used to be 0 and 1 whatever the value was, so a range
+/// reaching a loop untyped -- a parameter some caller passes an unknown value
+/// to, a list element -- counted from 0 by 1 up to its stop: `range(5, 8)`
+/// summed to 28 rather than 18. A branch rather than a select, because reading
+/// the range table with a list's or a string's id reads a row that is not one.
+fn emit_untyped_iter_bounds<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    value: RuntimeValue<'ctx>,
+) -> Result<(FloatValue<'ctx>, FloatValue<'ctx>, FloatValue<'ctx>), String> {
+    let end = emit_runtime_iter_end(state, unit, value)?;
+    let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
+        .ok_or("no function while starting a loop")?;
+    let range_bb = state.context.append_basic_block(function, "untyped_iter_range");
+    let other_bb = state.context.append_basic_block(function, "untyped_iter_other");
+    let after_bb = state.context.append_basic_block(function, "untyped_iter_bounds");
+    let is_range = state.builder.build_int_compare(inkwell::IntPredicate::EQ, value.tag(),
+        tag_const(state, TAG_RANGE), "untyped_iter_is_range").map_err(builder_error)?;
+    state.builder.build_conditional_branch(is_range, range_bb, other_bb).map_err(builder_error)?;
+    state.builder.position_at_end(range_bb);
+    let (range_start, _, range_step) = emit_range_bounds(state, value)?;
+    let range_end = state.builder.get_insert_block().ok_or("no block after range bounds")?;
+    state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+    state.builder.position_at_end(other_bb);
+    state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+    state.builder.position_at_end(after_bb);
+    let start = state.builder.build_phi(state.f64_type, "untyped_iter_start").map_err(builder_error)?;
+    start.add_incoming(&[(&range_start, range_end), (&state.f64_type.const_float(0.0), other_bb)]);
+    let step = state.builder.build_phi(state.f64_type, "untyped_iter_step").map_err(builder_error)?;
+    step.add_incoming(&[(&range_step, range_end), (&state.f64_type.const_float(1.0), other_bb)]);
+    Ok((start.as_basic_value().into_float_value(), end, step.as_basic_value().into_float_value()))
 }
 
 /// Call a complex runtime function taking two packed rows and returning one.
