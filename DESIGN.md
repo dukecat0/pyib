@@ -1563,8 +1563,13 @@ dimensions must agree. Strided and transposed inputs use their logical values.
 
 The calculation dtype follows strong promotion unless explicitly selected.
 The six stored dtypes and all five casting rules are supported. float32
-products go to `cblas_sgemm` when BLAS takes them and otherwise accumulate in
-single precision. Integer
+products go to `cblas_sgemm` -- or `cblas_sgemv` for a matrix-vector product --
+when BLAS takes them and otherwise accumulate in single precision. Like
+float64, a float32 right operand that is `.T` of a contiguous matrix is read in
+place (`sgemm` with a transposed operand, `sgemv`, or a single-precision dot
+per cell) and the OpenBLAS output check replaces the input scan; gathering it
+went through the generic element accessor, 260 ms per GPT-2 vocabulary
+product against 3.5 ms in place. Integer
 products/sums wrap in their calculation dtype; bool uses AND products and OR
 accumulation. Half products accumulate in float32 and round once to float16.
 Float64 gathers strided inputs once, except a right operand that is `.T` of a

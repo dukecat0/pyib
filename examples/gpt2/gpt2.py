@@ -17,7 +17,8 @@ GPT2Attention, GPT2MLP) and tensors keep their HF names.
 
 The weights come straight from the checkpoint's model.safetensors, through
 safetensors.numpy.load_file -- native in pyib, the real package under CPython.
-float32 tensors load as float64, since pyib has no float32 yet. prepare.py
+Tensors keep their stored dtype, so a float32 checkpoint (the Hub's) runs the
+whole pass in float32 and a float64 one in float64. prepare.py
 supplies the two things the program cannot read for itself yet: config.json
 (no json module) and the tokenized prompt. README.md lists every such
 workaround and what would remove it.
@@ -210,8 +211,12 @@ def softmax_rows(scores):
 
 def causal_mask(length):
     """Additive mask, 0 on and below the diagonal and -1e30 above. Filled by
-    assignment: there is no np.tril or np.where."""
-    mask = np.zeros((length, length))
+    assignment: there is no np.tril or np.where.
+
+    float32, because adding a float64 mask to float32 scores would promote the
+    whole forward pass to float64 (see gelu_new). Both values are exact in
+    float32, and a float32 mask leaves float64 scores float64."""
+    mask = np.zeros((length, length), dtype=np.float32)
     for i in range(length):
         for j in range(i + 1, length):
             mask[i, j] = -1.0e30
@@ -227,11 +232,18 @@ def gelu_new(x):
     exp(-2z) overflows: NumPy returns inf with a RuntimeWarning (and the right
     answer), while pyib stops, since it does not implement floating-point
     warnings. exp(-2|z|) only ever underflows to 0, which both sides ignore.
+
+    Every step keeps x's dtype. `np.multiply(z >= 0.0, 2.0)` would not: a bool
+    array times a Python float is float64, and once one activation is float64
+    every later product with a float32 weight converts the weight to float64
+    first -- 309 MB for the vocabulary table on each call. Multiplying the
+    bools by `two`, an array of x's dtype, keeps a float32 pass float32.
     """
     cubic = np.multiply(x, x) * x
     z = (cubic * 0.044715 + x) * 0.7978845608028654
     e = np.exp(np.abs(z) * -2.0)
-    sign = np.multiply(z >= 0.0, 2.0) - 1.0
+    two = z * 0.0 + 2.0
+    sign = np.multiply(z >= 0.0, two) - 1.0
     tanh_z = (1.0 - e) / (1.0 + e) * sign
     return (1.0 + tanh_z) * 0.5 * x
 

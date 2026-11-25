@@ -3031,6 +3031,22 @@ static void matmul_dense_f32(float *restrict out, const float *a, const float *b
     }
 }
 
+/* float32 `a @ bt^T` for a right operand that is `.T` of a contiguous matrix:
+ * each cell is a dot product of two contiguous rows, accumulated in single
+ * precision in increasing k order, as matmul_dense_f32 accumulates. Reading
+ * `bt` in place replaces a gather that, through the generic accessor, cost
+ * 260 ms per (768,) @ (768, 50257) product at GPT-2's vocabulary size. */
+static void matmul_dense_bt_f32(float *restrict out, const float *a, const float *bt,
+                                int64_t rows, int64_t columns, int64_t k) {
+    for (int64_t row = 0; row < rows; row++)
+        for (int64_t column = 0; column < columns; column++) {
+            const float *x = a + row * k, *y = bt + column * k;
+            float total = 0.0f;
+            for (int64_t j = 0; j < k; j++) total += x[j] * y[j];
+            out[row * columns + column] = total;
+        }
+}
+
 /* A float32 operand as one contiguous buffer: the array itself when it is
  * already dense float32, otherwise a gathered copy the caller frees. */
 static const float *operand_f32(int32_t id, int64_t count, void **owned) {
@@ -3146,13 +3162,21 @@ double pyib_array_matmul(double left, double right, double destination, int32_t 
     if (wanted == PYIB_DTYPE_F32 && result_size && k) {
         void *a_owned = NULL, *b_owned = NULL;
         const float *x = operand_f32(a, array_size_at(a), &a_owned);
-        const float *y = operand_f32(b, array_size_at(b), &b_owned);
+        /* `.T` of a contiguous matrix is read in place, as in the float64
+         * branch below. */
+        bool b_transposed = batch_rank == 0 && br == 2 && array_dtypes[b] == PYIB_DTYPE_F32 &&
+                            k > 1 && columns > 1 && array_strides[b][0] == 1 && array_strides[b][1] == k;
+        const float *y = b_transposed ? (const float *)array_data[b] + array_offsets[b]
+                                      : operand_f32(b, array_size_at(b), &b_owned);
         for (int64_t batch = 0; batch < result_size / rows / columns; batch++) {
             int64_t ai = matmul_batch_index(a, batch_rank, shape, batch) * rows * k;
             int64_t bi = matmul_batch_index(b, batch_rank, shape, batch) * k * columns;
             int64_t target = array_element_offset(result, batch * rows * columns);
             float *output = (float *)array_data[result] + target;
-            if (!pyib_numpy_blas_matmul_f32(output, x + ai, y + bi, rows, columns, k))
+            if (b_transposed) {
+                if (!pyib_numpy_blas_matmul_f32(output, x, y, rows, columns, k, true))
+                    matmul_dense_bt_f32(output, x, y, rows, columns, k);
+            } else if (!pyib_numpy_blas_matmul_f32(output, x + ai, y + bi, rows, columns, k, false))
                 matmul_dense_f32(output, x + ai, y + bi, rows, columns, k);
         }
         array_free(a_owned);

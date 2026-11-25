@@ -58,14 +58,19 @@ def build(n_layer, n_head, n_embd, vocab, n_ctx, seed):
     return tensors
 
 
-def write_safetensors(path, tensors):
+CODES = {"F32": "<f4", "F64": "<f8"}
+
+
+def write_safetensors(path, tensors, dtype):
     header = {"__metadata__": {"format": "pt"}}
     offset = 0
     blobs = []
     for name, array in tensors.items():
-        blob = np.ascontiguousarray(array, dtype="<f4").tobytes()
+        # The values are float32 either way; F64 stores them widened, exactly,
+        # so both files describe the same model at two precisions.
+        blob = np.ascontiguousarray(array, dtype=CODES[dtype]).tobytes()
         header[name] = {
-            "dtype": "F32",
+            "dtype": dtype,
             "shape": list(array.shape),
             "data_offsets": [offset, offset + len(blob)],
         }
@@ -90,6 +95,8 @@ def main():
     parser.add_argument("--vocab", type=int, default=256)
     parser.add_argument("--ctx", type=int, default=64)
     parser.add_argument("--seed", type=int, default=20261124)
+    parser.add_argument("--dtype", choices=sorted(CODES), default="F32",
+                        help="tensor storage: F32 as checkpoints on the Hub ship, or F64")
     args = parser.parse_args()
     if args.embd % args.heads != 0:
         parser.error("--embd must be a multiple of --heads")
@@ -114,7 +121,8 @@ def main():
     }
     (args.out / "config.json").write_text(json.dumps(config, indent=2) + "\n")
     write_safetensors(args.out / "model.safetensors",
-                      build(args.layers, args.heads, args.embd, args.vocab, args.ctx, args.seed))
+                      build(args.layers, args.heads, args.embd, args.vocab, args.ctx, args.seed),
+                      args.dtype)
     print("wrote " + str(args.out))
 
 

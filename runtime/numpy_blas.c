@@ -26,14 +26,17 @@ static Ddot ddot;
 static Dgemv dgemv;
 typedef void (*Sgemm)(int, int, int, int, int, int, float, const float *, int,
                       const float *, int, float, float *, int);
+typedef void (*Sgemv)(int, int, int, int, float, const float *, int,
+                      const float *, int, float, float *, int);
 static Sgemm sgemm;
+static Sgemv sgemv;
 static bool initialized;
 /* Whether the library is known to carry NaN and inf through every term the
  * way IEEE arithmetic does, including terms with an exact zero factor (NaN *
  * 0 and inf * 0 are NaN). Then a non-finite input always shows up as a
  * non-finite output, and checking the output replaces scanning the inputs.
- * Verified for OpenBLAS 0.3.26 (dgemm with and without a transposed operand,
- * both dgemv orientations, ddot; 1 and 12 threads). Not every BLAS does it:
+ * Verified for OpenBLAS 0.3.26 (dgemm and sgemm with and without a transposed
+ * operand, both dgemv and sgemv orientations, ddot; 1 and 12 threads). Not every BLAS does it:
  * netlib's reference dgemv skips a column whose multiplier is zero, so a NaN
  * there disappears. Unverified libraries keep the input scan. */
 static bool ieee_propagation;
@@ -89,6 +92,7 @@ static void initialize(void) {
             /* Optional: without it, matrix-vector products stay native. */
             dgemv = (Dgemv)dlsym(handle, "cblas_dgemv");
             sgemm = (Sgemm)dlsym(handle, "cblas_sgemm");
+            sgemv = (Sgemv)dlsym(handle, "cblas_sgemv");
             return;
         }
         dlclose(handle);
@@ -193,16 +197,37 @@ static float magnitude_f32(const float *values, int64_t count) {
 }
 
 bool pyib_numpy_blas_matmul_f32(float *out, const float *a, const float *b,
-                                int64_t rows, int64_t columns, int64_t k) {
-    if (rows < 2 || columns < 2 || k < 2 || rows > INT_MAX || columns > INT_MAX || k > INT_MAX ||
+                                int64_t rows, int64_t columns, int64_t k, bool b_transposed) {
+    /* The float64 adapter's shapes and guard, one precision down: a product
+     * with one row or one column is a matrix-vector product (sgemv), and a
+     * dot product stays native. See pyib_numpy_blas_matmul. */
+    bool vector = rows == 1 || columns == 1;
+    if ((rows == 1 && columns == 1) || k < 2 || rows > INT_MAX || columns > INT_MAX || k > INT_MAX ||
         (double)rows * (double)columns * (double)k < 32768) return false;
     initialize();
-    if (!sgemm) return false;
-    double amax = magnitude_f32(a, rows * k), bmax = magnitude_f32(b, k * columns);
-    if (!isfinite(amax) || !isfinite(bmax) || amax * bmax * (double)k > FLT_MAX) return false;
-    sgemm(101, 111, 111, (int)rows, (int)columns, (int)k, 1.0f,
-          a, (int)k, b, (int)columns, 0.0f, out, (int)columns);
-    return true;
+    if (!sgemm || (vector && !sgemv)) return false;
+    if (!ieee_propagation) {
+        double amax = magnitude_f32(a, rows * k), bmax = magnitude_f32(b, k * columns);
+        if (!isfinite(amax) || !isfinite(bmax) || amax * bmax * (double)k > FLT_MAX) return false;
+    }
+    fexcept_t flags;
+    memset(&flags, 0, sizeof flags);
+    if (ieee_propagation) fegetexceptflag(&flags, FE_ALL_EXCEPT);
+    if (columns == 1) {
+        sgemv(101, 111, (int)rows, (int)k, 1.0f, a, (int)k, b, 1, 0.0f, out, 1);
+    } else if (rows == 1) {
+        if (b_transposed)
+            sgemv(101, 111, (int)columns, (int)k, 1.0f, b, (int)k, a, 1, 0.0f, out, 1);
+        else
+            sgemv(101, 112, (int)k, (int)columns, 1.0f, b, (int)columns, a, 1, 0.0f, out, 1);
+    } else {
+        sgemm(101, 111, b_transposed ? 112 : 111, (int)rows, (int)columns, (int)k, 1.0f,
+              a, (int)k, b, b_transposed ? (int)k : (int)columns, 0.0f, out, (int)columns);
+    }
+    if (!ieee_propagation) return true;
+    bool finite = isfinite(magnitude_f32(out, rows * columns));
+    fesetexceptflag(&flags, FE_ALL_EXCEPT);
+    return finite;
 }
 
 /* ------------------------------------------------------------ vector exp */

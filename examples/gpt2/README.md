@@ -28,11 +28,11 @@ The byte-level BPE tokenizer in `prepare.py` is the GPT-2 algorithm in plain
 Python; it uses the `regex` module when installed and an equivalent stdlib
 pattern otherwise.
 
-Under CPython, `gpt2.py` needs NumPy and the `safetensors` package. That
-package returns float32 tensors as float32, while pyib -- which has no float32
-yet -- widens them to float64, so the two runs compute at different precisions.
-`gpt2_compare.py` therefore gives the CPython run the pure-Python reader that
-`tests/fuzz_safetensors.py` holds pyib to, which widens the same way.
+Under CPython, `gpt2.py` needs NumPy and the `safetensors` package.
+`gpt2_compare.py` gives the CPython run the pure-Python reader that
+`tests/fuzz_safetensors.py` holds pyib's `load_file` to instead, so it needs
+only NumPy. Tensors load in their stored dtype in every runtime: the Hub's
+GPT-2 is float32, and so is the whole forward pass.
 
 ## Run it
 
@@ -45,7 +45,7 @@ done
 cd -
 
 python3.12 examples/gpt2/prepare.py ~/gpt2 ~/gpt2-prep --prompt "Hello, my dog is cute"
-python3.12 examples/gpt2/gpt2.py ~/gpt2 ~/gpt2-prep                     # CPython (float32 weights)
+python3.12 examples/gpt2/gpt2.py ~/gpt2 ~/gpt2-prep                     # CPython + NumPy
 ./target/release/pyib --jit examples/gpt2/gpt2.py ~/gpt2 ~/gpt2-prep    # pyib JIT
 ./target/release/pyib examples/gpt2/gpt2.py ~/gpt2-bin && ~/gpt2-bin ~/gpt2 ~/gpt2-prep
 ```
@@ -59,31 +59,58 @@ python3.12 tests/gpt2_compare.py --checkpoint ~/gpt2
 
 Its `hf` mode runs `GPT2LMHeadModel.from_pretrained` in float64 and checks
 both the logits and the tokenizer against `GPT2TokenizerFast`; it is skipped
-with a message when torch or transformers is not installed.
+with a message when torch or transformers is not installed. The tolerance
+follows the checkpoint: 1e-9 relative for float64 weights, 1e-5 for float32.
+With no `--checkpoint` it checks a synthetic model stored both ways.
 
 ## What it produced
 
 GPT-2 124M from `openai-community/gpt2`, prompt `"Hello, my dog is cute"`,
-2026-11-25, WSL2 on a 12-thread x86-64, weights read from `model.safetensors`:
+2026-11-25, WSL2 on a 12-thread x86-64, float32 weights read from
+`model.safetensors`:
 
 ```
+== /home/jason/gpt2work/gpt2: F32 weights, relative tolerance 1e-05
 prompt 'Hello, my dog is cute' -> 15496 11 616 3290 318 13779
 text: "Hello, my dog is cute. I'm not sure if she's a puppy"
 hf: tokenizer agrees on 'Hello, my dog is cute'
-hf: match, worst relative difference 2.036970152814219e-15
-jit: match, worst relative difference 3.728578809988564e-16
-aot: match, worst relative difference 5.414171974511909e-16
+hf: match, worst relative difference 3.081481832313347e-07
+jit: match, worst relative difference 1.9883455116182012e-07
+aot: match, worst relative difference 1.9128508957593816e-07
 PASS
 ```
 
-The reference here is CPython + NumPy running `gpt2.py`. `hf` is transformers'
-`GPT2LMHeadModel` in float64 on the original safetensors file, so all four
-agree. They have the same top-10 next tokens, the same 10-token greedy
-continuation, and logits within a few ulp. The prompt ids are the ones
-transformers' own docs give for this sentence.
+The reference here is CPython + NumPy running `gpt2.py` in float32. `hf` is
+transformers' `GPT2LMHeadModel` in float64 on the same file. All four have the
+same top-10 next tokens and the same 10-token greedy continuation, and their
+logits agree to float32 precision (2**-24 is 6e-8). Run in float64 -- the
+synthetic F64 checkpoint, or the earlier version of this example that widened
+every tensor -- they agree to a few float64 ulp, 5e-16. The prompt ids are the
+ones transformers' own docs give for this sentence.
 
 ## Speed
 
+**float32**, as the Hub ships the weights: 9 alternating single-threaded
+pairs on an idle machine, 2026-11-25.
+
+| Run | Time | Peak RSS |
+| --- | ---: | ---: |
+| CPython + NumPy 2.5.2 + safetensors 0.8 | 0.58 s | 1.07 GB |
+| pyib executable, system OpenBLAS 0.3.26 | 0.56 s | 0.55 GB |
+
+Level on time (median per-pair ratio 1.00) at half the memory: pyib loads the
+0.5 GB of weights in 0.06 s and holds them once, while CPython peaks with the
+file both mapped and copied. Getting there took two fixes beyond pyib's
+float32 support. In `gpt2.py`, the causal mask (`np.zeros`, float64) and
+GELU's sign (bool times a Python float, float64) promoted every activation to
+float64, so each product with a float32 weight converted the weight first --
+CPython ran at 2.6 s and pyib at 4.7 s until both kept the activations'
+dtype. In pyib, a float32 `v @ wte.T` gathered the transposed table through
+the generic element accessor, 260 ms a call; it now reads it in place
+(`sgemv`, `sgemm` with a transposed operand, or a single-precision dot per
+cell), 3.5 ms a call against NumPy's 3 ms.
+
+**float64**, from before pyib stored float32 (every tensor widened on load).
 Whole-program wall time, typical of several runs. The script, weights and
 binary were copied to ext4 first (see the note in
 [../transformer/README.md](../transformer/README.md#timing)). Each run loads
@@ -185,8 +212,8 @@ this README wrongly listed it as a gap), and slicing a non-leading axis --
 untyped value such as a `load_file` tensor (`wpe[0:T]`) now takes the array
 path too; before, it reached the list machinery.
 
-**Still converted, inside the program:** float32 tensors load as float64,
-since there is no float32 dtype. The weights take 1 GB rather than 0.5 GB.
+**No longer converted:** float32 tensors load as float32 since pyib stores
+float32, and the pass stays float32 throughout (see [Speed](#speed)).
 
 **In `gpt2.py` itself:**
 
@@ -226,8 +253,7 @@ The reachable target is the one this example works towards: Hugging Face
 checkpoints and tokenizers read and run natively, with `prepare.py` removed one
 row at a time. In order of what it unlocks:
 
-1. The `json` module, so the program reads `config.json` itself. Then float32,
-   which halves the weights' memory and BLAS time.
+1. The `json` module, so the program reads `config.json` itself.
 2. The rest of the NumPy indexing family: transpose permutations, fancy
    indexing (`wte[ids]`), slice assignment, which also give a KV cache.
 3. `np.tanh`, `np.where`, `np.tril`, `np.argmax`, `np.maximum` and `np.var`.
