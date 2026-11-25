@@ -24,6 +24,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from harness import artifacts, require_pyib
+
 # Both frontends, because the check is a property of the compiler and not of
 # one path through it. It was a property of one path: `integer_ops` came from
 # an abstract interpretation over bytecode, so a unit lowered from source got
@@ -262,14 +264,8 @@ def check(pyib: Path, work: Path, frontend: str, env: dict[str, str]) -> tuple[l
 
 
 def main() -> int:
-    root = Path(__file__).resolve().parent.parent
-    pyib = root / "target" / "release" / "pyib"
-    if not pyib.exists():
-        print(f"compiler not built: {pyib}", file=sys.stderr)
-        return 2
-
-    work = root / "tests" / ".pyib_artifacts"
-    work.mkdir(exist_ok=True)
+    pyib = require_pyib()
+    work = artifacts()
 
     failures: list[str] = []
     reached: dict[str, int] = {}
