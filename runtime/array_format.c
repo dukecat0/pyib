@@ -43,6 +43,15 @@
 #define PYIB_FMT_BOOL 2
 /* Half values arrive widened to doubles after the strided gather. */
 #define PYIB_FMT_F16 3
+/* float32 values likewise arrive widened (exactly) to doubles. */
+#define PYIB_FMT_F32 5
+
+/* Which precision a float column's shortest digits are measured against: the
+ * double itself, or the narrower type it was widened from. */
+enum { NARROW_NONE = 0, NARROW_HALF = 1, NARROW_SINGLE = 2 };
+static int narrow_of(int32_t dtype) {
+    return dtype == PYIB_FMT_F16 ? NARROW_HALF : dtype == PYIB_FMT_F32 ? NARROW_SINGLE : NARROW_NONE;
+}
 
 /* numpy's defaults. */
 #define PYIB_NP_PRECISION 8
@@ -99,12 +108,21 @@ static size_t trim_zeros(char *text, size_t len) {
     return len;
 }
 
-/* At powers of two the half rounding interval is asymmetric. If libc's
+/* Whether decimal text reads back as `value` in the narrow type. float32
+ * uses strtof, which rounds the decimal once and correctly; going through a
+ * double first could round twice. */
+static bool narrow_roundtrips(int narrow, const char *text, double value) {
+    if (narrow == NARROW_SINGLE) return strtof(text, NULL) == (float)value;
+    return (_Float16)strtod(text, NULL) == (_Float16)value;
+}
+
+/* At powers of two the narrow rounding interval is asymmetric. If libc's
  * nearest short decimal misses it, an adjacent decimal can still round-trip
- * (0.015625 needs 0.01563 rather than the ties-even 0.01562). */
-int pyib_array_format_half(char *out, size_t cap, double value, int precision, bool exponential) {
+ * (0.015625 needs 0.01563 rather than the ties-even 0.01562 as a half). */
+int pyib_array_format_narrow(char *out, size_t cap, double value, int precision, bool exponential,
+                             int narrow) {
     int written = snprintf(out, cap, exponential ? "%.*e" : "%.*f", precision, value);
-    if (!isfinite(value) || (_Float16)strtod(out, NULL) == (_Float16)value) return written;
+    if (!isfinite(value) || narrow_roundtrips(narrow, out, value)) return written;
     double nearest = strtod(out, NULL);
     int exponent = exponential ? parse_exponent(strchr(out, 'e') + 1) : 0;
     /* Half decimal exponents are small. Scale directly rather than calling
@@ -117,10 +135,14 @@ int pyib_array_format_half(char *out, size_t cap, double value, int precision, b
     char trial[64];
     for (int direction = -1; direction <= 1; direction += 2) {
         snprintf(trial, sizeof trial, exponential ? "%.*e" : "%.*f", precision, nearest + direction * step);
-        if ((_Float16)strtod(trial, NULL) == (_Float16)value)
+        if (narrow_roundtrips(narrow, trial, value))
             return snprintf(out, cap, "%s", trial);
     }
     return written;
+}
+
+int pyib_array_format_half(char *out, size_t cap, double value, int precision, bool exponential) {
+    return pyib_array_format_narrow(out, cap, value, precision, exponential, NARROW_HALF);
 }
 
 /* How many decimals this value keeps after the trim, capped at the precision.
@@ -131,12 +153,12 @@ int pyib_array_format_half(char *out, size_t cap, double value, int precision, b
  * its shortest unique form -- which is what makes this two `snprintf` calls
  * rather than a digit search like `pyib_format_number`'s.
  */
-static int decimals_needed(double v, bool exponential, bool half) {
+static int decimals_needed(double v, bool exponential, int narrow) {
     char buffer[PYIB_CELL_MAX * 2];
-    if (half) {
+    if (narrow) {
         for (int precision = 0; precision <= PYIB_NP_PRECISION; precision++) {
-            pyib_array_format_half(buffer, sizeof buffer, v, precision, exponential);
-            if ((_Float16)strtod(buffer, NULL) == (_Float16)v) return precision;
+            pyib_array_format_narrow(buffer, sizeof buffer, v, precision, exponential, narrow);
+            if (narrow_roundtrips(narrow, buffer, v)) return precision;
         }
     }
     snprintf(buffer, sizeof buffer, exponential ? "%.*e" : "%.*f",
@@ -155,7 +177,7 @@ static int decimals_needed(double v, bool exponential, bool half) {
  * small, or the two are far enough apart that one positional format cannot show
  * both. Zeros and non-finites do not vote -- which is why `[0.001, 2.0]` goes
  * exponential on the ratio while `[0.0001]` alone stays positional. */
-static bool use_exponent(const double *values, size_t count, bool half) {
+static bool use_exponent(const double *values, size_t count, int narrow) {
     double largest = 0.0;
     double smallest = 0.0;
     bool seen = false;
@@ -175,7 +197,17 @@ static bool use_exponent(const double *values, size_t count, bool half) {
     if (!seen) {
         return false;
     }
-    return largest >= (half ? 1e3 : 1e8) || smallest < 1e-4 || largest / smallest > 1000.0;
+    /* numpy's cutoff is 10**min(8, finfo(dtype).precision): 1e3 for half,
+     * 1e6 for float32, 1e8 for float64. */
+    if (narrow == NARROW_SINGLE) {
+        /* numpy compares a float32 array's extremes in float32: 1e-4 becomes
+         * float32(1e-4), so a stored 1e-4 is not below it, and the ratio is a
+         * float32 division. */
+        float high = (float)largest, low = (float)smallest;
+        return high >= 1e6f || low < 1e-4f || high / low > 1000.0f;
+    }
+    double cutoff = narrow == NARROW_HALF ? 1e3 : 1e8;
+    return largest >= cutoff || smallest < 1e-4 || largest / smallest > 1000.0;
 }
 
 /* One output cell per element, all the same width, right-aligned. */
@@ -184,13 +216,13 @@ typedef struct {
 } Cell;
 
 static void build_exponential(const double *values, size_t count, Cell *cells,
-                              size_t *width_out, bool half) {
+                              size_t *width_out, int narrow) {
     int precision = 0;
     for (size_t i = 0; i < count; i++) {
         if (!is_finite_double(values[i])) {
             continue;
         }
-        int needed = decimals_needed(values[i], true, half);
+        int needed = decimals_needed(values[i], true, narrow);
         if (needed > precision) {
             precision = needed;
         }
@@ -205,7 +237,7 @@ static void build_exponential(const double *values, size_t count, Cell *cells,
             continue;
         }
         char buffer[PYIB_CELL_MAX * 2];
-        if (half) pyib_array_format_half(buffer, sizeof buffer, values[i], precision, true);
+        if (narrow) pyib_array_format_narrow(buffer, sizeof buffer, values[i], precision, true, narrow);
         else snprintf(buffer, sizeof buffer, "%.*e", precision, values[i]);
         const char *marker = strchr(buffer, 'e');
         int exponent = marker ? parse_exponent(marker + 1) : 0;
@@ -239,8 +271,8 @@ static void build_exponential(const double *values, size_t count, Cell *cells,
              * `-1.23456789e-308`, sixteen bytes -- and the mantissa left after
              * the split at `e` is shorter still. */
             char buffer[PYIB_CELL_MAX - 8];
-            if (half) pyib_array_format_half(buffer, sizeof buffer, values[i], precision, true);
-        else snprintf(buffer, sizeof buffer, "%.*e", precision, values[i]);
+            if (narrow) pyib_array_format_narrow(buffer, sizeof buffer, values[i], precision, true, narrow);
+            else snprintf(buffer, sizeof buffer, "%.*e", precision, values[i]);
             char *marker = strchr(buffer, 'e');
             int exponent = marker ? parse_exponent(marker + 1) : 0;
             if (marker) {
@@ -277,7 +309,7 @@ static void build_exponential(const double *values, size_t count, Cell *cells,
 }
 
 static void build_positional(const double *values, size_t count, Cell *cells,
-                             size_t *width_out, bool half) {
+                             size_t *width_out, int narrow) {
     /* Split each number at its point so the columns size separately. The head
      * carries the sign, so one negative anywhere widens every element. */
     size_t head_width = 0;
@@ -293,7 +325,8 @@ static void build_positional(const double *values, size_t count, Cell *cells,
          * every magnitude is under 1e8, so `%.8f` is at most
          * `-99999999.99999999` -- eighteen bytes. */
         char buffer[PYIB_CELL_MAX];
-        int written = half ? pyib_array_format_half(buffer, sizeof buffer, values[i], decimals_needed(values[i], false, true), false) :
+        int written = narrow ? pyib_array_format_narrow(buffer, sizeof buffer, values[i],
+                                                        decimals_needed(values[i], false, narrow), false, narrow) :
                              snprintf(buffer, sizeof buffer, "%.*f", PYIB_NP_PRECISION, values[i]);
         if (strchr(buffer, '.')) trim_zeros(buffer, (size_t)written);
         else strcat(buffer, ".");
@@ -560,10 +593,10 @@ static size_t format_shaped(int32_t dtype, const void *values, int64_t rows,
         build_boolean((const uint8_t *)values, count, cells, &width);
         break;
     default:
-        if (use_exponent((const double *)values, count, dtype == PYIB_FMT_F16)) {
-            build_exponential((const double *)values, count, cells, &width, dtype == PYIB_FMT_F16);
+        if (use_exponent((const double *)values, count, narrow_of(dtype))) {
+            build_exponential((const double *)values, count, cells, &width, narrow_of(dtype));
         } else {
-            build_positional((const double *)values, count, cells, &width, dtype == PYIB_FMT_F16);
+            build_positional((const double *)values, count, cells, &width, narrow_of(dtype));
         }
         break;
     }
@@ -693,9 +726,9 @@ size_t pyib_array_format_ndim(int32_t dtype, const void *values, int32_t ndim, c
     size_t width = 0;
     if (dtype == PYIB_FMT_BOOL) build_boolean(p.picked, shown, p.cells, &width);
     else if (dtype == PYIB_FMT_I64) build_integer((const int64_t *)p.picked, shown, p.cells, &width);
-    else if (use_exponent((const double *)p.picked, shown, dtype == PYIB_FMT_F16))
-        build_exponential((const double *)p.picked, shown, p.cells, &width, dtype == PYIB_FMT_F16);
-    else build_positional((const double *)p.picked, shown, p.cells, &width, dtype == PYIB_FMT_F16);
+    else if (use_exponent((const double *)p.picked, shown, narrow_of(dtype)))
+        build_exponential((const double *)p.picked, shown, p.cells, &width, narrow_of(dtype));
+    else build_positional((const double *)p.picked, shown, p.cells, &width, narrow_of(dtype));
     Emitter emitter = {.out = out, .cap = cap};
     render_nd(&emitter, &p, 0);
     if (cap) out[emitter.written < cap ? emitter.written : cap - 1] = 0;

@@ -61,7 +61,8 @@ np.save("weights.npy", weights)
 weights = np.load("weights.npy")
 ```
 
-`np.load` reads `.npy` files with dtype float64, float16, int64, int8 or bool.
+`np.load` reads `.npy` files with dtype float64, float32, float16, int64, int8
+or bool.
 `.npz` archives are not supported.
 
 Hugging Face style weights load with the usual API:
@@ -74,7 +75,7 @@ print(wte.shape, (wte @ wte.T).sum())          # operators, .T, methods work
 mask = np.array(wte) > 0                       # comparisons: wrap in np.array(...)
 ```
 
-float32 tensors load as float64. bfloat16 is not supported yet.
+float32 tensors load as float32. bfloat16 is not supported yet.
 
 Full list and limits: [python-support.md](python-support.md) and
 [DESIGN.md#numpy](../DESIGN.md#numpy).

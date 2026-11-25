@@ -418,7 +418,8 @@ print(x, shifted(-17, 3), shifted(5, 1000), 0 << 1000)
             ("np.log([0.0])", b'floating-point warnings'),
             ("np.sqrt([-1.0])", b'floating-point warnings'),
             ("np.sin(['bad'])", b'list of numbers'),
-            ("np.dtype('float32')", b'unsupported dtype'),
+            # float32 is stored now; int32 is still a named refusal.
+            ("np.dtype('int32')", b'unsupported dtype'),
             ("np.dtype('>f8')", b'byte order'),
             ("np.dtype('float64')(1)", b'not callable'),
             ("np.array([[1], [2, 3]])", b'ragged'),
@@ -492,7 +493,7 @@ print(x, shifted(-17, 3), shifted(5, 1000), 0 << 1000)
             ("np.matmul([1], [1], out=np.int64(0))", b'out must be an ndarray'),
             ("np.matmul([1], [1], None, out=None)", b'multiple values'),
             ("np.matmul([1], [1], where=True)", b'where'),
-            ("np.matmul([1], [1], dtype=np.dtype('float32'))", b'unsupported dtype'),
+            ("np.matmul([1], [1], dtype=np.dtype('int32'))", b'unsupported dtype'),
             ("np.matmul([float('inf')], [0.0])", b'floating-point warnings'),
             ("np.matmul([1e300], [1e300])", b'floating-point warnings'),
             ("(np.ones((32, 32)) * float('inf')) @ np.zeros((32, 32))", b'floating-point warnings'),

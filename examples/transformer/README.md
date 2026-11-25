@@ -246,16 +246,15 @@ PYIB_FAST_MATH=1 python3.12 benchmarks/transformer/bench.py
 
 ## What this says about bigger models
 
-Nothing here is near a real model, and three gaps stand between this and one:
+Nothing here is near a real model. Where it stands on the way to one:
 
-- **No float32.** Only bool, int8, int64, float16 and float64 are stored.
-  float64 doubles the memory and the BLAS time against the fp32 a real model
-  would use, and float16 kernels compute in float32 and round every operation.
-  A 1.5B-parameter model in float64 is 12 GB of weights.
+- **float32 works.** `benchmarks/transformer/bench.py --dtype float32` runs
+  the same model in single precision, about 1.9x faster than float64 at the
+  larger sizes; real checkpoints in bfloat16 would still need converting.
 - **Binary weights are one `.npy` per tensor.** `np.load` reads each file
   straight into the array buffer, which takes the medium benchmark config from
   191 ms of text parsing to 4 ms. There is still no `.npz`, `np.frombuffer` or
-  memory mapping, so a large model's weights are loaded fully into float64.
+  memory mapping, so a large model's weights are read fully into memory.
 - **No KV cache without non-leading-axis slicing.** This example recomputes the
   whole prefix each step, which is O(T^2) and acceptable at T=16 only.
 

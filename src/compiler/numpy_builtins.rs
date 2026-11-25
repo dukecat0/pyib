@@ -24,6 +24,7 @@ const DTYPE_I64: u64 = 1;
 const DTYPE_BOOL: u64 = 2;
 const DTYPE_F16: u64 = 3;
 const DTYPE_I8: u64 = 4;
+const DTYPE_F32: u64 = 5;
 
 /// What an out-of-range array index raises.
 ///
@@ -375,9 +376,14 @@ fn scalar_item_tag<'ctx>(
     let dtype = dtype_of(state, id)?;
     let is_double = dtype_is(state, dtype, DTYPE_F64, "array_dtype_is_double")?;
     let is_half = dtype_is(state, dtype, DTYPE_F16, "array_dtype_is_half")?;
+    let is_single = dtype_is(state, dtype, DTYPE_F32, "array_dtype_is_single")?;
+    let is_narrow = state
+        .builder
+        .build_or(is_half, is_single, "array_dtype_is_narrow")
+        .map_err(builder_error)?;
     let is_float = state
         .builder
-        .build_or(is_double, is_half, "array_dtype_is_float")
+        .build_or(is_double, is_narrow, "array_dtype_is_float")
         .map_err(builder_error)?;
     let is_bool = dtype_is(state, dtype, DTYPE_BOOL, "array_dtype_is_bool")?;
     let integral = state
@@ -1305,6 +1311,8 @@ pub(crate) fn numpy_members() -> Vec<super::stdlib::StdlibMember> {
         value("double", TAG_NUMPY_DTYPE, emit_numpy_type::<DTYPE_F64>),
         value("float16", TAG_NUMPY_DTYPE, emit_numpy_type::<DTYPE_F16>),
         value("half", TAG_NUMPY_DTYPE, emit_numpy_type::<DTYPE_F16>),
+        value("float32", TAG_NUMPY_DTYPE, emit_numpy_type::<DTYPE_F32>),
+        value("single", TAG_NUMPY_DTYPE, emit_numpy_type::<DTYPE_F32>),
         value("int64", TAG_NUMPY_DTYPE, emit_numpy_type::<DTYPE_I64>),
         value("int_", TAG_NUMPY_DTYPE, emit_numpy_type::<DTYPE_I64>),
         value("int8", TAG_NUMPY_DTYPE, emit_numpy_type::<DTYPE_I8>),
@@ -1779,6 +1787,49 @@ pub(crate) fn emit_array_binary<'ctx>(
         "array_binop",
     )?;
     Ok(Some(array_value(state, id)))
+}
+
+/// `abs(x)` where `x` is or may be an array: `np.absolute` on the array,
+/// `scalar` (already computed for the non-array case) otherwise. `known`
+/// says the compiler proved an array, so no runtime test is needed.
+pub(crate) fn emit_array_abs<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    value: RuntimeValue<'ctx>,
+    scalar: RuntimeValue<'ctx>,
+    known: bool,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let absolute = |state: &mut CompilerState<'ctx>| -> Result<RuntimeValue<'ctx>, String> {
+        let none = numpy_none(state);
+        let yes = RuntimeValue::new(state.f64_type.const_float(1.0), tag_const(state, TAG_BOOL));
+        let id = call_array(state, "pyib_numpy_unary", &[
+            value.payload().into(), value.tag().into(),
+            state.i32_type.const_int(UNARY_ABS, false).into(),
+            none.payload().into(), none.tag().into(), yes.payload().into(), yes.tag().into(),
+        ], "array_abs")?;
+        Ok(array_value(state, id))
+    };
+    if known {
+        return absolute(state);
+    }
+    let function = state.builder.get_insert_block().and_then(|b| b.get_parent())
+        .ok_or("abs outside a function")?;
+    let scalar_end = state.builder.get_insert_block().ok_or("no block for abs")?;
+    let array_bb = state.context.append_basic_block(function, "abs_array");
+    let merge_bb = state.context.append_basic_block(function, "abs_merge");
+    let is_array = state.builder.build_int_compare(inkwell::IntPredicate::EQ, value.tag(),
+        tag_const(state, TAG_ARRAY), "abs_is_array").map_err(builder_error)?;
+    state.builder.build_conditional_branch(is_array, array_bb, merge_bb).map_err(builder_error)?;
+    state.builder.position_at_end(array_bb);
+    let array = absolute(state)?;
+    let array_end = state.builder.get_insert_block().ok_or("no block after array abs")?;
+    state.builder.build_unconditional_branch(merge_bb).map_err(builder_error)?;
+    state.builder.position_at_end(merge_bb);
+    let payload = state.builder.build_phi(state.f64_type, "abs_value").map_err(builder_error)?;
+    payload.add_incoming(&[(&array.payload(), array_end), (&scalar.payload(), scalar_end)]);
+    let tag = state.builder.build_phi(state.i32_type, "abs_tag").map_err(builder_error)?;
+    tag.add_incoming(&[(&array.tag(), array_end), (&scalar.tag(), scalar_end)]);
+    Ok(RuntimeValue::new(payload.as_basic_value().into_float_value(),
+        tag.as_basic_value().into_int_value()))
 }
 
 /// Whether an infix operator has an elementwise array form.

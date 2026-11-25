@@ -259,7 +259,7 @@ void pyib_numpy_scalar_set(double id, double index, int32_t tag, double value, i
 double pyib_numpy_binop_scalar(double array, double value, int32_t tag, int32_t op, bool left) {
     int32_t dtype = pyib_array_dtype(array);
     if (tag == PYIB_TAG_BOOL) dtype = PYIB_DTYPE_BOOL;
-    else if (tag == PYIB_TAG_FLOAT && dtype != PYIB_DTYPE_F16) dtype = PYIB_DTYPE_F64;
+    else if (tag == PYIB_TAG_FLOAT && dtype != PYIB_DTYPE_F16 && dtype != PYIB_DTYPE_F32) dtype = PYIB_DTYPE_F64;
     else if (tag == PYIB_TAG_INT && dtype == PYIB_DTYPE_BOOL) dtype = PYIB_DTYPE_I64;
     if (tag == PYIB_TAG_INT && dtype == PYIB_DTYPE_I8 && (value < -128 || value > 127))
         pyib_array_trap("numpy: Python integer out of bounds for int8");
@@ -287,7 +287,8 @@ double pyib_numpy_binary(double left, int32_t left_tag, double right, int32_t ri
             double weak = a_owned ? a : b, strong = a_owned ? b : a;
             int32_t dtype = pyib_array_dtype(strong);
             if (weak_tag == PYIB_TAG_BOOL) dtype = PYIB_DTYPE_BOOL;
-            else if (weak_tag == PYIB_TAG_FLOAT && dtype != PYIB_DTYPE_F16) dtype = PYIB_DTYPE_F64;
+            else if (weak_tag == PYIB_TAG_FLOAT && dtype != PYIB_DTYPE_F16 && dtype != PYIB_DTYPE_F32)
+                dtype = PYIB_DTYPE_F64;
             else if (weak_tag == PYIB_TAG_INT && dtype == PYIB_DTYPE_BOOL) dtype = PYIB_DTYPE_I64;
             if (weak_tag == PYIB_TAG_INT && dtype == PYIB_DTYPE_I8) {
                 double value = pyib_array_scalar_value(weak);
@@ -335,8 +336,14 @@ double pyib_numpy_reduce(double value, int32_t tag, int32_t op, double axis, int
     int32_t wanted = pyib_array_dtype(input);
     if (op == 4 || op == 5) wanted = PYIB_DTYPE_BOOL;
     else if (op == 0 && (wanted == PYIB_DTYPE_BOOL || wanted == PYIB_DTYPE_I8)) wanted = PYIB_DTYPE_I64;
-    else if (op == 1 && wanted != PYIB_DTYPE_F16 && wanted != PYIB_DTYPE_F64) wanted = PYIB_DTYPE_F64;
+    else if (op == 1 && wanted != PYIB_DTYPE_F16 && wanted != PYIB_DTYPE_F32 && wanted != PYIB_DTYPE_F64)
+        wanted = PYIB_DTYPE_F64;
     if (op == 0 && dtype_tag == PYIB_TAG_NONE && out_tag == PYIB_TAG_ARRAY) wanted = pyib_array_promote_dtype(pyib_array_dtype(input), pyib_array_dtype(out));
+    /* NumPy's mean sums through `add.reduce(..., out=out)` with no dtype for a
+     * float32 input, so the loop dtype comes from promoting with `out`: a
+     * float64 out accumulates in float64. */
+    if (op == 1 && dtype_tag == PYIB_TAG_NONE && out_tag == PYIB_TAG_ARRAY && wanted == PYIB_DTYPE_F32)
+        wanted = pyib_array_promote_dtype(PYIB_DTYPE_F32, pyib_array_dtype(out));
     wanted = pyib_numpy_dtype_code(dtype, dtype_tag, wanted);
     /* Default half mean accumulates in float32; an explicit half dtype uses
      * the half sum loop, including rounding between outer chunks. */
@@ -445,11 +452,9 @@ double pyib_numpy_join(double values, int32_t tag, bool stack,
  * that shape of JSON -- nothing else is valid in a header -- and reads each
  * tensor straight into a new array.
  *
- * dtypes: F64, F16, I64, I8 and BOOL load as themselves. F32 loads widened to
- * float64 (exact) until pyib stores float32, so the dtype differs from the
- * package's float32 while every value is the same. Other dtypes (BF16, the
- * unsigned and 16/32-bit integers, the F8 formats) stop with a message naming
- * them. Keys go into the dict in sorted order. */
+ * dtypes: F64, F32, F16, I64, I8 and BOOL load as themselves. Other dtypes
+ * (BF16, the unsigned and 16/32-bit integers, the F8 formats) stop with a
+ * message naming them. Keys go into the dict in sorted order. */
 
 typedef struct { const char *at; const char *end; } SafeJson;
 
@@ -585,16 +590,14 @@ typedef struct {
     size_t name_length;
     int32_t dtype;      /* pyib dtype of the result */
     int32_t source;     /* bytes per stored element */
-    bool widen_f32;
     int32_t ndim;
     int64_t shape[PYIB_ARRAY_MAX_NDIM];
     int64_t begin, end;
 } SafeTensor;
 
 static bool safetensor_dtype(const char *name, SafeTensor *t) {
-    t->widen_f32 = false;
     if (!strcmp(name, "F64")) { t->dtype = PYIB_DTYPE_F64; t->source = 8; }
-    else if (!strcmp(name, "F32")) { t->dtype = PYIB_DTYPE_F64; t->source = 4; t->widen_f32 = true; }
+    else if (!strcmp(name, "F32")) { t->dtype = PYIB_DTYPE_F32; t->source = 4; }
     else if (!strcmp(name, "F16")) { t->dtype = PYIB_DTYPE_F16; t->source = 2; }
     else if (!strcmp(name, "I64")) { t->dtype = PYIB_DTYPE_I64; t->source = 8; }
     else if (!strcmp(name, "I8")) { t->dtype = PYIB_DTYPE_I8; t->source = 1; }
@@ -748,13 +751,7 @@ double pyib_safetensors_load(double path, int32_t *status) {
         bool read = true;
         if (bytes) {
             read = fseek(file, data_start + (long)t->begin, SEEK_SET) == 0;
-            if (read && t->widen_f32) {
-                size_t elements = bytes / 4;
-                float *narrow = malloc(bytes);
-                read = narrow && fread(narrow, 1, bytes, file) == bytes;
-                if (read) for (size_t k = 0; k < elements; k++) ((double *)buffer)[k] = (double)narrow[k];
-                free(narrow);
-            } else if (read) {
+            if (read) {
                 read = fread(buffer, 1, bytes, file) == bytes;
                 if (read && t->dtype == PYIB_DTYPE_BOOL)
                     for (size_t k = 0; k < bytes; k++) ((uint8_t *)buffer)[k] = ((uint8_t *)buffer)[k] != 0;

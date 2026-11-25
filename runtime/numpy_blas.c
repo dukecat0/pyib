@@ -18,8 +18,11 @@
 typedef void (*Dgemm)(int, int, int, int, int, int, double, const double *, int,
                       const double *, int, double, double *, int);
 typedef double (*Ddot)(int, const double *, int, const double *, int);
+typedef void (*Sgemm)(int, int, int, int, int, int, float, const float *, int,
+                      const float *, int, float, float *, int);
 static Dgemm dgemm;
 static Ddot ddot;
+static Sgemm sgemm;
 static bool initialized;
 
 static void initialize(void) {
@@ -51,6 +54,7 @@ static void initialize(void) {
             dgemm = (Dgemm)dlsym(handle, "cblas_dgemm");
         if (dgemm) {
             ddot = (Ddot)dlsym(handle, "cblas_ddot");
+            sgemm = (Sgemm)dlsym(handle, "cblas_sgemm");
             return;
         }
         dlclose(handle);
@@ -101,6 +105,36 @@ bool pyib_numpy_blas_matmul(double *out, const double *a, const double *b,
     /* CblasRowMajor=101, CblasNoTrans=111, standard LP64 CBLAS ABI. */
     dgemm(101, 111, 111, (int)rows, (int)columns, (int)k, 1.0,
           a, (int)k, b, (int)columns, 0.0, out, (int)columns);
+    return true;
+}
+
+/* float32 `matmul` through `cblas_sgemm`, which is what NumPy calls for
+ * float32 products. The same guards as the float64 path: small products stay
+ * native, and an operand that is non-finite or could overflow float32 keeps
+ * the native loop, where the warning refusal is observable. */
+static float magnitude_f32(const float *values, int64_t count) {
+    uint32_t largest = 0;
+    for (int64_t i = 0; i < count; i++) {
+        uint32_t value;
+        memcpy(&value, values + i, sizeof value);
+        value &= UINT32_C(0x7fffffff);
+        if (value > largest) largest = value;
+    }
+    float result;
+    memcpy(&result, &largest, sizeof result);
+    return result;
+}
+
+bool pyib_numpy_blas_matmul_f32(float *out, const float *a, const float *b,
+                                int64_t rows, int64_t columns, int64_t k) {
+    if (rows < 2 || columns < 2 || k < 2 || rows > INT_MAX || columns > INT_MAX || k > INT_MAX ||
+        (double)rows * (double)columns * (double)k < 32768) return false;
+    initialize();
+    if (!sgemm) return false;
+    double amax = magnitude_f32(a, rows * k), bmax = magnitude_f32(b, k * columns);
+    if (!isfinite(amax) || !isfinite(bmax) || amax * bmax * (double)k > FLT_MAX) return false;
+    sgemm(101, 111, 111, (int)rows, (int)columns, (int)k, 1.0f,
+          a, (int)k, b, (int)columns, 0.0f, out, (int)columns);
     return true;
 }
 

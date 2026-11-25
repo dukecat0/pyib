@@ -8,6 +8,8 @@
  * the native kernel should handle this product. No array descriptors escape. */
 bool pyib_numpy_blas_matmul(double *out, const double *a, const double *b,
                             int64_t rows, int64_t columns, int64_t k);
+bool pyib_numpy_blas_matmul_f32(float *out, const float *a, const float *b,
+                                int64_t rows, int64_t columns, int64_t k);
 
 /* Vectorized exp over `count` contiguous doubles, from the platform's vector
  * math library (Accelerate's vvexp on macOS). Returns false, writing nothing,

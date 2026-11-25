@@ -5,7 +5,7 @@ A `fuzz_*` harness: it generates its own corpus and reports itself, so
 `run_compare.py` runs it rather than collecting it as a test.
 
 NumPy writes a corpus of `.npy` files -- every dtype pyib stores (float64,
-float16, int64, int8, bool), ranks 0 to 4 including empty extents, C and
+float32, float16, int64, int8, bool), ranks 0 to 4 including empty extents, C and
 Fortran order, format versions 1.0, 2.0 and 3.0, and special float values --
 plus files that must fail: missing, not .npy at all, a truncated body and a
 malformed header. One generated program loads them all; CPython with NumPy
@@ -64,7 +64,7 @@ for i in range(failures):
         print("bad", i, "OSError")
 '''
 
-DTYPES = ("<f8", "<f2", "<i8", "|i1", "|b1")
+DTYPES = ("<f8", "<f4", "<f2", "<i8", "|i1", "|b1")
 SPECIALS = (float("nan"), float("inf"), float("-inf"), -0.0, 0.0, 5e-324, 1.7976931348623157e308)
 
 
@@ -85,6 +85,8 @@ def make_array(np, rng: random.Random):
                   for _ in range(size)]
         if dtype == "<f2":
             values = [v if abs(v) < 6e4 or v != v else rng.uniform(-100, 100) for v in values]
+        if dtype == "<f4":
+            values = [v if abs(v) < 3e38 or v != v else rng.uniform(-100, 100) for v in values]
     array = np.array(values, dtype=np.dtype(dtype)).reshape(shape)
     if ndim > 1 and rng.random() < 0.4:
         array = np.asfortranarray(array)

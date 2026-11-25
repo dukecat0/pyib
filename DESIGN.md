@@ -1324,8 +1324,8 @@ operation in this family does not need another Rust emitter or C element loop.
 
 Unary and binary calls accept Python numeric scalars, ndarrays, and rectangular
 nested numeric lists or tuples. Kernels handle contiguous, strided and transposed
-inputs with zero through 64 dimensions. The five stored dtypes are bool, int8,
-int64, float16 and float64. Python numeric sequences infer bool/int64/float64; sequences of NumPy scalar
+inputs with zero through 64 dimensions. The six stored dtypes are bool, int8,
+int64, float16, float32 and float64. Python numeric sequences infer bool/int64/float64; sequences of NumPy scalar
 values retain/promote their stored dtypes and integer bits. Ragged
 and object sequences receive a named refusal.
 
@@ -1341,7 +1341,7 @@ accept dtype instances, scalar classes, or supported names/codes such as `f2`.
 Native byte-order prefixes are accepted; other byte orders are refused.
 
 `np.load(path)` reads one `.npy` file (format 1.0, 2.0 or 3.0) whose dtype is
-one of the five stored dtypes, in C or Fortran order, given a `str` or
+one of the six stored dtypes, in C or Fortran order, given a `str` or
 `pathlib.Path`. The data is read straight into the array buffer; a Fortran file
 loads as the transposed view of its C-ordered body, so shape and strides match
 NumPy. An unreadable file raises `OSError` (NumPy's `FileNotFoundError` is a
@@ -1350,6 +1350,25 @@ NumPy's answer for a pickle when `allow_pickle` is off. `.npz` archives,
 structured, object or other dtypes and byte-swapped data stop with a message
 naming them; keywords such as `mmap_mode` are not accepted.
 `tests/fuzz_numpy_load.py` checks all of this against NumPy.
+
+float32 stores four bytes and rounds every operation to single precision, as
+NumPy's float32 loops do; float16 shares those single-precision kernels and
+then rounds again into its buffer. Promotion is NumPy 2's: float32 with
+float16, int8 or bool stays float32, with int64 or float64 becomes float64, and
+a Python float or int scalar does not upcast it. Unary ufuncs call libm's
+float functions, which NumPy's float32 loops match bit for bit on macOS arm64
+for `exp`, `log`, `log10`, `tan`, `sqrt` and `power`; NumPy's own SIMD `sin`
+and `cos` are within one ulp of libm's, and pyib keeps libm's. Reductions are
+single-precision pairwise sums; a reduction that casts (`dtype=np.float32` on
+float64) sums each 8192-element iterator buffer pairwise and accumulates the
+buffers, as NumPy's buffered iterator does. Printing measures shortest digits
+in float32 and uses numpy's `10**min(8, finfo.precision)` cutoffs -- 1e6 for
+float32 -- compared in float32. `np.load` reads `<f4`; safetensors F32 loads as
+float32. `abs()` of any array is elementwise `np.absolute` (it used to return
+the array unchanged). `tests/fuzz_numpy_arrays.py` covers float32 in every
+dtype sweep plus 24,000 random float32 bit patterns for printing, and checks
+`sin`/`cos` against the one-ulp bound; `tests/cases/numpy_float32.py` covers
+the compiled surface.
 
 Every ufunc is bit-identical to libm by default, and so to NumPy on the same
 platform. Compiling with `PYIB_FAST_MATH=1` (read by the compiler, not the
@@ -1363,9 +1382,8 @@ layouts and platforms without a vector exp keep the libm loop.
 
 `from safetensors.numpy import load_file` is native: `load_file(path)` returns a
 dict of tensor name to array, keys in sorted order, reading the format's JSON
-header and each tensor's bytes directly (`runtime/array_bridge.c`). F64, F16,
-I64, I8 and BOOL load as themselves; F32 loads widened to float64 (exact) until
-float32 is stored. BF16, other integer widths and the F8 formats stop with a
+header and each tensor's bytes directly (`runtime/array_bridge.c`). F64, F32,
+F16, I64, I8 and BOOL load as themselves. BF16, other integer widths and the F8 formats stop with a
 message naming the dtype. Read failures raise `OSError`, malformed headers or
 offsets `ValueError` (the package raises its own `SafetensorError`). The dict's
 values are untyped to the compiler; see the next paragraph for how they are
@@ -1530,7 +1548,9 @@ including singleton/empty dimensions and ranks up to 64. The contraction
 dimensions must agree. Strided and transposed inputs use their logical values.
 
 The calculation dtype follows strong promotion unless explicitly selected.
-The five stored dtypes and all five casting rules are supported. Integer
+The six stored dtypes and all five casting rules are supported. float32
+products go to `cblas_sgemm` when BLAS takes them and otherwise accumulate in
+single precision. Integer
 products/sums wrap in their calculation dtype; bool uses AND products and OR
 accumulation. Half products accumulate in float32 and round once to float16.
 Float64 gathers strided inputs once and dispatches sufficiently large matrix
@@ -1849,6 +1869,7 @@ their proof obligations; the historical section holds dated timings.
 | 36 | Opt-in `PYIB_FAST_MATH=1`: dense float64 `np.exp` through the platform vector exp (macOS `vvexp`), within one ulp; default stays bit-identical. |
 | 37 | Native `safetensors.numpy.load_file`: JSON header parsed in C, tensors read straight into arrays. |
 | 38 | Untyped values that are arrays at run time: operators, `@`, array attributes and methods branch on the runtime tag; name-chosen builtin methods confirm the tag first. |
+| 39 | float32 storage with dense single-precision kernels, `cblas_sgemm`, dense reductions and float32-aware printing. |
 
 LLVM/codegen tests should prove work was removed in accepted cases and retained
 in invalidating controls. Timing alone can mistake noise, stale artifacts or a
@@ -2313,6 +2334,11 @@ then library breadth and measured performance.
 
 ### NumPy breadth
 
+- Fix the bytecode frontend's dead-branch pruning around comprehensions:
+  `if FLAG: xs = [f(x) for x in xs]` with a module-level `FLAG = False` fails
+  with "an exception handler target is not a block leader" (the inlined
+  comprehension's exception-table entry survives its pruned block). The
+  source frontend and `FLAG = True` are unaffected.
 - Let comparisons on an untyped value that is an array at run time return the
   array of bools. They stop with a message today, because the lattice types an
   untyped comparison's result as a bool; doing this soundly needs a result tag
@@ -2325,7 +2351,7 @@ then library breadth and measured performance.
   `.npy` files instead.
 - Extend indexing as a shared family: newaxis/ellipsis, tuple slices, negative
   steps, fancy/boolean selection and row/fancy/boolean assignment as requested.
-- Add stored dtype families beyond bool/int8/int64/float16/float64, with explicit
+- Add stored dtype families beyond bool/int8/int64/float16/float32/float64, with explicit
   casting, scalar extraction and representation behavior. Structured/object and
   complex arrays require their own ownership/arithmetic contracts.
 - Extend transpose permutations, reduction `initial`/`where`, ufunc objects and
@@ -2455,6 +2481,23 @@ the same machine, so compare within the table only). `vvexp` alone measured
 | `exp_1m` (ms per op) | 3.934 | 4.041 | 2.415 | 1.67x |
 | transformer small (ms per pass) | 4.419 | 4.325 | 3.280 | 1.32x |
 | transformer medium (ms per pass) | 10.858 | 10.913 | 8.673 | 1.26x |
+
+### float32 transformer forward pass, 2026-11-25
+
+`benchmarks/transformer/bench.py --dtype float32` against the default float64,
+same batch, Apple M1, NumPy 2.5.2, five interleaved samples. Milliseconds per
+forward pass; this batch ran slower in absolute terms than the 2026-11-24
+records for NumPy as well, so compare within the table. float32 checksums
+agree with NumPy to 1e-4 (BLAS summation order); float64 to 1e-9.
+
+| Config | NumPy f64 | pyib f64 | NumPy f32 | pyib f32 | pyib f32 vs f64 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| tiny | 0.388 | 0.156 | 0.371 | 0.222 | 0.70x |
+| small | 4.525 | 4.298 | 2.305 | 2.192 | 1.96x |
+| medium | 10.919 | 10.901 | 5.455 | 5.962 | 1.83x |
+
+At the toy size float32 is slower than float64: the shapes are small enough
+that paths without a dense float32 kernel dominate.
 
 ### Transformer weight loading, 2026-11-24
 

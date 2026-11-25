@@ -223,6 +223,7 @@ int main(void) {
             printf("%s\n", dtype == PYIB_DTYPE_F64  ? "float64"
                            : dtype == PYIB_DTYPE_I64 ? "int64"
                            : dtype == PYIB_DTYPE_F16 ? "float16"
+                           : dtype == PYIB_DTYPE_F32 ? "float32"
                            : dtype == PYIB_DTYPE_I8 ? "int8"
                                                      : "bool");
         } else if (strcmp(command, "size") == 0) {

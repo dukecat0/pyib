@@ -7458,7 +7458,7 @@ fn emit_inst<'ctx>(
                     refuse_bigint(state, operand.runtime, "abs()")?;
                     // `abs(z)` is the magnitude -- a plain number, hypot of the
                     // two parts.
-                    if known_tag_of(tags.tag(args[0])) == Some(TAG_COMPLEX) {
+                    let scalar = if known_tag_of(tags.tag(args[0])) == Some(TAG_COMPLEX) {
                         let id = state
                             .builder
                             .build_call(
@@ -7500,6 +7500,17 @@ fn emit_inst<'ctx>(
                             .into_float_value(),
                             kind,
                         )
+                    };
+                    // An array argument is elementwise `np.absolute`. Without
+                    // this the scalar select above read the array's table id
+                    // as a number and handed the array back unchanged.
+                    let arg_tag = tags.tag(args[0]);
+                    if state.uses_arrays() && matches!(arg_tag, ir::tags::Tag::Array
+                        | ir::tags::Tag::Top | ir::tags::Tag::Bottom)
+                    {
+                        emit_array_abs(state, bound[0].runtime, scalar, arg_tag == ir::tags::Tag::Array)?
+                    } else {
+                        scalar
                     }
                 }
                 // `sorted(xs)`: a fresh sorted copy. `pyib_sorted` in

@@ -856,7 +856,7 @@ fn compile_units_inner<'ctx>(
     // the builtin constants above are: a program that never asks for a dtype
     // should not carry three strings for one.
     if referenced.contains("dtype") {
-        for text in ["float64", "int64", "bool", "float16", "int8"] {
+        for text in ["float64", "int64", "bool", "float16", "int8", "float32"] {
             intern_string(&mut string_ids, &mut string_values, text);
         }
     }

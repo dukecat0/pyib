@@ -68,6 +68,13 @@ def main():
         tensors = load_npy_tensors(path)
     else:
         tensors = load_tensors(path)
+    if FLOAT32:
+        # A plain loop: pyib's bytecode frontend mishandles a comprehension in
+        # a branch it folds away (DESIGN.md roadmap), which FLOAT32 = False is.
+        converted = []
+        for t in tensors:
+            converted.append(t.astype(np.float32))
+        tensors = converted
     loaded = time.time() - started
     reps = int(sys.argv[2])
     length = MAX_SEQ
@@ -100,12 +107,20 @@ def configure(source: str, config: tuple[int, ...]) -> str:
     return source
 
 
-def model_source(config: tuple[int, ...]) -> str:
+def model_source(config: tuple[int, ...], float32: bool = False) -> str:
     source = configure(MODEL.read_text(), config)
+    if float32:
+        # The causal mask is the one array the model builds itself; it has to
+        # be float32 too, or adding it to the scores promotes everything after.
+        mask = "mask = np.zeros((length, length))"
+        if source.count(mask) != 1:
+            raise RuntimeError("tiny_gpt.py's causal mask line moved")
+        source = source.replace(mask, "mask = np.zeros((length, length), dtype=np.float32)")
     head, marker, _ = source.partition("\ndef main():")
     if not marker:
         raise RuntimeError("tiny_gpt.py has no main() to replace")
-    return head.replace("import sys\n", "import sys\nimport time\n", 1) + BENCH_MAIN
+    head = head.replace("import sys\n", "import sys\nimport time\n", 1)
+    return head + "\nFLOAT32 = " + repr(float32) + "\n" + BENCH_MAIN
 
 
 def weights_source(config: tuple[int, ...]) -> str:
@@ -138,6 +153,8 @@ def main():
     parser.add_argument("--jit", action="store_true", help="also time pyib --jit")
     parser.add_argument("--weights", choices=("npy", "txt"), default="npy",
                         help="weight format: one .npy per tensor via np.load (default) or the text file")
+    parser.add_argument("--dtype", choices=("float64", "float32"), default="float64",
+                        help="run the model in float64 (as written) or float32")
     parser.add_argument("--output", type=Path, default=ROOT / "tests/.bench_artifacts/transformer")
     options = parser.parse_args()
     if options.runs < 1:
@@ -169,7 +186,7 @@ def main():
         work = directory / name
         work.mkdir(exist_ok=True)
         script = work / "bench_gpt.py"
-        script.write_text(model_source(config))
+        script.write_text(model_source(config, options.dtype == "float32"))
         maker = work / "make_weights.py"
         maker.write_text(weights_source(config))
         if options.weights == "npy":
@@ -193,9 +210,12 @@ def main():
         pilots = {mode: measure(mode, 1) for mode in commands}
         expected = pilots["numpy"][2]
 
+        # float32 products may sum in a different order than NumPy's BLAS.
+        tolerance = 1e-4 if options.dtype == "float32" else TOLERANCE
+
         def check(mode, actual):
             if len(actual) != len(expected) or not all(
-                math.isclose(a, e, rel_tol=TOLERANCE, abs_tol=TOLERANCE) for a, e in zip(actual, expected)
+                math.isclose(a, e, rel_tol=tolerance, abs_tol=tolerance) for a, e in zip(actual, expected)
             ):
                 raise AssertionError(f"{name}/{mode}: checksum {actual} != NumPy {expected}")
 
@@ -225,7 +245,7 @@ def main():
         (directory / "results.json").write_text(json.dumps(report, indent=2) + "\n")
         vocab, d_model, heads, layers, d_ff, seq = config
         print(f"{name}: {layers}L {heads}H d_model={d_model} d_ff={d_ff} vocab={vocab} T={seq}"
-              f"  [{options.weights} weights]")
+              f"  [{options.weights} weights, {options.dtype}]")
         for mode in commands:
             ratio = medians["numpy"] / medians[mode]
             print(f"  {mode:7} forward {medians[mode] * 1e3:10.3f} ms"
