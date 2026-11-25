@@ -100,10 +100,36 @@ model instead of the whole sequence. Best of 3, single-threaded, float32,
 | 10 | 0.22 s | 0.54 s | 0.29 s | 0.54 s |
 | 100 | 1.41 s | 12.68 s | 1.76 s | 7.54 s |
 
-pyib is 1.25x faster than CPython on cached generation. Recomputing, it falls
-behind as the sequence grows -- 12.7 s against 7.5 s at 100 tokens --
-because something in its whole-sequence pass scales worse with T than
-NumPy's does; the cached path no longer takes that pass per token.
+pyib is 1.25x faster than CPython on cached generation. Recomputing, it fell
+behind as the sequence grew -- 12.7 s against 7.5 s at 100 tokens -- and the
+prompt pass did the same; see below.
+
+**Long prompts.** The prompt pass (load, prompt, no new tokens), single
+threaded, float32, one run each, 2026-11-25:
+
+| Prompt tokens | pyib before | pyib now | CPython |
+| ---: | ---: | ---: | ---: |
+| 64 | 0.30 s, 0.80 GB | 0.29 s, 0.61 GB | 0.20 s, 1.10 GB |
+| 256 | 1.01 s, 1.75 GB | 0.47 s, 0.86 GB | 0.38 s, 1.10 GB |
+| 512 | 2.03 s, 3.40 GB | 0.92 s, 1.34 GB | 0.65 s, 1.10 GB |
+
+Two pyib problems made the pass grow faster than NumPy's:
+
+- **No array temporary was ever freed during the pass.** A function more
+  than one call below module level never collects, and array temporaries were
+  not region allocations, so every layer's intermediates stayed alive until
+  the program ended -- 3.4 GB at 512 tokens, and a page fault for every 4 KB of
+  each new temporary. They are region allocations now (DESIGN.md#memory),
+  freed when the function that made them returns.
+- **Mixed-dtype operations took a per-element loop.** `np.multiply(z >= 0,
+  two)` in GELU -- a float comparison, then bool times float32 -- ran at 100x
+  NumPy's time. Both now take dense kernels (21x faster).
+
+What is left: elementwise kernels run at about 4.5x NumPy's time, because the
+runtime is compiled for baseline x86-64 (SSE2) while NumPy dispatches to
+AVX-512 at run time, and `exp` uses scalar `expf`. And a value a function
+returns is not freed by its caller, so peak memory still grows with the
+prompt.
 
 **Before the cache**, float32 as the Hub ships the weights, the prompt plus
 10 recomputed tokens: 9 alternating single-threaded pairs on an idle machine,
@@ -286,7 +312,8 @@ row at a time. In order of what it unlocks:
 1. The `json` module, so the program reads `config.json` itself.
 2. The rest of the NumPy indexing family: transpose permutations, fancy
    indexing (`wte[ids]`), and slice assignment for a preallocated KV cache.
-   And find what makes pyib's whole-sequence pass scale worse than NumPy's.
+   Free returned arrays in the caller, and dispatch elementwise kernels to
+   AVX2/AVX-512 at run time, which are what is left of the long-prompt gap.
 3. `np.tanh`, `np.where`, `np.tril`, `np.argmax`, `np.maximum` and `np.var`.
 4. The tokenizer's string and `re` pieces, and calls through module attributes.
 5. Speed: re-time on an idle machine. Check that the output-check guard is

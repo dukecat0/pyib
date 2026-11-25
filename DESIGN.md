@@ -391,6 +391,22 @@ and whose elements cannot survive the region. Returned pieces, stored pieces,
 mutation and unknown callees disqualify it. `tests/cases/split_ownership.py` and
 `tests/cases/reclaimed_intermediates.py` cover these exclusions.
 
+Array temporaries are region allocations too: arithmetic, negation and
+comparisons with an array result, and the NumPy calls `effects::numpy_fresh`
+names -- ufuncs, reductions, `matmul`, joins and constructors, each only when
+no `out` buffer is named by keyword or position, since NumPy returns that
+buffer. Those calls also keep no argument, so handing them an array lets
+nothing escape. Subscripts and attributes of an array (`y[0]`, `.T`) are views
+or fresh values, never another owner's, and are not seeded as owned elsewhere:
+that seed, through the view edge, had marked any array an element was read
+from as escaping. A view that really escapes still pins its base. This matters
+because a function frame below the first never collects (see the next
+section): before these were counted, every array temporary such a frame built
+lived until the program ended -- GPT-2's prompt pass held 3.4 GB at 512 tokens,
+now 1.3 GB, and `tests/memory_growth.py`'s `array_temps_deep` went from 1.5 KB
+per iteration to flat. A value a function *returns* is still not freed by its
+caller's region; that ownership transfer is the open part.
+
 Handled exceptions have a separate conservative release proof. The args tuple
 and exception row may be released at a proven handler end; borrowed messages
 and causes must not be freed with them. Whole-program retention, reading args,

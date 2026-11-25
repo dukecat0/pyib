@@ -26,6 +26,40 @@ pub fn stdlib(name: &str) -> CallContract {
     CallContract { result, external }
 }
 
+/// Whether a `numpy` call always returns a newly allocated array or scalar
+/// and keeps none of its arguments: the result is this frame's to free, and
+/// handing an array to it lets nothing escape.
+///
+/// A whitelist, and conditional on the call's shape. Anything that can return
+/// a view or one of its inputs -- `reshape`, `transpose`, `asarray` -- is
+/// absent, and so is any call naming an output buffer, which NumPy returns:
+/// `out=` by keyword, or the positional slot that means `out` (a unary
+/// ufunc's second argument, a binary ufunc's or `matmul`'s third, a
+/// reduction's fourth, a join's third). Everything absent keeps the
+/// conservative contract.
+pub fn numpy_fresh(member: &str, positional: usize, kwnames: &[String]) -> bool {
+    if kwnames.iter().any(|name| name == "out") {
+        return false;
+    }
+    let Some(name) = member.strip_prefix("numpy.") else {
+        return false;
+    };
+    let limit = match name {
+        "array" | "zeros" | "ones" | "arange" | "linspace" | "load" => usize::MAX,
+        "negative" | "positive" | "absolute" | "abs" | "sqrt" | "exp" | "sin" | "cos" | "tan"
+        | "log" | "log10" | "floor" | "ceil" | "square" | "isfinite" | "isnan" | "isinf" => 1,
+        "add" | "subtract" | "multiply" | "divide" | "true_divide" | "floor_divide" | "power"
+        | "equal" | "not_equal" | "less" | "less_equal" | "greater" | "greater_equal"
+        | "matmul" => 2,
+        // sum(a, axis, dtype, out) but max(a, axis, out).
+        "sum" | "mean" => 3,
+        "min" | "amin" | "max" | "amax" | "any" | "all" => 2,
+        "concatenate" | "concat" | "stack" => 2,
+        _ => return false,
+    };
+    positional <= limit
+}
+
 #[derive(Clone, Debug, Default)]
 // Keep the full contract visible even before each descriptor has a production consumer.
 pub struct Effects {

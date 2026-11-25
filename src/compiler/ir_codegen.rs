@@ -5748,7 +5748,9 @@ fn emit_inst<'ctx>(
                         &[operand.payload().into(), state.i32_type.const_zero().into()], "array_negative")
                         .map_err(builder_error)?.try_as_basic_value().basic()
                         .ok_or_else(|| "array negative returned void".to_owned())?.into_float_value();
-                    values.insert(*dst, RuntimeValue::new(id, tag_const(state, TAG_ARRAY)));
+                    let result = RuntimeValue::new(id, tag_const(state, TAG_ARRAY));
+                    region.track(state, *dst, result)?;
+                    values.insert(*dst, result);
                     return Ok(());
                 }
             }
@@ -8127,6 +8129,10 @@ fn emit_inst<'ctx>(
                 let delimiter = csv_delimiter(state, &instruction, &bound, kwnames)?;
                 csv_delimiters.insert(*dst, delimiter);
             }
+            // A fresh NumPy result (`effects::numpy_fresh`) the escape analysis
+            // proved frame-local. Anything else is not a temporary, and this
+            // is a no-op for it.
+            region.track(state, *dst, result)?;
             values.insert(*dst, result);
         }
         // Nothing to emit: the binding was resolved at compile time, and what

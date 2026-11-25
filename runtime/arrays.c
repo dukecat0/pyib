@@ -1005,13 +1005,25 @@ static const double *operand_f64(int32_t id, int64_t count, void **owned) {
     if (buffer == NULL) {
         array_fail("array: out of memory");
     }
-    if (count == array_size_at(id) && array_dtypes[id] <= PYIB_DTYPE_BOOL && array_ndims[id] > 0 && array_ndims[id] <= 2) {
+    /* Every stored dtype has a typed gather: a float32 operand widened through
+     * `array_get_at`, one dtype switch per element, made a float32 comparison
+     * against a scalar some 20x slower than the same one in float64. */
+    if (count == array_size_at(id) && array_ndims[id] > 0 && array_ndims[id] <= 2) {
         switch (array_dtypes[id]) {
         case PYIB_DTYPE_F64:
             ARRAY_GATHER(double, v);
             break;
         case PYIB_DTYPE_I64:
             ARRAY_GATHER(int64_t, (double)v);
+            break;
+        case PYIB_DTYPE_F32:
+            ARRAY_GATHER(float, (double)v);
+            break;
+        case PYIB_DTYPE_F16:
+            ARRAY_GATHER(_Float16, (double)v);
+            break;
+        case PYIB_DTYPE_I8:
+            ARRAY_GATHER(int8_t, (double)v);
             break;
         default:
             ARRAY_GATHER(uint8_t, v ? 1.0 : 0.0);
@@ -1589,6 +1601,46 @@ static void unary_strided_f32(float *restrict out, const float *source, int64_t 
 #undef ceil
 }
 
+/* A contiguous float32 or float64 copy of a dense array, for an operand whose
+ * dtype differs from a ufunc's result dtype. NumPy converts such an operand to
+ * the result dtype before the operation, so computing on the copy is the same
+ * arithmetic: `bool * float32` is float32(bool) * float32. Conversions to
+ * float32 go through double where `array_get_at` did, so an int64 rounds as it
+ * always has here. */
+static int32_t dense_cast_at(int32_t id, int32_t dtype) {
+    int32_t result = array_new_shape_at(dtype, array_ndims[id], array_shapes[id]);
+    int64_t n = array_size_at(id);
+    const char *base = (const char *)array_data[id] + (size_t)array_offsets[id] * array_item_size(array_dtypes[id]);
+#define DENSE_CAST(DST, SRC, CONVERT)                                              \
+    do {                                                                           \
+        DST *out = (DST *)array_data[result];                                      \
+        const SRC *in = (const SRC *)base;                                         \
+        for (int64_t i = 0; i < n; i++) { SRC v = in[i]; out[i] = (CONVERT); }      \
+    } while (0)
+    if (dtype == PYIB_DTYPE_F64) {
+        switch (array_dtypes[id]) {
+        case PYIB_DTYPE_F32: DENSE_CAST(double, float, (double)v); break;
+        case PYIB_DTYPE_F16: DENSE_CAST(double, _Float16, (double)v); break;
+        case PYIB_DTYPE_I64: DENSE_CAST(double, int64_t, (double)v); break;
+        case PYIB_DTYPE_I8: DENSE_CAST(double, int8_t, (double)v); break;
+        case PYIB_DTYPE_BOOL: DENSE_CAST(double, uint8_t, v ? 1.0 : 0.0); break;
+        default: DENSE_CAST(double, double, v); break;
+        }
+    } else {
+        switch (array_dtypes[id]) {
+        case PYIB_DTYPE_F64: DENSE_CAST(float, double, (float)v); break;
+        case PYIB_DTYPE_F16: DENSE_CAST(float, _Float16, (float)v); break;
+        case PYIB_DTYPE_I64: DENSE_CAST(float, int64_t, (float)(double)v); break;
+        case PYIB_DTYPE_I8: DENSE_CAST(float, int8_t, (float)v); break;
+        case PYIB_DTYPE_BOOL: DENSE_CAST(float, uint8_t, v ? 1.0f : 0.0f); break;
+        default: DENSE_CAST(float, float, v); break;
+        }
+    }
+#undef DENSE_CAST
+    array_scalars[result] = array_scalars[id];
+    return result;
+}
+
 static int32_t ufunc_into_at(int32_t id, int32_t right, int32_t op, int32_t destination, int32_t mask) {
     int32_t dtype = right < 0 ? unary_dtype(array_dtypes[id], op) : binary_dtype(array_dtypes[id], array_dtypes[right], op);
     int32_t ndim = 0;
@@ -1615,6 +1667,41 @@ static int32_t ufunc_into_at(int32_t id, int32_t right, int32_t op, int32_t dest
      * shape has already participated in broadcasting, so it is safe to lift
      * the one mask value out of the loop as well. */
     bool unmasked = mask < 0 || (array_size_at(mask) == 1 && array_get_at(mask, 0) != 0);
+    /* Arithmetic whose result is float32 or float64 on dense operands of
+     * another dtype -- `np.multiply(z >= 0, two)`, a bool mask times floats --
+     * took the element-at-a-time loop below, two dtype switches and a
+     * broadcast index per element: 100x NumPy's time. Convert those operands
+     * to the result dtype and take the dense kernels instead. */
+    if (right >= 0 && unmasked && destination < 0 && !op_is_comparison(op) &&
+        (dtype == PYIB_DTYPE_F32 || dtype == PYIB_DTYPE_F64) &&
+        (array_dtypes[id] != dtype || array_dtypes[right] != dtype) &&
+        array_is_dense(id) && array_is_dense(right)) {
+        int32_t a = array_dtypes[id] == dtype ? id : dense_cast_at(id, dtype);
+        int32_t b = array_dtypes[right] == dtype ? right : dense_cast_at(right, dtype);
+        int32_t result = ufunc_into_at(a, b, op, -1, -1);
+        if (a != id) pyib_array_release(array_id_of(a));
+        if (b != right) pyib_array_release(array_id_of(b));
+        return result;
+    }
+    /* Comparisons between float operands, each the full broadcast shape or a
+     * single value: widened to float64 (exact) and compared by the same kernel
+     * `array_binop_at` uses. Like that path, and like NumPy, a NaN compares
+     * false without a warning. */
+    if (right >= 0 && unmasked && destination < 0 && op_is_comparison(op) &&
+        dtype_float(array_dtypes[id]) && dtype_float(array_dtypes[right])) {
+        int64_t left_size = array_size_at(id), right_size = array_size_at(right);
+        if ((left_size == size || left_size == 1) && (right_size == size || right_size == 1)) {
+            int32_t result = array_new_shape_at(PYIB_DTYPE_BOOL, ndim, shape);
+            void *a_owned = NULL, *b_owned = NULL;
+            const double *a = operand_f64(id, left_size == size ? size : 1, &a_owned);
+            const double *b = operand_f64(right, right_size == size ? size : 1, &b_owned);
+            binop_bool((uint8_t *)array_data[result], a, b, size, left_size != size, right_size != size, op);
+            array_free(a_owned);
+            array_free(b_owned);
+            array_scalars[result] = ndim == 0;
+            return result;
+        }
+    }
     bool dense = unmasked && dtype == PYIB_DTYPE_F64 &&
         array_dtypes[id] == PYIB_DTYPE_F64 && (array_is_dense(id) || ndim == 1) &&
         (right >= 0 ? array_dtypes[right] == PYIB_DTYPE_F64 && (array_is_dense(right) || ndim == 1)
@@ -3054,7 +3141,23 @@ static const float *operand_f32(int32_t id, int64_t count, void **owned) {
         return (const float *)array_data[id] + array_offsets[id];
     float *buffer = array_alloc((size_t)(count > 0 ? count : 1) * sizeof(float));
     if (buffer == NULL) array_fail("array: out of memory");
-    for (int64_t i = 0; i < count; i++) buffer[i] = (float)array_get_at(id, i);
+    /* A typed gather, as `operand_f64` does it. Attention's per-head operands
+     * are strided column slices (`qkv[:, lo:hi]`), and gathering those through
+     * `array_get_at` cost more than the products they fed. Conversions go
+     * through double, which is what `(float)array_get_at` did, so an int64
+     * rounds exactly as before. */
+    if (count == array_size_at(id) && array_ndims[id] > 0 && array_ndims[id] <= 2) {
+        switch (array_dtypes[id]) {
+        case PYIB_DTYPE_F32: ARRAY_GATHER(float, v); break;
+        case PYIB_DTYPE_F64: ARRAY_GATHER(double, (float)v); break;
+        case PYIB_DTYPE_F16: ARRAY_GATHER(_Float16, (float)v); break;
+        case PYIB_DTYPE_I64: ARRAY_GATHER(int64_t, (float)(double)v); break;
+        case PYIB_DTYPE_I8: ARRAY_GATHER(int8_t, (float)v); break;
+        default: ARRAY_GATHER(uint8_t, v ? 1.0f : 0.0f); break;
+        }
+    } else {
+        for (int64_t i = 0; i < count; i++) buffer[i] = (float)array_get_at(id, i);
+    }
     *owned = buffer;
     return buffer;
 }

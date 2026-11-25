@@ -652,6 +652,22 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
         // table, which recycles like a range row does.
         Inst::Const { value: Const::Complex(_, _), .. } => Some("complex"),
         Inst::Slice { .. } => Some("slice"),
+        // Array arithmetic, negation and comparison always build a fresh
+        // array -- `pyib_numpy_binary`, the unary kernels and `matmul` are
+        // called without an output buffer -- and so do the NumPy calls
+        // `effects::numpy_fresh` names. Freed by the region like any other
+        // temporary; a view of one keeps it alive through the view edges below.
+        // Before these were counted, every array temporary in a function lived
+        // until a collection, and a function more than one call deep never
+        // collects: GPT-2's prompt pass held every layer's temporaries at once.
+        Inst::Bin { dst, op, .. } if !op.is_inplace() && tags.tag(*dst) == Tag::Array => Some("array"),
+        Inst::Un { dst, .. } | Inst::Cmp { dst, .. } if tags.tag(*dst) == Tag::Array => Some("array"),
+        Inst::CallStdlib { dst, member, args, kwnames, .. }
+            if tags.tag(*dst) == Tag::Array
+                && super::effects::numpy_fresh(member, args.len() - kwnames.len(), kwnames) =>
+        {
+            Some("array")
+        }
         // Tag-dependent: an allocation only when the result lives on the heap.
         // For `+` that means string concatenation rather than arithmetic; for
         // `*` it can now mean **list repetition** -- `[None] * n` builds a
@@ -1120,7 +1136,11 @@ fn escaping_values_with_aliases(
                     }
                 }
                 Inst::GetAttr { dst, obj, .. } => {
-                    escape(&mut escaping, *dst, Reason::OwnedElsewhere);
+                    // An array's attributes are views (`.T`) or fresh values
+                    // (`.shape`), never another owner's; see the subscript arm.
+                    if tags.tag(*obj) != Tag::Array {
+                        escape(&mut escaping, *dst, Reason::OwnedElsewhere);
+                    }
                     reads_from.push((*dst, *obj));
                 }
                 Inst::Subscript { dst, container, .. } => {
@@ -1133,7 +1153,17 @@ fn escaping_values_with_aliases(
                     // what it needs left off: everything below still applies,
                     // so a read that is returned or stored is still marked, by
                     // the reason it actually escapes for.
-                    if !ours.containers.contains(&aliases.root_of(*container)) {
+                    // Not for an array. Its subscript is a row view or a fresh
+                    // scalar, never an element some other owner holds, and it
+                    // is never tracked as an allocation either -- so the seed
+                    // protects nothing, while through the view edge below it
+                    // marked the array itself escaping: `float(y[0])` kept
+                    // every `y` a function built alive until a collection. A
+                    // view that really escapes -- returned, stored -- is still
+                    // marked, by the reason it escapes for.
+                    if !ours.containers.contains(&aliases.root_of(*container))
+                        && tags.tag(*container) != Tag::Array
+                    {
                         escape(&mut escaping, *dst, Reason::OwnedElsewhere);
                     }
                     // An array subscript is recorded as a view below as well;
@@ -1481,6 +1511,11 @@ fn escaping_values_with_aliases(
                         stored_into.push((*rhs, *dst));
                     }
                 }
+                // A NumPy call that always builds a fresh result and keeps no
+                // argument: the result is this frame's, and handing an array
+                // to it lets nothing escape. See `effects::numpy_fresh`.
+                Inst::CallStdlib { member: name, args, kwnames, .. }
+                    if super::effects::numpy_fresh(name, args.len() - kwnames.len(), kwnames) => {}
                 Inst::CallStdlib { dst, member: name, args, .. } => {
                     escape(&mut escaping, *dst, Reason::OwnedElsewhere);
                     let contract = super::effects::stdlib(name);

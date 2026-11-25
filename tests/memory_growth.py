@@ -466,6 +466,19 @@ SHAPES_WHOLE_PROGRAM: dict[str, str] = {
         "    m = re.search('b' + str(i), 'b' + str(i))\n"
         "    total = total + len(m.group())\nprint(total)\nprint(live.group('x'))\n"
     ),
+    # Array temporaries two calls below a function loop, where the collector
+    # never runs: only the region of the function that made them can free
+    # them, at its return. They were not region allocations at all, so this
+    # grew by every temporary's buffer per iteration -- the shape of GPT-2's
+    # prompt pass, which held every layer's temporaries until the run ended.
+    "array_temps_deep": (
+        "import numpy as np\n"
+        "def inner(x):\n    return float(np.exp((x * 0.5) + 1.0)[0])\n"
+        "def middle(x, n):\n    total = 0.0\n"
+        "    for i in range(n):\n        total = total + inner(x)\n    return total\n"
+        "def outer(x, n):\n    return middle(x, n)\n"
+        "print(outer(np.ones(64), {count}))\n"
+    ),
     "generator_in_loop": GENERATOR_SCOPED,
     "abandoned_generators": ABANDONED_GENERATOR,
     "list_in_fn": FUNCTION_SCOPED,
@@ -553,6 +566,10 @@ CEILINGS_WITH_REGIONS: dict[str, float] = {
     # would push one of these past it.
     "list_in_call": 5.0,
     "list_in_fn": 5.0,
+    # Flat (~2.1MB at 400k) once array arithmetic, NumPy calls and element
+    # reads stopped pinning their temporaries; 1.5 KB/iter -- 2.5GB at 1.6M --
+    # before.
+    "array_temps_deep": 5.0,
     "string_in_call": 5.0,
     "dict_in_call": 5.0,
     # 1.3 B/iter (2852K@50k, 2996K@100k, 3676K@200k, 4104K@400k, 5064K@800k,
