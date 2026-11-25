@@ -1253,6 +1253,91 @@ pub(crate) fn emit_list_slice_operands<'ctx>(
     list: RuntimeValue<'ctx>,
     operands: SliceOperands<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
+    // A string slices in characters through its own runtime helper; the list
+    // machinery below would read the list tables with a string id and hand
+    // back whichever list row that id names. Settled at compile time where
+    // the tag is a constant, and branched on at runtime where it is not, so an
+    // unsettled value that turns out to be a string still gets a string.
+    match list.tag().get_zero_extended_constant() {
+        Some(TAG_STRING) => return emit_str_slice_operands(state, list, operands),
+        Some(_) => return emit_sequence_slice_operands(state, unit, instruction, list, operands),
+        None => {}
+    }
+    let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
+        .ok_or("missing function for untyped slice")?;
+    let string_bb = state.context.append_basic_block(function, "slice_untyped_string");
+    let other_bb = state.context.append_basic_block(function, "slice_untyped_other");
+    let done_bb = state.context.append_basic_block(function, "slice_untyped_done");
+    let payload = entry_alloca(state, state.f64_type, "untyped_slice")?;
+    let tag = entry_alloca(state, state.i32_type, "untyped_slice_tag")?;
+    let is_string = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+        list.tag(), tag_const(state, TAG_STRING), "slice_untyped_is_string").map_err(builder_error)?;
+    state.builder.build_conditional_branch(is_string, string_bb, other_bb).map_err(builder_error)?;
+    state.builder.position_at_end(string_bb);
+    let string = emit_str_slice_operands(state, list, operands)?;
+    state.builder.build_store(payload, string.payload()).map_err(builder_error)?;
+    state.builder.build_store(tag, string.tag()).map_err(builder_error)?;
+    state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
+    state.builder.position_at_end(other_bb);
+    let other = emit_sequence_slice_operands(state, unit, instruction, list, operands)?;
+    state.builder.build_store(payload, other.payload()).map_err(builder_error)?;
+    state.builder.build_store(tag, other.tag()).map_err(builder_error)?;
+    state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
+    state.builder.position_at_end(done_bb);
+    let payload = state.builder.build_load(state.f64_type, payload, "untyped_slice_result")
+        .map_err(builder_error)?.into_float_value();
+    let tag = state.builder.build_load(state.i32_type, tag, "untyped_slice_result_tag")
+        .map_err(builder_error)?.into_int_value();
+    Ok(RuntimeValue::new(payload, tag))
+}
+
+/// `s[a:b:c]` on a string, through `pyib_str_slice`, which counts in
+/// characters as CPython does. The result is a fresh heap string.
+pub(crate) fn emit_str_slice_operands<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    string: RuntimeValue<'ctx>,
+    operands: SliceOperands<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let zero = state.i32_type.const_zero();
+    let omitted = |flag: IntValue<'ctx>, name: &str| {
+        state.builder.build_int_compare(inkwell::IntPredicate::NE, flag, zero, name)
+            .map_err(builder_error)
+    };
+    let start_none = omitted(operands.start_none, "str_slice_start_none")?;
+    let end_none = omitted(operands.end_none, "str_slice_end_none")?;
+    let step_none = omitted(operands.step_none, "str_slice_step_none")?;
+    let id = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_str_slice"),
+            &[
+                string.payload().into(),
+                operands.start_val.into(),
+                start_none.into(),
+                operands.end_val.into(),
+                end_none.into(),
+                operands.step_val.into(),
+                step_none.into(),
+            ],
+            "str_slice",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_str_slice returned void".to_owned())?
+        .into_float_value();
+    Ok(RuntimeValue::new(id, tag_const(state, TAG_STRING)))
+}
+
+/// Every non-string sequence: a list, tuple or bytes through the list
+/// machinery, and an array as a view.
+fn emit_sequence_slice_operands<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    list: RuntimeValue<'ctx>,
+    operands: SliceOperands<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
     if list.tag().get_zero_extended_constant().is_none()
         && state.import_names.values().any(|module| module == "pyib_capi")
     {

@@ -8057,45 +8057,14 @@ fn emit_inst<'ctx>(
             // into the list machinery read the list tables with a string id --
             // row 0's contents once a list existed, unmapped memory before
             // that. `pyib_str_slice` answers in characters, CPython's unit for
-            // a string slice.
+            // a string slice. An unsettled container (`Top`) reaches the same
+            // helper through the runtime tag branch in `emit_list_slice_operands`.
             let result = match tags.tag(*container) {
                 ir::tags::Tag::Array => {
                     emit_array_slice(state, scratch, &instruction, source, operands)?
                 }
                 ir::tags::Tag::Str => {
-                    let id = state
-                        .builder
-                        .build_call(
-                            state.rt.get("pyib_str_slice"),
-                            &[
-                                source.payload().into(),
-                                operands.start_val.into(),
-                                state
-                                    .context
-                                    .bool_type()
-                                    .const_int(u64::from(*start_none), false)
-                                    .into(),
-                                operands.end_val.into(),
-                                state
-                                    .context
-                                    .bool_type()
-                                    .const_int(u64::from(*end_none), false)
-                                    .into(),
-                                operands.step_val.into(),
-                                state
-                                    .context
-                                    .bool_type()
-                                    .const_int(u64::from(*step_none), false)
-                                    .into(),
-                            ],
-                            "str_slice",
-                        )
-                        .map_err(builder_error)?
-                        .try_as_basic_value()
-                        .basic()
-                        .ok_or_else(|| "pyib_str_slice returned void".to_owned())?
-                        .into_float_value();
-                    RuntimeValue::new(id, tag_const(state, TAG_STRING))
+                    crate::compiler::lists::emit_str_slice_operands(state, source, operands)?
                 }
                 ir::tags::Tag::Top | ir::tags::Tag::Bottom if state.uses_arrays() => {
                     emit_untyped_slice(state, scratch, &instruction, source, operands)?
