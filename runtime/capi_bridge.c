@@ -9,7 +9,7 @@
 static PyObject *from_array(double value, int numpy) {
     int32_t dtype = pyib_array_dtype(value), rank = pyib_array_ndim(value);
     const char *format = dtype == PYIB_DTYPE_F64 ? "d" : dtype == PYIB_DTYPE_I64 ?
-        (sizeof(long) == 8 ? "l" : "q") : dtype == PYIB_DTYPE_BOOL ? "?" : dtype == PYIB_DTYPE_F16 ? "e" : "b";
+        (sizeof(long) == 8 ? "l" : "q") : dtype == PYIB_DTYPE_BOOL ? "?" : dtype == PYIB_DTYPE_F16 ? "e" : dtype == PYIB_DTYPE_F32 ? "f" : "b";
     Py_ssize_t shape[PyBUF_MAX_NDIM];
     for (int i = 0; i < rank; i++) {
         double extent = pyib_array_shape_at(value, i);
@@ -39,6 +39,7 @@ static int memoryview_to_value(PyObject *object, double *value, int32_t *tag) {
     else if (!strcmp(format, "q") || !strcmp(format, "=q") || (sizeof(long) == 8 && !strcmp(format, "l"))) dtype = PYIB_DTYPE_I64;
     else if (!strcmp(format, "?") || !strcmp(format, "=?")) dtype = PYIB_DTYPE_BOOL;
     else if (!strcmp(format, "e") || !strcmp(format, "=e")) dtype = PYIB_DTYPE_F16;
+    else if (!strcmp(format, "f") || !strcmp(format, "=f")) dtype = PYIB_DTYPE_F32;
     else if (!strcmp(format, "b") || !strcmp(format, "=b")) dtype = PYIB_DTYPE_I8;
     else if (!strcmp(format, "i") || !strcmp(format, "=i")) { dtype = PYIB_DTYPE_I64; widen_int32 = 1; }
     else if (!strcmp(format, "Zd") || !strcmp(format, "=Zd")) { dtype = PYIB_DTYPE_F64; complex_pairs = 1; }
@@ -50,7 +51,7 @@ static int memoryview_to_value(PyObject *object, double *value, int32_t *tag) {
         for (Py_ssize_t i = 0; i < view.len; i++) pyib_list_append(out, (unsigned char)data[i], PYIB_TAG_INT);
         free(data); *value = out; *tag = PYIB_TAG_BYTES; status = 0; goto done;
     }
-    int expected = complex_pairs ? 16 : widen_int32 ? 4 : dtype == PYIB_DTYPE_F64 || dtype == PYIB_DTYPE_I64 ? 8 : dtype == PYIB_DTYPE_F16 ? 2 : 1;
+    int expected = complex_pairs ? 16 : widen_int32 ? 4 : dtype == PYIB_DTYPE_F64 || dtype == PYIB_DTYPE_I64 ? 8 : dtype == PYIB_DTYPE_F16 ? 2 : dtype == PYIB_DTYPE_F32 ? 4 : 1;
     if (dtype < 0 || view.itemsize != expected) { PyErr_SetString(PyExc_NotImplementedError, "memoryview format has no native array dtype"); goto done; }
     if (complex_pairs && view.ndim >= PYIB_ARRAY_MAX_NDIM) {
         PyErr_SetString(PyExc_OverflowError, "complex pair output exceeds native array dimension limit"); goto done;

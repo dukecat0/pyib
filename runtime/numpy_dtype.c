@@ -14,12 +14,13 @@ static const Dtype dtypes[] = {
     {"bool", 'b', '?', 1, 0},
     {"float16", 'f', 'e', 2, 23},
     {"int8", 'i', 'b', 1, 1},
+    {"float32", 'f', 'f', 4, 11},
 };
 static int32_t dtype_value(double value) {
-    if (!isfinite(value) || value < 0 || value > PYIB_NUMPY_TYPE_FLAG + PYIB_DTYPE_I8 || trunc(value) != value)
+    if (!isfinite(value) || value < 0 || value > PYIB_NUMPY_TYPE_FLAG + PYIB_DTYPE_F32 || trunc(value) != value)
         pyib_array_trap("numpy: invalid dtype object");
     int32_t code = (int32_t)value & ~PYIB_NUMPY_TYPE_FLAG;
-    if (code > PYIB_DTYPE_I8) pyib_array_trap("numpy: invalid dtype object");
+    if (code > PYIB_DTYPE_F32) pyib_array_trap("numpy: invalid dtype object");
     return code;
 }
 static char native_order(void) {
@@ -35,6 +36,7 @@ static int32_t parse_name(const char *name) {
     if (!strcmp(name,"bool") || !strcmp(name,"bool_") || !strcmp(name,"?") || !strcmp(name,"b1")) code = PYIB_DTYPE_BOOL;
     if (!strcmp(name,"float16") || !strcmp(name,"half") || !strcmp(name,"f2") || !strcmp(name,"e")) code = PYIB_DTYPE_F16;
     if (!strcmp(name,"int8") || !strcmp(name,"byte") || !strcmp(name,"i1") || !strcmp(name,"b")) code = PYIB_DTYPE_I8;
+    if (!strcmp(name,"float32") || !strcmp(name,"single") || !strcmp(name,"f4") || !strcmp(name,"f")) code = PYIB_DTYPE_F32;
     if (code >= 0 && dtypes[code].size > 1 && order && order != '=' && order != native_order()) return -1;
     return code;
 }

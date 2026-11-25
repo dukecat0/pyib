@@ -86,6 +86,7 @@ static bool array_all_at(int32_t id);
 static void array_shape_text_at(int32_t id, char *out, size_t cap);
 static size_t array_format_at(int32_t id, char *out, size_t cap);
 static size_t array_item_size(int32_t dtype);
+static bool dtype_float(int32_t dtype);
 static double array_id_of(int32_t id);
 /* The packed id of a row. Public because the collector sweeps by row index and
  * `pyib_array_release` takes an id, exactly as the set table's pairing does. */
@@ -144,6 +145,8 @@ static size_t array_item_size(int32_t dtype) {
         return 8;
     case PYIB_DTYPE_F16:
         return 2;
+    case PYIB_DTYPE_F32:
+        return 4;
     case PYIB_DTYPE_BOOL:
     case PYIB_DTYPE_I8:
         return 1;
@@ -397,6 +400,8 @@ static double array_get_at(int32_t id, int64_t index) {
         return ((const double *)array_data[id])[at];
     case PYIB_DTYPE_F16:
         return (double)((const _Float16 *)array_data[id])[at];
+    case PYIB_DTYPE_F32:
+        return (double)((const float *)array_data[id])[at];
     case PYIB_DTYPE_I8:
         return ((const int8_t *)array_data[id])[at];
     case PYIB_DTYPE_I64:
@@ -410,8 +415,11 @@ static int64_t array_get_i64_at(int32_t id, int64_t index) {
     int64_t at = array_element_offset(id, index);
     switch (array_dtypes[id]) {
     case PYIB_DTYPE_F64:
-    case PYIB_DTYPE_F16: {
-        double value = array_dtypes[id] == PYIB_DTYPE_F64 ? ((const double *)array_data[id])[at] : (double)((const _Float16 *)array_data[id])[at];
+    case PYIB_DTYPE_F16:
+    case PYIB_DTYPE_F32: {
+        double value = array_dtypes[id] == PYIB_DTYPE_F64 ? ((const double *)array_data[id])[at]
+                     : array_dtypes[id] == PYIB_DTYPE_F32 ? (double)((const float *)array_data[id])[at]
+                     : (double)((const _Float16 *)array_data[id])[at];
         if (!isfinite(value) || value < -9223372036854775808.0 || value >= 9223372036854775808.0)
             array_fail("array: number outside int64 dtype range");
         return (int64_t)value;
@@ -433,6 +441,9 @@ static void array_set_at(int32_t id, int64_t index, double value) {
         break;
     case PYIB_DTYPE_F16:
         ((_Float16 *)array_data[id])[at] = (_Float16)value;
+        break;
+    case PYIB_DTYPE_F32:
+        ((float *)array_data[id])[at] = (float)value;
         break;
     case PYIB_DTYPE_I8:
         if (!isfinite(value) || value < -9223372036854775808.0 || value >= 9223372036854775808.0)
@@ -458,6 +469,9 @@ static void array_set_i64_at(int32_t id, int64_t index, int64_t value) {
         break;
     case PYIB_DTYPE_F16:
         ((_Float16 *)array_data[id])[at] = (_Float16)value;
+        break;
+    case PYIB_DTYPE_F32:
+        ((float *)array_data[id])[at] = (float)value;
         break;
     case PYIB_DTYPE_I8:
         ((int8_t *)array_data[id])[at] = (int8_t)value;
@@ -690,7 +704,7 @@ static int32_t array_copy_at(int32_t id) {
     array_scalars[out] = array_scalars[id];
     int64_t size = array_size_at(id);
     for (int64_t i = 0; i < size; i++) {
-        if (array_dtypes[id] == PYIB_DTYPE_F64 || array_dtypes[id] == PYIB_DTYPE_F16) {
+        if (dtype_float(array_dtypes[id])) {
             array_set_at(out, i, array_get_at(id, i));
         } else {
             array_set_i64_at(out, i, array_get_i64_at(id, i));
@@ -704,13 +718,20 @@ static int32_t array_copy_at(int32_t id) {
 /* NumPy's strong promotion among the five stored dtypes. Python weak scalars
  * are adapted in array_bridge.c before they reach this shared operation. */
 static bool dtype_float(int32_t dtype) {
-    return dtype == PYIB_DTYPE_F64 || dtype == PYIB_DTYPE_F16;
+    return dtype == PYIB_DTYPE_F64 || dtype == PYIB_DTYPE_F16 || dtype == PYIB_DTYPE_F32;
+}
+
+/* float16 and float32 both compute in single precision; float16 then rounds
+ * again into its two-byte buffer. */
+static bool dtype_single(int32_t dtype) {
+    return dtype == PYIB_DTYPE_F16 || dtype == PYIB_DTYPE_F32;
 }
 
 static int32_t promote(int32_t left, int32_t right) {
     if (left == PYIB_DTYPE_F64 || right == PYIB_DTYPE_F64) return PYIB_DTYPE_F64;
-    if ((left == PYIB_DTYPE_F16 && right == PYIB_DTYPE_I64) ||
-        (right == PYIB_DTYPE_F16 && left == PYIB_DTYPE_I64)) return PYIB_DTYPE_F64;
+    if ((dtype_single(left) && right == PYIB_DTYPE_I64) ||
+        (dtype_single(right) && left == PYIB_DTYPE_I64)) return PYIB_DTYPE_F64;
+    if (left == PYIB_DTYPE_F32 || right == PYIB_DTYPE_F32) return PYIB_DTYPE_F32;
     if (left == PYIB_DTYPE_F16 || right == PYIB_DTYPE_F16) return PYIB_DTYPE_F16;
     if (left == PYIB_DTYPE_I64 || right == PYIB_DTYPE_I64) return PYIB_DTYPE_I64;
     if (left == PYIB_DTYPE_I8 || right == PYIB_DTYPE_I8) return PYIB_DTYPE_I8;
@@ -1227,6 +1248,54 @@ static void binary_dense_f64(double *out, int32_t a, int32_t b, int32_t rank,
     }
 }
 
+/* The float32 twins of `binop_f64` and `binary_dense_f64`: the same loops
+ * over `float` buffers, each operation rounded to single precision as
+ * NumPy's float32 loops are (`apply_f16` is single-precision arithmetic). */
+static void binop_f32(float *restrict out, const float *a, const float *b, int64_t n,
+                      bool a_scalar, bool b_scalar, int32_t op) {
+    switch (op) {
+    case PYIB_OP_ADD: ARRAY_MAP(float, apply_f16(PYIB_OP_ADD, x, y)); break;
+    case PYIB_OP_SUB: ARRAY_MAP(float, apply_f16(PYIB_OP_SUB, x, y)); break;
+    case PYIB_OP_MUL: ARRAY_MAP(float, apply_f16(PYIB_OP_MUL, x, y)); break;
+    case PYIB_OP_TRUEDIV: ARRAY_MAP(float, apply_f16(PYIB_OP_TRUEDIV, x, y)); break;
+    case PYIB_OP_FLOORDIV: ARRAY_MAP(float, apply_f16(PYIB_OP_FLOORDIV, x, y)); break;
+    case PYIB_OP_POW: ARRAY_MAP(float, apply_f16(PYIB_OP_POW, x, y)); break;
+    default: array_fail("array: unknown elementwise operator"); break;
+    }
+}
+
+static void binary_dense_f32(float *out, int32_t a, int32_t b, int32_t rank,
+                             const int64_t *shape, int64_t size, int32_t op) {
+    if (!size) return;
+    const float *x = (const float *)array_data[a] + array_offsets[a];
+    const float *y = (const float *)array_data[b] + array_offsets[b];
+    int64_t as = array_size_at(a), bs = array_size_at(b);
+    if ((as == size || as == 1) && (bs == size || bs == 1)) {
+        binop_f32(out, x, y, size, as == 1, bs == 1, op);
+        return;
+    }
+    int64_t inner = rank ? shape[rank - 1] : 1;
+    bool ax = !array_ndims[a] || array_shapes[a][array_ndims[a] - 1] == 1;
+    bool bx = !array_ndims[b] || array_shapes[b][array_ndims[b] - 1] == 1;
+    int64_t astep[PYIB_ARRAY_MAX_NDIM] = {0}, bstep[PYIB_ARRAY_MAX_NDIM] = {0};
+    int64_t coordinates[PYIB_ARRAY_MAX_NDIM] = {0}, ai = 0, bi = 0;
+    for (int32_t axis = 0; axis < rank - 1; axis++) {
+        int32_t aa = axis - (rank - array_ndims[a]), ba = axis - (rank - array_ndims[b]);
+        if (aa >= 0 && array_shapes[a][aa] != 1) astep[axis] = array_strides[a][aa];
+        if (ba >= 0 && array_shapes[b][ba] != 1) bstep[axis] = array_strides[b][ba];
+    }
+    for (int64_t start = 0; start < size; start += inner) {
+        binop_f32(out + start, x + ai, y + bi, inner, ax, bx, op);
+        for (int32_t axis = rank - 2; axis >= 0; axis--) {
+            ai += astep[axis]; bi += bstep[axis];
+            if (++coordinates[axis] < shape[axis]) break;
+            ai -= coordinates[axis] * astep[axis];
+            bi -= coordinates[axis] * bstep[axis];
+            coordinates[axis] = 0;
+        }
+    }
+}
+
 /* `left op right`.
  *
  * What this used to be was a loop over the flat index with three tests in it --
@@ -1287,6 +1356,11 @@ static int32_t array_binop_at(int32_t left, int32_t right, int32_t op) {
         binary_vector_f64(array_data[out], left, right, size, op);
         return out;
     }
+    if (dtype == PYIB_DTYPE_F32 && array_dtypes[left] == PYIB_DTYPE_F32 &&
+        array_dtypes[right] == PYIB_DTYPE_F32 && array_is_dense(left) && array_is_dense(right)) {
+        binary_dense_f32(array_data[out], left, right, ndim, shape, size, op);
+        return out;
+    }
     /* Exactly the old `left_size == 1 ? 0 : i`, decided once. */
     bool a_scalar = array_size_at(left) == 1;
     bool b_scalar = array_size_at(right) == 1;
@@ -1299,7 +1373,7 @@ static int32_t array_binop_at(int32_t left, int32_t right, int32_t op) {
             array_get_i64_at(right, broadcast_index(right, ndim, shape, i))));
         return out;
     }
-    if (!simple || dtype == PYIB_DTYPE_F16 || dtype == PYIB_DTYPE_I8 ||
+    if (!simple || dtype_single(dtype) || dtype == PYIB_DTYPE_I8 ||
         (dtype == PYIB_DTYPE_BOOL && !op_is_comparison(op))) {
         for (int64_t i = 0; i < size; i++) {
             int64_t a = broadcast_index(left, ndim, shape, i);
@@ -1312,7 +1386,7 @@ static int32_t array_binop_at(int32_t left, int32_t right, int32_t op) {
                              op == PYIB_OP_ADD ? (x != 0 || y != 0) : (x != 0 && y != 0));
             } else {
                 double x = array_get_at(left, a), y = array_get_at(right, b);
-                array_set_at(out, i, dtype == PYIB_DTYPE_F16 ? apply_f16(op, (float)x, (float)y) : apply_f64(op, x, y));
+                array_set_at(out, i, dtype_single(dtype) ? apply_f16(op, (float)x, (float)y) : apply_f64(op, x, y));
             }
         }
         return out;
@@ -1477,6 +1551,44 @@ static bool fast_exp_f64(double *out, const double *in, int64_t size) {
     return true;
 }
 
+/* `unary_strided_f64` over float32 buffers, with the float libm functions
+ * `unary_half` uses -- which is what NumPy's float32 loops call (exp, log,
+ * tan, sqrt, log10 match it bit for bit; sin/cos are within one ulp). */
+static void unary_strided_f32(float *restrict out, const float *source, int64_t size,
+                              int64_t step, int32_t op) {
+#define fabs fabsf
+#define sqrt sqrtf
+#define exp expf
+#define sin sinf
+#define cos cosf
+#define tan tanf
+#define log logf
+#define log10 log10f
+#define floor floorf
+#define ceil ceilf
+    switch (op) {
+#define NUMPY_UNARY_OP(symbol, code, name, policy, real, integral) \
+    case code: \
+        for (int64_t i = 0; i < size; i++) { float value = source[i * step]; out[i] = (real); } \
+        return;
+#define NUMPY_UNARY_ALIAS(name, symbol)
+#include "numpy_unary.def"
+#undef NUMPY_UNARY_OP
+#undef NUMPY_UNARY_ALIAS
+    default: array_fail("array: unknown unary operator");
+    }
+#undef fabs
+#undef sqrt
+#undef exp
+#undef sin
+#undef cos
+#undef tan
+#undef log
+#undef log10
+#undef floor
+#undef ceil
+}
+
 static int32_t ufunc_into_at(int32_t id, int32_t right, int32_t op, int32_t destination, int32_t mask) {
     int32_t dtype = right < 0 ? unary_dtype(array_dtypes[id], op) : binary_dtype(array_dtypes[id], array_dtypes[right], op);
     int32_t ndim = 0;
@@ -1535,6 +1647,25 @@ static int32_t ufunc_into_at(int32_t id, int32_t right, int32_t op, int32_t dest
         }
         return destination;
     }
+    /* The same dense route for float32 without `out`: both operands float32
+     * and dense (or a unary op on a dense float32 array). */
+    bool dense32 = unmasked && destination < 0 && dtype == PYIB_DTYPE_F32 &&
+        array_dtypes[id] == PYIB_DTYPE_F32 && array_is_dense(id) &&
+        (right >= 0 ? array_dtypes[right] == PYIB_DTYPE_F32 && array_is_dense(right)
+                    : array_size_at(id) == size);
+    if (dense32) {
+        int32_t result = array_new_shape_at(dtype, ndim, shape);
+        float *target = (float *)array_data[result];
+        fenv_t environment;
+        if (feholdexcept(&environment) != 0) array_fail("array: cannot inspect floating-point status");
+        if (right >= 0) binary_dense_f32(target, id, right, ndim, shape, size, op);
+        else unary_strided_f32(target, (const float *)array_data[id] + array_offsets[id], size, 1, op);
+        int raised = fetestexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW);
+        (void)fesetenv(&environment);
+        if (raised) array_fail("array: floating-point warnings from a NumPy ufunc are not supported");
+        array_scalars[result] = ndim == 0;
+        return result;
+    }
     /* Compute a temporary before touching out: overlapping input/output/mask
      * views cannot change a later read. Masked-off kernels never execute. */
     int32_t result = array_new_shape_at(dtype, ndim, shape);
@@ -1562,11 +1693,11 @@ static int32_t ufunc_into_at(int32_t id, int32_t right, int32_t op, int32_t dest
                 array_set_i64_at(result, i, apply_i64(op, array_get_i64_at(id, source), array_get_i64_at(right, second)));
             } else {
                 double x = array_get_at(id, source), y = array_get_at(right, second);
-                array_set_at(result, i, dtype == PYIB_DTYPE_F16 ? apply_f16(op, (float)x, (float)y) : apply_f64(op, x, y));
+                array_set_at(result, i, dtype_single(dtype) ? apply_f16(op, (float)x, (float)y) : apply_f64(op, x, y));
             }
         } else if (!dtype_float(dtype) && !dtype_float(array_dtypes[id])) {
             array_set_i64_at(result, i, unary_integral(array_get_i64_at(id, source), op));
-        } else if (array_dtypes[id] == PYIB_DTYPE_F16 || dtype == PYIB_DTYPE_F16) {
+        } else if (array_dtypes[id] == PYIB_DTYPE_F16 || dtype_single(dtype)) {
             array_set_at(result, i, unary_half((float)array_get_at(id, source), op));
         } else {
             array_set_at(result, i, unary_real(array_get_at(id, source), op));
@@ -1648,7 +1779,7 @@ DEFINE_PAIRWISE_SUM(pairwise_sum_half, float)
 
 static double array_sum_at(int32_t id) {
     int64_t size = array_size_at(id);
-    if (array_dtypes[id] != PYIB_DTYPE_F64 && array_dtypes[id] != PYIB_DTYPE_F16) {
+    if (!dtype_float(array_dtypes[id])) {
         /* An integer sum is exact in any order, so it needs no blocking -- and
          * numpy's integer reduction is a plain loop for the same reason. */
         int64_t total = 0;
@@ -1658,6 +1789,7 @@ static double array_sum_at(int32_t id) {
         return (double)total;
     }
     if (array_dtypes[id] == PYIB_DTYPE_F16) return (double)(_Float16)pairwise_sum_half(id, 0, size);
+    if (array_dtypes[id] == PYIB_DTYPE_F32) return (double)pairwise_sum_half(id, 0, size);
     return pairwise_sum(id, 0, size);
 }
 
@@ -1669,6 +1801,10 @@ static double array_mean_at(int32_t id) {
     if (array_dtypes[id] == PYIB_DTYPE_F16) {
         float total = pairwise_sum_half(id, 0, size);
         return (double)(_Float16)(total / (float)size);
+    }
+    if (array_dtypes[id] == PYIB_DTYPE_F32) {
+        float total = pairwise_sum_half(id, 0, size);
+        return (double)(total / (float)size);
     }
     return array_sum_at(id) / (double)size;
 }
@@ -1768,6 +1904,7 @@ static size_t array_format_at(int32_t id, char *out, size_t cap) {
         switch (dtype) {
         case PYIB_DTYPE_F64:
         case PYIB_DTYPE_F16:
+        case PYIB_DTYPE_F32:
             ((double *)values)[i] = array_get_at(id, i);
             break;
         case PYIB_DTYPE_I64:
@@ -1870,7 +2007,7 @@ double pyib_array_scale_add(double source, double scale, double addend) {
         array_scalars[result] = rank == 0;
         return array_id_of(result);
     }
-    int32_t dtype = array_dtypes[a] == PYIB_DTYPE_F16 ? PYIB_DTYPE_F16 : PYIB_DTYPE_F64;
+    int32_t dtype = dtype_single(array_dtypes[a]) ? array_dtypes[a] : PYIB_DTYPE_F64;
     int32_t scalar = array_new_at(dtype, 0, 1, 0);
     array_set_at(scalar, 0, scale);
     int32_t product = array_binop_at(a, scalar, PYIB_OP_MUL);
@@ -1962,6 +2099,21 @@ double pyib_array_cast(double packed, int32_t dtype) {
                           (size_t)count * item);
         return array_id_of(result);
     }
+    /* Dense float64 <-> float32: one conversion per element, no index math. */
+    if (array_is_contiguous(id) && ((dtype == PYIB_DTYPE_F32 && array_dtypes[id] == PYIB_DTYPE_F64) ||
+                                    (dtype == PYIB_DTYPE_F64 && array_dtypes[id] == PYIB_DTYPE_F32))) {
+        int64_t count = array_size_at(id);
+        if (dtype == PYIB_DTYPE_F32) {
+            const double *source = (const double *)array_data[id] + array_offsets[id];
+            float *target = array_data[result];
+            for (int64_t i = 0; i < count; i++) target[i] = (float)source[i];
+        } else {
+            const float *source = (const float *)array_data[id] + array_offsets[id];
+            double *target = array_data[result];
+            for (int64_t i = 0; i < count; i++) target[i] = (double)source[i];
+        }
+        return array_id_of(result);
+    }
     for (int64_t i = 0; i < array_size_at(id); i++) {
         if (dtype_float(array_dtypes[id])) array_set_at(result, i, array_get_at(id, i));
         else array_set_i64_at(result, i, array_get_i64_at(id, i));
@@ -2016,6 +2168,7 @@ static int32_t npy_dtype(const char *descr) {
     if (order != '<' && order != '>' && order != '|' && order != '=') return -1;
     int32_t dtype = !strcmp(kind, "f8") ? PYIB_DTYPE_F64
         : !strcmp(kind, "f2") ? PYIB_DTYPE_F16
+        : !strcmp(kind, "f4") ? PYIB_DTYPE_F32
         : !strcmp(kind, "i8") ? PYIB_DTYPE_I64
         : !strcmp(kind, "i1") ? PYIB_DTYPE_I8
         : !strcmp(kind, "b1") ? PYIB_DTYPE_BOOL : -2;
@@ -2159,13 +2312,14 @@ double pyib_array_scalar_value(double id) {
 }
 
 /* NumPy scalar str uses shortest round-trip digits, unlike array precision=8.
- * Half values round-trip to the half buffer, not to their double widening. */
-static void scalar_float_text(double value, bool half, char text[128]) {
+ * Half and float32 values round-trip to their own type, not to their double
+ * widening. `narrow` is 0 for float64, 1 for half, 2 for float32. */
+static void scalar_float_text(double value, int narrow, char text[128]) {
     if (isnan(value)) { strcpy(text, "nan"); return; }
     if (isinf(value)) { strcpy(text, value < 0 ? "-inf" : "inf"); return; }
     if (value == 0) { strcpy(text, signbit(value) ? "-0.0" : "0.0"); return; }
     double magnitude = fabs(value);
-    if (!half) {
+    if (!narrow) {
         char digits[18];
         int32_t decpt;
         int32_t count = pyib_shortest_float_digits(value, digits, &decpt);
@@ -2191,13 +2345,18 @@ static void scalar_float_text(double value, bool half, char text[128]) {
     }
     char candidate[64];
     int digits;
-    for (digits = 1; digits < 6; digits++) {
-        pyib_array_format_half(candidate, sizeof candidate, magnitude, digits - 1, true);
-        if ((_Float16)strtod(candidate, NULL) == (_Float16)magnitude) break;
+    /* Search 1..5 significant digits for a half (as before) and 1..9 for a
+     * float32, which always round-trips by nine. */
+    int most = narrow == 1 ? 6 : 10;
+    for (digits = 1; digits < most; digits++) {
+        pyib_array_format_narrow(candidate, sizeof candidate, magnitude, digits - 1, true, narrow);
+        if (narrow == 1 ? (_Float16)strtod(candidate, NULL) == (_Float16)magnitude
+                        : strtof(candidate, NULL) == (float)magnitude) break;
     }
-    pyib_array_format_half(candidate, sizeof candidate, magnitude, digits - 1, true);
+    pyib_array_format_narrow(candidate, sizeof candidate, magnitude, digits - 1, true, narrow);
     int exponent = atoi(strchr(candidate, 'e') + 1);
-    if (exponent < -4 || exponent >= 3) {
+    /* Positional between 1e-4 and 10**finfo.precision: 1e3 / 1e6. */
+    if (exponent < -4 || exponent >= (narrow == 1 ? 3 : 6)) {
         *strchr(candidate, 'e') = 0;
         snprintf(text, 128, "%s%se%+03d", signbit(value) ? "-" : "", candidate, exponent);
     } else {
@@ -2215,11 +2374,13 @@ int32_t pyib_array_scalar_text(double packed, bool repr, char *out, int32_t cap)
     int32_t id = array_index(packed);
     int32_t dtype = array_dtypes[id];
     char scalar[128];
-    if (dtype_float(dtype)) scalar_float_text(array_get_at(id, 0), dtype == PYIB_DTYPE_F16, scalar);
+    if (dtype_float(dtype)) scalar_float_text(array_get_at(id, 0),
+        dtype == PYIB_DTYPE_F16 ? 1 : dtype == PYIB_DTYPE_F32 ? 2 : 0, scalar);
     else if (dtype == PYIB_DTYPE_BOOL) strcpy(scalar, array_get_at(id, 0) ? "True" : "False");
     else snprintf(scalar, sizeof scalar, "%lld", (long long)array_get_i64_at(id, 0));
     if (!repr) return snprintf(out, (size_t)cap, "%s", scalar);
     const char *name = dtype == PYIB_DTYPE_F64 ? "float64" : dtype == PYIB_DTYPE_F16 ? "float16" :
+                       dtype == PYIB_DTYPE_F32 ? "float32" :
                        dtype == PYIB_DTYPE_I64 ? "int64" : dtype == PYIB_DTYPE_I8 ? "int8" : "bool";
     if (array_scalars[id]) {
         if (dtype == PYIB_DTYPE_BOOL) return snprintf(out, (size_t)cap, "np.%s_", scalar);
@@ -2238,8 +2399,8 @@ int32_t pyib_array_scalar_text(double packed, bool repr, char *out, int32_t cap)
     size_t length = strlen(cell);
     if (length >= 2) cell[length - 1] = 0;
     return snprintf(out, (size_t)cap, "array(%s%s%s)", cell + 1,
-                    dtype == PYIB_DTYPE_F16 || dtype == PYIB_DTYPE_I8 ? ", dtype=" : "",
-                    dtype == PYIB_DTYPE_F16 || dtype == PYIB_DTYPE_I8 ? name : "");
+                    dtype_single(dtype) || dtype == PYIB_DTYPE_I8 ? ", dtype=" : "",
+                    dtype_single(dtype) || dtype == PYIB_DTYPE_I8 ? name : "");
 }
 
 double pyib_array_scalar_copy(double packed) {
@@ -2373,12 +2534,16 @@ static int64_t reduction_index(const ReductionPlan *p, int64_t base, int64_t ord
 }
 static double reduction_value(const ReductionPlan *p, int64_t index) {
     double value = array_get_at(p->id, index);
-    return p->dtype == PYIB_DTYPE_F16 ? (double)(_Float16)value : value;
+    return p->dtype == PYIB_DTYPE_F16 ? (double)(_Float16)value
+         : p->dtype == PYIB_DTYPE_F32 ? (double)(float)value : value;
 }
 static double reduction_read(const ReductionPlan *p, int64_t base, int64_t ordinal) {
     return reduction_value(p, reduction_index(p, base, ordinal));
 }
 static double reduction_dense_read(const double *p, int64_t base, int64_t ordinal) {
+    return p[base + ordinal];
+}
+static float reduction_dense_read_f32(const float *p, int64_t base, int64_t ordinal) {
     return p[base + ordinal];
 }
 #define REDUCE_PAIRWISE(NAME, TYPE, CONTEXT, READ) \
@@ -2404,6 +2569,7 @@ static TYPE NAME(const CONTEXT *p, int64_t base, int64_t start, int64_t count) {
 REDUCE_PAIRWISE(reduce_sum_f64, double, ReductionPlan, reduction_read)
 REDUCE_PAIRWISE(reduce_sum_f16, float, ReductionPlan, reduction_read)
 REDUCE_PAIRWISE(reduce_dense_f64, double, double, reduction_dense_read)
+REDUCE_PAIRWISE(reduce_dense_f32, float, float, reduction_dense_read_f32)
 #undef REDUCE_PAIRWISE
 
 double pyib_array_reduce(double packed, int32_t op, int32_t axis_count, const int64_t *axes,
@@ -2481,17 +2647,31 @@ double pyib_array_reduce(double packed, int32_t op, int32_t axis_count, const in
             array_set_at(result, cell, total);
         } else if ((op == 0 || mean) && dtype_float(dtype)) {
             double total = 0;
-            for (int64_t start = 0; start < p.group_size; start += inner) {
+            /* A reduction that casts its input (`np.sum(x, dtype=np.float32)`
+             * on float64) runs through NumPy's 8192-element iterator buffers:
+             * each buffer is summed pairwise and added to the running total.
+             * Without a cast the whole contiguous run is one pairwise sum. */
+            int64_t piece = array_dtypes[p.id] != dtype && inner > 8192 ? 8192 : inner;
+            int64_t run_length = inner;
+            for (int64_t run = 0; run < p.group_size; run += run_length)
+            for (int64_t start = run; start < run + run_length; start += piece) {
+                /* This piece's length; the body below reads it as `inner`. */
+                int64_t inner = run + run_length - start < piece ? run + run_length - start : piece;
                 double part;
                 if (pairwise && dtype == PYIB_DTYPE_F64 && array_dtypes[p.id] == PYIB_DTYPE_F64) {
                     int64_t offset = array_element_offset(p.id, reduction_index(&p, base, start));
                     part = reduce_dense_f64((const double *)array_data[p.id] + offset, 0, 0, inner);
-                } else if (pairwise) part = dtype == PYIB_DTYPE_F16
+                } else if (pairwise && dtype == PYIB_DTYPE_F32 && array_dtypes[p.id] == PYIB_DTYPE_F32) {
+                    int64_t offset = array_element_offset(p.id, reduction_index(&p, base, start));
+                    part = reduce_dense_f32((const float *)array_data[p.id] + offset, 0, 0, inner);
+                } else if (pairwise) part = dtype_single(dtype)
                     ? reduce_sum_f16(&p, base, start, inner) : reduce_sum_f64(&p, base, start, inner);
                 else part = reduction_value(&p, reduction_index(&p, base, start));
                 if (dtype == PYIB_DTYPE_F16) {
                     float next = (float)total + (float)part;
                     total = op == 0 || op == 6 ? (double)(_Float16)next : (double)next;
+                } else if (dtype == PYIB_DTYPE_F32) {
+                    total = (double)((float)total + (float)part);
                 } else total += part;
             }
             if (mean) {
@@ -2500,7 +2680,7 @@ double pyib_array_reduce(double packed, int32_t op, int32_t axis_count, const in
                     array_set_at(result, cell, total);
                     total = array_get_at(result, cell);
                 }
-                total = divided_dtype == PYIB_DTYPE_F16 ? (float)((float)total / (float)p.group_size) : total / (double)p.group_size;
+                total = dtype_single(divided_dtype) ? (float)((float)total / (float)p.group_size) : total / (double)p.group_size;
             }
             array_set_at(result, cell, total);
         } else if (op == 0 || mean) {
@@ -2523,6 +2703,20 @@ double pyib_array_reduce(double packed, int32_t op, int32_t axis_count, const in
                 if (op == 3 ? value >= best : value <= best) best = value;
             }
             array_set_i64_at(result, cell, best);
+        } else if (pairwise && dtype == PYIB_DTYPE_F32 && array_dtypes[p.id] == PYIB_DTYPE_F32) {
+            /* The float32 twin of the scan below: same order, same rule. */
+            const float *data = (const float *)array_data[p.id];
+            float best = 0;
+            for (int64_t start = 0; start < p.group_size; start += inner) {
+                const float *chunk = data + array_element_offset(p.id, reduction_index(&p, base, start));
+                int64_t i = 0;
+                if (start == 0) best = chunk[i++];
+                for (; i < inner; i++) {
+                    float value = chunk[i];
+                    if (isnan(value) || (op == 3 ? value >= best : value <= best)) best = value;
+                }
+            }
+            array_set_at(result, cell, best);
         } else if (pairwise && dtype == PYIB_DTYPE_F64 && array_dtypes[p.id] == PYIB_DTYPE_F64) {
             /* The same visit order as the general loop below -- contiguous
              * chunks of `inner` elements, as the pairwise sum reads them --
@@ -2586,7 +2780,8 @@ static bool array_cast_allowed(int32_t from, int32_t to, int32_t casting) {
     if (casting == 3) return same_kind_cast(from, to);
     if (from == PYIB_DTYPE_BOOL) return true;
     if (from == PYIB_DTYPE_I8) return to == PYIB_DTYPE_I64 || dtype_float(to);
-    return (from == PYIB_DTYPE_I64 || from == PYIB_DTYPE_F16) && to == PYIB_DTYPE_F64;
+    if (from == PYIB_DTYPE_F16) return to == PYIB_DTYPE_F32 || to == PYIB_DTYPE_F64;
+    return (from == PYIB_DTYPE_I64 || from == PYIB_DTYPE_F32) && to == PYIB_DTYPE_F64;
 }
 
 static int64_t join_input_extent(int32_t id, int32_t axis, int32_t inserted) {
@@ -2821,6 +3016,33 @@ static void matmul_dense_bt_f64(double *restrict out, const double *a, const dou
 /* Four rows by four columns keep independent accumulators in registers and
  * reuse each input load. Matrix cells accumulate in increasing k order;
  * vector contractions use independent SIMD lanes, all in float64. */
+/* Native float32 product: each output accumulates over k in order, in single
+ * precision -- the fallback when no BLAS takes the product. */
+static void matmul_dense_f32(float *restrict out, const float *a, const float *b,
+                             int64_t rows, int64_t columns, int64_t k) {
+    for (int64_t row = 0; row < rows; row++) {
+        float *line = out + row * columns;
+        for (int64_t column = 0; column < columns; column++) line[column] = 0.0f;
+        for (int64_t j = 0; j < k; j++) {
+            float scale = a[row * k + j];
+            const float *source = b + j * columns;
+            for (int64_t column = 0; column < columns; column++) line[column] += scale * source[column];
+        }
+    }
+}
+
+/* A float32 operand as one contiguous buffer: the array itself when it is
+ * already dense float32, otherwise a gathered copy the caller frees. */
+static const float *operand_f32(int32_t id, int64_t count, void **owned) {
+    if (array_dtypes[id] == PYIB_DTYPE_F32 && array_is_dense(id))
+        return (const float *)array_data[id] + array_offsets[id];
+    float *buffer = array_alloc((size_t)(count > 0 ? count : 1) * sizeof(float));
+    if (buffer == NULL) array_fail("array: out of memory");
+    for (int64_t i = 0; i < count; i++) buffer[i] = (float)array_get_at(id, i);
+    *owned = buffer;
+    return buffer;
+}
+
 static void matmul_dense_f64(double *restrict out, const double *a, const double *b,
                               int64_t rows, int64_t columns, int64_t k) {
     if (columns == 1 && k >= 16) {
@@ -2921,7 +3143,21 @@ double pyib_array_matmul(double left, double right, double destination, int32_t 
     if (out < 0) matmul_layout(result, original_a, original_b, batch_rank);
     array_scalars[result] = rank == 0 && out < 0;
     int64_t result_size = array_size_at(result);
-    if (wanted == PYIB_DTYPE_F64 && result_size && k) {
+    if (wanted == PYIB_DTYPE_F32 && result_size && k) {
+        void *a_owned = NULL, *b_owned = NULL;
+        const float *x = operand_f32(a, array_size_at(a), &a_owned);
+        const float *y = operand_f32(b, array_size_at(b), &b_owned);
+        for (int64_t batch = 0; batch < result_size / rows / columns; batch++) {
+            int64_t ai = matmul_batch_index(a, batch_rank, shape, batch) * rows * k;
+            int64_t bi = matmul_batch_index(b, batch_rank, shape, batch) * k * columns;
+            int64_t target = array_element_offset(result, batch * rows * columns);
+            float *output = (float *)array_data[result] + target;
+            if (!pyib_numpy_blas_matmul_f32(output, x + ai, y + bi, rows, columns, k))
+                matmul_dense_f32(output, x + ai, y + bi, rows, columns, k);
+        }
+        array_free(a_owned);
+        array_free(b_owned);
+    } else if (wanted == PYIB_DTYPE_F64 && result_size && k) {
         /* Gather noncontiguous inputs once, rather than decoding strides in
          * every multiply. The fresh result also protects overlapping out. */
         void *a_owned = NULL, *b_owned = NULL;
@@ -2959,10 +3195,10 @@ double pyib_array_matmul(double left, double right, double destination, int32_t 
             float half_total = 0;
             for (int64_t j = 0; j < k; j++) {
                 double x = array_get_at(a, ai + j), y = array_get_at(b, bi + j * columns);
-                if (wanted == PYIB_DTYPE_F16) half_total += (float)x * (float)y;
+                if (dtype_single(wanted)) half_total += (float)x * (float)y;
                 else total += x * y;
             }
-            array_set_at(result, cell, wanted == PYIB_DTYPE_F16 ? (double)half_total : total);
+            array_set_at(result, cell, dtype_single(wanted) ? (double)half_total : total);
         } else {
             uint64_t total = 0;
             for (int64_t j = 0; j < k; j++) {

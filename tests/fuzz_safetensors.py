@@ -10,8 +10,7 @@ reference -- `json` for the header, `np.frombuffer` for the data -- placed on
 PYTHONPATH as `safetensors.numpy`. It follows the format rules: an 8-byte
 little-endian header length, a JSON object of name -> {dtype, shape,
 data_offsets}, an optional `__metadata__`, little-endian data, keys returned in
-sorted order. It widens F32 to float64, which is what pyib does until it
-stores float32, so values and dtypes compare exactly.
+sorted order. Every dtype, F32 included, loads as itself on both sides.
 
 Generated files vary dtype (F64, F32, F16, I64, I8, BOOL), rank 0-4 with empty
 extents, header key order, data block order, names with quotes, backslashes
@@ -72,8 +71,6 @@ def load_file(filename):
         if not 0 <= begin <= end <= len(body) or end - begin != count * dtype.itemsize:
             raise ValueError("bad offsets")
         array = np.frombuffer(body[begin:end], dtype=dtype).reshape(shape)
-        if dtype == np.dtype("<f4"):
-            array = array.astype(np.float64)
         result[name] = array.copy()
     return result
 '''

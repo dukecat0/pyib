@@ -32,7 +32,7 @@ from native_toolchain import compiler_command
 
 ROOT = Path(__file__).resolve().parents[1]
 
-F64, I64, BOOL, F16, I8 = range(5)
+F64, I64, BOOL, F16, I8, F32 = range(6)
 ADD, SUB, MUL, TRUEDIV, FLOORDIV, POW, EQ, NE, LT, LE, GT, GE = range(12)
 NEG, ABS, SQRT, EXP = range(4)
 
@@ -105,7 +105,7 @@ class Program:
 
     def arange(self, start, stop, step, dtype) -> int:
         self.commands.append(f"arange {start!r} {stop!r} {step!r} {dtype}")
-        kind = {F64: self.np.float64, I64: self.np.int64, BOOL: self.np.bool_, F16: self.np.float16, I8: self.np.int8}[dtype]
+        kind = {F64: self.np.float64, I64: self.np.int64, BOOL: self.np.bool_, F16: self.np.float16, I8: self.np.int8, F32: self.np.float32}[dtype]
         self.values.append(self.np.arange(start, stop, step, dtype=kind))
         return len(self.values) - 1
 
@@ -117,7 +117,7 @@ class Program:
     def fromlist(self, values, dtype) -> int:
         body = " ".join(repr(float(v)) for v in values)
         self.commands.append(f"fromlist {dtype} {len(values)} {body}")
-        kind = {F64: self.np.float64, I64: self.np.int64, BOOL: self.np.bool_, F16: self.np.float16, I8: self.np.int8}[dtype]
+        kind = {F64: self.np.float64, I64: self.np.int64, BOOL: self.np.bool_, F16: self.np.float16, I8: self.np.int8, F32: self.np.float32}[dtype]
         self.values.append(self.np.array(values, dtype=kind))
         return len(self.values) - 1
 
@@ -179,7 +179,7 @@ class Program:
     def reduce(self, a, op, axis=None, keep=False, dtype=None, out=-1):
         axes = () if axis is None else (axis,) if isinstance(axis, int) else axis
         count = -1 if axis is None else len(axes)
-        kind = {F64: self.np.float64, I64: self.np.int64, BOOL: self.np.bool_, F16: self.np.float16, I8: self.np.int8}
+        kind = {F64: self.np.float64, I64: self.np.int64, BOOL: self.np.bool_, F16: self.np.float16, I8: self.np.int8, F32: self.np.float32}
         kwargs = dict(axis=axis, keepdims=keep, out=self.values[out] if out >= 0 else None)
         if dtype is not None:
             kwargs['dtype'] = kind[dtype]
@@ -191,13 +191,18 @@ class Program:
         if out >= 0 and dtype is None and op != 0:
             natural = getattr(self.np, names[op])(self.values[a], axis=axis, keepdims=keep)
             selected = {self.np.dtype(v): k for k, v in kind.items()}[natural.dtype]
+            # array_bridge.c: a float32 mean into `out` accumulates in the
+            # promotion with out's dtype, as NumPy's add.reduce(out=) does.
+            if op == 1 and self.values[a].dtype == self.np.float32:
+                selected = {self.np.dtype(v): k for k, v in kind.items()}[
+                    self.np.promote_types(self.np.float32, self.values[out].dtype)]
         native_op = 6 if op == 1 and dtype == F16 else op
         self.commands.append(f"reduce {a} {native_op} {int(keep)} {selected} {out} {count} " + " ".join(map(str, axes)))
         self.values.append(value)
         return len(self.values) - 1
 
     def join(self, inputs, axis=0, stack=False, dtype=None, out=-1, casting='same_kind'):
-        kinds = {F64: self.np.float64, I64: self.np.int64, BOOL: self.np.bool_, F16: self.np.float16, I8: self.np.int8}
+        kinds = {F64: self.np.float64, I64: self.np.int64, BOOL: self.np.bool_, F16: self.np.float16, I8: self.np.int8, F32: self.np.float32}
         self.commands.append(f"join {len(inputs)} {64 if axis is None else axis} {int(stack)} "
             f"{-1 if dtype is None else dtype} {out} {['no','equiv','safe','same_kind','unsafe'].index(casting)} "
             + " ".join(map(str, inputs)))
@@ -209,7 +214,7 @@ class Program:
         return len(self.values) - 1
 
     def matmul(self, a, b, dtype=None, out=-1, casting='same_kind'):
-        kinds = [self.np.float64, self.np.int64, self.np.bool_, self.np.float16, self.np.int8]
+        kinds = [self.np.float64, self.np.int64, self.np.bool_, self.np.float16, self.np.int8, self.np.float32]
         self.commands.append(f"matmul {a} {b} {-1 if dtype is None else dtype} {out} "
                              f"{['no','equiv','safe','same_kind','unsafe'].index(casting)}")
         kwargs = dict(casting=casting)
@@ -507,15 +512,19 @@ def ufunc_programs(np) -> list[Program]:
     rng = random.Random(37)
     programs = []
     for op, name, policy in UNARY_CATALOG:
-        for dtype in (F64, I64, BOOL, F16, I8):
+        for dtype in (F64, I64, BOOL, F16, I8, F32):
             if dtype == BOOL and policy == 'NUMERIC':
+                continue
+            # NumPy's float32 sin/cos are its own SIMD kernels, within one ulp
+            # of libm's; `single_trig_check` compares those with that bound.
+            if dtype == F32 and name in ('sin', 'cos'):
                 continue
             for count in (0, 1, 6, 24):
                 p = Program(np)
                 if name in ('sqrt', 'log', 'log10'):
                     values = [rng.randint(1, 20) for _ in range(count)]
                 else:
-                    values = [rng.uniform(-3, 3) if dtype in (F64, F16) else rng.randint(-3, 3)
+                    values = [rng.uniform(-3, 3) if dtype in (F64, F16, F32) else rng.randint(-3, 3)
                               for _ in range(count)]
                 source = p.fromlist(values, dtype)
                 operands = [source]
@@ -551,8 +560,10 @@ def ufunc_programs(np) -> list[Program]:
 def masked_programs(np):
     programs = []
     for op, name, policy in UNARY_CATALOG:
-        for dtype in (F64, I64, BOOL, F16, I8):
+        for dtype in (F64, I64, BOOL, F16, I8, F32):
             if dtype == BOOL and policy == 'NUMERIC':
+                continue
+            if dtype == F32 and name in ('sin', 'cos'):
                 continue
             p = Program(np)
             source = p.fromlist([1, 2, 3, 4, 5, 6], dtype)
@@ -594,6 +605,59 @@ def half_repr_programs(np):
     return programs
 
 
+def single_repr_programs(np, count=24000, seed=61):
+    # float32 printing: random bit patterns across every exponent, plus the
+    # boundaries -- subnormals, the largest finite, the 1e-4 and 1e6 notation
+    # cutoffs, powers of two. Cells prove shortest float32 digits; scalars prove
+    # the scalar rules; short vectors prove shared padding.
+    rng = random.Random(seed)
+    bits = [rng.getrandbits(32) for _ in range(count)]
+    specials = [0x00000001, 0x007fffff, 0x00800000, 0x7f7fffff, 0x3f800000, 0x4b800000,
+                0x7f800000, 0xff800000, 0x7fc00000, 0x80000000]
+    singles = np.array(specials + bits, dtype=np.uint32).view(np.float32)
+    edges = np.array([1e-4, 9.99e-5, 999999.0, 999999.9, 1e6, 0.015625, 16777216.0, 0.1, 1 / 3],
+                     dtype=np.float32)
+    singles = np.concatenate([edges, singles])
+    programs = []
+    for start in range(0, len(singles), 500):
+        p = Program(np)
+        for value in singles[start:start + 500]:
+            original = p.fromlist([float(value)], F32)
+            p.show(original)
+            p.show(p.zero_dim(original))
+        chunk = [float(v) for v in singles[start:start + 6] if np.isfinite(v)]
+        if chunk:
+            p.show(p.fromlist(chunk, F32))
+        programs.append(p)
+    return programs
+
+
+def single_trig_check(np, binary):
+    # The one place float32 is allowed to differ from numpy: sin and cos, by at
+    # most one ulp. Returns failure strings; run by main beside the programs.
+    import struct
+    rng = random.Random(83)
+    xs = [rng.uniform(-50, 50) for _ in range(4000)] + [rng.uniform(-1e5, 1e5) for _ in range(500)]
+    values = np.array(xs, dtype=np.float32)
+    failures = []
+    for op, name, _ in UNARY_CATALOG:
+        if name not in ('sin', 'cos'):
+            continue
+        p = Program(np)
+        source = p.fromlist([float(v) for v in values], F32)
+        p.elements(p.unary(source, op))
+        produced = run(binary, p)
+        got = [float(v) for v in produced[0].split()[1:]]
+        want = [float(v) for v in getattr(np, name)(values)]
+        def ulps(a, b):
+            ia = struct.unpack('<i', struct.pack('<f', a))[0]; ib = struct.unpack('<i', struct.pack('<f', b))[0]
+            return abs(ia - ib)
+        worst = max(ulps(a, b) for a, b in zip(got, want)) if got else 99
+        if len(got) != len(want) or worst > 1:
+            failures.append(f"float32 {name}: worst {worst} ulp over {len(got)}/{len(want)} values")
+    return failures
+
+
 def ndim_programs(np, count=500, seed=29):
     rng = random.Random(seed)
     programs = []
@@ -602,8 +666,8 @@ def ndim_programs(np, count=500, seed=29):
         rank = rng.randint(3, 6)
         shape = tuple(rng.randint(1, 4) for _ in range(rank))
         size = int(np.prod(shape))
-        dtype = rng.choice([F64, I64, BOOL, F16, I8])
-        values = [rng.choice([-1.5, -0.1, 0.1, 1.5, 3.0]) if dtype in (F64, F16)
+        dtype = rng.choice([F64, I64, BOOL, F16, I8, F32])
+        values = [rng.choice([-1.5, -0.1, 0.1, 1.5, 3.0]) if dtype in (F64, F16, F32)
                   else rng.randint(-3, 3) for _ in range(size)]
         a = p.reshape_nd(p.fromlist(values, dtype), shape)
         if rng.choice([False, True]):
@@ -663,7 +727,7 @@ def reshape_alias_programs(np):
 
 def binary_edge_programs(np):
     programs = []
-    for dtype in [F64, F16]:
+    for dtype in [F64, F16, F32]:
         for divisor in [.1, -.1, .3, -.3, 1., -1.]:
             p = Program(np)
             a = p.fromlist([1., -1., 0., -0., .3, -.3, 10., -10.], dtype)
@@ -683,7 +747,7 @@ def binary_edge_programs(np):
 def typed_reduction_programs(np):
     rng = random.Random(78)
     programs = []
-    for dtype in [F64, F16]:
+    for dtype in [F64, F16, F32]:
         for shape in [(2, 130, 4), (2, 2, 10000), (3, 4, 257)]:
             p = Program(np)
             values = [rng.choice([.1, .2, .3, -.5, 2, 3]) for _ in range(int(np.prod(shape)))]
@@ -691,19 +755,19 @@ def typed_reduction_programs(np):
             for source in [a, p.transpose(a)]:
                 for axis in [None, (), 0, 1, 2, (0, 2), (0, 1)]:
                     for op in [0, 1]:
-                        for chosen in [None, F16, F64]:
+                        for chosen in [None, F16, F64, F32]:
                             p.elements(p.reduce(source, op, axis, dtype=chosen))
             programs.append(p)
-    for dtype in [F64, F16, I64, I8, BOOL]:
+    for dtype in [F64, F16, I64, I8, BOOL, F32]:
         p = Program(np)
-        a = p.reshape_nd(p.fromlist([.1, .2, .3, .4, 1.7, 2.7] if dtype in (F64, F16) else [1, 2, 3, 4, 5, 6], dtype), (2, 1, 3))
+        a = p.reshape_nd(p.fromlist([.1, .2, .3, .4, 1.7, 2.7] if dtype in (F64, F16, F32) else [1, 2, 3, 4, 5, 6], dtype), (2, 1, 3))
         for axis in [None, 0, -1, ()]:
             for op in [0, 1]:
-                for chosen in [BOOL, I8, I64, F16, F64]:
+                for chosen in [BOOL, I8, I64, F16, F64, F32]:
                     result = p.reduce(a, op, axis, dtype=chosen)
                     p.show(result); p.elements(result)
             for op in range(6):
-                for chosen in [F16, F64, I64]:
+                for chosen in [F16, F64, I64, F32]:
                     natural = getattr(np, ['sum', 'mean', 'min', 'max', 'any', 'all'][op])(p.values[a], axis=axis)
                     dest = p.reshape_nd(p.fromlist([0] * natural.size, chosen), natural.shape)
                     result = p.reduce(a, op, axis, out=dest)
@@ -726,7 +790,7 @@ def join_programs(np, count=500, seed=103):
         for k in range(rng.randint(1, 4)):
             current = list(shape)
             if not stack: current[axis] = rng.randint(0, 4)
-            dtype = rng.choice([F64, I64, BOOL, F16, I8])
+            dtype = rng.choice([F64, I64, BOOL, F16, I8, F32])
             values = [rng.randint(-5, 5) for _ in range(int(np.prod(current)))]
             a = p.reshape_nd(p.fromlist(values, dtype), tuple(current))
             inputs.append(a)
@@ -742,7 +806,7 @@ def join_programs(np, count=500, seed=103):
         result = p.join(inputs, selected_axis, stack, out=out)
         p.show(result); p.strides(result)
         # Explicit unsafe conversions exercise every stored destination dtype.
-        result = p.join(inputs, selected_axis, stack, dtype=rng.choice([F64,I64,BOOL,F16,I8]), casting='unsafe')
+        result = p.join(inputs, selected_axis, stack, dtype=rng.choice([F64,I64,BOOL,F16,I8,F32]), casting='unsafe')
         p.show(result); p.dtype(result); p.elements(result)
         programs.append(p)
     # Sequential operand writes through out, and within-operand transpose alias.
@@ -771,7 +835,7 @@ def matmul_programs(np, count=600, seed=137):
             if rng.randrange(2): batch = batch[rng.randrange(len(batch) + 1):]
             shape = (contraction,) if vector else batch + ((rows, contraction) if side == 0 else (contraction, columns))
             dtype = rng.randrange(5)
-            values = [rng.randint(-5, 5) / (4 if dtype in (F16, F64) else 1) for _ in range(int(np.prod(shape)))]
+            values = [rng.randint(-5, 5) / (4 if dtype in (F16, F64, F32) else 1) for _ in range(int(np.prod(shape)))]
             transpose = rng.randrange(2) and len(shape) > 1
             operand = p.reshape_nd(p.fromlist(values, dtype), shape[::-1] if transpose else shape)
             operands.append(p.transpose(operand) if transpose else operand)
@@ -994,7 +1058,7 @@ def blas_programs(np, count=80, seed=811):
 
 
 def matmul_cast_programs(np):
-    kinds = [np.float64, np.int64, np.bool_, np.float16, np.int8]
+    kinds = [np.float64, np.int64, np.bool_, np.float16, np.int8, np.float32]
     programs, refusals = [], []
     for source, kind in enumerate(kinds):
         for target, wanted in enumerate(kinds):
@@ -1013,7 +1077,7 @@ def matmul_cast_programs(np):
 
 
 def join_cast_programs(np):
-    kinds = [np.float64, np.int64, np.bool_, np.float16, np.int8]
+    kinds = [np.float64, np.int64, np.bool_, np.float16, np.int8, np.float32]
     programs, refusals = [], []
     for source, kind in enumerate(kinds):
         for target, wanted in enumerate(kinds):
@@ -1096,7 +1160,7 @@ def main() -> int:
     cast_programs, cast_refusals = join_cast_programs(np)
     matrix_casts, matrix_refusals = matmul_cast_programs(np)
     cast_refusals += matrix_refusals
-    programs = blas_programs(np) + dense_kernel_programs(np) + matrix_casts + cast_programs + matmul_programs(np) + fixed_programs(np) + random_programs(np, 3000, seed=11) + ufunc_programs(np) + masked_programs(np) + half_repr_programs(np) + ndim_programs(np) + typed_reduction_programs(np) + reshape_alias_programs(np) + binary_edge_programs(np) + join_programs(np)
+    programs = blas_programs(np) + dense_kernel_programs(np) + matrix_casts + cast_programs + matmul_programs(np) + fixed_programs(np) + random_programs(np, 3000, seed=11) + ufunc_programs(np) + masked_programs(np) + half_repr_programs(np) + single_repr_programs(np) + ndim_programs(np) + typed_reduction_programs(np) + reshape_alias_programs(np) + binary_edge_programs(np) + join_programs(np)
 
     with tempfile.TemporaryDirectory() as tmpdir:
         binary = build(Path(tmpdir))
@@ -1107,6 +1171,7 @@ def main() -> int:
             ('fromlist 0 1 0\nunary 0 7\n', 'floating-point warnings'),
             ('fromlist 0 1 -1\nunary 0 2\n', 'floating-point warnings'),
             ('fromlist 0 1 1000\nunary 0 3\n', 'floating-point warnings'),
+            ('fromlist 5 1 100\nunary 0 3\n', 'floating-point warnings'),
             ('linspace inf inf 16\nzeros 16\nmatmul 0 1 -1 -1 3\n', 'floating-point warnings'),
             ('linspace 1e300 1e300 16\nmatmul 0 0 -1 -1 3\n', 'floating-point warnings'),
         ] + cast_refusals:
@@ -1115,6 +1180,10 @@ def main() -> int:
                 raise AssertionError((command, refused.returncode, refused.stderr))
         failures = 0
         checks = 0
+        for failure in single_trig_check(np, binary):
+            failures += 1
+            print("MISMATCH")
+            print(failure)
         for program in programs:
             produced = run(binary, program)
             checks += len(program.expected)

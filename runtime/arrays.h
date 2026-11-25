@@ -33,6 +33,9 @@
 #define PYIB_DTYPE_BOOL 2
 #define PYIB_DTYPE_F16 3
 #define PYIB_DTYPE_I8 4
+/* float32: four-byte buffers, arithmetic rounded to single precision at each
+ * operation, as NumPy's float32 loops do. */
+#define PYIB_DTYPE_F32 5
 
 /* Binary operators. The comparisons sit above `PYIB_OP_EQ` so one test tells
  * the result-dtype rule which group an operator is in. */
@@ -174,6 +177,9 @@ void pyib_array_free_all(void);
  * Both return the length the full text needs, like `snprintf`, and write at
  * most `cap` bytes including the NUL. */
 int pyib_array_format_half(char *out, size_t cap, double value, int precision, bool exponential);
+/* narrow: 1 = float16, 2 = float32 (round-trip measured in that type). */
+int pyib_array_format_narrow(char *out, size_t cap, double value, int precision, bool exponential,
+                             int narrow);
 size_t pyib_array_format_scratch(size_t count);
 size_t pyib_array_format_f64(const double *values, size_t count, void *scratch,
                              char *out, size_t cap);
