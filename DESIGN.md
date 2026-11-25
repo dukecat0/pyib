@@ -1403,6 +1403,22 @@ NaN), so the floating-point-warning refusal is unchanged; other inputs, other
 layouts and platforms without a vector exp keep the libm loop.
 `tests/fuzz_numpy_fast_math.py` checks both modes against NumPy.
 
+Dense float32 `np.exp` keeps that bit-identity and still vectorizes
+(`expf_dense` in `runtime/arrays.c`). glibc 2.27 and later compute `expf` in
+double from a 32-entry table and a cubic; the runtime carries the same steps
+and constants as a loop with no call in it. x86-64 glibc ships two builds of
+the routine, one with fused multiply-adds (picked on CPUs with FMA and AVX2)
+and one without, which round differently on two inputs, so both are written
+out, and on first use the runtime keeps whichever reproduces this process's
+`expf` on those two inputs and 256 more. If neither does, as under another
+libm, the scalar loop runs. Both were compared with glibc 2.39's two builds
+over all 2^32 floats, with no difference. Lanes outside |x| < 88 (overflow,
+infinities, NaN, the subnormal band) take libm afterwards, except those below
+glibc's underflow bound, which get the +0 glibc returns there. So the flags
+pyib refuses (invalid, divide-by-zero, overflow) are raised exactly as
+before; only underflow can be missing, and nothing reads it. It runs at 0.9-1.1x NumPy's time, against 4.6x for a call
+per element. The other libm-backed float32 ufuncs are still that scalar loop.
+
 `from safetensors.numpy import load_file` is native: `load_file(path)` returns a
 dict of tensor name to array, keys in sorted order, reading the format's JSON
 header and each tensor's bytes directly (`runtime/array_bridge.c`). F64, F32,

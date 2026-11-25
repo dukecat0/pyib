@@ -125,11 +125,23 @@ Two pyib problems made the pass grow faster than NumPy's:
   two)` in GELU -- a float comparison, then bool times float32 -- ran at 100x
   NumPy's time. Both now take dense kernels (21x faster).
 
-What is left: elementwise kernels run at about 4.5x NumPy's time, because the
-runtime is compiled for baseline x86-64 (SSE2) while NumPy dispatches to
-AVX-512 at run time, and `exp` uses scalar `expf`. And a value a function
-returns is not freed by its caller, so peak memory still grows with the
-prompt.
+Then float32 `exp`, which softmax and GELU call on every layer, some 57
+million elements a pass: a scalar `expf` call per element was 4.6x NumPy's
+SIMD `exp`. It is now glibc's own algorithm written as a loop the compiler
+vectorizes -- same table, same constants, same rounding, checked against
+both of glibc's builds over all 2^32 floats with no difference -- so results
+stay bit-identical to libm at 0.9-1.1x NumPy's time (DESIGN.md#numpy). At
+512 tokens the whole run now takes 0.46-0.67 s against CPython's 0.63-0.75 s
+(best three of six each; this machine varies run to run by up to 3x), from
+0.76 s against 0.67 s before.
+
+What is left: plain elementwise kernels are at NumPy's speed once their
+temporaries reuse memory -- an earlier version of this section blamed vector
+width, wrongly; executables are built with `-march=native`. A row
+`max(axis=1)` is 2.3x NumPy's time, and other libm-backed ufuncs (`sqrt`,
+`log`, `sin`, ...) are still a scalar call per element, about 4x. And a value
+a function returns is not freed by its caller, so peak memory still grows
+with the prompt (1.36 GB against CPython's 1.10 GB at 512 tokens).
 
 **Before the cache**, float32 as the Hub ships the weights, the prompt plus
 10 recomputed tokens: 9 alternating single-threaded pairs on an idle machine,
@@ -312,8 +324,8 @@ row at a time. In order of what it unlocks:
 1. The `json` module, so the program reads `config.json` itself.
 2. The rest of the NumPy indexing family: transpose permutations, fancy
    indexing (`wte[ids]`), and slice assignment for a preallocated KV cache.
-   Free returned arrays in the caller, and dispatch elementwise kernels to
-   AVX2/AVX-512 at run time, which are what is left of the long-prompt gap.
+   Free returned arrays in the caller, and speed up the row `max(axis=1)`,
+   which are what is left of the long-prompt gap.
 3. `np.tanh`, `np.where`, `np.tril`, `np.argmax`, `np.maximum` and `np.var`.
 4. The tokenizer's string and `re` pieces, and calls through module attributes.
 5. Speed: re-time on an idle machine. Check that the output-check guard is
