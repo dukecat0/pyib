@@ -1601,6 +1601,127 @@ static void unary_strided_f32(float *restrict out, const float *source, int64_t 
 #undef ceil
 }
 
+/* Dense float32 exp, bit-identical to glibc's expf and vectorizable.
+ *
+ * glibc (2.27 on) computes expf in double: x*32/ln2 splits into an integer k
+ * and a remainder r, 2^(k/32) comes from a 32-entry table, and a cubic in r
+ * does the rest. The same steps with the same constants give the same float,
+ * and a loop with no call in it vectorizes -- several times faster than one
+ * expf call per element. x86-64 glibc carries two builds of that routine, one
+ * whose compiler fused the multiply-adds (chosen on CPUs with FMA and AVX2)
+ * and one with plain operations; they round differently on a few inputs, so
+ * both are written out here, and the one this process's expf agrees with is
+ * picked on first use. Both were compared with glibc 2.39's two builds over
+ * all 2^32 floats, with no difference.
+ *
+ * The table holds 2^(i/32) as double bits, minus i << 47 -- the exponent
+ * bits `ki << 47` adds back. Lanes the table does not cover are steered:
+ * |x| >= 88 or NaN to the libm call afterwards (overflow, infinities, NaN
+ * and the subnormal band glibc treats apart), and x below glibc's underflow
+ * bound to the +0 glibc returns there. Inside |x| < 88 the arithmetic raises
+ * no flag but inexact and underflow, which ufunc callers do not refuse. */
+static const uint64_t expf_table[32] = {
+    0x3ff0000000000000, 0x3fefd9b0d3158574, 0x3fefb5586cf9890f, 0x3fef9301d0125b51,
+    0x3fef72b83c7d517b, 0x3fef54873168b9aa, 0x3fef387a6e756238, 0x3fef1e9df51fdee1,
+    0x3fef06fe0a31b715, 0x3feef1a7373aa9cb, 0x3feedea64c123422, 0x3feece086061892d,
+    0x3feebfdad5362a27, 0x3feeb42b569d4f82, 0x3feeab07dd485429, 0x3feea47eb03a5585,
+    0x3feea09e667f3bcd, 0x3fee9f75e8ec5f74, 0x3feea11473eb0187, 0x3feea589994cce13,
+    0x3feeace5422aa0db, 0x3feeb737b0cdc5e5, 0x3feec49182a3f090, 0x3feed503b23e255d,
+    0x3feee89f995ad3ad, 0x3feeff76f2fb5e47, 0x3fef199bdd85529c, 0x3fef3720dcef9069,
+    0x3fef5818dcfba487, 0x3fef7c97337b9b5f, 0x3fefa4afa2a490da, 0x3fefd0765b6e4540,
+};
+#define EXPF_SHIFT 0x1.8p+52
+#define EXPF_INVLN2N 0x1.71547652b82fep+5
+#define EXPF_C0 0x1.c6af84b912394p-20
+#define EXPF_C1 0x1.ebfce50fac4f3p-13
+#define EXPF_C2 0x1.62e42ff0c52d6p-6
+#define EXPF_ZERO_BELOW -0x1.9fe368p6f
+
+static inline uint64_t expf_bits(double value) { uint64_t u; memcpy(&u, &value, sizeof u); return u; }
+static inline double expf_double(uint64_t u) { double value; memcpy(&value, &u, sizeof value); return value; }
+
+#define EXPF_LOOP(FUSED)                                                          \
+    int64_t outside = 0;                                                          \
+    for (int64_t i = 0; i < n; i++) {                                             \
+        float x = in[i];                                                          \
+        bool inside = fabsf(x) < 88.0f;                                           \
+        outside += !inside & !(x < EXPF_ZERO_BELOW);                              \
+        double xd = inside ? (double)x : 0.0;                                     \
+        double kd, r, y;                                                          \
+        uint64_t ki;                                                              \
+        if (FUSED) {                                                              \
+            kd = __builtin_fma(EXPF_INVLN2N, xd, EXPF_SHIFT);                     \
+            ki = expf_bits(kd);                                                   \
+            kd -= EXPF_SHIFT;                                                     \
+            r = __builtin_fma(EXPF_INVLN2N, xd, -kd);                             \
+        } else {                                                                  \
+            double z = EXPF_INVLN2N * xd;                                         \
+            kd = z + EXPF_SHIFT;                                                  \
+            ki = expf_bits(kd);                                                   \
+            kd -= EXPF_SHIFT;                                                     \
+            r = z - kd;                                                           \
+        }                                                                         \
+        double s = expf_double(expf_table[ki & 31] + (ki << 47));                 \
+        if (FUSED) {                                                              \
+            double z = __builtin_fma(EXPF_C0, r, EXPF_C1);                        \
+            y = __builtin_fma(z, r * r, __builtin_fma(r, EXPF_C2, 1.0));          \
+        } else {                                                                  \
+            double z = EXPF_C0 * r + EXPF_C1;                                     \
+            y = z * (r * r) + (EXPF_C2 * r + 1.0);                                \
+        }                                                                         \
+        out[i] = x < EXPF_ZERO_BELOW ? 0.0f : (float)(y * s);                     \
+    }                                                                             \
+    for (int64_t i = 0; outside > 0 && i < n; i++)                                \
+        if (!(fabsf(in[i]) < 88.0f) && !(in[i] < EXPF_ZERO_BELOW)) out[i] = expf(in[i]);
+
+static void expf_dense_fused(float *restrict out, const float *restrict in, int64_t n) {
+    EXPF_LOOP(1)
+}
+
+static void expf_dense_plain(float *restrict out, const float *restrict in, int64_t n) {
+#ifdef __clang__
+#pragma clang fp contract(off)
+#endif
+    EXPF_LOOP(0)
+}
+#undef EXPF_LOOP
+
+/* The two inputs on which glibc's fused and plain builds disagree, then a
+ * spread over the table's range, which no other libm is likely to match. */
+static bool expf_variant_matches(void (*kernel)(float *restrict, const float *restrict, int64_t)) {
+    enum { SAMPLES = 258 };
+    float in[SAMPLES], out[SAMPLES];
+    in[0] = 0x1.04845ep+5f;
+    in[1] = -0x1.f8cbb2p+5f;
+    uint32_t state = 12345;
+    for (int i = 2; i < SAMPLES; i++) {
+        state = state * 1664525u + 1013904223u;
+        in[i] = ((float)(state >> 8) / 16777216.0f - 0.5f) * 210.0f;
+    }
+    kernel(out, in, SAMPLES);
+    for (int i = 0; i < SAMPLES; i++) {
+        float expected = expf(in[i]);
+        if (memcmp(&expected, &out[i], sizeof expected) != 0) return false;
+    }
+    return true;
+}
+
+/* Returns false, having written nothing, when neither variant reproduces this
+ * process's expf -- a libm other than glibc's -- so the caller's libm loop runs. */
+static bool expf_dense(float *out, const float *in, int64_t n) {
+    static int variant; /* 0 unknown, 1 fused, 2 plain, -1 neither */
+    if (variant == 0) {
+        fenv_t environment;
+        feholdexcept(&environment);
+        variant = expf_variant_matches(expf_dense_fused) ? 1
+            : expf_variant_matches(expf_dense_plain) ? 2 : -1;
+        fesetenv(&environment);
+    }
+    if (variant == 1) expf_dense_fused(out, in, n);
+    else if (variant == 2) expf_dense_plain(out, in, n);
+    return variant > 0;
+}
+
 /* A contiguous float32 or float64 copy of a dense array, for an operand whose
  * dtype differs from a ufunc's result dtype. NumPy converts such an operand to
  * the result dtype before the operation, so computing on the copy is the same
@@ -1746,7 +1867,9 @@ static int32_t ufunc_into_at(int32_t id, int32_t right, int32_t op, int32_t dest
         fenv_t environment;
         if (feholdexcept(&environment) != 0) array_fail("array: cannot inspect floating-point status");
         if (right >= 0) binary_dense_f32(target, id, right, ndim, shape, size, op);
-        else unary_strided_f32(target, (const float *)array_data[id] + array_offsets[id], size, 1, op);
+        else if (!(op == UNARY_EXP_CODE &&
+                   expf_dense(target, (const float *)array_data[id] + array_offsets[id], size)))
+            unary_strided_f32(target, (const float *)array_data[id] + array_offsets[id], size, 1, op);
         int raised = fetestexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW);
         (void)fesetenv(&environment);
         if (raised) array_fail("array: floating-point warnings from a NumPy ufunc are not supported");
