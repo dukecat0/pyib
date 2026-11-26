@@ -342,6 +342,50 @@ older scratch-stack and rescan rules remain. Migrate them incrementally against
 verified contracts; neither NaN boxing nor a general i64 value ABI has landed.
 The [HTML overview](docs/how-it-works.html) is an additional visual introduction.
 
+### Dynamic value protocol
+
+Every builtin operation has two halves. When the lattice settles an operand's
+kind, the emitter specialises: `len(xs)` on a list is a load from
+`pyib_list_lengths`. When it does not, the operation used to grow its own
+runtime tag switch, and each switch ended in a guess ("anything else reads as
+a list"). That guess is how `len(None)` answered 2 and `for x in obj` ran zero
+times without an error.
+
+`runtime/protocol.c` replaces the guesses. It holds one entry per operation,
+and each entry is total over every tag: it handles the kinds the operation
+applies to and raises CPython's TypeError, worded as CPython words it, for the
+rest. Emitters keep their fast paths for the kinds they know and send every
+other kind, untyped or settled-but-unhandled, through the protocol entry
+(`src/compiler/protocol.rs`). A new value kind then needs one case in each
+protocol entry, not a hunt through every emitter.
+
+| Operation | Entry | Notes |
+| --- | --- | --- |
+| `len(v)` | `pyib_value_len` | objects with `__len__` dispatch before reaching it |
+| iteration (`for`, comprehensions, `list`/`tuple`/`set`/`sorted` inputs) | `pyib_value_iter_list`, `pyib_value_iter_copy` | returns the elements as a list |
+| `sum`, `min`, `max`, `sorted` | `pyib_value_sum_check`, `pyib_value_min_check`, `pyib_value_max_check`, `pyib_value_order_check` | type checks over the items; the emitted loop still does the work |
+| `v[i]` | `pyib_value_getitem` | ranges, plus "not subscriptable" for scalars, sets and objects |
+| `v[a:b:c]` | `pyib_value_getslice` | range slices to a range; a dict fails with KeyError |
+| `x in v` | `pyib_value_contains_check` | str/bytes operand types, non-containers |
+| bytes `+`, `*` and other operators | `pyib_value_bytes_binary` | concatenation, repetition, TypeError for the rest |
+
+Entries share one signature shape: operands as `(payload, tag)` pairs, then
+`int32_t *out_tag` when the result's kind depends on the operands, then
+`int32_t *status, double *message`. A negative status is an exception (-1
+ValueError, -2 TypeError, -3 IndexError, -4 KeyError), raised at the call site
+by `emit_negative_status_raise` like any other runtime failure. The runtime
+knows user class names (`pyib_register_class_name`, called once per class at
+start-up), so messages and the default `repr` name the class:
+`<__main__.Thing object at 0x...>`.
+
+`tests/fuzz_type_matrix.py` checks the protocol. It applies every operation to
+every value kind twice, once with the kind settled and once untyped (taken out
+of a mixed list), and compares the printed result or exception type with
+CPython. Cells pyib refuses to compile count as honest gaps. A cell that prints
+a different result, or raises a different exception, fails the run unless it is
+listed in the harness's `KNOWN` table with a reason. When you add a value kind
+or an operation, add it to the matrix first.
+
 ## Memory
 
 The runtime combines three layers; it is neither region-only nor collector-only.

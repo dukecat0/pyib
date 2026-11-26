@@ -707,6 +707,10 @@ void pyib_fail_status(int32_t kind, const char *value_error, int32_t value_error
     fflush(stdout);
     if (kind == -2) {
         fputs("TypeError", stderr);
+    } else if (kind == -3) {
+        fputs("IndexError", stderr);
+    } else if (kind == -4) {
+        fputs("KeyError", stderr);
     } else {
         fwrite(value_error, 1, (size_t)value_error_length, stderr);
     }

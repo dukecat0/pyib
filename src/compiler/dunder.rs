@@ -168,14 +168,21 @@ pub(crate) fn emit_object_text_function<'ctx>(
         .build_unconditional_branch(default_bb)
         .map_err(builder_error)?;
 
-    // A class with neither method. `<object>` rather than CPython's
-    // `<__main__.C object at 0x...>`, whose address nothing here can produce.
+    // A class with neither method: CPython's `<module.Name object at 0x...>`,
+    // from the class-name registry (runtime/protocol.c).
     state.builder.position_at_end(default_bb);
-    let fallback = string_id(state, "<object>")?;
-    let value = runtime_string_value(state, fallback)?;
+    let object = function.get_nth_param(0).ok_or("missing object parameter")?.into_float_value();
+    let value = state
+        .builder
+        .build_call(state.rt.get("pyib_object_default_repr"), &[object.into()], "default_repr")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or("pyib_object_default_repr returned void")?
+        .into_float_value();
     state
         .builder
-        .build_return(Some(&value.payload()))
+        .build_return(Some(&value))
         .map_err(builder_error)?;
     Ok(Some(function))
 }

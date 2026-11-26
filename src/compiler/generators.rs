@@ -936,7 +936,13 @@ pub(crate) fn emit_dynamic_iterable<'ctx>(
     materialiser: &str,
     generator_finalizer: Option<&str>,
 ) -> Result<FloatValue<'ctx>, String> {
-    let ordinary = |state: &mut CompilerState<'ctx>| -> Result<FloatValue<'ctx>, String> {
+    // A protocol materialiser (`pyib_value_*`) reports a non-iterable as a
+    // TypeError, raised here; the older ones take two arguments and stop.
+    let protocol = materialiser.starts_with("pyib_value_");
+    let ordinary = |state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>| -> Result<FloatValue<'ctx>, String> {
+        if protocol {
+            return emit_protocol_call(state, unit, materialiser, iterable);
+        }
         state
             .builder
             .build_call(
@@ -953,7 +959,7 @@ pub(crate) fn emit_dynamic_iterable<'ctx>(
     if state.generators.is_empty()
         || iterable.tag().get_zero_extended_constant().is_some_and(|tag| tag != TAG_GENERATOR)
     {
-        return ordinary(state);
+        return ordinary(state, unit);
     }
     let function = state
         .builder
@@ -996,7 +1002,7 @@ pub(crate) fn emit_dynamic_iterable<'ctx>(
         .build_unconditional_branch(after_bb)
         .map_err(builder_error)?;
     state.builder.position_at_end(ordinary_bb);
-    let materialized = ordinary(state)?;
+    let materialized = ordinary(state, unit)?;
     let ordinary_end = state
         .builder
         .get_insert_block()
