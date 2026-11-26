@@ -340,8 +340,33 @@ fn emit_object_or_builtin_method<'ctx>(
 
     let owned: Vec<StackValueInfo<'ctx>> = args.to_vec();
     let kw = kwnames.map(|names| names.to_vec());
+    // Whether any class's `name` can take this call. When none can -- a
+    // `Loader.get(self, name)` beside a `config.get(key, default)` on a decoded
+    // document -- the builtin arm is the call's only meaning, and an instance
+    // reaching the object arm is CPython's TypeError at run time rather than
+    // a compile error for a branch the program may never take.
+    let object_binds = match state.member_binding(name) {
+        Ok(binding) => {
+            let argc = owned.len() + usize::from(binding != MemberBinding::Static);
+            state.member_implementations(name, false).iter().any(|(_, qualname)| {
+                state.function_method_decorators.contains_key(qualname)
+                    || call_binds(state, qualname, argc, kw.as_deref())
+            })
+        }
+        Err(_) => true,
+    };
     arm(state, scratch, object_bb, &mut |state, scratch| {
-        emit_method_call(state, scratch, instruction, name, &owned, kw.as_deref(), None)
+        if object_binds {
+            return emit_method_call(state, scratch, instruction, name, &owned, kw.as_deref(), None);
+        }
+        let message = "method does not take these arguments";
+        let _ = pop_value(state, scratch)?;
+        if state.uses_exceptions {
+            emit_raise_builtin(state, scratch, instruction, EXC_CODE_TYPE, message)?;
+        } else {
+            emit_trap(state, message)?;
+        }
+        Ok(())
     })?;
     arm(state, scratch, builtin_bb, &mut |state, scratch| {
         if matches!(kind, BuiltinMethod::Str)
@@ -459,7 +484,17 @@ fn dispatchable_builtin(
     {
         return Some(BuiltinMethod::Str);
     }
-    let _ = state;
+    // A dict's readers. The receiver is unsettled whenever it came out of
+    // `json.loads`, and a class with a `get` of its own -- a weight loader,
+    // a cache -- is common enough that `config.get("key", default)` used to
+    // be bound to it and refused. Tk's `get` is the other claimant (an
+    // `Entry` or `Text`), so not when Tk types can exist.
+    if ((name == "get" && (1..=2).contains(&argc))
+        || (matches!(name, "keys" | "values" | "items") && argc == 0))
+        && !tk_types_reachable(state)
+    {
+        return Some(BuiltinMethod::Dict);
+    }
     None
 }
 

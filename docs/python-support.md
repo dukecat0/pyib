@@ -77,9 +77,11 @@ and [backend setup](../DESIGN.md#numpy).
   `sys`/`string` members, `os.environ`, `pathlib.Path` (construction, `/`,
   `.name`, `.parent`, `mkdir`, `exists`, `open`), `readline` behind `input()`,
   `statistics` (exact rational arithmetic, matching CPython to the last
-  digit), and `re` (a Thompson NFA: linear in the subject, so no pattern makes
+  digit), `re` (a Thompson NFA: linear in the subject, so no pattern makes
   it blow up -- backreferences and lookaround are refused by name rather than
-  approximated).
+  approximated), and `json.loads`/`json.load` (CPython 3.12's decoder: the
+  same values, numbers and error messages, raised as ValueError; no
+  `json.dumps` yet).
 - **Context managers**: `with` over files opened via `Path.open()`.
 - **Terminal output**: `sys.stdout`/`sys.stderr` and their original-stream
   aliases, with `write`, `writelines`, `flush`, `fileno`, and `isatty` on POSIX.

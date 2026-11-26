@@ -18,20 +18,19 @@ GPT2Attention, GPT2MLP) and tensors keep their HF names.
 The weights come straight from the checkpoint's model.safetensors, through
 safetensors.numpy.load_file -- native in pyib, the real package under CPython.
 Tensors keep their stored dtype, so a float32 checkpoint (the Hub's) runs the
-whole pass in float32 and a float64 one in float64. prepare.py
-supplies the two things the program cannot read for itself yet: config.json
-(no json module) and the tokenized prompt. README.md lists every such
-workaround and what would remove it.
+whole pass in float32 and a float64 one in float64. The hyperparameters come
+from the checkpoint's config.json, through `json.load`. prepare.py supplies
+the one thing the program cannot produce for itself yet, the tokenized
+prompt. README.md lists every such workaround and what would remove it.
 """
 
+import json
 import sys
 from pathlib import Path
 
 import numpy as np
 from safetensors.numpy import load_file
 
-FORMAT = "pyib-gpt2"
-VERSION = "1"
 TOP_K = 10
 NEW_TOKENS = 10
 
@@ -58,16 +57,27 @@ def read_text(path):
     return text
 
 
-def load_config(directory):
-    parts = read_text(directory / "config.txt").split()
-    if len(parts) != 14 or parts[0] != FORMAT or parts[1] != VERSION:
-        raise ValueError("not a pyib-gpt2 version 1 directory; run prepare.py")
-    names = ["n_layer", "n_head", "n_embd", "vocab", "n_ctx", "eps"]
-    for i in range(6):
-        if parts[2 + 2 * i] != names[i]:
-            raise ValueError("config.txt field " + str(i) + " is not " + names[i])
-    return GPT2Config(int(parts[3]), int(parts[5]), int(parts[7]), int(parts[9]),
-                      int(parts[11]), float(parts[13]))
+def load_config(checkpoint):
+    """GPT2Config from the checkpoint's config.json, refusing the variants this
+    file does not implement rather than running them wrongly."""
+    config = {}
+    with (checkpoint / "config.json").open() as handle:
+        config = json.load(handle)
+    model_type = config.get("model_type", "gpt2")
+    if model_type != "gpt2":
+        raise ValueError("not a GPT-2 checkpoint: model_type " + str(model_type))
+    activation = config.get("activation_function", "gelu_new")
+    if activation != "gelu_new" and activation != "gelu_pytorch_tanh":
+        raise ValueError("only the tanh GELU is implemented, not " + str(activation))
+    if not config.get("tie_word_embeddings", True):
+        raise ValueError("only a tied output head is implemented")
+    n_embd = config["n_embd"]
+    n_head = config["n_head"]
+    if n_embd % n_head != 0:
+        raise ValueError("n_embd is not a multiple of n_head")
+    n_ctx = config.get("n_positions", config.get("n_ctx", 1024))
+    return GPT2Config(config["n_layer"], n_head, n_embd, config["vocab_size"], n_ctx,
+                      float(config.get("layer_norm_epsilon", 1e-5)))
 
 
 def load_prompt(directory):
@@ -327,10 +337,10 @@ def main():
         return
     checkpoint = Path(sys.argv[1])
     prepared = Path(sys.argv[2])
-    if not (prepared / "config.txt").exists():
-        sys.stderr.write("missing " + str(prepared / "config.txt") + "; run prepare.py first\n")
+    if not (prepared / "prompt.txt").exists():
+        sys.stderr.write("missing " + str(prepared / "prompt.txt") + "; run prepare.py first\n")
         return
-    config = load_config(prepared)
+    config = load_config(checkpoint)
     prompt = load_prompt(prepared)
     model = GPT2LMHeadModel(checkpoint, config)
 

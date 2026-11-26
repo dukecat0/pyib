@@ -762,6 +762,19 @@ fn build_registry() -> Vec<StdlibModule> {
         // rest, which return a `SplitResult`) is recorded there. The parent
         // module exists so `import urllib.parse` and the attribute path both
         // resolve -- a submodule is only ever reached through its parent.
+        // `json`: decoding only, scanned by `runtime/json.c`. The result's tag
+        // is the document's, so neither function declares one.
+        module(
+            "json",
+            vec![
+                untagged_function("loads", Arity::Exactly(1), emit_json_loads)
+                    .with_lists()
+                    .with_dicts(),
+                untagged_function("load", Arity::Exactly(1), emit_json_load)
+                    .with_lists()
+                    .with_dicts(),
+            ],
+        ),
         module("urllib", Vec::new()),
         module(
             "urllib.parse",
@@ -2176,7 +2189,8 @@ mod tests {
         assert!(is_builtin_module("os"));
         assert!(is_builtin_module("os.path"));
         assert!(is_builtin_module("string"));
-        assert!(!is_builtin_module("json"));
+        assert!(is_builtin_module("json"));
+        assert!(!is_builtin_module("pickle"));
         assert_eq!(builtin_string_constant("os", "curdir"), Some("."));
         assert_eq!(
             builtin_string_constant("string", "digits"),

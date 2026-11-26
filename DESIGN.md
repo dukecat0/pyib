@@ -540,6 +540,7 @@ test, IR lattice variant, builtin methods, codegen tag/method dispatch and
 | Environment | `src/compiler/env_builtins.rs` |
 | Pathlib/files | `src/compiler/pathlib_builtins.rs`, `runtime/files.c` |
 | CSV | `src/compiler/csv_builtins.rs`, `runtime/csv.c` |
+| JSON decoding | `src/compiler/json_builtins.rs`, `runtime/json.c` |
 | Statistics | `src/compiler/stats_builtins.rs`, `runtime/stats.c` |
 | Regular expressions | `src/compiler/re_builtins.rs`, `runtime/regex.c` |
 
