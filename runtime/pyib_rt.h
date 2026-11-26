@@ -330,6 +330,8 @@ double pyib_str_istitle(double subject);
 double pyib_str_isascii(double subject);
 double pyib_str_isprintable(double subject);
 int32_t pyib_next_code_point(const char *s, int32_t length, int32_t at, uint32_t *cp);
+bool pyib_cp_is(uint32_t cp, int32_t which);
+uint32_t pyib_cp_simple_case(uint32_t cp, bool upper);
 bool pyib_code_point_printable(uint32_t cp);
 /* `left`/`right` select strip / lstrip / rstrip. The `_ws` form trims ASCII
  * whitespace; the `_chars` form trims any byte appearing in `chars`. */
@@ -416,7 +418,6 @@ double pyib_str_join(double separator, double items);
 /* `json.loads` (runtime/json.c): the decoded value, its tag in `*out_tag`;
  * or -1 (ValueError) / -2 (TypeError) there and the message id in `*message`. */
 double pyib_json_loads(double text, int32_t text_tag, int32_t *out_tag, double *message);
-PYIB_COLD _Noreturn void pyib_json_fail(int32_t kind, double message);
 
 /* `int(s)` / `float(s)`. Writes the value through `out` and returns whether the
  * whole string was a valid literal; a partial parse is a ValueError in CPython,
@@ -658,6 +659,12 @@ const char *pyib_tuple_field_name(double value, int32_t field);
 double pyib_tuple_attr_value(double value, double name);
 int32_t pyib_tuple_attr_tag(double value, double name);
 double pyib_dict_new(void);
+double pyib_dict_from(double value, int32_t tag, int32_t *status, double *message);
+double pyib_str_encode_utf8(double text);
+double pyib_bytes_from(double value, int32_t tag, int32_t *status, double *message);
+double pyib_bytes_decode_utf8(double bytes, int32_t mode, int32_t *status, double *message);
+PYIB_COLD _Noreturn void pyib_fail_status(int32_t kind, const char *value_error,
+                                          int32_t value_error_length, double message);
 
 /* Sets -- runtime/sets.c. The columns are the whole slot table, holes included,
  * so walking them 0..mask is what gives iteration its order. `pyib_set_used` is
@@ -1130,6 +1137,7 @@ double pyib_str_chr(double value);
  * for itself, since it depends on every element. */
 double pyib_list_sum(double id, int32_t *out_tag);
 double pyib_list_min_max(double id, bool want_max, int32_t *out_tag);
+double pyib_list_min_max_by(double items, double keys, bool want_max, int32_t *out_tag);
 double pyib_pair_min_max(double a, int32_t a_tag, double b, int32_t b_tag,
                          bool want_max, int32_t *out_tag);
 

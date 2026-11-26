@@ -837,6 +837,7 @@ fn builtin_tag(builtin: Builtin) -> Tag {
         // The same set table; frozenness is a row flag the runtime reads, so
         // the lattice has one set shape, not two.
         Builtin::Set | Builtin::Frozenset => Tag::Set,
+        Builtin::Bytes => Tag::Bytes,
         Builtin::Repr => Tag::Str,
         Builtin::IsInstance => Tag::Bool,
         Builtin::Ord => Tag::Int,

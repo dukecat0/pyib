@@ -77,11 +77,15 @@ and [backend setup](../DESIGN.md#numpy).
   `sys`/`string` members, `os.environ`, `pathlib.Path` (construction, `/`,
   `.name`, `.parent`, `mkdir`, `exists`, `open`), `readline` behind `input()`,
   `statistics` (exact rational arithmetic, matching CPython to the last
-  digit), `re` (a Thompson NFA: linear in the subject, so no pattern makes
-  it blow up -- backreferences and lookaround are refused by name rather than
-  approximated), and `json.loads`/`json.load` (CPython 3.12's decoder: the
-  same values, numbers and error messages, raised as ValueError; no
-  `json.dumps` yet).
+  digit), `re` (a Thompson NFA over code points, with Unicode `\w`/`\d`/`\s`
+  and `re.ASCII`; lookahead is supported, while backreferences and
+  lookbehind are refused by name rather than approximated), and
+  `json.loads`/`json.load` (CPython 3.12's decoder: the same values, numbers
+  and error messages, raised as ValueError; no `json.dumps` yet).
+- **Bytes**: `str.encode`, `bytes()`/`bytes(n)`/`bytes(ints)` and
+  `bytes.decode` with UTF-8's `strict`, `replace` and `ignore` handling,
+  matching CPython's error text. A bytes *literal* (`b"..."`) is still
+  compiled as a str.
 - **Context managers**: `with` over files opened via `Path.open()`.
 - **Terminal output**: `sys.stdout`/`sys.stderr` and their original-stream
   aliases, with `write`, `writelines`, `flush`, `fileno`, and `isatty` on POSIX.

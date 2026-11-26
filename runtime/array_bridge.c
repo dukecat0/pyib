@@ -806,3 +806,153 @@ double pyib_safetensors_load(double path, int32_t *status) {
     fclose(file);
     return dict;
 }
+
+/* ------------------------------------- argmax, where, tril, var (NumPy) */
+
+static bool numpy_flag(double value, int32_t tag, const char *what) {
+    if (tag != PYIB_TAG_BOOL && tag != PYIB_TAG_INT) pyib_array_trap(what);
+    return value != 0;
+}
+
+/* An integer axis or None; an int8/int64 0-d array counts as an integer. */
+static bool numpy_single_axis(double axis, int32_t axis_tag, int64_t *out) {
+    if (axis_tag == PYIB_TAG_ARRAY) {
+        int32_t dtype = pyib_array_dtype(axis);
+        if (dtype != PYIB_DTYPE_I8 && dtype != PYIB_DTYPE_I64) pyib_array_trap("numpy: axis needs an integer");
+        axis = pyib_array_scalar_value(axis);
+        axis_tag = PYIB_TAG_INT;
+    }
+    if (axis_tag == PYIB_TAG_NONE) return false;
+    if (axis_tag != PYIB_TAG_INT) pyib_array_trap("numpy: axis needs an integer or None");
+    *out = (int64_t)axis;
+    return true;
+}
+
+/* `np.argmax(a, axis=None, keepdims=False)` and `np.argmin`. */
+double pyib_numpy_arg_reduce(double value, int32_t tag, int32_t want_max, double axis, int32_t axis_tag,
+                             double keepdims, int32_t keepdims_tag) {
+    double input = pyib_numpy_array_operand(value, tag);
+    int64_t which = 0;
+    bool given = numpy_single_axis(axis, axis_tag, &which);
+    bool keep = numpy_flag(keepdims, keepdims_tag, "numpy: keepdims needs an integer or bool");
+    double result = pyib_array_arg_reduce(input, want_max != 0, given, which, keep);
+    if (tag != PYIB_TAG_ARRAY) pyib_array_release(input);
+    return result;
+}
+
+/* The operands of a two-input operation, with a Python scalar on one side
+ * taking the other side's dtype as NumPy 2's weak promotion has it -- the
+ * rule `pyib_numpy_binary` applies. `*a_owned`/`*b_owned` say which the
+ * caller must release. */
+static void numpy_weak_pair(double left, int32_t left_tag, double right, int32_t right_tag,
+                            double *a, double *b, bool *a_owned, bool *b_owned) {
+    *a = pyib_numpy_array_operand(left, left_tag);
+    *b = pyib_numpy_array_operand(right, right_tag);
+    *a_owned = left_tag != PYIB_TAG_ARRAY;
+    *b_owned = right_tag != PYIB_TAG_ARRAY;
+    if (*a_owned == *b_owned) return;
+    int32_t weak_tag = *a_owned ? left_tag : right_tag;
+    if (weak_tag != PYIB_TAG_INT && weak_tag != PYIB_TAG_FLOAT && weak_tag != PYIB_TAG_BOOL) return;
+    double weak = *a_owned ? *a : *b, strong = *a_owned ? *b : *a;
+    int32_t dtype = pyib_array_dtype(strong);
+    if (weak_tag == PYIB_TAG_BOOL) dtype = PYIB_DTYPE_BOOL;
+    else if (weak_tag == PYIB_TAG_FLOAT && dtype != PYIB_DTYPE_F16 && dtype != PYIB_DTYPE_F32)
+        dtype = PYIB_DTYPE_F64;
+    else if (weak_tag == PYIB_TAG_INT && dtype == PYIB_DTYPE_BOOL) dtype = PYIB_DTYPE_I64;
+    if (weak_tag == PYIB_TAG_INT && dtype == PYIB_DTYPE_I8) {
+        double number = pyib_array_scalar_value(weak);
+        if (number < -128 || number > 127) pyib_array_trap("numpy: Python integer out of bounds for int8");
+    }
+    double cast = pyib_array_cast(weak, dtype);
+    pyib_array_release(weak);
+    if (*a_owned) *a = cast; else *b = cast;
+}
+
+/* `np.where(condition, x, y)`. The one-argument form, which is `nonzero`, is
+ * refused by the compiler before this is reached. */
+double pyib_numpy_where(double condition, int32_t condition_tag, double x, int32_t x_tag,
+                        double y, int32_t y_tag) {
+    double c = pyib_numpy_array_operand(condition, condition_tag);
+    double a, b;
+    bool a_owned, b_owned;
+    numpy_weak_pair(x, x_tag, y, y_tag, &a, &b, &a_owned, &b_owned);
+    int32_t dtype = pyib_array_promote_dtype(pyib_array_dtype(a), pyib_array_dtype(b));
+    double result = pyib_array_where(c, a, b, dtype);
+    if (condition_tag != PYIB_TAG_ARRAY) pyib_array_release(c);
+    if (a_owned) pyib_array_release(a);
+    if (b_owned) pyib_array_release(b);
+    return result;
+}
+
+/* `np.tril(m, k=0)`. */
+double pyib_numpy_tril(double value, int32_t tag, double k, int32_t k_tag) {
+    if (k_tag != PYIB_TAG_INT && k_tag != PYIB_TAG_BOOL) pyib_array_trap("numpy: tril's k needs an integer");
+    double input = pyib_numpy_array_operand(value, tag);
+    double result = pyib_array_tril(input, (int64_t)k);
+    if (tag != PYIB_TAG_ARRAY) pyib_array_release(input);
+    return result;
+}
+
+/* A 0-d array of `dtype` holding `number`, for the divisions below. */
+static double numpy_scalar_of(int32_t dtype, double number) {
+    double scalar = pyib_array_new(dtype, 0, 1, 0);
+    pyib_array_set(scalar, 0, number);
+    return scalar;
+}
+
+/* `np.var(a, axis=None, ddof=0, keepdims=False)`, in the order NumPy's
+ * `_methods._var` computes it, so the result rounds the same way: the mean
+ * as a keepdims sum divided by the count, the deviations `a - mean`, their
+ * squares, a second sum, and a division by `count - ddof`. Integer and bool
+ * inputs compute in float64; float16 computes in float32 and rounds back at
+ * the end. */
+double pyib_numpy_var(double value, int32_t tag, double axis, int32_t axis_tag, double ddof,
+                      int32_t ddof_tag, double keepdims, int32_t keepdims_tag) {
+    double input = pyib_numpy_array_operand(value, tag);
+    int64_t axes[PYIB_ARRAY_MAX_NDIM];
+    int32_t count = -1;
+    if (axis_tag == PYIB_TAG_TUPLE) {
+        int32_t tuple = pyib_list_index(axis);
+        count = pyib_list_lengths[tuple];
+        if (count > PYIB_ARRAY_MAX_NDIM) pyib_array_trap("numpy: too many reduction axes");
+        for (int32_t i = 0; i < count; i++) {
+            if (pyib_list_tag_ptrs[tuple][i] != PYIB_TAG_INT) pyib_array_trap("numpy: axis tuple needs integers");
+            axes[i] = (int64_t)pyib_list_value_ptrs[tuple][i];
+        }
+    } else if (numpy_single_axis(axis, axis_tag, &axes[0])) {
+        count = 1;
+    }
+    if (ddof_tag != PYIB_TAG_INT && ddof_tag != PYIB_TAG_BOOL && ddof_tag != PYIB_TAG_FLOAT)
+        pyib_array_trap("numpy: ddof needs a number");
+    bool keep = numpy_flag(keepdims, keepdims_tag, "numpy: keepdims needs an integer or bool");
+    int32_t in_dtype = pyib_array_dtype(input);
+    bool half = in_dtype == PYIB_DTYPE_F16;
+    int32_t calc = in_dtype == PYIB_DTYPE_F32 || in_dtype == PYIB_DTYPE_F64 ? in_dtype
+                 : half ? PYIB_DTYPE_F32 : PYIB_DTYPE_F64;
+
+    double total = pyib_array_reduce(input, 0, count, axes, true, calc, -1);
+    double size = pyib_array_size(input), lanes = pyib_array_size(total);
+    double n = lanes > 0 ? size / lanes : 0;
+    if (n - ddof <= 0) pyib_array_trap("numpy: floating-point warnings from a var with no degrees of freedom are not supported");
+    double divisor = numpy_scalar_of(calc, n);
+    double mean = pyib_array_binop(total, divisor, PYIB_OP_TRUEDIV);
+    pyib_array_release(divisor);
+    pyib_array_release(total);
+    double deviation = pyib_array_binop(input, mean, PYIB_OP_SUB);
+    pyib_array_release(mean);
+    double squares = pyib_array_binop(deviation, deviation, PYIB_OP_MUL);
+    pyib_array_release(deviation);
+    double sum = pyib_array_reduce(squares, 0, count, axes, keep, calc, -1);
+    pyib_array_release(squares);
+    double degrees = numpy_scalar_of(calc, n - ddof);
+    double result = pyib_array_binop(sum, degrees, PYIB_OP_TRUEDIV);
+    pyib_array_release(degrees);
+    pyib_array_release(sum);
+    if (half) {
+        double narrowed = pyib_array_cast(result, PYIB_DTYPE_F16);
+        pyib_array_release(result);
+        result = narrowed;
+    }
+    if (tag != PYIB_TAG_ARRAY) pyib_array_release(input);
+    return result;
+}

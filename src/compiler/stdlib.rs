@@ -691,6 +691,8 @@ fn build_registry() -> Vec<StdlibModule> {
                 integer("M", 8),
                 integer("DOTALL", 16),
                 integer("S", 16),
+                integer("ASCII", 256),
+                integer("A", 256),
                 function("compile", Arity::Between(1, 2), TAG_PATTERN, emit_re_compile),
                 // A match or `None`, which is not one tag -- see `match_or_none`.
                 untagged_function("search", Arity::Between(2, 3), emit_re_search),

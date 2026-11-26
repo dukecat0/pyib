@@ -21,4 +21,8 @@ NUMPY_UNARY_OP(ISFINITE, 12, isfinite, PREDICATE, isfinite(value), 1)
 NUMPY_UNARY_OP(ISNAN, 13, isnan, PREDICATE, isnan(value), 0)
 NUMPY_UNARY_OP(ISINF, 14, isinf, PREDICATE, isinf(value), 0)
 NUMPY_UNARY_OP(POS, 15, positive, NUMERIC, value, value)
+/* tanh stays double even in the float32/float16 loops (no `tanhf` macro there):
+ * glibc's tanhf is up to 2 ulp from the rounded double result, which is the
+ * nearer answer to NumPy's own SIMD tanh. */
+NUMPY_UNARY_OP(TANH, 16, tanh, REAL, tanh(value), value)
 NUMPY_UNARY_ALIAS(abs, ABS)

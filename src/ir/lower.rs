@@ -3915,7 +3915,21 @@ fn lower_inst(
                 .and_then(|value| usize::try_from(value).ok())
                 .unwrap_or(0);
             if lowering.stack.len() < argc {
-                return Err(lowering.refuse(Some(instruction), "call has too few arguments"));
+                // A builtin or class passed as an argument -- `sorted(xs,
+                // key=len)` -- was pushed as a pending callee, not a value, so
+                // the stack is short. Name that rather than the count.
+                let value_callee = lowering.callees.iter().rev().find_map(|pending| match &pending.callee {
+                    Callee::Builtin(builtin) => Some(format!("builtin '{}'", builtin.name())),
+                    Callee::Class(name) => Some(format!("class '{name}'")),
+                    _ => None,
+                });
+                return Err(lowering.refuse(
+                    Some(instruction),
+                    match value_callee {
+                        Some(what) => format!("{what} is used as a value, which needs an indirect call"),
+                        None => "call has too few arguments".to_owned(),
+                    },
+                ));
             }
             let mut args = lowering.stack.split_off(lowering.stack.len() - argc);
             let mut kwnames = lowering.pending_kwnames.take().unwrap_or_default();
@@ -3937,8 +3951,17 @@ fn lower_inst(
             // record alone rather than clearing it: the iterable's own
             // computation can hold a zero-argument call (`tick()`), and the
             // record's value id cannot match anything but its own genexp.
+            // A method call with no arguments on the genexp's iterable --
+            // `c for c in "a b".split()` -- leaves the same stack shape: the
+            // genexp's function, then the receiver. Its callee was pushed with
+            // the receiver already on the stack, so a pending callee at the
+            // current height is this call's own and the genexp stays open.
             let closes_genexp = argc == 0
                 && kwnames.is_empty()
+                && !lowering
+                    .callees
+                    .last()
+                    .is_some_and(|pending| pending.value_height == lowering.stack.len())
                 && lowering.stack.len() >= 2
                 && lowering
                     .pending_genexp
@@ -3959,6 +3982,63 @@ fn lower_inst(
                     func: pending.func,
                     args: vec![iterable],
                     kwnames,
+                });
+                lowering.push(dst);
+                return Ok(());
+            }
+            // `min(xs, key=f)` / `max(a, b, key=f)`: the key rides the same
+            // field a keyed `sorted` uses. Several positional values are one
+            // list, built here, so codegen sees the iterable form only.
+            if !kwnames.is_empty()
+                && matches!(
+                    lowering.callees.last().map(|pending| &pending.callee),
+                    Some(Callee::Builtin(Builtin::Min | Builtin::Max))
+                )
+            {
+                let builtin = match lowering.pop_callee() {
+                    Some(Callee::Builtin(builtin)) => builtin,
+                    _ => unreachable!("checked above"),
+                };
+                let named: Vec<ValueId> = args.split_off(args.len() - kwnames.len());
+                let mut key: Option<ValueId> = None;
+                for (name, value) in kwnames.iter().zip(named.iter()) {
+                    match name.as_str() {
+                        "key" if key.is_none() => key = Some(*value),
+                        other => {
+                            return Err(lowering.refuse(
+                                Some(instruction),
+                                format!("'{}' keyword argument '{other}' is not supported", builtin.name()),
+                            ));
+                        }
+                    }
+                }
+                let iterable = match args.len() {
+                    0 => {
+                        return Err(lowering.refuse(
+                            Some(instruction),
+                            format!("{}() expected at least 1 argument, got 0", builtin.name()),
+                        ))
+                    }
+                    1 => args[0],
+                    _ => {
+                        let list = lowering.func.new_value();
+                        lowering.func.block_mut(block).insts.push(Inst::BuildSeq {
+                            dst: list,
+                            items: args.clone(),
+                            tuple: false,
+                        });
+                        list
+                    }
+                };
+                let dst = lowering.func.new_value();
+                lowering.func.block_mut(block).insts.push(Inst::CallBuiltin {
+                    dst,
+                    builtin,
+                    args: vec![iterable],
+                    key,
+                    reverse: None,
+                    sep: None,
+                    end: None,
                 });
                 lowering.push(dst);
                 return Ok(());

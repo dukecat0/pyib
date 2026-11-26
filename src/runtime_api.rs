@@ -322,8 +322,6 @@ runtime_api! {
     // malformed document (ValueError), -2 a non-str argument (TypeError), and
     // `message` then holds the exception's text.
     fn pyib_json_loads(text: F64, text_tag: I32, out_tag: Ptr, message: Ptr) -> F64;
-    // The decode error in a program with no exception handling: print, exit 1.
-    fn pyib_json_fail(kind: I32, message: F64) -> Void;
 
     // Regular expressions -- runtime/regex.c. `pyib_re_compile` mints a row a
     // `TAG_PATTERN` payload indexes; the three entry points mint a match row or
@@ -493,6 +491,13 @@ runtime_api! {
     fn pyib_tuple_attr_value(value: F64, name: F64) -> F64;
     fn pyib_tuple_attr_tag(value: F64, name: F64) -> I32;
     fn pyib_dict_new() -> F64;
+    // `dict(x)` -- runtime/builtins.c; a negative status raises, as `json.loads`.
+    fn pyib_dict_from(value: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_str_encode_utf8(text: F64) -> F64;
+    fn pyib_bytes_from(value: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_bytes_decode_utf8(bytes: F64, mode: I32, status: Ptr, message: Ptr) -> F64;
+    // Such a status in a program with no exception handling: print, exit 1.
+    fn pyib_fail_status(kind: I32, value_error: Ptr, value_error_length: I32, message: F64) -> Void;
     // A range's row, carrying start, end and step in three columns the module
     // reads back through the externs. It is the one row that owns no memory, so
     // there is no release -- see containers.c.
@@ -624,6 +629,10 @@ runtime_api! {
     fn pyib_numpy_binary(left: F64, left_tag: I32, right: F64, right_tag: I32, op: I32, out: F64, out_tag: I32, mask: F64, mask_tag: I32) -> F64;
     fn pyib_array_reduce(id: F64, op: I32, axis_count: I32, axes: Ptr, keepdims: Bool, dtype: I32, out: F64) -> F64;
     fn pyib_numpy_reduce(value: F64, tag: I32, op: I32, axis: F64, axis_tag: I32, keepdims: F64, keepdims_tag: I32, dtype: F64, dtype_tag: I32, out: F64, out_tag: I32) -> F64;
+    fn pyib_numpy_arg_reduce(value: F64, tag: I32, want_max: I32, axis: F64, axis_tag: I32, keepdims: F64, keepdims_tag: I32) -> F64;
+    fn pyib_numpy_where(condition: F64, condition_tag: I32, x: F64, x_tag: I32, y: F64, y_tag: I32) -> F64;
+    fn pyib_numpy_tril(value: F64, tag: I32, k: F64, k_tag: I32) -> F64;
+    fn pyib_numpy_var(value: F64, tag: I32, axis: F64, axis_tag: I32, ddof: F64, ddof_tag: I32, keepdims: F64, keepdims_tag: I32) -> F64;
     fn pyib_array_binop(left: F64, right: F64, op: I32) -> F64;
     fn pyib_array_scale_add(array: F64, scale: F64, addend: F64) -> F64;
     fn pyib_array_unary(id: F64, op: I32) -> F64;
@@ -654,6 +663,7 @@ runtime_api! {
     fn pyib_list_reverse(id: F64) -> Void;
     fn pyib_list_sum(id: F64, out_tag: Ptr) -> F64;
     fn pyib_list_min_max(id: F64, want_max: Bool, out_tag: Ptr) -> F64;
+    fn pyib_list_min_max_by(items: F64, keys: F64, want_max: Bool, out_tag: Ptr) -> F64;
     fn pyib_pair_min_max(a: F64, a_tag: I32, b: F64, b_tag: I32, want_max: Bool, out_tag: Ptr) -> F64;
     fn pyib_list_copy(id: F64, reverse: Bool) -> F64;
     // `xs * n`: a fresh list, the members repeated in order; negative n is empty.

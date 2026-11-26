@@ -95,6 +95,7 @@ static STR: BuiltinType = BuiltinType {
         method("rsplit", Tag::List),
         method("count", Tag::Number),
         method("index", Tag::Number),
+        method("encode", Tag::Bytes),
     ],
     attributes: &[],
 };
@@ -167,6 +168,7 @@ static PATH: BuiltinType = BuiltinType {
         method("exists", Tag::Bool),
         method("open", Tag::File),
         method("read_bytes", Tag::Bytes),
+        method("read_text", Tag::Str),
     ],
     // `parent` chains: `p.parent.parent` stays a path all the way down, which is
     // what keeps the second read off the instance-attribute path.
@@ -541,8 +543,17 @@ static NUMPY_DTYPE: BuiltinType = BuiltinType {
         ("__name__", Tag::Str), ("__module__", Tag::Str)],
 };
 
+/// `bytes`: what `str.encode`, `bytes(...)` and `Path.read_bytes` give back.
+/// Indexing, iteration and `len` are the list machinery it is stored in;
+/// `decode` is its one method.
+static BYTES: BuiltinType = BuiltinType {
+    tag: Tag::Bytes,
+    methods: &[method("decode", Tag::Str)],
+    attributes: &[],
+};
+
 static TYPES: &[&BuiltinType] = &[
-    &STR, &LIST, &DICT, &SET, &PATH, &FILE, &WFILE, &CSVWRITER, &ARGPARSER, &EXCEPTION, &ARRAY,
+    &BYTES, &STR, &LIST, &DICT, &SET, &PATH, &FILE, &WFILE, &CSVWRITER, &ARGPARSER, &EXCEPTION, &ARRAY,
     &WIDGET, &VAR, &IMAGE, &COMPLEX, &GENERATOR, &PATTERN, &MATCH, &NUMPY_DTYPE,
 ];
 

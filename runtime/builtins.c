@@ -378,6 +378,75 @@ double pyib_iterable_to_list(double value, int32_t tag) {
     }
 }
 
+/* `s.encode()` / `s.encode("utf-8")`: the str's own UTF-8 bytes, as a
+ * `bytes` value (a list row of small ints, `PYIB_TAG_BYTES`). */
+double pyib_str_encode_utf8(double text) {
+    const unsigned char *data = (const unsigned char *)pyib_str_buffer(text);
+    int32_t length = pyib_str_length(text);
+    double out = pyib_list_new_reserved(length);
+    for (int32_t i = 0; i < length; i++) pyib_list_append(out, (double)data[i], PYIB_TAG_INT);
+    return out;
+}
+
+/* `dict(x)`: a copy of a dict, or a dict built from an iterable of pairs.
+ * Each element must be a two-item sequence -- a tuple, a list or a two-
+ * character str, as CPython accepts. Otherwise `*status` is -1 (ValueError,
+ * wrong length) or -2 (TypeError, not a sequence) and `*message` holds the
+ * text, CPython's word for word. Later pairs replace earlier keys. */
+double pyib_dict_from(double value, int32_t tag, int32_t *status, double *message) {
+    *status = 0;
+    double out = pyib_dict_new();
+    if (tag == PYIB_TAG_DICT) {
+        pyib_dict_update(out, value);
+        return out;
+    }
+    double items = pyib_iterable_borrow(value, tag);
+    int32_t list = pyib_list_index(items);
+    int32_t length = pyib_list_lengths[list];
+    for (int32_t i = 0; i < length; i++) {
+        double item = pyib_list_value_ptrs[list][i];
+        int32_t item_tag = pyib_list_tag_ptrs[list][i];
+        char text[160];
+        double key, val;
+        int32_t key_tag, val_tag;
+        if (item_tag == PYIB_TAG_LIST || item_tag == PYIB_TAG_TUPLE) {
+            int32_t pair = pyib_list_index(item);
+            int32_t count = pyib_list_lengths[pair];
+            if (count != 2) {
+                snprintf(text, sizeof text,
+                         "dictionary update sequence element #%d has length %d; 2 is required", i, count);
+                *status = -1;
+                *message = pyib_str_new(text, (int32_t)strlen(text));
+                return out;
+            }
+            key = pyib_list_value_ptrs[pair][0];
+            key_tag = pyib_list_tag_ptrs[pair][0];
+            val = pyib_list_value_ptrs[pair][1];
+            val_tag = pyib_list_tag_ptrs[pair][1];
+        } else if (item_tag == PYIB_TAG_STRING) {
+            int32_t count = pyib_str_char_count(item);
+            if (count != 2) {
+                snprintf(text, sizeof text,
+                         "dictionary update sequence element #%d has length %d; 2 is required", i, count);
+                *status = -1;
+                *message = pyib_str_new(text, (int32_t)strlen(text));
+                return out;
+            }
+            key = pyib_str_char_at(item, 0);
+            val = pyib_str_char_at(item, 1);
+            key_tag = val_tag = PYIB_TAG_STRING;
+        } else {
+            snprintf(text, sizeof text,
+                     "cannot convert dictionary update sequence element #%d to a sequence", i);
+            *status = -2;
+            *message = pyib_str_new(text, (int32_t)strlen(text));
+            return out;
+        }
+        pyib_dict_store(out, key, key_tag, val, val_tag);
+    }
+    return out;
+}
+
 /* The same materialisation, minus the copy when the value already *is* a list.
  *
  * Every builtin that reaches here only reads what it walks: `sorted` and
@@ -614,4 +683,146 @@ double pyib_isinstance(double value, int32_t tag, double cls, int32_t cls_tag) {
         return 0.0;
     }
     return -1.0;
+}
+
+/* What CPython's uncaught error ends with, for a program that has no exception
+ * handling to raise into: `kind` -1 prints `value_error` (the ValueError, or
+ * the subclass CPython would name), -2 prints TypeError. */
+void pyib_fail_status(int32_t kind, const char *value_error, int32_t value_error_length,
+                      double message) {
+    fflush(stdout);
+    if (kind == -2) {
+        fputs("TypeError", stderr);
+    } else {
+        fwrite(value_error, 1, (size_t)value_error_length, stderr);
+    }
+    fprintf(stderr, ": %.*s\n", (int)pyib_str_length(message), pyib_str_buffer(message));
+    exit(1);
+}
+
+/* `bytes()`, `bytes(n)`, `bytes(iterable of ints)` -- a `PYIB_TAG_BYTES` row,
+ * which is a list of small ints. `tag` NONE is the no-argument form. Errors
+ * set `*status` to -1 (ValueError) or -2 (TypeError) with CPython's text. */
+double pyib_bytes_from(double value, int32_t tag, int32_t *status, double *message) {
+    *status = 0;
+    const char *error = NULL;
+    int32_t kind = -2;
+    if (tag == PYIB_TAG_NONE) return pyib_list_new();
+    if (tag == PYIB_TAG_INT || tag == PYIB_TAG_BOOL) {
+        if (value < 0) {
+            error = "negative count";
+            kind = -1;
+        } else if (value > 2147483647.0) {
+            pyib_trap_math("bytes(n): a count this large is not supported");
+        } else {
+            int32_t count = (int32_t)value;
+            double out = pyib_list_new_reserved(count);
+            for (int32_t i = 0; i < count; i++) pyib_list_append(out, 0.0, PYIB_TAG_INT);
+            return out;
+        }
+    } else if (tag == PYIB_TAG_STRING) {
+        error = "string argument without an encoding";
+    } else if (tag == PYIB_TAG_FLOAT) {
+        error = "cannot convert 'float' object to bytes";
+    }
+    if (!error) {
+        double items = pyib_iterable_borrow(value, tag);
+        int32_t list = pyib_list_index(items);
+        int32_t length = pyib_list_lengths[list];
+        double out = pyib_list_new_reserved(length);
+        for (int32_t i = 0; i < length; i++) {
+            double item = pyib_list_value_ptrs[list][i];
+            int32_t item_tag = pyib_list_tag_ptrs[list][i];
+            if (item_tag != PYIB_TAG_INT && item_tag != PYIB_TAG_BOOL) {
+                error = item_tag == PYIB_TAG_STRING ? "'str' object cannot be interpreted as an integer"
+                      : item_tag == PYIB_TAG_FLOAT ? "'float' object cannot be interpreted as an integer"
+                      : "an element cannot be interpreted as an integer";
+                kind = -2;
+                break;
+            }
+            if (item < 0 || item > 255) {
+                error = "bytes must be in range(0, 256)";
+                kind = -1;
+                break;
+            }
+            pyib_list_append(out, item, PYIB_TAG_INT);
+        }
+        if (!error) return out;
+    }
+    *status = kind;
+    *message = pyib_str_new(error, (int32_t)strlen(error));
+    return pyib_list_new();
+}
+
+/* `b.decode("utf-8", errors)`: `mode` 0 strict, 1 replace, 2 ignore. Follows
+ * CPython's UTF-8 decoder byte for byte: the same well-formedness table
+ * (no overlongs, no surrogates, nothing past U+10FFFF), the same maximal
+ * invalid run replaced by one U+FFFD, and, when strict, the same
+ * UnicodeDecodeError text in `*message` with `*status` -1. */
+double pyib_bytes_decode_utf8(double bytes, int32_t mode, int32_t *status, double *message) {
+    *status = 0;
+    int32_t list = pyib_list_index(bytes);
+    int32_t length = pyib_list_lengths[list];
+    const double *values = pyib_list_value_ptrs[list];
+    char *out = malloc((size_t)length * 3 + 1);
+    if (!out) pyib_trap_math("bytes.decode: out of memory");
+    int32_t written = 0;
+    for (int32_t i = 0; i < length;) {
+        uint32_t b = (uint32_t)values[i];
+        if (b < 0x80) {
+            out[written++] = (char)b;
+            i++;
+            continue;
+        }
+        int32_t need = 0;
+        uint32_t low = 0x80, high = 0xBF;
+        if (b >= 0xC2 && b <= 0xDF) need = 1;
+        else if (b == 0xE0) { need = 2; low = 0xA0; }
+        else if ((b >= 0xE1 && b <= 0xEC) || b == 0xEE || b == 0xEF) need = 2;
+        else if (b == 0xED) { need = 2; high = 0x9F; }
+        else if (b == 0xF0) { need = 3; low = 0x90; }
+        else if (b >= 0xF1 && b <= 0xF3) need = 3;
+        else if (b == 0xF4) { need = 3; high = 0x8F; }
+        const char *reason = NULL;
+        int32_t bad_end = i + 1;
+        if (!need) {
+            reason = "invalid start byte";
+        } else {
+            int32_t k = 1;
+            for (; k <= need; k++) {
+                if (i + k >= length) { reason = "unexpected end of data"; bad_end = length; break; }
+                uint32_t c = (uint32_t)values[i + k];
+                uint32_t lo = k == 1 ? low : 0x80, hi = k == 1 ? high : 0xBF;
+                if (c < lo || c > hi) { reason = "invalid continuation byte"; bad_end = i + k; break; }
+            }
+            if (!reason) {
+                for (int32_t m = 0; m <= need; m++) out[written++] = (char)values[i + m];
+                i += need + 1;
+                continue;
+            }
+        }
+        if (mode == 0) {
+            char text[160];
+            if (bad_end - i == 1) {
+                snprintf(text, sizeof text, "'utf-8' codec can't decode byte 0x%02x in position %d: %s",
+                         b, i, reason);
+            } else {
+                snprintf(text, sizeof text, "'utf-8' codec can't decode bytes in position %d-%d: %s",
+                         i, bad_end - 1, reason);
+            }
+            free(out);
+            *status = -1;
+            *message = pyib_str_new(text, (int32_t)strlen(text));
+            return pyib_str_new("", 0);
+        }
+        if (mode == 1) {
+            out[written++] = (char)0xEF;
+            out[written++] = (char)0xBF;
+            out[written++] = (char)0xBD;
+        }
+        i = bad_end;
+    }
+    double result = pyib_str_new(out, written);
+    free(out);
+    return result;
 }

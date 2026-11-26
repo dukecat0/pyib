@@ -160,6 +160,8 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
         "str search argument must be str",
         "string method does not accept these keyword arguments",
         "method does not take these arguments",
+        "min() iterable argument is empty",
+        "max() iterable argument is empty",
         "slice indices must be integers or None or have an __index__ method",
         "str.expandtabs() tabsize must be an integer",
         "Python int too large to convert to C int",

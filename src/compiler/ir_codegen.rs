@@ -185,6 +185,7 @@ fn builtin_method_kind(tag: ir::tags::Tag, name: &str) -> Option<BuiltinMethod> 
         Tag::Dict => Some(BuiltinMethod::Dict),
         Tag::Set => Some(BuiltinMethod::Set),
         Tag::Path => Some(BuiltinMethod::Path),
+        Tag::Bytes => Some(BuiltinMethod::Bytes),
         Tag::File => Some(BuiltinMethod::File),
         Tag::WFile => Some(BuiltinMethod::WFile),
         Tag::CsvWriter => Some(BuiltinMethod::CsvWriter),
@@ -212,6 +213,8 @@ enum BuiltinMethod {
     Shared,
     /// `Path.exists`, `Path.open`, `Path.mkdir`.
     Path,
+    /// `b.decode()`.
+    Bytes,
     /// `file.read`, `file.close`.
     File,
     /// `file.write`, `file.writelines`, `file.close` on a file open for writing.
@@ -420,6 +423,12 @@ fn emit_builtin_method<'ctx>(
         BuiltinMethod::Set => emit_set_method(state, scratch, instruction, name, args),
         BuiltinMethod::NumpyDtype => emit_numpy_dtype_method(state, scratch, instruction, name, args),
         BuiltinMethod::Array => emit_array_method(state, scratch, instruction, name, args, &[]),
+        BuiltinMethod::Bytes => {
+            let receiver = pop_value(state, scratch)?;
+            emit_receiver_tag_guard(state, scratch, instruction, receiver, TAG_BYTES)?;
+            let value = emit_bytes_method(state, scratch, instruction, name, receiver, &args, kwnames)?;
+            push_value(state, scratch, value)
+        }
         // `sole_builtin_kind` only ever names the six above; a kind that needs
         // more than the receiver and its arguments -- a path, a parser, a
         // widget -- cannot be one arm of a two-way branch, and is refused in
@@ -438,7 +447,9 @@ fn emit_builtin_method<'ctx>(
 /// other arm would be.
 ///
 fn string_keywords_supported(name: &str, argc: usize, names: &[String]) -> bool {
-    (name == "expandtabs" && argc == 1 && names == ["tabsize"])
+    (name == "encode" && argc <= 2
+        && names.iter().all(|n| matches!(n.as_str(), "encoding" | "errors")))
+        || (name == "expandtabs" && argc == 1 && names == ["tabsize"])
         || (matches!(name, "split" | "rsplit") && argc <= 2
             && names.iter().all(|n| matches!(n.as_str(), "sep" | "maxsplit")))
 }
@@ -481,8 +492,16 @@ fn dispatchable_builtin(
         || (matches!(name, "split" | "rsplit") && argc <= 2)
         || (name == "replace" && (2..=3).contains(&argc))
         || (matches!(name, "find" | "rfind" | "rindex") && (1..=3).contains(&argc))
+        // A tokenizer class has an `encode` and a `decode` of its own, and
+        // calls `piece.encode("utf-8")` on a str it got from a list -- which
+        // used to call the class's `encode` on the str, recursing until the
+        // stack ran out.
+        || (name == "encode" && argc <= 2)
     {
         return Some(BuiltinMethod::Str);
+    }
+    if name == "decode" && argc <= 2 {
+        return Some(BuiltinMethod::Bytes);
     }
     // A dict's readers. The receiver is unsettled whenever it came out of
     // `json.loads`, and a class with a `get` of its own -- a weight loader,
@@ -559,12 +578,42 @@ fn dynamic_method_kind(state: &CompilerState<'_>, name: &str) -> Option<BuiltinM
     for (tag, kind) in [
         (ir::tags::Tag::Set, BuiltinMethod::Set),
         (ir::tags::Tag::Dict, BuiltinMethod::Dict),
+        // A path or bytes reached through an untyped parameter --
+        // `def load(path): path.open()`. Their emitters read the payload as
+        // a string or list id, so the call site checks the tag first
+        // (`emit_receiver_tag_guard`).
+        (ir::tags::Tag::Path, BuiltinMethod::Path),
+        (ir::tags::Tag::Bytes, BuiltinMethod::Bytes),
     ] {
         if ir::builtins::has_method(tag, name) {
             return Some(kind);
         }
     }
     None
+}
+
+/// Before a builtin emitter that reads its receiver's payload as one table's
+/// id, check that an unsettled receiver really carries `tag`: AttributeError
+/// otherwise, as CPython raises for a method the object does not have.
+fn emit_receiver_tag_guard<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    scratch: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    receiver: RuntimeValue<'ctx>,
+    tag: u64,
+) -> Result<(), String> {
+    if receiver.tag().get_zero_extended_constant() == Some(tag) {
+        return Ok(());
+    }
+    let other = state
+        .builder
+        .build_int_compare(inkwell::IntPredicate::NE, receiver.tag(), tag_const(state, tag), "receiver_other_tag")
+        .map_err(builder_error)?;
+    let status = state
+        .builder
+        .build_int_z_extend(other, state.i32_type, "receiver_tag_status")
+        .map_err(builder_error)?;
+    emit_runtime_status_check(state, scratch, instruction, status, 1, EXC_CODE_ATTRIBUTE, "object has no such attribute")
 }
 
 /// Whether a Tk widget, variable or image can exist in this program at all.
@@ -1427,6 +1476,7 @@ ir::Inst::GetIter { iterable, .. } => {
                             && !matches!(
                                 kind,
                                 BuiltinMethod::Path
+                                    | BuiltinMethod::Bytes
                                     | BuiltinMethod::Array
                                     | BuiltinMethod::Argparser
                                     | BuiltinMethod::Widget
@@ -1849,9 +1899,15 @@ ir::Inst::GetIter { iterable, .. } => {
                             args.len()
                         ));
                     }
-                    if matches!(builtin, ir::Builtin::Dict) && !args.is_empty() {
+                    if matches!(builtin, ir::Builtin::Bytes) && args.len() > 1 {
                         return Err(format!(
-                            "dict takes no arguments, got {}",
+                            "bytes() takes at most one argument here (no encoding form), got {}",
+                            args.len()
+                        ));
+                    }
+                    if matches!(builtin, ir::Builtin::Dict) && args.len() > 1 {
+                        return Err(format!(
+                            "dict takes at most one positional argument, got {}",
                             args.len()
                         ));
                     }
@@ -1935,6 +1991,7 @@ ir::Inst::GetIter { iterable, .. } => {
                             // frozenset has both forms too.
                             | ir::Builtin::Set
                             | ir::Builtin::Frozenset
+                            | ir::Builtin::Bytes
                             | ir::Builtin::Round
                             | ir::Builtin::Pow
                             | ir::Builtin::DivMod
@@ -6587,8 +6644,23 @@ fn emit_inst<'ctx>(
                         emit_csv_writer_method(state, &instruction, name, receiver, &bound, delimiter)?;
                     push_value(state, scratch, value)?
                 }
+                Some(BuiltinMethod::Bytes) => {
+                    let receiver = pop_value(state, scratch)?;
+                    emit_receiver_tag_guard(state, scratch, &instruction, receiver, TAG_BYTES)?;
+                    let value = emit_bytes_method(
+                        state,
+                        scratch,
+                        &instruction,
+                        name,
+                        receiver,
+                        &bound,
+                        keywords(kwnames).unwrap_or(&[]),
+                    )?;
+                    push_value(state, scratch, value)?
+                }
                 Some(BuiltinMethod::Path) => {
                     let receiver = pop_value(state, scratch)?;
+                    emit_receiver_tag_guard(state, scratch, &instruction, receiver, TAG_PATH)?;
                     let value = emit_path_method(
                         state,
                         scratch,
@@ -7091,7 +7163,8 @@ fn emit_inst<'ctx>(
             // iteration.
             let materialiser = match builtin {
                 ir::Builtin::Map => "pyib_iterable_to_list",
-                ir::Builtin::Sorted if sorted_key.is_some() => "pyib_iterable_to_list",
+                ir::Builtin::Sorted | ir::Builtin::Min | ir::Builtin::Max
+                    if sorted_key.is_some() => "pyib_iterable_to_list",
                 _ => "pyib_iterable_borrow",
             };
             let bound = match walks {
@@ -7374,6 +7447,52 @@ fn emit_inst<'ctx>(
                 }
                 ir::Builtin::Str => emit_to_string(state, bound[0])?,
                 ir::Builtin::Sum => emit_list_sum(state, scratch, bound[0].runtime)?,
+                ir::Builtin::Min | ir::Builtin::Max if sorted_key.is_some() => {
+                    // `min(xs, key=f)`: the keys are one `map` call, as a keyed
+                    // `sorted` builds them, and the runtime picks the first
+                    // element whose key is strictly best -- CPython's answer
+                    // among ties.
+                    let want_max = matches!(builtin, ir::Builtin::Max);
+                    let instruction = placeholder_instruction("CALL", 0);
+                    let k = sorted_key.expect("guarded");
+                    let callee = tagged_by(lookup(values, k, &func.name)?, tags, k);
+                    let items = bound[0].runtime;
+                    let keys = emit_map_call(state, scratch, &instruction, callee, items)?;
+                    let tag_slot = entry_alloca(state, state.i32_type, "min_max_by_tag")?;
+                    let value = state
+                        .builder
+                        .build_call(
+                            state.rt.get("pyib_list_min_max_by"),
+                            &[
+                                items.payload().into(),
+                                keys.payload().into(),
+                                state.context.bool_type().const_int(want_max as u64, false).into(),
+                                tag_slot.into(),
+                            ],
+                            "min_max_by",
+                        )
+                        .map_err(builder_error)?
+                        .try_as_basic_value()
+                        .basic()
+                        .ok_or_else(|| "pyib_list_min_max_by returned void".to_owned())?
+                        .into_float_value();
+                    let tag = state
+                        .builder
+                        .build_load(state.i32_type, tag_slot, "min_max_by_tag_load")
+                        .map_err(builder_error)?
+                        .into_int_value();
+                    let empty = state
+                        .builder
+                        .build_int_compare(inkwell::IntPredicate::SLT, tag, state.i32_type.const_zero(), "min_max_by_empty")
+                        .map_err(builder_error)?;
+                    let status = state
+                        .builder
+                        .build_int_z_extend(empty, state.i32_type, "min_max_by_status")
+                        .map_err(builder_error)?;
+                    let message = if want_max { "max() iterable argument is empty" } else { "min() iterable argument is empty" };
+                    emit_runtime_status_check(state, scratch, &instruction, status, 1, EXC_CODE_VALUE, message)?;
+                    RuntimeValue::new(value, tag)
+                }
                 ir::Builtin::Min | ir::Builtin::Max => {
                     let want_max = matches!(builtin, ir::Builtin::Max);
                     if args.len() == 2 {
@@ -7844,6 +7963,71 @@ fn emit_inst<'ctx>(
                     None => emit_frozenset_new(state)?,
                     Some(sequence) => emit_frozenset_from_list(state, sequence.runtime)?,
                 },
+                // `bytes(...)`: from nothing, a count, or an iterable of ints.
+                ir::Builtin::Bytes => {
+                    let instruction = placeholder_instruction("CALL", 0);
+                    let (payload, tag) = match bound.first() {
+                        None => (state.f64_type.const_zero(), tag_const(state, TAG_NONE)),
+                        Some(arg) => match arg.known_tag {
+                            Some(TAG_GENERATOR) => {
+                                let list = emit_drain_generator(state, scratch, arg.runtime)?;
+                                (list.payload(), list.tag())
+                            }
+                            _ => (arg.runtime.payload(), arg.runtime.tag()),
+                        },
+                    };
+                    let status_slot = entry_alloca(state, state.i32_type, "bytes_status")?;
+                    let message_slot = entry_alloca(state, state.f64_type, "bytes_message")?;
+                    let out = state
+                        .builder
+                        .build_call(
+                            state.rt.get("pyib_bytes_from"),
+                            &[payload.into(), tag.into(), status_slot.into(), message_slot.into()],
+                            "bytes_from",
+                        )
+                        .map_err(builder_error)?
+                        .try_as_basic_value()
+                        .basic()
+                        .ok_or_else(|| "pyib_bytes_from returned void".to_owned())?
+                        .into_float_value();
+                    let status = state
+                        .builder
+                        .build_load(state.i32_type, status_slot, "bytes_status_value")
+                        .map_err(builder_error)?
+                        .into_int_value();
+                    emit_negative_status_raise(state, scratch, &instruction, status, message_slot, "ValueError")?;
+                    RuntimeValue::new(out, tag_const(state, TAG_BYTES))
+                }
+                // `dict(x)`: a copy, or pairs. A generator is drained here,
+                // since draining runs emitted code; the runtime does the rest.
+                ir::Builtin::Dict if !bound.is_empty() => {
+                    let instruction = placeholder_instruction("CALL", 0);
+                    let source = match bound[0].known_tag {
+                        Some(TAG_GENERATOR) => emit_drain_generator(state, scratch, bound[0].runtime)?,
+                        _ => bound[0].runtime,
+                    };
+                    let status_slot = entry_alloca(state, state.i32_type, "dict_from_status")?;
+                    let message_slot = entry_alloca(state, state.f64_type, "dict_from_message")?;
+                    let out = state
+                        .builder
+                        .build_call(
+                            state.rt.get("pyib_dict_from"),
+                            &[source.payload().into(), source.tag().into(), status_slot.into(), message_slot.into()],
+                            "dict_from",
+                        )
+                        .map_err(builder_error)?
+                        .try_as_basic_value()
+                        .basic()
+                        .ok_or_else(|| "pyib_dict_from returned void".to_owned())?
+                        .into_float_value();
+                    let status = state
+                        .builder
+                        .build_load(state.i32_type, status_slot, "dict_from_status_value")
+                        .map_err(builder_error)?
+                        .into_int_value();
+                    emit_negative_status_raise(state, scratch, &instruction, status, message_slot, "ValueError")?;
+                    RuntimeValue::new(out, tag_const(state, TAG_DICT))
+                }
                 ir::Builtin::Dict => {
                     let out = state
                         .builder

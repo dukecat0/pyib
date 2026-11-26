@@ -42,8 +42,13 @@ pub(crate) fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool, bool) {
                         "sorted" | "enumerate" | "zip" | "any" | "all" | "divmod" => {
                             uses_list = true
                         }
-                        "dict" => uses_dict = true,
+                        // `dict(pairs)` walks its argument as a list.
+                        "dict" => {
+                            uses_dict = true;
+                            uses_list = true
+                        }
                         "set" | "frozenset" => uses_set = true,
+                        "bytes" => uses_list = true,
                         _ => {}
                     }
                     let (lists, dicts) = stdlib_member_needs(name);
@@ -79,7 +84,7 @@ pub(crate) fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool, bool) {
                         // only sequence is a shape gets dummy list tables, and
                         // `a.shape[0]` refuses with "list subscript on non-list
                         // value" -- which is what it did.
-                        "shape" | "read_bytes" => uses_list = true,
+                        "shape" | "read_bytes" | "encode" | "decode" => uses_list = true,
                         _ => {}
                     }
                     // `os.environ` and everything reading it need the dict

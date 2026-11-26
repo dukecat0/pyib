@@ -37,8 +37,9 @@
  * operation, as NumPy's float32 loops do. */
 #define PYIB_DTYPE_F32 5
 
-/* Binary operators. The comparisons sit above `PYIB_OP_EQ` so one test tells
- * the result-dtype rule which group an operator is in. */
+/* Binary operators. The comparisons are the run `PYIB_OP_EQ`..`PYIB_OP_GE`,
+ * so one range test tells the result-dtype rule which group an operator is
+ * in; `maximum` and `minimum` come after them and are arithmetic. */
 #define PYIB_OP_ADD 0
 #define PYIB_OP_SUB 1
 #define PYIB_OP_MUL 2
@@ -51,6 +52,8 @@
 #define PYIB_OP_LE 9
 #define PYIB_OP_GT 10
 #define PYIB_OP_GE 11
+#define PYIB_OP_MAXIMUM 12
+#define PYIB_OP_MINIMUM 13
 
 enum PyibArrayUnaryOp {
 #define NUMPY_UNARY_OP(symbol, code, name, policy, real, integral) PYIB_UNARY_##symbol = code,
@@ -140,7 +143,14 @@ double pyib_array_transpose(double id);
 
 double pyib_array_reduce(double id, int32_t op, int32_t axis_count, const int64_t *axes, bool keepdims, int32_t dtype, double out);
 double pyib_numpy_reduce(double value, int32_t tag, int32_t op, double axis, int32_t axis_tag, double keepdims, int32_t keepdims_tag, double dtype, int32_t dtype_tag, double out, int32_t out_tag);
+double pyib_numpy_arg_reduce(double value, int32_t tag, int32_t want_max, double axis, int32_t axis_tag, double keepdims, int32_t keepdims_tag);
+double pyib_numpy_where(double condition, int32_t condition_tag, double x, int32_t x_tag, double y, int32_t y_tag);
+double pyib_numpy_tril(double value, int32_t tag, double k, int32_t k_tag);
+double pyib_numpy_var(double value, int32_t tag, double axis, int32_t axis_tag, double ddof, int32_t ddof_tag, double keepdims, int32_t keepdims_tag);
 double pyib_array_binop(double left, double right, int32_t op);
+double pyib_array_arg_reduce(double packed, bool want_max, bool axis_given, int64_t axis, bool keepdims);
+double pyib_array_where(double condition, double x, double y, int32_t dtype);
+double pyib_array_tril(double packed, int64_t k);
 /* axis=MAX_NDIM means flatten for concatenate; dtype=-1 means infer.
  * casting codes: no, equiv, safe, same_kind, unsafe. Inputs are packed ids. */
 double pyib_array_join(int32_t count, const double *inputs, int32_t axis, bool stack, int32_t dtype, double out, int32_t casting);

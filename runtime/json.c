@@ -478,12 +478,3 @@ double pyib_json_loads(double text, int32_t text_tag, int32_t *out_tag, double *
     free((void *)p.s);
     return value;
 }
-
-/* What CPython's uncaught error ends with, for a program that has no exception
- * handling to raise into. `kind` is `pyib_json_loads`'s negative tag. */
-void pyib_json_fail(int32_t kind, double message) {
-    fflush(stdout);
-    fprintf(stderr, "%s: %.*s\n", kind == -2 ? "TypeError" : "json.decoder.JSONDecodeError",
-            (int)pyib_str_length(message), pyib_str_buffer(message));
-    exit(1);
-}
