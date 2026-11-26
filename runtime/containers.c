@@ -1273,6 +1273,22 @@ double pyib_list_sum(double id_value, int32_t *out_tag) {
      * integer 0, as it does there. */
     int32_t total_tag = PYIB_TAG_INT;
     for (int32_t i = 0; i < length; i++) {
+        /* An ndarray element -- NumPy scalars from `sum(a)` over a 1-D
+         * array, rows from a deeper one -- is added as `+` adds it, left to
+         * right like Python's `sum`, with NumPy's promotion. */
+        if (tags[i] == PYIB_TAG_ARRAY || total_tag == PYIB_TAG_ARRAY) {
+            double next = pyib_numpy_binary(total, total_tag, values[i], tags[i], PYIB_OP_ADD,
+                                            0.0, PYIB_TAG_NONE, 1.0, PYIB_TAG_BOOL);
+            if (total_tag == PYIB_TAG_ARRAY) pyib_array_release(total);
+            else if (total_tag == PYIB_TAG_BIGINT) pyib_bigint_release(total);
+            total = next;
+            total_tag = PYIB_TAG_ARRAY;
+            /* `values` may have moved: the array table grew, not the list
+             * table, but re-read both columns to be safe. */
+            values = pyib_list_value_ptrs[id];
+            tags = pyib_list_tag_ptrs[id];
+            continue;
+        }
         bool integer = tags[i] == PYIB_TAG_INT || tags[i] == PYIB_TAG_BOOL || tags[i] == PYIB_TAG_BIGINT;
         if (total_tag != PYIB_TAG_FLOAT && integer) {
             if (total_tag != PYIB_TAG_BIGINT && tags[i] != PYIB_TAG_BIGINT &&

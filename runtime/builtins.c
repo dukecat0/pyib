@@ -364,6 +364,20 @@ double pyib_iterable_to_list(double value, int32_t tag) {
         }
         return out;
     }
+    /* An array walks its leading axis, as `for v in a` does on a settled
+     * array: NumPy scalars from a 1-D array, row views from a deeper one. */
+    case PYIB_TAG_ARRAY: {
+        int32_t ndim = pyib_array_ndim(value);
+        if (ndim == 0) pyib_array_trap("iteration over a 0-d array");
+        int64_t count = (int64_t)pyib_array_shape_at(value, 0);
+        double out = pyib_list_new();
+        for (int64_t i = 0; i < count; i++) {
+            double item = ndim == 1 ? pyib_array_scalar_element(value, (double)i)
+                                    : pyib_array_row(value, (double)i);
+            pyib_list_append(out, item, PYIB_TAG_ARRAY);
+        }
+        return out;
+    }
     case PYIB_TAG_STRING: {
         int32_t length = pyib_str_char_count(value);
         double out = pyib_list_new();

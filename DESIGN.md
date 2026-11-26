@@ -1438,7 +1438,19 @@ tag before using that builtin, so a wrong type stops with a message instead of
 reading another table. Comparisons are the exception: the lattice types an
 untyped comparison as a bool, so one that meets an array at run time stops with
 a message asking for an `np.array(...)` wrap. `tests/cases/untyped_arrays.py`
-covers each path.
+covers each path. Iteration (`for v in x`, comprehensions, `list`, `sum`) and
+`len` test the tag too in every program with arrays: an array walks its leading
+axis, NumPy scalars or row views, and `sum` adds ndarray elements with `+`.
+Before, the counted loop and `len` read the array id as a list id unless the
+program imported `pyib_capi` (`tests/cases/untyped_array_iteration.py`).
+
+`repr` of an array -- `repr(a)`, `!r`, an element of a printed container --
+is `array([...])` as NumPy writes it: `, ` separators, continuation lines
+hanging under the first element, `,` plus a newline per remaining axis between
+rows, and `shape=`/`dtype=` extras for empty, summarised or non-default-dtype
+arrays (`pyib_array_format_repr`, a port of `_formatArray`). It used to print
+the `str` form. `tests/fuzz_numpy_array_repr.py` compares 16,000 lines against
+NumPy.
 `tests/fuzz_safetensors.py` checks it against a pure-Python reader.
 
 Public names are `negative`, `positive`, `absolute`, `abs`, `sqrt`, `exp`,

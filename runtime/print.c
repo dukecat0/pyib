@@ -182,13 +182,15 @@ static void print_sequence(pyib_render *r, double id_value, bool as_tuple) {
  * buffer would either waste or truncate. */
 static void print_array(pyib_render *r, double id, bool repr) {
     bool scalar = pyib_array_ndim(id) == 0;
-    int32_t needed = scalar ? pyib_array_scalar_text(id, repr, NULL, 0) : pyib_array_text(id, NULL, 0);
+    int32_t needed = scalar ? pyib_array_scalar_text(id, repr, NULL, 0)
+                   : repr ? pyib_array_repr_text(id, NULL, 0) : pyib_array_text(id, NULL, 0);
     char *text = malloc((size_t)needed + 1);
     if (text == NULL) {
         render_text(r, "<array>");
         return;
     }
     if (scalar) pyib_array_scalar_text(id, repr, text, needed + 1);
+    else if (repr) pyib_array_repr_text(id, text, needed + 1);
     else pyib_array_text(id, text, needed + 1);
     r->write(text, needed, r->ctx);
     free(text);
