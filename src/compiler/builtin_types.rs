@@ -223,9 +223,10 @@ pub(crate) fn emit_builtin_type_call<'ctx>(
         }
         BuiltinType::Tuple => {
             // Ordinary tuples can be returned unchanged; generators require
-            // emitted stepping code before their result is canonicalized.
+            // emitted stepping code before their result is canonicalized; and
+            // the protocol raises TypeError for what is not iterable.
             let value = emit_dynamic_iterable(state, unit, arg.runtime,
-                "pyib_tuple_from_iterable", Some("pyib_tuple_finish"))?;
+                "pyib_value_tuple_of", Some("pyib_tuple_finish"))?;
             RuntimeValue::new(value, tag_const(state, TAG_TUPLE))
         }
         _ => unreachable!("only the constructible types reach here"),

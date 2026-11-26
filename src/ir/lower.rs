@@ -2515,6 +2515,17 @@ fn lower_inst(
                 if !is_module && lowering.pending_call_here() {
                     lowering.callees.pop();
                 }
+                // 3.12 folds the call's NULL into `LOAD_GLOBAL (NULL + np)`.
+                // The module is not the callee, so the marker goes under it:
+                // a callable member's load removes it again (`take_marker`),
+                // and a value member -- `np.float64(1.5)` -- is the indirect
+                // call the marker is for.
+                if is_module
+                    && instruction.opname == "LOAD_GLOBAL"
+                    && instruction.arg.is_some_and(|arg| arg & 1 == 1)
+                {
+                    lowering.push_callee(Callee::Unresolved);
+                }
                 lowering.push_callee(callee);
                 return Ok(());
             }

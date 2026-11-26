@@ -849,6 +849,19 @@ double pyib_repr_of(double value, int32_t tag) {
     return id;
 }
 
+/* `str(v)` as `print(v)` renders it: what bytes, arrays and complex values
+ * show for str(), where it differs from repr() or has no text of its own. */
+double pyib_print_text_of(double value, int32_t tag) {
+    repr_buffer buffer = {NULL, 0, 0};
+    pyib_render render = {repr_write, &buffer, NULL};
+    render_value(&render, value, tag, 0);
+    if (pyib_exception_pending()) { free(buffer.data); return 0; }
+    static const char empty = '\0';
+    double id = pyib_str_new(buffer.len > 0 ? buffer.data : &empty, buffer.len);
+    free(buffer.data);
+    return id;
+}
+
 /* `str(member)` / f"{member}" on a member whose payload reached runtime. */
 double pyib_enum_text_of(double value, int32_t repr) {
     repr_buffer buffer = {NULL, 0, 0};
