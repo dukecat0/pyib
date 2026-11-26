@@ -318,6 +318,13 @@ runtime_api! {
     fn pyib_csv_write_rows(writer: F64, rows: F64, delim: I32, quote: I32) -> Void;
     fn pyib_csv_write_dict(writer: F64, row: F64, delim: I32, quote: I32) -> Void;
 
+    // `json.loads` -- runtime/json.c. A negative `out_tag` is an error: -1 a
+    // malformed document (ValueError), -2 a non-str argument (TypeError), and
+    // `message` then holds the exception's text.
+    fn pyib_json_loads(text: F64, text_tag: I32, out_tag: Ptr, message: Ptr) -> F64;
+    // The decode error in a program with no exception handling: print, exit 1.
+    fn pyib_json_fail(kind: I32, message: F64) -> Void;
+
     // Regular expressions -- runtime/regex.c. `pyib_re_compile` mints a row a
     // `TAG_PATTERN` payload indexes; the three entry points mint a match row or
     // answer -1, which the emitter turns into `None`.

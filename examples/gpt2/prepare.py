@@ -1,11 +1,9 @@
 """Prepare what gpt2.py cannot yet read from a Hugging Face checkpoint itself.
 
-gpt2.py loads the weights straight from the checkpoint's `model.safetensors`.
-Two things remain that the compiled program cannot do yet, and this script
-does them once, under CPython:
+gpt2.py loads the weights straight from the checkpoint's `model.safetensors`
+and its hyperparameters from `config.json`. One thing remains that the
+compiled program cannot do yet, and this script does it once, under CPython:
 
-    config.txt        pyib-gpt2 1 and the six numbers gpt2.py needs, from
-                      config.json -- pyib has no `json` module
     prompt.txt        the prompt as token ids, from vocab.json + merges.txt --
                       byte-level BPE needs `str.encode`, `bytes`, keyword
                       arguments to `min` and `re` lookahead, none of which
@@ -23,8 +21,6 @@ import json
 import re
 from pathlib import Path
 
-FORMAT = "pyib-gpt2"
-VERSION = "1"
 DEFAULT_PROMPT = "Hello, my dog is cute"
 
 
@@ -92,22 +88,14 @@ def tokenize(text, checkpoint):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("checkpoint", type=Path, help="directory with config.json and model.safetensors")
-    parser.add_argument("out", type=Path, help="directory to write config.txt and prompt.txt")
+    parser.add_argument("out", type=Path, help="directory to write prompt.txt")
     parser.add_argument("--prompt", default=DEFAULT_PROMPT,
                         help="prompt text, tokenized with vocab.json + merges.txt when the checkpoint has them")
     args = parser.parse_args()
 
+    # gpt2.py reads config.json itself and refuses what it does not implement;
+    # only the vocabulary size matters here, for the fallback prompt.
     config = json.loads((args.checkpoint / "config.json").read_text())
-    if config.get("model_type", "gpt2") != "gpt2":
-        raise SystemExit("not a GPT-2 checkpoint: model_type " + str(config.get("model_type")))
-    activation = config.get("activation_function", "gelu_new")
-    if activation not in ("gelu_new", "gelu_pytorch_tanh"):
-        raise SystemExit("gpt2.py implements the tanh GELU only, not " + activation)
-    if not config.get("tie_word_embeddings", True):
-        raise SystemExit("gpt2.py implements a tied output head only")
-    if config["n_embd"] % config["n_head"] != 0:
-        raise SystemExit("n_embd is not a multiple of n_head")
-    n_ctx = config.get("n_positions", config.get("n_ctx"))
     vocab = config["vocab_size"]
 
     if (args.checkpoint / "vocab.json").exists() and (args.checkpoint / "merges.txt").exists():
@@ -121,17 +109,8 @@ def main():
         raise SystemExit("the prompt tokenized to nothing")
 
     args.out.mkdir(parents=True, exist_ok=True)
-    (args.out / "config.txt").write_text(" ".join([
-        FORMAT, VERSION,
-        "n_layer", str(config["n_layer"]),
-        "n_head", str(config["n_head"]),
-        "n_embd", str(config["n_embd"]),
-        "vocab", str(vocab),
-        "n_ctx", str(n_ctx),
-        "eps", repr(float(config.get("layer_norm_epsilon", 1e-5))),
-    ]) + "\n")
     (args.out / "prompt.txt").write_text(" ".join(str(i) for i in prompt) + "\n")
-    print("wrote config.txt and prompt.txt to " + str(args.out))
+    print("wrote prompt.txt to " + str(args.out))
     print("prompt " + source + " -> " + " ".join(str(i) for i in prompt))
 
 

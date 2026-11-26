@@ -413,6 +413,10 @@ double pyib_str_split(double subject, double separator);
 /* `s.split()` with no separator: runs of whitespace, empty pieces dropped. */
 double pyib_str_split_whitespace(double subject);
 double pyib_str_join(double separator, double items);
+/* `json.loads` (runtime/json.c): the decoded value, its tag in `*out_tag`;
+ * or -1 (ValueError) / -2 (TypeError) there and the message id in `*message`. */
+double pyib_json_loads(double text, int32_t text_tag, int32_t *out_tag, double *message);
+PYIB_COLD _Noreturn void pyib_json_fail(int32_t kind, double message);
 
 /* `int(s)` / `float(s)`. Writes the value through `out` and returns whether the
  * whole string was a valid literal; a partial parse is a ValueError in CPython,

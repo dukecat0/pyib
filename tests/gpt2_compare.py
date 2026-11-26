@@ -150,7 +150,7 @@ def hf_reference(checkpoint, prepared):
     except ImportError as error:
         print("hf: skipped (" + str(error) + ")")
         return None
-    fields = (prepared / "config.txt").read_text().split()
+    config = json.loads((checkpoint / "config.json").read_text())
     prompt = [int(i) for i in (prepared / "prompt.txt").read_text().split()]
     if (checkpoint / "vocab.json").exists() and (checkpoint / "merges.txt").exists():
         from transformers import GPT2TokenizerFast
@@ -162,10 +162,11 @@ def hf_reference(checkpoint, prepared):
         print("hf: tokenizer agrees on " + repr(PROMPT))
     model = GPT2LMHeadModel.from_pretrained(str(checkpoint), torch_dtype=torch.float64)
     model.eval()
-    n_ctx = int(fields[11])
+    n_ctx = config.get("n_positions", config.get("n_ctx", 1024))
     lines = [
-        "config " + fields[3] + "L " + fields[5] + "H n_embd=" + fields[7] + " vocab=" + fields[9],
-        "tensors " + str(4 + int(fields[3]) * 12),
+        "config " + str(config["n_layer"]) + "L " + str(config["n_head"]) + "H n_embd="
+        + str(config["n_embd"]) + " vocab=" + str(config["vocab_size"]),
+        "tensors " + str(4 + config["n_layer"] * 12),
         "prompt " + " ".join(str(i) for i in prompt),
     ]
     with torch.no_grad():

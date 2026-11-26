@@ -8,9 +8,10 @@ running the same file, and against `transformers`' `GPT2LMHeadModel` itself.
 
 The compiled program reads the weights straight from the checkpoint's
 `model.safetensors` through `safetensors.numpy.load_file`, which is native in
-pyib, and splits the fused attention projection per head with `qkv[:, a:b]`,
-as transformers does. What it cannot do yet -- read `config.json` and tokenize
-the prompt -- happens once in a small CPython step, `prepare.py`. It does not
+pyib, reads its hyperparameters from `config.json` through `json.load`, and
+splits the fused attention projection per head with `qkv[:, a:b]`, as
+transformers does. What it cannot do yet -- tokenize the prompt -- happens
+once in a small CPython step, `prepare.py`. It does not
 import `transformers`, and nothing here is a step towards that; `transformers`
 is built on torch, a prebuilt C++ extension that pyib's native model rules out
 (see [What remains](#what-remains)).
@@ -19,8 +20,8 @@ is built on torch, a prebuilt C++ extension that pyib's native model rules out
 
 | File | Runs under | Job |
 | --- | --- | --- |
-| `prepare.py` | CPython, standard library only | Reads `config.json`, `vocab.json`, `merges.txt`; writes `config.txt` and `prompt.txt` |
-| `gpt2.py` | CPython **and** pyib | The model. Loads `model.safetensors`, prints the top-10 next tokens and a greedy continuation (10 tokens, or the optional third argument) generated through a KV cache |
+| `prepare.py` | CPython, standard library only | Tokenizes the prompt with `vocab.json` and `merges.txt`; writes `prompt.txt` |
+| `gpt2.py` | CPython **and** pyib | The model. Reads `config.json`, loads `model.safetensors`, prints the top-10 next tokens and a greedy continuation (10 tokens, or the optional third argument) generated through a KV cache |
 | `make_synthetic.py` | CPython + NumPy | A small random checkpoint in the Hub's exact file format, for testing without the download |
 | `../../tests/gpt2_compare.py` | CPython | Prepares, runs every mode and diffs them |
 
@@ -255,10 +256,21 @@ list for running a Hugging Face model with nothing but the compiled program.
 
 | Step | Missing in pyib |
 | --- | --- |
-| Read `config.json` | the `json` module |
 | Tokenize the prompt (byte-level BPE) | `str.encode`, `bytes(...)`, keyword arguments to built-ins (`min(key=)`; `sorted(key=len)` fails with a misleading "call has too few arguments"), `re` lookahead (`\s+(?!\S)`) |
 
-**No longer workarounds.** Earlier versions converted the checkpoint to one
+**No longer workarounds.** `config.json` was read by `prepare.py` and handed
+over as a `config.txt` of six numbers, because pyib had no `json` module. It
+has `json.loads` and `json.load` now (`runtime/json.c`, CPython 3.12's
+decoder: same values, same error messages), and `gpt2.py` reads the file
+itself, refusing the variants it does not implement -- another `model_type`,
+a non-tanh activation, an untied head -- the way `prepare.py` did. Doing so
+found one compiler gap: a decoded document has no compile-time type, so
+`config.get("n_ctx", 1024)` was bound to the one class with a `get`
+(`Loader.get(self, name)`) and refused for its arity. Dict readers on an
+unsettled receiver now dispatch on the runtime tag
+(`tests/cases/unsettled_dict_get.py`).
+
+Earlier versions converted the checkpoint to one
 `.npy` per tensor and split `c_attn` into per-head matrices on the CPython
 side. Neither was needed. `load_file` was already native (the first version of
 this README wrongly listed it as a gap), and slicing a non-leading axis --
@@ -321,7 +333,8 @@ The reachable target is the one this example works towards: Hugging Face
 checkpoints and tokenizers read and run natively, with `prepare.py` removed one
 row at a time. In order of what it unlocks:
 
-1. The `json` module, so the program reads `config.json` itself.
+1. ~~The `json` module, so the program reads `config.json` itself.~~ Done;
+   `json.dumps` is still missing.
 2. The rest of the NumPy indexing family: transpose permutations, fancy
    indexing (`wte[ids]`), and slice assignment for a preallocated KV cache.
    Free returned arrays in the caller, and speed up the row `max(axis=1)`,
