@@ -504,10 +504,13 @@ runtime_api! {
     fn pyib_value_order_check(items: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
     fn pyib_value_min_check(items: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
     fn pyib_value_max_check(items: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_value_tuple_of(value: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_value_join_check(items: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_value_contains(container: F64, tag: I32, needle: F64, needle_tag: I32, out_tag: Ptr, status: Ptr, message: Ptr) -> F64;
     fn pyib_value_getitem(value: F64, tag: I32, index: F64, index_tag: I32, out_tag: Ptr, status: Ptr, message: Ptr) -> F64;
     fn pyib_value_getslice(value: F64, tag: I32, start: F64, start_none: I32, end: F64, end_none: I32, step: F64, step_none: I32, out_tag: Ptr, status: Ptr, message: Ptr) -> F64;
     fn pyib_value_contains_check(container: F64, tag: I32, needle: F64, needle_tag: I32, out_tag: Ptr, status: Ptr, message: Ptr) -> F64;
-    fn pyib_value_bytes_binary(lhs: F64, lhs_tag: I32, rhs: F64, rhs_tag: I32, op: I32, out_tag: Ptr, status: Ptr, message: Ptr) -> F64;
+    fn pyib_value_binary_fallback(lhs: F64, lhs_tag: I32, rhs: F64, rhs_tag: I32, op: I32, out_tag: Ptr, status: Ptr, message: Ptr) -> F64;
     fn pyib_bytes_from(value: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
     fn pyib_bytes_decode_utf8(bytes: F64, mode: I32, status: Ptr, message: Ptr) -> F64;
     // Such a status in a program with no exception handling: print, exit 1.

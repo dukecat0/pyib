@@ -184,26 +184,83 @@ pub(crate) fn emit_protocol_contains_check<'ctx>(
     Ok(())
 }
 
-/// The operator's index in `pyib_value_bytes_binary`'s table, in-place or not.
-pub(crate) fn bytes_binary_operator(symbol: &str) -> u64 {
+/// The operator's index in `pyib_value_binary_fallback`'s table, in-place or not.
+pub(crate) fn binary_fallback_operator(symbol: &str) -> u64 {
     const SYMBOLS: [&str; 13] = ["+", "-", "*", "/", "//", "%", "**", "<<", ">>", "&", "|", "^", "@"];
     let symbol = symbol.strip_suffix('=').unwrap_or(symbol);
     SYMBOLS.iter().position(|candidate| *candidate == symbol).unwrap_or(SYMBOLS.len()) as u64
 }
 
-/// `a <op> b` with bytes on either side (`pyib_value_bytes_binary`).
-pub(crate) fn emit_protocol_bytes_binary<'ctx>(
+/// `a <op> b` with bytes on either side (`pyib_value_binary_fallback`).
+pub(crate) fn emit_protocol_binary_fallback<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     lhs: RuntimeValue<'ctx>,
     rhs: RuntimeValue<'ctx>,
     symbol: &str,
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let op = state.i32_type.const_int(bytes_binary_operator(symbol), false);
+    let op = state.i32_type.const_int(binary_fallback_operator(symbol), false);
     emit_protocol_tagged(
         state,
         unit,
-        "pyib_value_bytes_binary",
+        "pyib_value_binary_fallback",
         &[lhs.payload().into(), lhs.tag().into(), rhs.payload().into(), rhs.tag().into(), op.into()],
     )
+}
+
+/// `needle in container` for a range or an array (`pyib_value_contains`), as
+/// an `i1`.
+pub(crate) fn emit_protocol_contains<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    container: RuntimeValue<'ctx>,
+    needle: RuntimeValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    let found = emit_protocol_tagged(
+        state,
+        unit,
+        "pyib_value_contains",
+        &[container.payload().into(), container.tag().into(), needle.payload().into(), needle.tag().into()],
+    )?;
+    state
+        .builder
+        .build_float_compare(FloatPredicate::ONE, found.payload(), state.f64_type.const_zero(), "protocol_contains")
+        .map_err(builder_error)
+}
+
+/// The list-table membership scan, or the protocol for a range or an array
+/// whose tag is only known at run time: the scan would read their ids as
+/// list rows.
+pub(crate) fn emit_sequence_or_protocol_contains<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    container: RuntimeValue<'ctx>,
+    needle: RuntimeValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    let slow = emit_tag_in(state, container.tag(), &[TAG_RANGE, TAG_ARRAY])?;
+    let fast = state.builder.build_not(slow, "contains_is_sequence").map_err(builder_error)?;
+    let as_value = |state: &CompilerState<'ctx>, bit: IntValue<'ctx>| -> Result<RuntimeValue<'ctx>, String> {
+        let payload = state
+            .builder
+            .build_unsigned_int_to_float(bit, state.f64_type, "contains_bit")
+            .map_err(builder_error)?;
+        Ok(RuntimeValue::new(payload, tag_const(state, TAG_BOOL)))
+    };
+    let merged = emit_branch_value(
+        state,
+        unit,
+        fast,
+        |state, unit| {
+            let bit = emit_sequence_contains(state, unit, container, needle)?;
+            as_value(state, bit)
+        },
+        |state, unit| {
+            let bit = emit_protocol_contains(state, unit, container, needle)?;
+            as_value(state, bit)
+        },
+    )?;
+    state
+        .builder
+        .build_float_compare(FloatPredicate::ONE, merged.payload(), state.f64_type.const_zero(), "contains_merged")
+        .map_err(builder_error)
 }

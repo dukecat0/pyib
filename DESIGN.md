@@ -366,8 +366,10 @@ protocol entry, not a hunt through every emitter.
 | `sum`, `min`, `max`, `sorted` | `pyib_value_sum_check`, `pyib_value_min_check`, `pyib_value_max_check`, `pyib_value_order_check` | type checks over the items; the emitted loop still does the work |
 | `v[i]` | `pyib_value_getitem` | ranges, plus "not subscriptable" for scalars, sets and objects |
 | `v[a:b:c]` | `pyib_value_getslice` | range slices to a range; a dict fails with KeyError |
-| `x in v` | `pyib_value_contains_check` | str/bytes operand types, non-containers |
-| bytes `+`, `*` and other operators | `pyib_value_bytes_binary` | concatenation, repetition, TypeError for the rest |
+| `x in v` | `pyib_value_contains_check`, `pyib_value_contains` | str/bytes operand types, non-containers; ranges arithmetically, arrays as `(a == x).any()` |
+| `+`, `*` and other operators with no emitted arithmetic | `pyib_value_binary_fallback` | bytes concatenation and repetition, Counter `+`/`-`, TypeError for the rest (`None + None`, `"a" + 1`, instances without the dunder) |
+| `tuple(v)` | `pyib_value_tuple_of` | a copy of any iterable, TypeError otherwise |
+| `sep.join(items)` | `pyib_value_join_check` | TypeError naming the first item that is not a str |
 
 Entries share one signature shape: operands as `(payload, tag)` pairs, then
 `int32_t *out_tag` when the result's kind depends on the operands, then

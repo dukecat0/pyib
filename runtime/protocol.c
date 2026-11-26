@@ -16,6 +16,7 @@
  */
 
 #include "pyib_rt.h"
+#include "arrays.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,6 +54,8 @@ static int32_t object_class(double value) {
     return index >= 0 && index < class_capacity ? (int32_t)index : -1;
 }
 
+static const char *numpy_scalar_name(double value);
+
 /* `type(v).__name__`, as CPython's messages spell it. */
 const char *pyib_type_name(double value, int32_t tag) {
     switch (tag) {
@@ -71,7 +74,7 @@ const char *pyib_type_name(double value, int32_t tag) {
     case PYIB_TAG_BYTES: return "bytes";
     case PYIB_TAG_RANGE: return "range";
     case PYIB_TAG_PATH: return "PosixPath";
-    case PYIB_TAG_ARRAY: return pyib_array_is_scalar(value) ? "numpy scalar" : "numpy.ndarray";
+    case PYIB_TAG_ARRAY: return pyib_array_is_scalar(value) ? numpy_scalar_name(value) : "numpy.ndarray";
     case PYIB_TAG_GENERATOR: return "generator";
     case PYIB_TAG_FUNCTION: case PYIB_TAG_CLOSURE: return "function";
     case PYIB_TAG_CLASS: return "type";
@@ -126,6 +129,10 @@ double pyib_value_len(double value, int32_t tag, int32_t *status, double *messag
     case PYIB_TAG_SET: return (double)pyib_set_length(value);
     case PYIB_TAG_RANGE: return pyib_range_length(value);
     case PYIB_TAG_ARRAY:
+        if (pyib_array_is_scalar(value)) {
+            fail_type(status, message, "object of type '%s' has no len()", value, tag);
+            return 0;
+        }
         if (pyib_array_ndim(value) == 0) {
             fail(status, message, -2, "len() of unsized object");
             return 0;
@@ -411,11 +418,14 @@ static const char *const operator_symbols[] = {
     "+", "-", "*", "/", "//", "%", "**", "<<", ">>", "&", "|", "^", "@",
 };
 
-/* `a <op> b` where either side is bytes: `+` concatenates two bytes, `*`
- * repeats by an int, and everything else is CPython's TypeError. */
-double pyib_value_bytes_binary(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag,
+/* `a <op> b` that no emitted arithmetic handles: bytes `+` concatenates and
+ * `*` repeats, two Counters add or subtract, and everything else is CPython's
+ * TypeError -- `None + None`, `{} * 2`, `range(3) + range(3)`. */
+double pyib_value_binary_fallback(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag,
                                int32_t op, int32_t *out_tag, int32_t *status, double *message) {
     *status = 0;
+    double counted = pyib_counter_binary(lhs, lhs_tag, rhs, rhs_tag, op == 0 ? 0 : op == 1 ? 1 : 2);
+    if (counted >= 0) { *out_tag = PYIB_TAG_DICT; return counted; }
     *out_tag = PYIB_TAG_BYTES;
     int lhs_int = lhs_tag == PYIB_TAG_INT || lhs_tag == PYIB_TAG_BOOL;
     int rhs_int = rhs_tag == PYIB_TAG_INT || rhs_tag == PYIB_TAG_BOOL;
@@ -426,6 +436,9 @@ double pyib_value_bytes_binary(double lhs, int32_t lhs_tag, double rhs, int32_t 
     char text[256];
     if (op == 0 && lhs_tag == PYIB_TAG_BYTES) {
         snprintf(text, sizeof text, "can't concat %s to bytes", pyib_type_name(rhs, rhs_tag));
+    } else if (op == 0 && (lhs_tag == PYIB_TAG_LIST || lhs_tag == PYIB_TAG_TUPLE)) {
+        snprintf(text, sizeof text, "can only concatenate %s (not \"%s\") to %s",
+                 pyib_type_name(lhs, lhs_tag), pyib_type_name(rhs, rhs_tag), pyib_type_name(lhs, lhs_tag));
     } else if (op == 0 && lhs_tag == PYIB_TAG_STRING) {
         snprintf(text, sizeof text, "can only concatenate str (not \"%s\") to str",
                  pyib_type_name(rhs, rhs_tag));
@@ -465,4 +478,84 @@ const char *pyib_class_display_name(double class_payload, char *buffer, size_t s
         return buffer;
     }
     return "object";
+}
+
+/* `tuple(v)`: an exact tuple is itself, any other iterable a fresh tuple of
+ * its elements, and anything else CPython's TypeError. */
+double pyib_value_tuple_of(double value, int32_t tag, int32_t *status, double *message) {
+    *status = 0;
+    if (tag == PYIB_TAG_TUPLE && pyib_tuple_type_id(value) < 0) return value;
+    double items = pyib_value_iter_copy(value, tag, status, message);
+    if (*status != 0) return 0;
+    return pyib_tuple_finish(items);
+}
+
+/* NumPy's scalar type names, for the TypeError iterating a scalar raises. */
+static const char *numpy_scalar_name(double value) {
+    switch (pyib_array_dtype(value)) {
+    case PYIB_DTYPE_F64: return "numpy.float64";
+    case PYIB_DTYPE_F32: return "numpy.float32";
+    case PYIB_DTYPE_F16: return "numpy.float16";
+    case PYIB_DTYPE_I64: return "numpy.int64";
+    case PYIB_DTYPE_I8: return "numpy.int8";
+    case PYIB_DTYPE_BOOL: return "numpy.bool";
+    default: return "numpy.generic";
+    }
+}
+
+/* `needle in container` for the kinds with no emitted test: a range answers
+ * arithmetically (a float matches when it equals a member, as iteration
+ * would find it), an array is `(a == needle).any()` for a number and False
+ * for anything that is not one, and a NumPy scalar is not iterable. */
+double pyib_value_contains(double container, int32_t tag, double needle, int32_t needle_tag,
+                           int32_t *out_tag, int32_t *status, double *message) {
+    *status = 0;
+    *out_tag = PYIB_TAG_BOOL;
+    if (needle_tag == PYIB_TAG_ARRAY && pyib_array_is_scalar(needle)) {
+        needle = pyib_array_scalar_value(needle);
+        needle_tag = PYIB_TAG_FLOAT;
+    }
+    bool number = needle_tag == PYIB_TAG_INT || needle_tag == PYIB_TAG_FLOAT ||
+                  needle_tag == PYIB_TAG_BOOL;
+    if (tag == PYIB_TAG_RANGE) {
+        if (!number || needle != floor(needle)) return 0;
+        int32_t id = pyib_range_index(container);
+        double start = pyib_range_starts[id], end = pyib_range_ends[id], step = pyib_range_steps[id];
+        bool inside = step > 0 ? (needle >= start && needle < end) : (needle <= start && needle > end);
+        return inside && fmod(needle - start, step) == 0 ? 1 : 0;
+    }
+    if (tag == PYIB_TAG_ARRAY) {
+        if (pyib_array_is_scalar(container)) {
+            char text[128];
+            snprintf(text, sizeof text, "argument of type '%s' is not iterable", numpy_scalar_name(container));
+            fail(status, message, -2, text);
+            return 0;
+        }
+        if (!number) return 0;
+        double size = pyib_array_size(container);
+        for (double i = 0; i < size; i++) {
+            if (pyib_array_get(container, i) == needle) return 1;
+        }
+        return 0;
+    }
+    fail_type(status, message, "argument of type '%s' is not iterable", container, tag);
+    return 0;
+}
+
+/* `sep.join(items)` needs every item to be a str; otherwise CPython's
+ * TypeError naming the first one that is not. `items` is a list. */
+double pyib_value_join_check(double items, int32_t tag, int32_t *status, double *message) {
+    *status = 0;
+    (void)tag;
+    int32_t list = pyib_list_index(items);
+    for (int32_t i = 0; i < pyib_list_lengths[list]; i++) {
+        int32_t item_tag = pyib_list_tag_ptrs[list][i];
+        if (item_tag == PYIB_TAG_STRING) continue;
+        char text[160];
+        snprintf(text, sizeof text, "sequence item %d: expected str instance, %s found", i,
+                 pyib_type_name(pyib_list_value_ptrs[list][i], item_tag));
+        fail(status, message, -2, text);
+        return 0;
+    }
+    return items;
 }

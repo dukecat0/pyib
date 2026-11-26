@@ -672,6 +672,10 @@ double pyib_value_sum_check(double items, int32_t tag, int32_t *status, double *
 double pyib_value_order_check(double items, int32_t tag, int32_t *status, double *message);
 double pyib_value_min_check(double items, int32_t tag, int32_t *status, double *message);
 double pyib_value_max_check(double items, int32_t tag, int32_t *status, double *message);
+double pyib_value_tuple_of(double value, int32_t tag, int32_t *status, double *message);
+double pyib_value_join_check(double items, int32_t tag, int32_t *status, double *message);
+double pyib_value_contains(double container, int32_t tag, double needle, int32_t needle_tag,
+                           int32_t *out_tag, int32_t *status, double *message);
 double pyib_value_getitem(double value, int32_t tag, double index, int32_t index_tag,
                           int32_t *out_tag, int32_t *status, double *message);
 double pyib_value_getslice(double value, int32_t tag, double start, int32_t start_none,
@@ -679,7 +683,7 @@ double pyib_value_getslice(double value, int32_t tag, double start, int32_t star
                            int32_t *out_tag, int32_t *status, double *message);
 double pyib_value_contains_check(double container, int32_t tag, double needle, int32_t needle_tag,
                                  int32_t *out_tag, int32_t *status, double *message);
-double pyib_value_bytes_binary(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag,
+double pyib_value_binary_fallback(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag,
                                int32_t op, int32_t *out_tag, int32_t *status, double *message);
 double pyib_bytes_from(double value, int32_t tag, int32_t *status, double *message);
 double pyib_bytes_decode_utf8(double bytes, int32_t mode, int32_t *status, double *message);
@@ -1119,6 +1123,7 @@ double pyib_zip2(double lhs, double rhs);
  * to stdout. The two share one renderer so they cannot disagree about a
  * corner. */
 double pyib_repr_of(double value, int32_t tag);
+double pyib_print_text_of(double value, int32_t tag);
 
 /* Apply one constant f-string format spec. `conversion` is 0 for the ordinary
  * value, 1 for `!s`, and 2 for `!r`. */
@@ -1173,6 +1178,7 @@ double pyib_dict_class(double dict);
 int32_t pyib_dict_repr_frame(double dict, const char **open, const char **close,
                              double *factory, int32_t *factory_tag);
 int32_t *pyib_dict_repr_order(double dict);
+double pyib_counter_binary(double a, int32_t a_tag, double b, int32_t b_tag, int32_t op);
 void pyib_collections_update(double dict, double src, int32_t tag, int32_t sign,
                              int32_t *status, double *message);
 /* `module.qualname` of a class value for its repr, or NULL for an index no

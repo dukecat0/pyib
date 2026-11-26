@@ -387,3 +387,34 @@ void pyib_collections_update(double dict, double src, int32_t tag, int32_t sign,
     }
     fill_from(dict, src, tag, status, message);
 }
+
+/* `a + b` / `a - b` on two Counters, as CPython's `__add__`/`__sub__`: a new
+ * Counter keeping only the positive results, `a`'s keys first. `op` 0 is +,
+ * 1 is -. NaN-free counts are assumed numbers. Returns -1 (not a Counter
+ * pair, or another operator) for the caller's TypeError. */
+double pyib_counter_binary(double a, int32_t a_tag, double b, int32_t b_tag, int32_t op) {
+    if (a_tag != PYIB_TAG_DICT || b_tag != PYIB_TAG_DICT || (op != 0 && op != 1)) return -1;
+    if (pyib_dict_kind(a) != KIND_COUNTER || pyib_dict_kind(b) != KIND_COUNTER) return -1;
+    double out = pyib_dict_new();
+    set_kind(out, KIND_COUNTER);
+    int32_t ia = pyib_dict_index(a), ib = pyib_dict_index(b);
+    double sign = op == 0 ? 1 : -1;
+    for (int32_t i = 0; i < pyib_dict_lengths[ia]; i++) {
+        double key = pyib_dict_key_values[ia][i];
+        int32_t key_tag = pyib_dict_key_tags[ia][i];
+        int32_t found = pyib_dict_find(b, key, key_tag);
+        double other = found >= 0 ? pyib_dict_values[ib][found] : 0;
+        bool floaty = pyib_dict_value_tags[ia][i] == PYIB_TAG_FLOAT ||
+                      (found >= 0 && pyib_dict_value_tags[ib][found] == PYIB_TAG_FLOAT);
+        double count = pyib_dict_values[ia][i] + sign * other;
+        if (count > 0) pyib_dict_store(out, key, key_tag, count, floaty ? PYIB_TAG_FLOAT : PYIB_TAG_INT);
+    }
+    for (int32_t i = 0; i < pyib_dict_lengths[ib]; i++) {
+        double key = pyib_dict_key_values[ib][i];
+        int32_t key_tag = pyib_dict_key_tags[ib][i];
+        if (pyib_dict_find(a, key, key_tag) >= 0) continue;
+        double count = sign * pyib_dict_values[ib][i];
+        if (count > 0) pyib_dict_store(out, key, key_tag, count, pyib_dict_value_tags[ib][i]);
+    }
+    return out;
+}

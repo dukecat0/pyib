@@ -1110,7 +1110,7 @@ fn walks_a_sequence(builtin: &ir::Builtin) -> bool {
     )
 }
 
-fn can_stringify(state: &CompilerState<'_>, tag: ir::tags::Tag) -> bool {
+fn can_stringify(_state: &CompilerState<'_>, tag: ir::tags::Tag) -> bool {
     // A class value renders as `<class '...'>` (`pyib_class_display_name`).
     if matches!(tag, ir::tags::Tag::BuiltinType | ir::tags::Tag::Class) {
         return true;
@@ -1118,13 +1118,12 @@ fn can_stringify(state: &CompilerState<'_>, tag: ir::tags::Tag) -> bool {
     match known_tag_of(tag) {
         // An instance stringifies when some class defines `__str__` or
         // `__repr__`; the dispatch function is emitted only then.
-        Some(TAG_OBJECT) => {
-            !state.member_implementations("__str__", false).is_empty()
-                || !state.member_implementations("__repr__", false).is_empty()
-        }
+        // An instance renders through `__str__`/`__repr__`, or as
+        // `<module.Class object at 0x...>` when its class defines neither.
         Some(TAG_STRING) | Some(TAG_PATH) | Some(TAG_BOOL) | Some(TAG_FLOAT) | Some(TAG_INT)
         | Some(TAG_BIGINT) | Some(TAG_NONE) | Some(TAG_EXCEPTION) | Some(TAG_ENUM) | Some(TAG_LIST)
-        | Some(TAG_TUPLE) | Some(TAG_DICT) | Some(TAG_SET) | Some(TAG_RANGE) => true,
+        | Some(TAG_TUPLE) | Some(TAG_DICT) | Some(TAG_SET) | Some(TAG_RANGE) | Some(TAG_OBJECT)
+        | Some(TAG_BYTES) | Some(TAG_ARRAY) | Some(TAG_COMPLEX) => true,
         Some(_) => false,
         None => true,
     }
@@ -2075,6 +2074,16 @@ ir::Inst::GetIter { iterable, .. } => {
                                 | ir::tags::Tag::Generator
                                 | ir::tags::Tag::Range
                                 | ir::tags::Tag::Str
+                                // Through the protocol (`pyib_value_iter_list`):
+                                // bytes and arrays iterate, and the rest raise
+                                // CPython's TypeError at run time.
+                                | ir::tags::Tag::Bytes
+                                | ir::tags::Tag::Array
+                                | ir::tags::Tag::Int
+                                | ir::tags::Tag::Float
+                                | ir::tags::Tag::Bool
+                                | ir::tags::Tag::None
+                                | ir::tags::Tag::Object
                         ) || known_tag_of(tag).is_none()
                     };
                     // An enum class is a sequence for everything that walks it
@@ -4998,7 +5007,7 @@ fn emit_inst<'ctx>(
             {
                 let l = lookup(values, lhs_id, &func.name)?;
                 let r = lookup(values, rhs_id, &func.name)?;
-                let result = emit_checked_scalar_arithmetic(state, l, r, op.base().symbol())?;
+                let result = emit_checked_scalar_arithmetic(state, None, l, r, op.base().symbol())?;
                 region.track(state, *dst, result)?;
                 values.insert(*dst, result);
                 return Ok(());
@@ -7303,7 +7312,7 @@ fn emit_inst<'ctx>(
                             // An ndarray walks its leading axis as NumPy
                             // scalars or rows, which is what CPython's
                             // builtins see -- not the raw values.
-                            (Some(TAG_NONE | TAG_INT | TAG_FLOAT | TAG_BOOL | TAG_OBJECT | TAG_BIGINT | TAG_ARRAY), _) => {
+                            (Some(TAG_NONE | TAG_INT | TAG_FLOAT | TAG_BOOL | TAG_OBJECT | TAG_BIGINT | TAG_ARRAY | TAG_BYTES), _) => {
                                 let list = emit_protocol_call(state, scratch, "pyib_value_iter_list", arg.runtime)?;
                                 Ok(StackValueInfo {
                                     runtime: RuntimeValue::new(list, tag_const(state, TAG_LIST)),
@@ -7458,7 +7467,9 @@ fn emit_inst<'ctx>(
                 ir::Builtin::Len
                     if !matches!(
                         bound[0].known_tag,
-                        Some(TAG_STRING | TAG_ARRAY | TAG_RANGE | TAG_DICT | TAG_SET | TAG_LIST
+                        // An array goes through the protocol too: a NumPy
+                        // scalar or a 0-d array has no length.
+                        Some(TAG_STRING | TAG_RANGE | TAG_DICT | TAG_SET | TAG_LIST
                             | TAG_TUPLE | TAG_BYTES)
                     ) =>
                 {
@@ -9248,7 +9259,7 @@ fn emit_scalar_neg<'ctx>(state: &mut CompilerState<'ctx>, operand: RuntimeValue<
     state.builder.build_conditional_branch(integer, big, small).map_err(builder_error)?;
     state.builder.position_at_end(big);
     let zero = RuntimeValue::new(state.f64_type.const_zero(), tag_const(state, TAG_INT));
-    let large_result = emit_checked_scalar_arithmetic(state, zero, operand, "-")?;
+    let large_result = emit_checked_scalar_arithmetic(state, None, zero, operand, "-")?;
     let big_end = state.builder.get_insert_block().ok_or("missing integer negation block")?;
     state.builder.build_unconditional_branch(done).map_err(builder_error)?;
     state.builder.position_at_end(small);

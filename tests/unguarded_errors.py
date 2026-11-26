@@ -41,12 +41,12 @@ SHAPES = [
     (
         "dynamic_sequence_scalar_add",
         "def f(x):\n    return x + 1\nfor x in [[1, 2], 3]:\n    print(f(x))\n",
-        "cannot add a sequence and a non-sequence",
+        'TypeError: can only concatenate list (not "int") to list',
     ),
     (
         "dynamic_scalar_sequence_add",
         "def f(x):\n    return 1 + x\nfor x in [[1, 2], 3]:\n    print(f(x))\n",
-        "cannot add a sequence and a non-sequence",
+        "TypeError: unsupported operand type(s) for +: 'int' and 'list'",
     ),
     (
         "reraise_without_handler",
@@ -168,7 +168,7 @@ SHAPES = [
         "    def __mul__(self, k):\n"
         "        return V(self.x * k)\n"
         "print(2 * V(3))\n",
-        "pyib: unsupported operand type(s) for *: no class here defines __rmul__",
+        "TypeError: unsupported operand type(s) for *: 'int' and 'V'",
     ),
 ]
 

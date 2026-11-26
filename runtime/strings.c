@@ -2748,6 +2748,12 @@ double pyib_str_of(double value, int32_t tag) {
     case PYIB_TAG_CLASS:
         return pyib_repr_of(value, tag);
 
+    case PYIB_TAG_BYTES:
+    case PYIB_TAG_ARRAY:
+    case PYIB_TAG_COMPLEX:
+    case PYIB_TAG_NUMPY_DTYPE:
+        return pyib_print_text_of(value, tag);
+
     /* Numbers, and anything without a rendering of its own. */
     default:
         return pyib_str_from_number(value);

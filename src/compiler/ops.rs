@@ -10,6 +10,7 @@ pub(crate) fn known_tag_of(info: StackValueInfo<'_>) -> Option<u64> {
 /// otherwise add. Mirrors the compile-time split above.
 pub(crate) fn emit_dynamic_add<'ctx>(
     state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
     lhs: RuntimeValue<'ctx>,
     rhs: RuntimeValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
@@ -57,6 +58,9 @@ pub(crate) fn emit_dynamic_add<'ctx>(
         tag_const(state, TAG_STRING),
         "add_rhs_is_string",
     ).map_err(builder_error)?;
+    let both_string = state.builder
+        .build_and(lhs_is_string, rhs_is_string, "add_both_string")
+        .map_err(builder_error)?;
     let either_string = state.builder
         .build_or(lhs_is_string, rhs_is_string, "add_either_string")
         .map_err(builder_error)?;
@@ -67,12 +71,19 @@ pub(crate) fn emit_dynamic_add<'ctx>(
         .build_xor(lhs_is_seq, rhs_is_seq, "add_one_seq")
         .map_err(builder_error)?;
 
-    // Strings first; then, among non-strings: both sequences concatenate, a
-    // sequence mixed with a scalar traps (the numeric path would `fadd` an
-    // id), and plain numbers add.
+    // Two strings concatenate, and a string with anything else is CPython's
+    // TypeError (the protocol, through `seq_mixed_bb`); then, among
+    // non-strings: both sequences concatenate, a sequence mixed with a scalar
+    // is the same TypeError (the numeric path would `fadd` an id), and
+    // everything else goes to the checked arithmetic.
+    let string_check_bb = state.context.append_basic_block(function, "add_string_check");
     let seq_check_bb = state.context.append_basic_block(function, "add_seq_check");
     state.builder
-        .build_conditional_branch(either_string, concat_bb, seq_check_bb)
+        .build_conditional_branch(both_string, concat_bb, string_check_bb)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(string_check_bb);
+    state.builder
+        .build_conditional_branch(either_string, seq_mixed_bb, seq_check_bb)
         .map_err(builder_error)?;
     state.builder.position_at_end(seq_check_bb);
     let seq_mixed_check_bb = state.context.append_basic_block(function, "add_seq_mixed_check");
@@ -117,13 +128,16 @@ pub(crate) fn emit_dynamic_add<'ctx>(
     state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
 
     state.builder.position_at_end(numeric_bb);
-    let sum = emit_checked_scalar_arithmetic(state, lhs, rhs, "+")?;
+    let sum = emit_checked_scalar_arithmetic(state, Some(unit), lhs, rhs, "+")?;
     state.builder.build_store(result_ptr, sum.payload()).map_err(builder_error)?;
     state.builder.build_store(result_tag_ptr, sum.tag()).map_err(builder_error)?;
     state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
 
     state.builder.position_at_end(seq_mixed_bb);
-    emit_trap(state, "pyib: cannot add a sequence and a non-sequence")?;
+    let refused = emit_protocol_binary_fallback(state, unit, lhs, rhs, "+")?;
+    state.builder.build_store(result_ptr, refused.payload()).map_err(builder_error)?;
+    state.builder.build_store(result_tag_ptr, refused.tag()).map_err(builder_error)?;
+    state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
 
     state.builder.position_at_end(after_bb);
     Ok(RuntimeValue::new(
@@ -164,8 +178,14 @@ fn emit_refuse_bigint_operands<'ctx>(
 /// Checked scalar +, - and *; all callers must preserve both returned fields.
 /// Integer operands are never rounded through float arithmetic. Promotion uses
 /// the original tagged operands, not a wrapped i64 or a rounded f64 result.
+///
+/// With a `unit`, operands that are not numbers at all go to the protocol
+/// (`pyib_value_binary_fallback`): CPython's TypeError, or a Counter result.
+/// Without one -- callers whose operands the lattice proved numeric -- that
+/// branch cannot be reached and traps.
 pub(crate) fn emit_checked_scalar_arithmetic<'ctx>(
     state: &mut CompilerState<'ctx>,
+    unit: Option<&mut UnitState<'ctx>>,
     lhs: RuntimeValue<'ctx>,
     rhs: RuntimeValue<'ctx>,
     symbol: &str,
@@ -266,7 +286,18 @@ pub(crate) fn emit_checked_scalar_arithmetic<'ctx>(
     let refuse = state.context.append_basic_block(function, "arith_bad_type");
     state.builder.build_conditional_branch(numeric, calculate, refuse).map_err(builder_error)?;
     state.builder.position_at_end(refuse);
-    emit_trap(state, &format!("pyib: unsupported scalar operands for {symbol}"))?;
+    let fallback = match unit {
+        Some(unit) => {
+            let value = emit_protocol_binary_fallback(state, unit, lhs, rhs, symbol)?;
+            let end = state.builder.get_insert_block().ok_or("missing fallback block")?;
+            state.builder.build_unconditional_branch(after).map_err(builder_error)?;
+            Some((value, end))
+        }
+        None => {
+            emit_trap(state, &format!("pyib: unsupported scalar operands for {symbol}"))?;
+            None
+        }
+    };
     state.builder.position_at_end(calculate);
     let float_payload = match op {
         BinOp::Add => state.builder.build_float_add(lhs.payload(), rhs.payload(), "arith_fadd"),
@@ -283,6 +314,10 @@ pub(crate) fn emit_checked_scalar_arithmetic<'ctx>(
     let tag = state.builder.build_phi(state.i32_type, "arith_result_tag").map_err(builder_error)?;
     tag.add_incoming(&[(&tag_const(state, TAG_INT), boxed_small), (&native_tag, native),
         (&tag_const(state, TAG_FLOAT), calculate)]);
+    if let Some((value, end)) = fallback {
+        payload.add_incoming(&[(&value.payload(), end)]);
+        tag.add_incoming(&[(&value.tag(), end)]);
+    }
     Ok(RuntimeValue::new(payload.as_basic_value().into_float_value(),
         tag.as_basic_value().into_int_value()))
 }
@@ -652,7 +687,7 @@ pub(crate) fn emit_binary_op<'ctx>(
     let lhs = emit_capi_scalar_operand(state, lhs)?;
     let rhs = emit_capi_scalar_operand(state, rhs)?;
 
-    // Bytes arithmetic is the protocol's (`pyib_value_bytes_binary`): a
+    // Bytes arithmetic is the protocol's (`pyib_value_binary_fallback`): a
     // settled bytes operand goes there outright, an unsettled one branches
     // there at runtime, and neither ever reaches arithmetic on list row ids.
     let constant = |value: StackValueInfo<'ctx>| {
@@ -660,7 +695,7 @@ pub(crate) fn emit_binary_op<'ctx>(
     };
     let (lhs_kind, rhs_kind) = (constant(lhs), constant(rhs));
     if lhs_kind == Some(TAG_BYTES) || rhs_kind == Some(TAG_BYTES) {
-        let result = emit_protocol_bytes_binary(state, unit, lhs.runtime, rhs.runtime, symbol)?;
+        let result = emit_protocol_binary_fallback(state, unit, lhs.runtime, rhs.runtime, symbol)?;
         return push_value(state, unit, result);
     }
     if lhs_kind.is_none() || rhs_kind.is_none() {
@@ -678,7 +713,7 @@ pub(crate) fn emit_binary_op<'ctx>(
                 emit_binary_op_from_stack(state, unit, instruction, symbol)?;
                 pop_value(state, unit)
             },
-            |state, unit| emit_protocol_bytes_binary(state, unit, lhs.runtime, rhs.runtime, symbol),
+            |state, unit| emit_protocol_binary_fallback(state, unit, lhs.runtime, rhs.runtime, symbol),
         )?;
         return push_value(state, unit, result);
     }
@@ -1066,7 +1101,7 @@ fn emit_operator_dunder<'ctx>(
         state.builder.position_at_end(hit_bb);
         match forward {
             OperandSide::Dunder(name) => arm(state, unit, name, lhs, rhs)?,
-            _ => emit_operand_refusal(state, symbol, operator_dunders(symbol).map(|(n, _)| n))?,
+            _ => emit_operand_refusal(state, unit, symbol, lhs.runtime, rhs.runtime)?,
         }
         state.builder.position_at_end(next_bb);
     }
@@ -1089,7 +1124,7 @@ fn emit_operator_dunder<'ctx>(
         state.builder.position_at_end(hit_bb);
         match reflected {
             OperandSide::Dunder(name) => arm(state, unit, name, rhs, lhs)?,
-            _ => emit_operand_refusal(state, symbol, operator_dunders(symbol).map(|(_, n)| n))?,
+            _ => emit_operand_refusal(state, unit, symbol, lhs.runtime, rhs.runtime)?,
         }
     } else {
         state
@@ -1135,24 +1170,21 @@ fn emit_operator_dunder<'ctx>(
     push_value(state, unit, RuntimeValue::new(value, tag))
 }
 
-/// An instance reached an operator no class in this program overloads.
-///
-/// CPython raises `TypeError: unsupported operand type(s)`; there is nothing to
-/// raise from here, so it says the same thing and exits. Naming the dunder is
-/// the point: it turns "the answer was 0.0" into "define __rmul__".
+/// An instance reached an operator no class in this program overloads:
+/// CPython's `TypeError: unsupported operand type(s) for +: 'A' and 'B'`,
+/// raised through the protocol, which names both classes.
 fn emit_operand_refusal<'ctx>(
     state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
     symbol: &str,
-    dunder: Option<&'static str>,
+    lhs: RuntimeValue<'ctx>,
+    rhs: RuntimeValue<'ctx>,
 ) -> Result<(), String> {
-    let operator = symbol.trim_end_matches('=');
-    let wanted = dunder.unwrap_or("the operator method");
-    emit_trap(
-        state,
-        &format!(
-            "pyib: unsupported operand type(s) for {operator}: no class here defines {wanted}"
-        ),
-    )
+    emit_protocol_binary_fallback(state, unit, lhs, rhs, symbol)?;
+    if !block_has_terminator(state) {
+        state.builder.build_unreachable().map_err(builder_error)?;
+    }
+    Ok(())
 }
 
 /// Shared by settled and dynamic operands; counts never reach an unchecked
@@ -1331,7 +1363,7 @@ fn emit_binary_op_settled<'ctx>(
     let both_numbers = numeric(lhs).is_some() && numeric(rhs).is_some();
     if both_numbers {
         if is_magnitude_growing_op(symbol) {
-            let out = emit_checked_scalar_arithmetic(state, lhs.runtime, rhs.runtime, symbol)?;
+            let out = emit_checked_scalar_arithmetic(state, Some(&mut *unit), lhs.runtime, rhs.runtime, symbol)?;
             return push_value(state, unit, out);
         }
         let tag = numeric_result_tag(
@@ -1430,6 +1462,28 @@ fn emit_binary_op_settled<'ctx>(
         return push_value(state, unit, value);
     }
 
+    // A str with something settled as another kind: CPython's TypeError,
+    // never a concatenation of the other side's payload as a string id.
+    if matches!(symbol, "+" | "+=")
+        && (known_or_const_tag(lhs, TAG_STRING) || known_or_const_tag(rhs, TAG_STRING))
+        && [lhs, rhs].iter().any(|side| {
+            known_tag_of(*side).is_some_and(|tag| {
+                matches!(tag, TAG_INT | TAG_FLOAT | TAG_BOOL | TAG_NONE | TAG_LIST | TAG_TUPLE
+                    | TAG_DICT | TAG_SET | TAG_BYTES | TAG_RANGE | TAG_ARRAY | TAG_COMPLEX | TAG_BIGINT)
+            })
+        })
+    {
+        let value = emit_protocol_binary_fallback(state, unit, lhs.runtime, rhs.runtime, symbol)?;
+        return push_value(state, unit, value);
+    }
+    // A str with something unsettled: the runtime decides.
+    if matches!(symbol, "+" | "+=")
+        && (known_or_const_tag(lhs, TAG_STRING) || known_or_const_tag(rhs, TAG_STRING))
+        && (known_tag_of(lhs).is_none() || known_tag_of(rhs).is_none())
+    {
+        let value = emit_dynamic_add(state, unit, lhs.runtime, rhs.runtime)?;
+        return push_value(state, unit, value);
+    }
     if matches!(symbol, "+" | "+=")
         && (known_or_const_tag(lhs, TAG_STRING) || known_or_const_tag(rhs, TAG_STRING))
     {
@@ -1454,7 +1508,7 @@ fn emit_binary_op_settled<'ctx>(
     if matches!(symbol, "+" | "+=")
         && (known_tag_of(lhs).is_none() || known_tag_of(rhs).is_none())
     {
-        let value = emit_dynamic_add(state, lhs.runtime, rhs.runtime)?;
+        let value = emit_dynamic_add(state, unit, lhs.runtime, rhs.runtime)?;
         return push_value(state, unit, value);
     }
 
@@ -1700,7 +1754,7 @@ fn emit_binary_op_settled<'ctx>(
         // range". The numeric path below this block is unreachable from here --
         // the block returns -- so it cannot be left to fall through to it.
         state.builder.position_at_end(numeric_calc_bb);
-        let product = emit_checked_scalar_arithmetic(state, lhs.runtime, rhs.runtime, symbol)?;
+        let product = emit_checked_scalar_arithmetic(state, Some(&mut *unit), lhs.runtime, rhs.runtime, symbol)?;
         state
             .builder
             .build_store(result_ptr, product.payload())
@@ -1756,7 +1810,7 @@ fn emit_binary_op_settled<'ctx>(
     }
 
     if is_magnitude_growing_op(symbol) {
-        let out = emit_checked_scalar_arithmetic(state, lhs.runtime, rhs.runtime, symbol)?;
+        let out = emit_checked_scalar_arithmetic(state, Some(&mut *unit), lhs.runtime, rhs.runtime, symbol)?;
         return push_value(state, unit, out);
     }
     let out = match symbol {
@@ -2063,6 +2117,9 @@ pub(crate) fn emit_contains_op<'ctx>(
             }
             emit_string_contains(state, container.runtime, needle)?
         }
+        Some(TAG_RANGE) | Some(TAG_ARRAY) => {
+            emit_protocol_contains(state, unit, container.runtime, needle)?
+        }
         // Not a container at all: the protocol raises CPython's TypeError.
         Some(TAG_NONE | TAG_INT | TAG_FLOAT | TAG_BOOL | TAG_BIGINT | TAG_COMPLEX | TAG_OBJECT) => {
             emit_protocol_contains_check(state, unit, container.runtime, needle)?;
@@ -2141,7 +2198,7 @@ pub(crate) fn emit_dict_contains<'ctx>(
 /// runtime dispatch on the tag, mirroring the fallback in `emit_binary_subscr`.
 pub(crate) fn emit_contains_dynamic<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
+    unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
     container: RuntimeValue<'ctx>,
     needle: RuntimeValue<'ctx>,
@@ -2255,7 +2312,7 @@ pub(crate) fn emit_contains_dynamic<'ctx>(
             .map_err(builder_error)?;
 
         state.builder.position_at_end(seq_bb);
-        let seq_bit = emit_sequence_contains(state, unit, container, needle)?;
+        let seq_bit = emit_sequence_or_protocol_contains(state, unit, container, needle)?;
         store_bit(state, seq_bit)?;
         state
             .builder
@@ -2267,7 +2324,7 @@ pub(crate) fn emit_contains_dynamic<'ctx>(
         let dict_bit = emit_dict_contains(state, unit, container, needle)?;
         store_bit(state, dict_bit)?;
     } else if state.uses_list {
-        let seq_bit = emit_sequence_contains(state, unit, container, needle)?;
+        let seq_bit = emit_sequence_or_protocol_contains(state, unit, container, needle)?;
         store_bit(state, seq_bit)?;
     } else {
         // Neither table exists, so the string branch above is the only one a

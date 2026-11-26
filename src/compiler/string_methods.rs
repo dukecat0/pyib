@@ -1092,6 +1092,7 @@ pub(crate) fn emit_string_method<'ctx>(
             // type) is materialised. Handing either payload over as a list
             // id read another table's row.
             let items = emit_iterable_as_list(state, unit, args[0])?;
+            emit_protocol_call(state, unit, "pyib_value_join_check", items)?;
             emit_string_join(state, unit, receiver, items)?
         }
         "replace" => {

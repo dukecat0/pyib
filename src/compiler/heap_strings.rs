@@ -614,8 +614,9 @@ pub(crate) fn emit_to_string<'ctx>(
         // define neither has no dispatch function and keeps the refusal.
         Some(TAG_OBJECT) => match emit_dunder_str(state, value.runtime)? {
             Some(text) => Ok(text),
-            None => Err("str() of an instance whose class defines no __str__".to_owned()),
+            None => emit_to_string_runtime(state, value.runtime),
         },
+        Some(TAG_BYTES) | Some(TAG_ARRAY) | Some(TAG_COMPLEX) => emit_to_string_runtime(state, value.runtime),
         Some(other) => Err(format!(
             "str() of a value with tag {other} is not supported"
         )),
