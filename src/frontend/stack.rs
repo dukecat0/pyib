@@ -1592,7 +1592,19 @@ impl<'a> Emitter<'a> {
                 self.number("COPY", 1);
                 self.store(&s.target)?;
             }
-            ast::Expr::Name(n) => self.load_name(n.id.as_str()),
+            ast::Expr::Name(n) => {
+                // A builtin used as a value (`sorted(xs, key=len)`): the
+                // bytecode bridge rewrites it into a lambda, and this frontend
+                // has no lambdas, so it declines and the JIT falls back.
+                let name = n.id.as_str();
+                let local = self.cells.contains(name)
+                    || self.unit.freevars.iter().any(|v| v == name)
+                    || (self.function && self.unit.varnames.iter().any(|v| v == name));
+                if !local && BUILTIN_VALUES.contains(&name) {
+                    return self.error(expr, format!("builtin '{name}' used as a value"));
+                }
+                self.load_name(name)
+            }
             ast::Expr::Attribute(a) => {
                 self.expr(&a.value)?;
                 self.emit("LOAD_ATTR", Some(0), json!(a.attr.as_str()), "");
@@ -1691,6 +1703,11 @@ impl<'a> Emitter<'a> {
                             self.expr(&a.value)?;
                             self.emit("LOAD_METHOD", Some(1), json!(a.attr.as_str()), "");
                         }
+                    }
+                    // A name as the callee is a call, never a builtin value.
+                    ast::Expr::Name(n) => {
+                        self.op("PUSH_NULL");
+                        self.load_name(n.id.as_str());
                     }
                     _ => {
                         self.op("PUSH_NULL");
@@ -2341,3 +2358,10 @@ mod tests {
         );
     }
 }
+
+/// Builtins the bytecode bridge turns into lambdas when they are used as
+/// values (`WrapBuiltinValues` in src/python_bridge.rs); kept in step with it.
+const BUILTIN_VALUES: &[&str] = &[
+    "len", "abs", "repr", "ord", "chr", "hex", "sorted", "reversed", "sum", "any", "all", "min",
+    "max", "round",
+];
