@@ -1639,6 +1639,26 @@ fn store_attr_receiver(instructions: &[PyInstruction], index: usize) -> Option<S
 ///
 /// The union runs over the MRO, because a subclass instance carries whatever the
 /// base's `__init__` sets on it.
+/// The hidden slot holding an instance's dynamically named attributes.
+pub(crate) const DYNAMIC_ATTRIBUTE_SLOT: &str = "$dict";
+/// The hidden slot listing an instance's attributes in first-assignment
+/// order, which is what `__dict__` iterates in.
+pub(crate) const ATTRIBUTE_ORDER_SLOT: &str = "$order";
+
+/// Whether the program names attributes at run time or reads `__dict__`.
+pub(crate) fn uses_dynamic_attributes(units: &[CodeUnit]) -> bool {
+    units.iter().any(|unit| {
+        unit.instructions.iter().any(|instr| match instr.opname.as_str() {
+            "LOAD_GLOBAL" | "LOAD_NAME" => matches!(
+                instr.argrepr.rsplit(' ').next().unwrap_or("").trim(),
+                "setattr" | "getattr" | "hasattr" | "delattr" | "vars"
+            ),
+            "LOAD_ATTR" | "LOAD_METHOD" => instr.argrepr.rsplit(' ').next().unwrap_or("").trim() == "__dict__",
+            _ => false,
+        })
+    })
+}
+
 pub(crate) fn assign_attribute_slots(
     units: &[CodeUnit],
     classes: &mut HashMap<String, ClassInfo>,
@@ -1687,6 +1707,14 @@ pub(crate) fn assign_attribute_slots(
                 }
             }
         }
+    }
+
+    // A program that names attributes at run time (`setattr(self, key, v)`)
+    // or reads `__dict__` gives every class one more slot, `$dict`: a dict of
+    // the attributes no slot was laid out for (`runtime/protocol.c`).
+    if uses_dynamic_attributes(units) {
+        floating.insert(DYNAMIC_ATTRIBUTE_SLOT.to_owned());
+        floating.insert(ATTRIBUTE_ORDER_SLOT.to_owned());
     }
 
     // Collected before any mutation, since the MRO walk reads the same map.
@@ -1904,8 +1932,19 @@ pub(crate) fn collect_function_defaults(units: &[CodeUnit]) -> HashMap<String, V
             else {
                 continue;
             };
+            // A closure's cells (`LOAD_CLOSURE ... BUILD_TUPLE n`, which a
+            // method calling `super()` has for `__class__`) sit between the
+            // defaults tuple and the code object.
+            let mut position = index.wrapping_sub(2);
+            if flags & 0x08 != 0 {
+                let Some(cells) = loads.get(position).filter(|i| i.opname == "BUILD_TUPLE") else {
+                    continue;
+                };
+                let count = cells.arg.and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+                position = position.wrapping_sub(1 + count);
+            }
             let Some(values) = loads
-                .get(index.wrapping_sub(2))
+                .get(position)
                 .and_then(|i| i.argval.as_array())
             else {
                 continue;

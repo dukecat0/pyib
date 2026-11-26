@@ -767,6 +767,9 @@ pub(crate) struct CompilerState<'ctx> {
     /// The program imports `collections`: a dict miss asks the row's kind
     /// (`runtime/collections.c`) before raising KeyError.
     pub(crate) uses_collections: bool,
+    /// The program names attributes at run time or reads `__dict__`: every
+    /// class has a `$dict` slot, and an attribute miss looks there.
+    pub(crate) uses_dynamic_attributes: bool,
     /// Class code of the exception in flight, or 0 when none is.
     pub(crate) exc_type_ptr: PointerValue<'ctx>,
     /// Instance id of the exception in flight. Read by the landing pad, which

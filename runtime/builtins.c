@@ -753,6 +753,8 @@ void pyib_fail_status(int32_t kind, const char *value_error, int32_t value_error
         fputs("IndexError", stderr);
     } else if (kind == -4) {
         fputs("KeyError", stderr);
+    } else if (kind == -5) {
+        fputs("AttributeError", stderr);
     } else {
         fwrite(value_error, 1, (size_t)value_error_length, stderr);
     }
@@ -885,4 +887,40 @@ double pyib_bytes_decode_utf8(double bytes, int32_t mode, int32_t *status, doubl
     double result = pyib_str_new(out, written);
     free(out);
     return result;
+}
+
+/* `issubclass(cls, base)`: `base` a class value or a tuple of them. Builtin
+ * identities compare by identity, with bool a subclass of int; user classes
+ * walk the bases table. */
+static bool subclass_of(double cls, double base) {
+    int32_t have = (int32_t)cls, want = (int32_t)base;
+    if (have == want) return true;
+    if (have == PYIB_TYPE_BOOL && want == PYIB_TYPE_INT) return true;
+    if (have >= PYIB_BUILTIN_TYPE_BASE) return false;
+    return class_has_base(have, want);
+}
+
+double pyib_issubclass(double cls, int32_t tag, double base, int32_t base_tag,
+                       int32_t *status, double *message) {
+    *status = 0;
+    if (tag != PYIB_TAG_CLASS) {
+        const char *text = "issubclass() arg 1 must be a class";
+        *status = -2;
+        *message = pyib_str_new(text, (int32_t)strlen(text));
+        return 0;
+    }
+    if (base_tag == PYIB_TAG_TUPLE) {
+        int32_t list = pyib_list_index(base);
+        for (int32_t i = 0; i < pyib_list_lengths[list]; i++) {
+            if (pyib_list_tag_ptrs[list][i] == PYIB_TAG_CLASS && subclass_of(cls, pyib_list_value_ptrs[list][i])) return 1;
+        }
+        return 0;
+    }
+    if (base_tag != PYIB_TAG_CLASS) {
+        const char *text = "issubclass() arg 2 must be a class, a tuple of classes, or a union";
+        *status = -2;
+        *message = pyib_str_new(text, (int32_t)strlen(text));
+        return 0;
+    }
+    return subclass_of(cls, base) ? 1 : 0;
 }

@@ -559,3 +559,389 @@ double pyib_value_join_check(double items, int32_t tag, int32_t *status, double 
     }
     return items;
 }
+
+/* ------------------------------------------------------- f(**kwargs) */
+
+/* A call's `**mapping`, bound at run time against a signature the compiler
+ * knows: the mapping is copied, each parameter takes its key out of the
+ * copy, and what is left over is the callee's own `**kwargs` -- or CPython's
+ * TypeError when it has none. `function` is the callee's display name
+ * (`C.__init__`), as CPython's messages spell it. */
+/* A str id's text, NUL-terminated in `out`: the table's buffers carry a
+ * length and need not end in NUL. */
+static const char *str_text(double id, char *out, size_t size) {
+    int32_t length = pyib_str_length(id);
+    if (length < 0) length = 0;
+    if ((size_t)length >= size) length = (int32_t)size - 1;
+    memcpy(out, pyib_str_buffer(id), (size_t)length);
+    out[length] = '\0';
+    return out;
+}
+
+double pyib_kwargs_copy(double mapping, int32_t tag, double function, int32_t *status, double *message) {
+    *status = 0;
+    if (tag != PYIB_TAG_DICT) {
+        char text[512], fname[160];
+        snprintf(text, sizeof text, "%s() argument after ** must be a mapping, not %s",
+                 str_text(function, fname, sizeof fname), pyib_type_name(mapping, tag));
+        fail(status, message, -2, text);
+        return 0;
+    }
+    int32_t id = pyib_dict_index(mapping);
+    for (int32_t i = 0; i < pyib_dict_lengths[id]; i++) {
+        if (pyib_dict_key_tags[id][i] != PYIB_TAG_STRING) {
+            fail(status, message, -2, "keywords must be strings");
+            return 0;
+        }
+    }
+    double copy = pyib_dict_new();
+    pyib_dict_update(copy, mapping);
+    return copy;
+}
+
+/* The value of `key` in the working copy, removed from it; `*out_tag` -1 when
+ * the key is absent. `mode` 1 (positional) and 3 (keyword-only) make an
+ * absent key the "missing argument" TypeError, and 2 makes a present one
+ * "multiple values". */
+double pyib_kwargs_take(double copy, double key, double function, int32_t mode,
+                        int32_t *out_tag, int32_t *status, double *message) {
+    *status = 0;
+    int32_t id = pyib_dict_index(copy);
+    int32_t found = pyib_dict_find(copy, key, PYIB_TAG_STRING);
+    char text[512], fname[160], kname[160];
+    if (found < 0) {
+        *out_tag = -1;
+        if (mode == 1 || mode == 3) {
+            snprintf(text, sizeof text, "%s() missing 1 required %s argument: '%s'",
+                     str_text(function, fname, sizeof fname), mode == 1 ? "positional" : "keyword-only",
+                     str_text(key, kname, sizeof kname));
+            fail(status, message, -2, text);
+        }
+        return 0;
+    }
+    if (mode == 2) {
+        snprintf(text, sizeof text, "%s() got multiple values for argument '%s'",
+                 str_text(function, fname, sizeof fname), str_text(key, kname, sizeof kname));
+        fail(status, message, -2, text);
+        *out_tag = -1;
+        return 0;
+    }
+    double value = pyib_dict_values[id][found];
+    *out_tag = pyib_dict_value_tags[id][found];
+    pyib_dict_remove_at(copy, found);
+    return value;
+}
+
+/* Leftover keys when the callee takes no `**kwargs`. */
+double pyib_kwargs_finish(double copy, int32_t tag, double function, int32_t *status, double *message) {
+    *status = 0;
+    (void)tag;
+    int32_t id = pyib_dict_index(copy);
+    if (pyib_dict_lengths[id] == 0) return 0;
+    char text[512], fname[160], kname[160];
+    snprintf(text, sizeof text, "%s() got an unexpected keyword argument '%s'",
+             str_text(function, fname, sizeof fname), str_text(pyib_dict_key_values[id][0], kname, sizeof kname));
+    fail(status, message, -2, text);
+    return 0;
+}
+
+/* `{**source}` / `f(**source)` merging into `dict`: a dict's entries, or
+ * CPython's TypeError for anything that is not a mapping. */
+double pyib_dict_merge(double dict, double source, int32_t tag, int32_t *status, double *message) {
+    *status = 0;
+    if (tag != PYIB_TAG_DICT) {
+        fail_type(status, message, "'%s' object is not a mapping", source, tag);
+        return 0;
+    }
+    pyib_dict_update(dict, source);
+    return 0;
+}
+
+/* --------------------------------------------------- attributes by name */
+
+/* Each class's attribute slot names (its layout, as the compiler assigned
+ * it) and the order `__dict__` lists them in -- CPython's insertion order as
+ * far as the compiler can see it, the `__init__` chain's assignments first.
+ * Registered at start-up, like the class names above. */
+static const char *const **slot_names;
+static const int32_t **slot_orders;
+static int32_t *slot_counts;
+static int32_t slot_capacity;
+
+void pyib_register_class_slots(int32_t index, int32_t count, const char *const *names,
+                               const int32_t *order) {
+    if (index < 0) return;
+    if (index >= slot_capacity) {
+        int32_t capacity = slot_capacity ? slot_capacity : 16;
+        while (capacity <= index) capacity *= 2;
+        slot_names = realloc(slot_names, (size_t)capacity * sizeof *slot_names);
+        slot_orders = realloc(slot_orders, (size_t)capacity * sizeof *slot_orders);
+        slot_counts = realloc(slot_counts, (size_t)capacity * sizeof *slot_counts);
+        if (!slot_names || !slot_orders || !slot_counts) {
+            fprintf(stderr, "pyib: out of memory registering attributes\n");
+            exit(1);
+        }
+        for (int32_t i = slot_capacity; i < capacity; i++) {
+            slot_names[i] = NULL; slot_orders[i] = NULL; slot_counts[i] = 0;
+        }
+        slot_capacity = capacity;
+    }
+    slot_names[index] = names;
+    slot_orders[index] = order;
+    slot_counts[index] = count;
+}
+
+static int32_t slot_named(int32_t class_index, const char *name, int32_t length) {
+    if (class_index < 0 || class_index >= slot_capacity) return -1;
+    for (int32_t i = 0; i < slot_counts[class_index]; i++) {
+        const char *candidate = slot_names[class_index][i];
+        if ((int32_t)strlen(candidate) == length && memcmp(candidate, name, (size_t)length) == 0) return i;
+    }
+    return -1;
+}
+
+/* The instance's slot row, or -1 for a value that is not an instance. */
+static int32_t instance_slots(double value, int32_t tag, int32_t *class_index) {
+    if (tag != PYIB_TAG_OBJECT) return -1;
+    int32_t row = pyib_id_index_checked(value, "object", pyib_next_object_id, pyib_object_gens);
+    *class_index = pyib_object_class[row];
+    return pyib_slots_index(pyib_object_attrs[row]);
+}
+
+/* The `$dict` of dynamically named attributes, created on first use when
+ * `create`; NAN when the class has no such slot or it is still empty. */
+static double dynamic_dict(int32_t slots, int32_t class_index, bool create) {
+    int32_t at = slot_named(class_index, "$dict", 5);
+    if (at < 0) return NAN;
+    if (pyib_slot_tags[slots][at] == PYIB_TAG_DICT) return pyib_slot_values[slots][at];
+    if (!create) return NAN;
+    double dict = pyib_dict_new();
+    pyib_slot_values[slots][at] = dict;
+    pyib_slot_tags[slots][at] = PYIB_TAG_DICT;
+    return dict;
+}
+
+/* Record a first assignment in `$order`: a slot's index, or a `$dict` name. */
+static void note_assignment(int32_t slots, int32_t class_index, double item, int32_t item_tag) {
+    int32_t at = slot_named(class_index, "$order", 6);
+    if (at < 0) return;
+    if (pyib_slot_tags[slots][at] != PYIB_TAG_LIST) {
+        pyib_slot_values[slots][at] = pyib_list_new();
+        pyib_slot_tags[slots][at] = PYIB_TAG_LIST;
+    }
+    pyib_list_append(pyib_slot_values[slots][at], item, item_tag);
+}
+
+/* Called by an attribute store about to fill slot `at` for the first time. */
+void pyib_object_note_slot(double object, int32_t at) {
+    int32_t class_index = -1;
+    int32_t slots = instance_slots(object, PYIB_TAG_OBJECT, &class_index);
+    if (slots >= 0) note_assignment(slots, class_index, at, PYIB_TAG_INT);
+}
+
+static void attribute_error(int32_t *status, double *message, double value, int32_t tag, double name) {
+    char text[256], nbuf[160];
+    snprintf(text, sizeof text, "'%s' object has no attribute '%s'", pyib_type_name(value, tag),
+             str_text(name, nbuf, sizeof nbuf));
+    fail(status, message, -5, text);
+}
+
+/* `getattr(obj, name[, default])` for an instance attribute named at run
+ * time: its slot, then its `$dict`, then the default or AttributeError.
+ * (Class attributes, methods and properties by a run-time name are not
+ * found here; a literal name never reaches this.) */
+double pyib_object_getattr(double value, int32_t tag, double name, int32_t name_tag, int32_t has_default,
+                           double fallback, int32_t fallback_tag, int32_t *out_tag,
+                           int32_t *status, double *message) {
+    *status = 0;
+    *out_tag = PYIB_TAG_NONE;
+    if (name_tag != PYIB_TAG_STRING) {
+        fail_type(status, message, "attribute name must be string, not '%s'", name, name_tag);
+        return 0;
+    }
+    int32_t class_index = -1;
+    int32_t slots = instance_slots(value, tag, &class_index);
+    if (slots >= 0) {
+        int32_t at = slot_named(class_index, pyib_str_buffer(name), pyib_str_length(name));
+        if (at >= 0 && pyib_slot_tags[slots][at] != PYIB_TAG_UNSET) {
+            *out_tag = pyib_slot_tags[slots][at];
+            return pyib_slot_values[slots][at];
+        }
+        double dict = dynamic_dict(slots, class_index, false);
+        if (!isnan(dict)) {
+            int32_t found = pyib_dict_find(dict, name, PYIB_TAG_STRING);
+            if (found >= 0) {
+                int32_t id = pyib_dict_index(dict);
+                *out_tag = pyib_dict_value_tags[id][found];
+                return pyib_dict_values[id][found];
+            }
+        }
+    }
+    if (has_default) {
+        *out_tag = fallback_tag;
+        return fallback;
+    }
+    attribute_error(status, message, value, tag, name);
+    return 0;
+}
+
+/* `setattr(obj, name, value)` with a run-time name: the slot when the class
+ * laid one out for it, the `$dict` otherwise. */
+double pyib_object_setattr(double object, int32_t tag, double name, int32_t name_tag, double value,
+                           int32_t value_tag, int32_t *status, double *message) {
+    *status = 0;
+    if (name_tag != PYIB_TAG_STRING) {
+        fail_type(status, message, "attribute name must be string, not '%s'", name, name_tag);
+        return 0;
+    }
+    int32_t class_index = -1;
+    int32_t slots = instance_slots(object, tag, &class_index);
+    if (slots < 0) {
+        char text[256];
+        snprintf(text, sizeof text, "setting an attribute on a '%s' is not supported", pyib_type_name(object, tag));
+        fail(status, message, -5, text);
+        return 0;
+    }
+    int32_t at = slot_named(class_index, pyib_str_buffer(name), pyib_str_length(name));
+    if (at >= 0) {
+        if (pyib_slot_tags[slots][at] == PYIB_TAG_UNSET) note_assignment(slots, class_index, at, PYIB_TAG_INT);
+        pyib_slot_values[slots][at] = value;
+        pyib_slot_tags[slots][at] = value_tag;
+        return 0;
+    }
+    double dict = dynamic_dict(slots, class_index, true);
+    if (isnan(dict)) {
+        attribute_error(status, message, object, tag, name);
+        return 0;
+    }
+    if (pyib_dict_find(dict, name, PYIB_TAG_STRING) < 0) note_assignment(slots, class_index, name, PYIB_TAG_STRING);
+    pyib_dict_store(dict, name, PYIB_TAG_STRING, value, value_tag);
+    return 0;
+}
+
+/* `hasattr(obj, name)` with a run-time name. */
+double pyib_object_hasattr(double value, int32_t tag, double name, int32_t name_tag) {
+    int32_t out_tag, status = 0;
+    double message = 0;
+    pyib_object_getattr(value, tag, name, name_tag, 0, 0, PYIB_TAG_NONE, &out_tag, &status, &message);
+    return status == 0 ? 1 : 0;
+}
+
+/* `obj.__dict__`: a fresh dict of the attributes that are set, slots in the
+ * registered order and then the dynamically named ones. (A copy: writing to
+ * it does not write the instance.) */
+double pyib_object_dict(double value, int32_t tag, int32_t *status, double *message) {
+    *status = 0;
+    int32_t class_index = -1;
+    int32_t slots = instance_slots(value, tag, &class_index);
+    if (slots < 0) {
+        fail_type(status, message, "'%s' object has no attribute '__dict__'", value, tag);
+        return 0;
+    }
+    double out = pyib_dict_new();
+    int32_t count = class_index < slot_capacity ? slot_counts[class_index] : 0;
+    double dynamic = dynamic_dict(slots, class_index, false);
+    /* First-assignment order, as recorded; then anything set some other way. */
+    int32_t order_at = slot_named(class_index, "$order", 6);
+    if (order_at >= 0 && pyib_slot_tags[slots][order_at] == PYIB_TAG_LIST) {
+        int32_t list = pyib_list_index(pyib_slot_values[slots][order_at]);
+        for (int32_t k = 0; k < pyib_list_lengths[list]; k++) {
+            double item = pyib_list_value_ptrs[list][k];
+            if (pyib_list_tag_ptrs[list][k] == PYIB_TAG_INT) {
+                int32_t at = (int32_t)item;
+                if (pyib_slot_tags[slots][at] == PYIB_TAG_UNSET) continue;
+                const char *name = slot_names[class_index][at];
+                double key = pyib_str_new(name, (int32_t)strlen(name));
+                pyib_dict_store(out, key, PYIB_TAG_STRING, pyib_slot_values[slots][at], pyib_slot_tags[slots][at]);
+            } else if (!isnan(dynamic)) {
+                int32_t found = pyib_dict_find(dynamic, item, PYIB_TAG_STRING);
+                if (found < 0) continue;
+                int32_t id = pyib_dict_index(dynamic);
+                pyib_dict_store(out, item, PYIB_TAG_STRING, pyib_dict_values[id][found], pyib_dict_value_tags[id][found]);
+            }
+        }
+    }
+    for (int32_t k = 0; k < count; k++) {
+        int32_t at = slot_orders[class_index] ? slot_orders[class_index][k] : k;
+        const char *name = slot_names[class_index][at];
+        if (name[0] == '$' || pyib_slot_tags[slots][at] == PYIB_TAG_UNSET) continue;
+        double key = pyib_str_new(name, (int32_t)strlen(name));
+        if (pyib_dict_find(out, key, PYIB_TAG_STRING) >= 0) continue;
+        pyib_dict_store(out, key, PYIB_TAG_STRING, pyib_slot_values[slots][at], pyib_slot_tags[slots][at]);
+    }
+    if (!isnan(dynamic)) pyib_dict_update(out, dynamic);
+    return out;
+}
+
+/* ------------------------------------------------------- f(*args) */
+
+/* Element `index` of a call's `*args` tuple, `*out_tag` -1 when the tuple
+ * is shorter. */
+double pyib_args_take(double tuple, int32_t index, int32_t *out_tag) {
+    int32_t list = pyib_list_index(tuple);
+    if (index < 0 || index >= pyib_list_lengths[list]) { *out_tag = -1; return 0; }
+    *out_tag = pyib_list_tag_ptrs[list][index];
+    return pyib_list_value_ptrs[list][index];
+}
+
+/* The `*args` tuple must be a sequence: anything iterable becomes a tuple
+ * (CPython's "argument after * must be an iterable" otherwise). */
+double pyib_args_tuple(double value, int32_t tag, double function, int32_t *status, double *message) {
+    *status = 0;
+    if (tag == PYIB_TAG_TUPLE || tag == PYIB_TAG_LIST) return value;
+    int32_t inner = 0;
+    double items = pyib_value_iter_list(value, tag, &inner, message);
+    if (inner != 0) {
+        char text[256], fname[160];
+        snprintf(text, sizeof text, "%s() argument after * must be an iterable, not %s",
+                 str_text(function, fname, sizeof fname), pyib_type_name(value, tag));
+        fail(status, message, -2, text);
+        return 0;
+    }
+    return items;
+}
+
+/* The elements from `from` on, as a tuple: the callee's own `*args`. */
+double pyib_args_rest(double tuple, int32_t from) {
+    int32_t list = pyib_list_index(tuple);
+    double out = pyib_list_new();
+    for (int32_t i = from < 0 ? 0 : from; i < pyib_list_lengths[list]; i++) {
+        pyib_list_append(out, pyib_list_value_ptrs[list][i], pyib_list_tag_ptrs[list][i]);
+    }
+    return pyib_tuple_finish(out);
+}
+
+/* More positional arguments than the callee has room for (and no `*args`). */
+double pyib_args_count_check(double tuple, int32_t room, int32_t limit, int32_t explicit_count,
+                             double function, int32_t *status, double *message) {
+    *status = 0;
+    int32_t length = pyib_list_lengths[pyib_list_index(tuple)];
+    if (length <= room) return 0;
+    char text[256], fname[160];
+    int32_t given = explicit_count + length;
+    snprintf(text, sizeof text, "%s() takes %d positional argument%s but %d %s given",
+             str_text(function, fname, sizeof fname), limit, limit == 1 ? "" : "s", given,
+             given == 1 ? "was" : "were");
+    fail(status, message, -2, text);
+    return 0;
+}
+
+/* One parameter's sources: `tuple_tag`/`dict_tag` are -1 when that source
+ * did not supply it. Both is "multiple values"; neither, with no default, is
+ * "missing" (`kind` 1 positional, 3 keyword-only). */
+double pyib_bind_check(int32_t tuple_tag, int32_t dict_tag, int32_t has_default, int32_t kind,
+                       double function, double key, int32_t *status, double *message) {
+    *status = 0;
+    char text[512], fname[160], kname[160];
+    if (tuple_tag != -1 && dict_tag != -1) {
+        snprintf(text, sizeof text, "%s() got multiple values for argument '%s'",
+                 str_text(function, fname, sizeof fname), str_text(key, kname, sizeof kname));
+        fail(status, message, -2, text);
+    } else if (tuple_tag == -1 && dict_tag == -1 && !has_default) {
+        snprintf(text, sizeof text, "%s() missing 1 required %s argument: '%s'",
+                 str_text(function, fname, sizeof fname), kind == 1 ? "positional" : "keyword-only",
+                 str_text(key, kname, sizeof kname));
+        fail(status, message, -2, text);
+    }
+    return 0;
+}

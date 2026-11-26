@@ -36,6 +36,17 @@ pub(crate) fn call_binds(
     let vararg = state.function_varargs.get(name);
     let kwarg = state.function_kwargs.get(name);
     let kw_names = kw_names.unwrap_or(&[]);
+    // `*sequence`/`**mapping` (passed last): any parameter may come from
+    // them, so only the explicit arguments are checked here; the rest is the
+    // run time's.
+    let mut star = false;
+    let mut kw_names = kw_names;
+    let mut argc = argc;
+    while kw_names.last().is_some_and(|last| last == "**" || last == "*") {
+        star = true;
+        kw_names = &kw_names[..kw_names.len() - 1];
+        argc -= 1;
+    }
     let Some(positional) = argc.checked_sub(kw_names.len()) else {
         return false;
     };
@@ -67,7 +78,7 @@ pub(crate) fn call_binds(
     filled
         .iter()
         .enumerate()
-        .all(|(index, filled)| *filled || (index >= first_defaulted && index < positional_limit)
+        .all(|(index, filled)| *filled || star || (index >= first_defaulted && index < positional_limit)
             || state.function_keyword_defaults.get(name).is_some_and(|names| names.contains(&params[index])))
 }
 
@@ -82,7 +93,7 @@ pub(crate) fn call_binds(
 /// than a silently wrong call.
 pub(crate) fn bind_call_arguments<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
+    unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
     name: &str,
     args: &[StackValueInfo<'ctx>],
@@ -96,6 +107,25 @@ pub(crate) fn bind_call_arguments<'ctx>(
     let vararg = state.function_varargs.get(name).cloned();
     let kwarg = state.function_kwargs.get(name).cloned();
     let kw_names = kw_names.unwrap_or(&[]);
+    // `f(*sequence, **mapping)` whose parts only the run time knows: the
+    // lowerer passes them last, under the names "*" and "**" (in that order),
+    // and they are bound against this signature at run time below.
+    let (kw_names, args, star_mapping) = match kw_names.last() {
+        Some(last) if last == "**" => (
+            &kw_names[..kw_names.len() - 1],
+            &args[..args.len() - 1],
+            args.last().map(|arg| arg.runtime),
+        ),
+        _ => (kw_names, args, None),
+    };
+    let (kw_names, args, star_tuple) = match kw_names.last() {
+        Some(last) if last == "*" => (
+            &kw_names[..kw_names.len() - 1],
+            &args[..args.len() - 1],
+            args.last().map(|arg| arg.runtime),
+        ),
+        _ => (kw_names, args, None),
+    };
     let positional_count = args.len() - kw_names.len();
     let positional_limit = state.function_positional_counts.get(name).copied().unwrap_or(params.len());
     let posonly = state.function_posonly_counts.get(name).copied().unwrap_or(0);
@@ -148,52 +178,119 @@ pub(crate) fn bind_call_arguments<'ctx>(
         (None, None) => 0,
     };
     let first_defaulted = positional_limit.saturating_sub(default_count);
+    let defaults = ParamDefaults { name, params: &params, positional_limit, first_defaulted, const_defaults: &const_defaults };
+
+    // The run-time sources, parameter by parameter: the `*` tuple's next
+    // element, the `**` mapping's key, then the default -- with CPython's
+    // TypeErrors for a value supplied twice, a missing argument, too many
+    // positionals and keys no parameter takes. What is left over is `*args`
+    // and `**kwargs`.
+    let mut leftover = None;
+    let mut tuple_value = None;
+    if star_mapping.is_some() || star_tuple.is_some() {
+        let display = emit_text_value(state, name.rsplit(':').next().unwrap_or(name))?;
+        let qualified = emit_text_value(state, &name.replacen(':', ".", 1))?;
+        let tuple = match star_tuple {
+            Some(sequence) => Some(emit_kwargs_call(state, unit, instruction, "pyib_args_tuple",
+                &[sequence.payload().into(), sequence.tag().into(), qualified.payload().into()])?),
+            None => None,
+        };
+        let copy = match star_mapping {
+            Some(mapping) => Some(emit_kwargs_call(state, unit, instruction, "pyib_kwargs_copy",
+                &[mapping.payload().into(), mapping.tag().into(), qualified.payload().into()])?),
+            None => None,
+        };
+        let absent = state.i32_type.const_int(u32::MAX as u64, false);
+        for index in 0..params.len() {
+            let key = emit_text_value(state, &params[index])?;
+            if slots[index].is_some() {
+                if let Some(copy) = copy.filter(|_| index >= posonly) {
+                    emit_kwargs_take(state, unit, instruction, copy, key, display, 2)?;
+                }
+                continue;
+            }
+            let from_tuple = match tuple {
+                Some(tuple) if index >= positional_count && index < positional_limit => {
+                    let tag_slot = entry_alloca(state, state.i32_type, "arg_tag_slot")?;
+                    let offset = state.i32_type.const_int((index - positional_count) as u64, false);
+                    let payload = state.builder.build_call(state.rt.get("pyib_args_take"),
+                        &[tuple.into(), offset.into(), tag_slot.into()], "arg_taken")
+                        .map_err(builder_error)?.try_as_basic_value().basic()
+                        .ok_or("pyib_args_take returned void")?.into_float_value();
+                    let tag = state.builder.build_load(state.i32_type, tag_slot, "arg_taken_tag")
+                        .map_err(builder_error)?.into_int_value();
+                    Some(RuntimeValue::new(payload, tag))
+                }
+                _ => None,
+            };
+            let from_dict = match copy {
+                Some(copy) if index >= posonly => Some(emit_kwargs_take(state, unit, instruction, copy, key, display, 0)?),
+                _ => None,
+            };
+            if from_tuple.is_none() && from_dict.is_none() {
+                continue;
+            }
+            let fallback = emit_parameter_default(state, unit, instruction, &defaults, index)?;
+            let kind = if index < positional_limit { 1 } else { 3 };
+            emit_kwargs_call(state, unit, instruction, "pyib_bind_check", &[
+                from_tuple.map_or(absent, |v| v.tag()).into(),
+                from_dict.map_or(absent, |v| v.tag()).into(),
+                state.i32_type.const_int(u64::from(fallback.is_some()), false).into(),
+                state.i32_type.const_int(kind, false).into(),
+                display.payload().into(),
+                key.payload().into(),
+            ])?;
+            // Last source first, so the first present one wins the selects.
+            let mut value = fallback.unwrap_or_else(|| none_value(state));
+            for source in [from_dict, from_tuple].into_iter().flatten() {
+                let missing = state.builder.build_int_compare(inkwell::IntPredicate::EQ, source.tag(), absent, "arg_absent")
+                    .map_err(builder_error)?;
+                let payload = state.builder.build_select(missing, value.payload(), source.payload(), "arg_value")
+                    .map_err(builder_error)?.into_float_value();
+                let tag = state.builder.build_select(missing, value.tag(), source.tag(), "arg_tag")
+                    .map_err(builder_error)?.into_int_value();
+                value = RuntimeValue::new(payload, tag);
+            }
+            slots[index] = Some(value);
+        }
+        if let Some(tuple) = tuple {
+            let room = positional_limit.saturating_sub(positional_count);
+            if vararg.is_none() {
+                emit_kwargs_call(state, unit, instruction, "pyib_args_count_check", &[
+                    tuple.into(),
+                    state.i32_type.const_int(room as u64, false).into(),
+                    state.i32_type.const_int(positional_limit as u64, false).into(),
+                    state.i32_type.const_int(positional_count as u64, false).into(),
+                    display.payload().into(),
+                ])?;
+            }
+            tuple_value = Some((tuple, room));
+        }
+        if let Some(copy) = copy {
+            if kwarg.is_none() {
+                emit_kwargs_call(state, unit, instruction, "pyib_kwargs_finish",
+                    &[copy.into(), tag_const(state, TAG_DICT).into(), display.payload().into()])?;
+            }
+            leftover = Some(copy);
+        }
+    }
 
     let mut bound = Vec::with_capacity(params.len() + 1);
     for (index, slot) in slots.into_iter().enumerate() {
         match slot {
             Some(value) => bound.push(value),
-            None if state.function_method_defaults.get(name).is_some_and(|defaults| defaults.contains_key(&params[index])) => {
-                let global = &state.function_method_defaults[name][&params[index]];
-                let (payload, tag) = state.module_globals.get(global).copied()
-                    .ok_or_else(|| error_at(instruction, format!("method default '{global}' has no native storage")))?;
-                let payload = state.builder.build_load(state.f64_type, payload, "method_default").map_err(builder_error)?.into_float_value();
-                let tag = state.builder.build_load(state.i32_type, tag, "method_default_tag").map_err(builder_error)?.into_int_value();
-                bound.push(RuntimeValue::new(payload, tag));
-            }
-            None if index >= first_defaulted && index < positional_limit => match &const_defaults {
-                Some(values) => {
-                    bound.push(const_json_runtime_value(
-                        state,
-                        instruction,
-                        &values[index - first_defaulted],
-                    )?);
-                }
+            None => match emit_parameter_default(state, unit, instruction, &defaults, index)? {
+                Some(value) => bound.push(value),
                 None => {
-                    bound.push(emit_runtime_default(
-                        state,
-                        unit,
+                    return Err(error_at(
                         instruction,
-                        name,
-                        index - first_defaulted,
-                    )?);
+                        format!(
+                            "function '{name}' is missing a value for parameter '{}'",
+                            params[index]
+                        ),
+                    ));
                 }
             },
-            None if index >= positional_limit && state.function_keyword_defaults.get(name)
-                .is_some_and(|names| names.contains(&params[index])) => {
-                let dictionary = emit_default_component(state, unit, instruction, name, 1, TAG_DICT)?;
-                let key = runtime_string_value(state, string_id(state, &params[index])?)?;
-                bound.push(emit_plain_dict_load_key(state, unit, dictionary, key, Some(instruction))?);
-            }
-            None => {
-                return Err(error_at(
-                    instruction,
-                    format!(
-                        "function '{name}' is missing a value for parameter '{}'",
-                        params[index]
-                    ),
-                ));
-            }
         }
     }
 
@@ -207,17 +304,34 @@ pub(crate) fn bind_call_arguments<'ctx>(
             .skip(positional_limit.min(positional_count))
             .map(|arg| arg.runtime)
             .collect::<Vec<_>>();
-        bound.push(emit_build_tuple_value(state, unit, &extra)?);
+        match tuple_value {
+            // The `*` tuple's elements past the named parameters.
+            Some((tuple, room)) if extra.is_empty() => {
+                let rest = state.builder.build_call(state.rt.get("pyib_args_rest"),
+                    &[tuple.into(), state.i32_type.const_int(room as u64, false).into()], "args_rest")
+                    .map_err(builder_error)?.try_as_basic_value().basic()
+                    .ok_or("pyib_args_rest returned void")?.into_float_value();
+                bound.push(RuntimeValue::new(rest, tag_const(state, TAG_TUPLE)));
+            }
+            Some(_) => {
+                return Err(error_at(instruction, format!(
+                    "function '{name}': extra positional arguments before a *sequence are not supported")));
+            }
+            None => bound.push(emit_build_tuple_value(state, unit, &extra)?),
+        }
     }
     if kwarg.is_some() {
-        let dict_payload = state
-            .builder
-            .build_call(state.rt.get("pyib_dict_new"), &[], "kwargs_dict")
-            .map_err(builder_error)?
-            .try_as_basic_value()
-            .basic()
-            .ok_or_else(|| "pyib_dict_new returned void".to_owned())?
-            .into_float_value();
+        let dict_payload = match leftover {
+            Some(copy) => copy,
+            None => state
+                .builder
+                .build_call(state.rt.get("pyib_dict_new"), &[], "kwargs_dict")
+                .map_err(builder_error)?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| "pyib_dict_new returned void".to_owned())?
+                .into_float_value(),
+        };
         let dict = RuntimeValue::new(dict_payload, tag_const(state, TAG_DICT));
         for (k, v) in extra_kwargs {
             let key_id = string_id(state, &k)? as f64;
@@ -243,6 +357,108 @@ pub(crate) fn bind_call_arguments<'ctx>(
         bound.push(dict);
     }
     Ok(bound)
+}
+
+/// A str built at run time from `text`, for a name the string table was not
+/// collected with (a callee's display name, a parameter name).
+fn emit_text_value<'ctx>(state: &mut CompilerState<'ctx>, text: &str) -> Result<RuntimeValue<'ctx>, String> {
+    let global = state.builder.build_global_string_ptr(text, "kwargs_text").map_err(builder_error)?;
+    let payload = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_str_new"),
+            &[global.as_pointer_value().into(), state.i32_type.const_int(text.len() as u64, false).into()],
+            "kwargs_text_value",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or("pyib_str_new returned void")?
+        .into_float_value();
+    Ok(RuntimeValue::new(payload, tag_const(state, TAG_STRING)))
+}
+
+/// What `bind_call_arguments` needs to find a parameter's default.
+struct ParamDefaults<'a> {
+    name: &'a str,
+    params: &'a [String],
+    positional_limit: usize,
+    first_defaulted: usize,
+    const_defaults: &'a Option<Vec<serde_json::Value>>,
+}
+
+/// The default of parameter `index`, or `None` when it has none.
+fn emit_parameter_default<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    instruction: &PyInstruction,
+    defaults: &ParamDefaults<'_>,
+    index: usize,
+) -> Result<Option<RuntimeValue<'ctx>>, String> {
+    let ParamDefaults { name, params, positional_limit, first_defaulted, const_defaults } = *defaults;
+    if let Some(global) = state.function_method_defaults.get(name).and_then(|d| d.get(&params[index])).cloned() {
+        let (payload, tag) = state.module_globals.get(&global).copied()
+            .ok_or_else(|| error_at(instruction, format!("method default '{global}' has no native storage")))?;
+        let payload = state.builder.build_load(state.f64_type, payload, "method_default").map_err(builder_error)?.into_float_value();
+        let tag = state.builder.build_load(state.i32_type, tag, "method_default_tag").map_err(builder_error)?.into_int_value();
+        return Ok(Some(RuntimeValue::new(payload, tag)));
+    }
+    if index >= first_defaulted && index < positional_limit {
+        return Ok(Some(match const_defaults {
+            Some(values) => const_json_runtime_value(state, instruction, &values[index - first_defaulted])?,
+            None => emit_runtime_default(state, unit, instruction, name, index - first_defaulted)?,
+        }));
+    }
+    if index >= positional_limit
+        && state.function_keyword_defaults.get(name).is_some_and(|names| names.contains(&params[index]))
+    {
+        let dictionary = emit_default_component(state, unit, instruction, name, 1, TAG_DICT)?;
+        let key = runtime_string_value(state, string_id(state, &params[index])?)?;
+        return Ok(Some(emit_plain_dict_load_key(state, unit, dictionary, key, Some(instruction))?));
+    }
+    Ok(None)
+}
+
+/// `name(args..., &status, &message)` for the `**mapping` helpers.
+fn emit_kwargs_call<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    name: &str,
+    args: &[inkwell::values::BasicMetadataValueEnum<'ctx>],
+) -> Result<FloatValue<'ctx>, String> {
+    let status = entry_alloca(state, state.i32_type, "kwargs_status")?;
+    let message = entry_alloca(state, state.f64_type, "kwargs_message")?;
+    let mut call_args = args.to_vec();
+    call_args.extend([inkwell::values::BasicMetadataValueEnum::from(status), message.into()]);
+    let result = state.builder.build_call(state.rt.get(name), &call_args, "kwargs")
+        .map_err(builder_error)?.try_as_basic_value().basic()
+        .ok_or_else(|| format!("{name} returned void"))?.into_float_value();
+    let code = state.builder.build_load(state.i32_type, status, "kwargs_status_value")
+        .map_err(builder_error)?.into_int_value();
+    emit_negative_status_raise(state, unit, instruction, code, message, "TypeError")?;
+    Ok(result)
+}
+
+/// Take `key` out of the working copy: `mode` 0 may be absent (tag -1), 1 is
+/// required, 2 must be absent (the parameter is already bound).
+fn emit_kwargs_take<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    copy: FloatValue<'ctx>,
+    key: RuntimeValue<'ctx>,
+    display: RuntimeValue<'ctx>,
+    mode: u64,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let tag_slot = entry_alloca(state, state.i32_type, "kwarg_tag_slot")?;
+    let payload = emit_kwargs_call(state, unit, instruction, "pyib_kwargs_take", &[
+        copy.into(), key.payload().into(), display.payload().into(),
+        state.i32_type.const_int(mode, false).into(), tag_slot.into(),
+    ])?;
+    let tag = state.builder.build_load(state.i32_type, tag_slot, "kwarg_taken_tag")
+        .map_err(builder_error)?.into_int_value();
+    Ok(RuntimeValue::new(payload, tag))
 }
 
 /// The `offset`-th default of `name`, read out of the function-defaults table
@@ -550,7 +766,7 @@ fn emit_untyped_list_subscript<'ctx>(
             emit_list_load_index(state, unit, container, list_index)
                 .map_err(|msg| error_at(instruction, msg))
         },
-        |state, unit| emit_protocol_getitem(state, unit, container, index),
+        |state, unit| emit_subscript_fallback(state, unit, container, index),
     )
 }
 
@@ -602,7 +818,7 @@ pub(crate) fn emit_binary_subscr<'ctx>(
             push_value(state, unit, value)
         }
         Some(tag) if PROTOCOL_SUBSCRIPT_TAGS.contains(&tag) => {
-            let value = emit_protocol_getitem(state, unit, container.runtime, index)?;
+            let value = emit_subscript_fallback(state, unit, container.runtime, index)?;
             push_value(state, unit, value)
         }
         Some(_) => {

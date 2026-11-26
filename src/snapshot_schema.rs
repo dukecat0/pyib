@@ -1,7 +1,7 @@
 // The snapshot schema: instruction kinds and their field layout. `SCHEMA`
 // identifies this layout in each snapshot header; change it with the layout.
 use super::*;
-pub const SCHEMA: &str = "28140cddb880b8fcb5dfbc700cc21df4a66700c4144e5477ae8ce2b648d534bb";
+pub const SCHEMA: &str = "6cf77123742d5d2606899e4407e805442dee867f6c0b94da1f813c1ac1fbd02a";
 pub const INST_KINDS: usize = 57;
 #[cfg(feature = "compact-ir")]
 pub const INST_NAMES: [&str; INST_KINDS] = ["Const", "Bin", "Un", "Cmp", "LoadLocal", "StoreLocal", "LoadGlobal", "CheckBound", "StoreGlobal", "MakeFunction", "CallSuper", "MakeClosure", "BindClosure", "FunctionRef", "GetAttr", "SetAttr", "Construct", "ClassRef", "Subscript", "Slice", "IndexTuple", "SetSubscript", "SetSlice", "BuildSeq", "BuildConstKeyMap", "BuildMap", "BuildSet", "SetAdd", "SetUpdate", "ListExtend", "ListAppend", "MakeRange", "GetIter", "CallMethod", "CallStatic", "CallValue", "ContextExit", "CallStar", "MakeGenerator", "SetSent", "SentValue", "CallBuiltin", "FormatValue", "Import", "ModuleMember", "CallStdlib", "ImportFrom", "Catch", "ExcClass", "MakeExc", "SetCause", "Raise", "Reraise", "ExcPush", "ExcMatches", "ExcHandled", "BuildString"];
@@ -210,6 +210,11 @@ Self::Input => { w.push(33);  },
 Self::Next => { w.push(34);  },
 Self::Bytes => { w.push(35);  },
 Self::Type => { w.push(36);  },
+Self::GetAttr => { w.push(37);  },
+Self::SetAttr => { w.push(38);  },
+Self::HasAttr => { w.push(39);  },
+Self::IsSubclass => { w.push(40);  },
+Self::Iter => { w.push(41);  },
 } Ok(()) }
 fn get(r: &mut Reader) -> Result<Self, Error> { Ok(match r.byte()? {
 0 => Self::Print,
@@ -249,6 +254,11 @@ fn get(r: &mut Reader) -> Result<Self, Error> { Ok(match r.byte()? {
 34 => Self::Next,
 35 => Self::Bytes,
 36 => Self::Type,
+37 => Self::GetAttr,
+38 => Self::SetAttr,
+39 => Self::HasAttr,
+40 => Self::IsSubclass,
+41 => Self::Iter,
 _ => return Err(Error::Tag), }) }
 fn skip(r: &mut Reader) -> Result<(), Error> { match r.byte()? {
 0 => {  },
@@ -288,6 +298,11 @@ fn skip(r: &mut Reader) -> Result<(), Error> { match r.byte()? {
 34 => {  },
 35 => {  },
 36 => {  },
+37 => {  },
+38 => {  },
+39 => {  },
+40 => {  },
+41 => {  },
 _ => return Err(Error::Tag), } Ok(()) }
 }
 impl Wire for Tag {
@@ -803,6 +818,11 @@ Builtin::Input,
 Builtin::Next,
 Builtin::Bytes,
 Builtin::Type,
+Builtin::GetAttr,
+Builtin::SetAttr,
+Builtin::HasAttr,
+Builtin::IsSubclass,
+Builtin::Iter,
 ] }
 #[cfg(test)]
 pub fn samples_tag()->Vec<Tag> { vec![

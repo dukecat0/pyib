@@ -156,6 +156,10 @@ double pyib_array_tril(double packed, int64_t k);
 double pyib_array_argsort(double packed, bool axis_given, int64_t axis);
 double pyib_numpy_argsort(double value, int32_t tag, double axis, int32_t axis_tag);
 double pyib_numpy_index_operand(double value, int32_t tag, int32_t *out_tag);
+double pyib_array_round(double packed, int64_t decimals);
+double pyib_array_fancy_index(double packed, double index_packed, char *error, size_t error_size);
+double pyib_numpy_fancy_index(double value, double index, int32_t index_tag, int32_t *status, double *message);
+double pyib_numpy_round(double value, int32_t tag, double decimals, int32_t decimals_tag);
 /* axis=MAX_NDIM means flatten for concatenate; dtype=-1 means infer.
  * casting codes: no, equiv, safe, same_kind, unsafe. Inputs are packed ids. */
 double pyib_array_join(int32_t count, const double *inputs, int32_t axis, bool stack, int32_t dtype, double out, int32_t casting);

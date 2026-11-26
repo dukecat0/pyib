@@ -81,7 +81,8 @@ and [backend setup](../DESIGN.md#numpy).
   and `re.ASCII`; lookahead is supported, while backreferences and
   lookbehind are refused by name rather than approximated), and
   `json.loads`/`json.load` (CPython 3.12's decoder: the same values, numbers
-  and error messages, raised as ValueError; no `json.dumps` yet), and
+  and error messages, raised as ValueError) and `json.dumps` (`indent`,
+  `sort_keys`, `ensure_ascii`, `separators`), and
   `collections.defaultdict`/`Counter`/`OrderedDict` (misses, reprs, `type()`,
   `most_common`/`update`/`subtract`/`total`/`elements`, `move_to_end`,
   `popitem(last=)`; a defaultdict factory may be a builtin type, a class or

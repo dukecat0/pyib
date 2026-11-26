@@ -845,6 +845,11 @@ fn builtin_tag(builtin: Builtin) -> Tag {
         Builtin::Complex => Tag::Complex,
             Builtin::Next => Tag::Top,
             Builtin::Type => Tag::Class,
+            Builtin::GetAttr => Tag::Top,
+            Builtin::SetAttr => Tag::None,
+            Builtin::HasAttr => Tag::Bool,
+            Builtin::IsSubclass => Tag::Bool,
+            Builtin::Iter => Tag::List,
     }
 }
 

@@ -936,6 +936,8 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "BINARY_SUBSCR"
             | "BUILD_SLICE"
             | "CALL_FUNCTION_EX"
+            | "DICT_MERGE"
+            | "DICT_UPDATE"
             | "STORE_SUBSCR"
             | "BUILD_CONST_KEY_MAP"
             | "LOAD_BUILD_CLASS"
@@ -3495,12 +3497,81 @@ fn lower_inst(
             });
             lowering.push(dst);
         }
-        // `f(*xs)`. Bit 0 of the oparg means a keyword mapping came too, which
-        // pyib does not model.
-        "CALL_FUNCTION_EX" => {
-            if instruction.arg.is_some_and(|flags| flags & 1 != 0) {
-                return Err(lowering.refuse(Some(instruction), "**kwargs unpacking"));
+        // `{**a, **b}` and the mapping a `f(**kw)` call builds: an update of
+        // the dict `arg` slots down. (CPython's DICT_MERGE also refuses a key
+        // twice; that TypeError is not modelled.)
+        "DICT_MERGE" | "DICT_UPDATE" => {
+            let depth = instruction
+                .arg
+                .and_then(|value| usize::try_from(value).ok())
+                .unwrap_or(1);
+            let source = lowering.pop(instruction)?;
+            if lowering.stack.len() < depth {
+                return Err(lowering.refuse(Some(instruction), "DICT_MERGE has no dict"));
             }
+            let dict = lowering.stack[lowering.stack.len() - depth];
+            let dst = lowering.func.new_value();
+            lowering.func.block_mut(block).insts.push(Inst::CallMethod {
+                dst,
+                obj: dict,
+                name: "$merge".to_owned(),
+                args: vec![source],
+                kwnames: Vec::new(),
+                generator: false,
+            });
+        }
+        // `f(*xs, **kw)` with a keyword mapping: the positional part must be
+        // a sequence whose elements are known here, and the call is lowered as
+        // the ordinary `CALL` it is equivalent to, with the mapping passed
+        // last under the keyword name "**" -- bound against the callee's
+        // signature at run time (`bind_call_arguments`).
+        // A positional sequence only the run time knows goes in as "*" the
+        // same way, unless it is the plain `f(*xs)` the `CallStar` below
+        // already serves.
+        "CALL_FUNCTION_EX"
+            if instruction.arg.is_some_and(|flags| flags & 1 != 0)
+                || !matches!(
+                    lowering.callees.last().map(|pending| &pending.callee),
+                    Some(Callee::Stdlib(_) | Callee::Static(_))
+                ) =>
+        {
+            let mapping = match instruction.arg.is_some_and(|flags| flags & 1 != 0) {
+                true => Some(lowering.pop(instruction)?),
+                false => None,
+            };
+            let positional = lowering.pop(instruction)?;
+            let mut names = Vec::new();
+            let mut count = 0;
+            match known_sequence_items(lowering, block, positional) {
+                Some(items) => {
+                    count += items.len();
+                    lowering.stack.extend(items);
+                }
+                None => {
+                    count += 1;
+                    lowering.stack.push(positional);
+                    names.push("*".to_owned());
+                }
+            }
+            if let Some(mapping) = mapping {
+                count += 1;
+                lowering.stack.push(mapping);
+                names.push("**".to_owned());
+            }
+            if !names.is_empty() {
+                lowering.pending_kwnames = Some(names);
+            }
+            let call = PyInstruction {
+                opname: "CALL".to_owned(),
+                arg: Some(count as i64),
+                argval: serde_json::json!(count),
+                argrepr: String::new(),
+                offset: instruction.offset,
+            };
+            return lower_inst(lowering, &call, block);
+        }
+        // `f(*xs)`.
+        "CALL_FUNCTION_EX" => {
             let sequence = lowering.pop(instruction)?;
             let Some(callee) = lowering.pop_callee() else {
                 return Err(lowering.refuse(Some(instruction), "a star call with no callee"));
@@ -4369,6 +4440,26 @@ fn lower_inst(
                     let generator = lowering.symbols.is_generator_method(&name);
                     Inst::CallMethod { dst, obj, name, args, kwnames, generator }
                 }
+                Callee::Builtin(builtin @ (Builtin::GetAttr | Builtin::SetAttr | Builtin::HasAttr))
+                    if args.len() >= 2 && const_str_value(lowering, args[1]).is_some() =>
+                {
+                    // A literal attribute name is an ordinary attribute access:
+                    // properties, methods and class attributes resolve the way
+                    // `obj.name` does. `getattr` with a default and `hasattr`
+                    // keep the run-time path unless a class defines the name.
+                    let name = const_str_value(lowering, args[1]).expect("checked above");
+                    let member = lowering.symbols.is_class_member(&name);
+                    match (builtin, args.len()) {
+                        (Builtin::GetAttr, 2) => Inst::GetAttr { dst, obj: args[0], name },
+                        (Builtin::GetAttr, 3) if member => Inst::GetAttr { dst, obj: args[0], name },
+                        (Builtin::SetAttr, 3) => {
+                            lowering.func.block_mut(block).insts.push(Inst::SetAttr { obj: args[0], name, val: args[2] });
+                            Inst::Const { dst, value: Const::None }
+                        }
+                        (Builtin::HasAttr, 2) if member => Inst::Const { dst, value: Const::Bool(true) },
+                        _ => Inst::CallBuiltin { dst, builtin, args, key: None, reverse: None, sep: None, end: None },
+                    }
+                }
                 Callee::Builtin(builtin) => {
                     let mut args = args;
                     if args.is_empty() {
@@ -4450,4 +4541,58 @@ fn lower_inst(
         }
     }
     Ok(())
+}
+
+/// The elements of a positional tuple a `CALL_FUNCTION_EX` hands over, when
+/// they are known at this point: a constant tuple (each element re-emitted as
+/// its own constant), a built tuple, or a built list converted to one with no
+/// `*` extension in between. `None` for a sequence only the run time knows.
+fn known_sequence_items(
+    lowering: &mut Lowering<'_>,
+    block: BlockId,
+    value: ValueId,
+) -> Option<Vec<ValueId>> {
+    let definition = lowering
+        .func
+        .blocks
+        .iter()
+        .flat_map(|block| &block.insts)
+        .find(|inst| inst.defined_value() == Some(value))
+        .cloned()?;
+    match definition {
+        Inst::Const { value: Const::Tuple(items), .. } => Some(
+            items
+                .into_iter()
+                .map(|item| {
+                    let dst = lowering.func.new_value();
+                    lowering.func.block_mut(block).insts.push(Inst::Const { dst, value: item });
+                    dst
+                })
+                .collect(),
+        ),
+        Inst::BuildSeq { items, tuple: true, .. } => Some(items),
+        Inst::CallBuiltin { builtin: Builtin::Tuple, args, .. } if args.len() == 1 => {
+            let list = args[0];
+            let extended = lowering.func.blocks.iter().flat_map(|block| &block.insts).any(|inst| {
+                matches!(inst, Inst::ListExtend { list: target, .. } | Inst::ListAppend { list: target, .. }
+                    if *target == list)
+            });
+            if extended {
+                return None;
+            }
+            match lowering.func.blocks.iter().flat_map(|block| &block.insts).find(|inst| inst.defined_value() == Some(list))? {
+                Inst::BuildSeq { items, tuple: false, .. } => Some(items.clone()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The text of a value that is a str constant, if it is one.
+fn const_str_value(lowering: &Lowering<'_>, value: ValueId) -> Option<String> {
+    lowering.func.blocks.iter().flat_map(|block| &block.insts).find_map(|inst| match inst {
+        Inst::Const { dst, value: Const::Str(text) } if *dst == value => Some(text.clone()),
+        _ => None,
+    })
 }

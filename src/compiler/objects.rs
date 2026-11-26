@@ -428,16 +428,17 @@ pub(crate) fn emit_attr_slot_table<'ctx>(
     Ok(ptr)
 }
 
-/// The slot holding `name` on `object`, trapping when its class has none.
-///
-/// Leaves the builder in the block where the slot is known good, so callers can
-/// go straight on to indexing with it.
-pub(crate) fn emit_attr_slot<'ctx>(
+/// The slot of `name` on `object`'s class -- or, when its class has none,
+/// a branch to `miss` when given (the run-time lookup of a program with
+/// dynamically named attributes) or CPython's AttributeError. Leaves the
+/// builder where the slot is known good.
+pub(crate) fn emit_attr_slot_or<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     name: &str,
     object: RuntimeValue<'ctx>,
     label: &str,
+    miss: Option<inkwell::basic_block::BasicBlock<'ctx>>,
 ) -> Result<IntValue<'ctx>, String> {
     let function = state
         .builder
@@ -483,18 +484,19 @@ pub(crate) fn emit_attr_slot<'ctx>(
         .build_conditional_branch(has_slot, ok_bb, miss_bb)
         .map_err(builder_error)?;
 
-    // CPython raises AttributeError; there is no exception to raise from here,
-    // so exit non-zero -- the same answer the dict miss gave.
+    // CPython's AttributeError -- or the caller's run-time lookup.
     state.builder.position_at_end(miss_bb);
-    state
-        .builder
-        .build_call(
-            state.exit_fn,
-            &[state.i32_type.const_int(1, false).into()],
-            &format!("{label}_slot_miss_exit"),
-        )
-        .map_err(builder_error)?;
-    state.builder.build_unreachable().map_err(builder_error)?;
+    match miss {
+        Some(target) => {
+            state.builder.build_unconditional_branch(target).map_err(builder_error)?;
+        }
+        None => {
+            emit_missing_object_attribute(state, unit)?;
+            if !block_has_terminator(state) {
+                state.builder.build_unreachable().map_err(builder_error)?;
+            }
+        }
+    }
 
     state.builder.position_at_end(ok_bb);
     Ok(slot)
@@ -2020,7 +2022,7 @@ fn store_call_result<'ctx>(
 /// normal call does. Returns the `{payload, tag}` pair.
 pub(crate) fn emit_direct_call<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
+    unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
     qualname: &str,
     args: &[StackValueInfo<'ctx>],
@@ -2299,6 +2301,11 @@ pub(crate) fn emit_object_load_attr<'ctx>(
     name: &str,
     object: RuntimeValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
+    // `obj.__dict__`: a fresh dict of the instance's attributes.
+    if name == "__dict__" {
+        let dict = emit_attribute_call(state, unit, "pyib_object_dict", &[object.payload().into(), object.tag().into()])?;
+        return Ok(RuntimeValue::new(dict, tag_const(state, TAG_DICT)));
+    }
     // The receiver's tag is usually unknown here, so this path can be reached
     // with something that is not an instance at all -- a Path returned from a
     // function, say. Indexing the object tables with that payload reads far out
@@ -2472,7 +2479,10 @@ pub(crate) fn emit_object_load_attr<'ctx>(
         // through `pyib_deep_equal`, making one attribute read cost a string compare
         // per attribute the instance had. `emit_attr_slot` traps when the receiver's
         // class has no such attribute.
-        let index = emit_attr_slot(state, unit, name, object, "attr")?;
+        let dynamic_bb = state
+            .uses_dynamic_attributes
+            .then(|| state.context.append_basic_block(function, "attr_dynamic"));
+        let index = emit_attr_slot_or(state, unit, name, object, "attr", dynamic_bb)?;
         let value_ptr = emit_slot_value_ptr(state, slots_id, index)?;
         let tag_ptr = emit_slot_tag_ptr(state, slots_id, index)?;
         let tag = state
@@ -2502,6 +2512,39 @@ pub(crate) fn emit_object_load_attr<'ctx>(
             .map_err(builder_error)?;
 
         state.builder.position_at_end(missing_bb);
+        if let Some(dynamic_bb) = dynamic_bb {
+            // Not in a slot: perhaps set by name (`setattr`), in `$dict`.
+            state.builder.build_unconditional_branch(dynamic_bb).map_err(builder_error)?;
+            let after_bb = state.context.append_basic_block(function, "attr_after");
+            let value_slot = entry_alloca(state, state.f64_type, "attr_dynamic_value")?;
+            let tag_slot = entry_alloca(state, state.i32_type, "attr_dynamic_tag")?;
+            state.builder.position_at_end(found_bb);
+            let found = state.builder.build_load(state.f64_type, value_ptr, "attr_value").map_err(builder_error)?;
+            state.builder.build_store(value_slot, found).map_err(builder_error)?;
+            state.builder.build_store(tag_slot, tag).map_err(builder_error)?;
+            state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+            state.builder.position_at_end(dynamic_bb);
+            let text = state.builder.build_global_string_ptr(name, "attr_name_text").map_err(builder_error)?;
+            let name_value = state.builder.build_call(state.rt.get("pyib_str_new"), &[
+                text.as_pointer_value().into(), state.i32_type.const_int(name.len() as u64, false).into(),
+            ], "attr_name").map_err(builder_error)?.try_as_basic_value().basic()
+                .ok_or("pyib_str_new returned void")?.into_float_value();
+            let out_tag = entry_alloca(state, state.i32_type, "attr_dynamic_out_tag")?;
+            let none = none_value(state);
+            let payload = emit_attribute_call(state, unit, "pyib_object_getattr", &[
+                object.payload().into(), object.tag().into(), name_value.into(), tag_const(state, TAG_STRING).into(),
+                state.i32_type.const_zero().into(), none.payload().into(), none.tag().into(), out_tag.into(),
+            ])?;
+            let dynamic_tag = state.builder.build_load(state.i32_type, out_tag, "attr_dynamic_tag_value")
+                .map_err(builder_error)?.into_int_value();
+            state.builder.build_store(value_slot, payload).map_err(builder_error)?;
+            state.builder.build_store(tag_slot, dynamic_tag).map_err(builder_error)?;
+            state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+            state.builder.position_at_end(after_bb);
+            let payload = state.builder.build_load(state.f64_type, value_slot, "attr_result").map_err(builder_error)?.into_float_value();
+            let tag = state.builder.build_load(state.i32_type, tag_slot, "attr_result_tag").map_err(builder_error)?.into_int_value();
+            return Ok(RuntimeValue::new(payload, tag));
+        }
         if state.runtime_method_names.contains(name) {
             let class = emit_object_class(state, unit, object)?;
             emit_refuse_runtime_method_value(state, class, name)?;
@@ -2739,9 +2782,32 @@ fn emit_store_plain_attr<'ctx>(
     // probe-then-append `emit_dict_store_key` does.
     let slots_payload = emit_object_slots(state, unit, object.runtime)?;
     let slots_id = emit_id_index(state, slots_payload, "slots_id")?;
-    let index = emit_attr_slot(state, unit, &name, object.runtime, "attr_store")?;
+    // A class with no slot for `name`, in a program with dynamically named
+    // attributes: the store goes to the instance's `$dict` by name.
+    let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
+        .ok_or("missing function for attribute assignment")?;
+    let dynamic_bb = state
+        .uses_dynamic_attributes
+        .then(|| state.context.append_basic_block(function, "attr_store_dynamic"));
+    let index = emit_attr_slot_or(state, unit, &name, object.runtime, "attr_store", dynamic_bb)?;
     let value_ptr = emit_slot_value_ptr(state, slots_id, index)?;
     let tag_ptr = emit_slot_tag_ptr(state, slots_id, index)?;
+    if state.uses_dynamic_attributes {
+        // A first assignment goes on the instance's `$order`, which is what
+        // `__dict__` lists in (CPython's insertion order).
+        let old = state.builder.build_load(state.i32_type, tag_ptr, "attr_store_old_tag")
+            .map_err(builder_error)?.into_int_value();
+        let first = state.builder.build_int_compare(inkwell::IntPredicate::EQ, old,
+            tag_const(state, TAG_UNSET), "attr_store_first").map_err(builder_error)?;
+        let note_bb = state.context.append_basic_block(function, "attr_store_note");
+        let write_bb = state.context.append_basic_block(function, "attr_store_write");
+        state.builder.build_conditional_branch(first, note_bb, write_bb).map_err(builder_error)?;
+        state.builder.position_at_end(note_bb);
+        state.builder.build_call(state.rt.get("pyib_object_note_slot"),
+            &[object.runtime.payload().into(), index.into()], "").map_err(builder_error)?;
+        state.builder.build_unconditional_branch(write_bb).map_err(builder_error)?;
+        state.builder.position_at_end(write_bb);
+    }
     state
         .builder
         .build_store(value_ptr, value.payload())
@@ -2750,6 +2816,22 @@ fn emit_store_plain_attr<'ctx>(
         .builder
         .build_store(tag_ptr, value.tag())
         .map_err(builder_error)?;
+    if let Some(dynamic_bb) = dynamic_bb {
+        let after_bb = state.context.append_basic_block(function, "attr_store_after");
+        state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+        state.builder.position_at_end(dynamic_bb);
+        let text = state.builder.build_global_string_ptr(&name, "attr_name_text").map_err(builder_error)?;
+        let name_value = state.builder.build_call(state.rt.get("pyib_str_new"), &[
+            text.as_pointer_value().into(), state.i32_type.const_int(name.len() as u64, false).into(),
+        ], "attr_name").map_err(builder_error)?.try_as_basic_value().basic()
+            .ok_or("pyib_str_new returned void")?.into_float_value();
+        emit_attribute_call(state, unit, "pyib_object_setattr", &[
+            object.runtime.payload().into(), object.runtime.tag().into(), name_value.into(),
+            tag_const(state, TAG_STRING).into(), value.payload().into(), value.tag().into(),
+        ])?;
+        state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+        state.builder.position_at_end(after_bb);
+    }
     Ok(())
 }
 

@@ -380,6 +380,34 @@ knows user class names (`pyib_register_class_name`, called once per class at
 start-up), so messages and the default `repr` name the class:
 `<__main__.Thing object at 0x...>`.
 
+#### Calls with `*sequence` / `**mapping`
+
+`f(*args, **kwargs)` whose sequence or mapping only the run time knows is
+lowered as the ordinary call it is equivalent to, with the two values passed
+last under the keyword names `"*"` and `"**"`. `bind_call_arguments` binds
+them against the callee's signature at run time. For each parameter not bound
+explicitly, it takes the tuple's next element, then the mapping's key, then the
+default. Leftovers go to the callee's `*args`/`**kwargs`. CPython's TypeErrors
+(too many positionals, multiple values, a missing argument, an unexpected
+keyword) are raised from `runtime/protocol.c`. Every callee shape the compiler
+already binds (functions, methods, `super()`, constructors, values) gets this
+for free. `DICT_MERGE` (`{**a}`, and the mapping a `**` call builds) is a dict
+update that raises "'X' object is not a mapping".
+
+#### Attributes named at run time
+
+Instances keep their attributes in slots the compiler lays out from
+`STORE_ATTR`. A program that uses `setattr`/`getattr`/`hasattr` or reads
+`__dict__` gives every class two hidden slots:
+- `$dict` holds attributes whose names have no slot.
+- `$order` lists first assignments, so `__dict__` comes out in CPython's
+  insertion order.
+
+Each class's slot names are registered at start-up so a run-time name finds its
+slot. A literal name (`getattr(obj, "x")`) lowers to an ordinary attribute
+access, so properties, methods and class attributes resolve as `obj.x` does. An
+attribute miss raises AttributeError, where it used to exit silently.
+
 `collections.defaultdict`, `Counter` and `OrderedDict` are dict rows with a
 kind beside them (`runtime/collections.c`): table, hashing, iteration and
 every dict method stay the dict's own. In a program that imports
@@ -1602,13 +1630,16 @@ keepdims sum divided by the count, the deviations, their squares, a second sum,
 a division by `count - ddof` -- in float64 for integer input and float32 for
 float16, so it rounds exactly as NumPy does. `where(cond)` (nonzero),
 `argmax(out=)` and `var(dtype=/out=/where=)` are refused by name.
+`round`/`around` (and `ndarray.round`) are NumPy's `rint(a * 10**d) / 10**d`.
+Indexing with an integer array or list gathers along axis 0, and a boolean mask
+selects (`a[a > 0]`); both are copies, as in NumPy, with its IndexError
+messages. `np.ndarray` is a class value for `isinstance`.
 `argsort` (`axis`, default -1, or `None` to flatten) is a stable merge sort
 with NaN last. Every `kind` sorts stably: NumPy leaves the order of equal
 elements unspecified for its default quicksort, so on ties the two can differ,
 while `kind="stable"` matches exactly. `np.nan`, `np.inf`, `np.pi` and `np.e`
 are float constants. A 0-d integer array used as an index (`a[np.argmax(a)]`)
-is the int it holds; a boolean mask or an index array is still refused, at run
-time when the compiler cannot tell it from a 0-d array. The shared ufunc traversal supplies `out`, `where`,
+is the int it holds. The shared ufunc traversal supplies `out`, `where`,
 broadcasting and overlap protection. Python scalars follow weak promotion:
 float16 arrays with Python numbers retain float16; Python integers outside
 int8 bounds are refused. Strong int64/float16 operands promote to float64.

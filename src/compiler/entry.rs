@@ -1374,6 +1374,7 @@ fn compile_units_inner<'ctx>(
         object_class_ptr,
         object_attrs_ptr,
         uses_exceptions,
+        uses_dynamic_attributes: uses_dynamic_attributes(units),
         uses_collections: units.iter().any(|unit| {
             unit.instructions.iter().any(|instr| {
                 instr.opname == "IMPORT_NAME" && instr.argval.as_str() == Some("collections")
@@ -1805,6 +1806,48 @@ fn compile_units_inner<'ctx>(
                 "",
             )
             .map_err(builder_error)?;
+    }
+    // Each class's attribute slot names and `__dict__` order, for attributes
+    // named at run time (`getattr`/`setattr`/`hasattr`/`__dict__`).
+    if uses_dynamic_attributes(units) {
+        let mut rows: Vec<(u64, String)> =
+            state.classes.iter().map(|(qual, info)| (info.index, qual.clone())).collect();
+        rows.sort();
+        let ptr_type = state.context.ptr_type(inkwell::AddressSpace::default());
+        for (index, qual) in rows {
+            let slots = state.classes[&qual].attr_slots.clone();
+            let mut names = Vec::with_capacity(slots.len());
+            for slot in &slots {
+                names.push(
+                    state.builder.build_global_string_ptr(slot, "slot_name_text").map_err(builder_error)?.as_pointer_value(),
+                );
+            }
+            let order = dict_order(units, &state.classes, &qual, &slots);
+            let names_array = ptr_type.const_array(&names);
+            let names_global = state.module.add_global(names_array.get_type(), None, "pyib_slot_names");
+            names_global.set_linkage(Linkage::Internal);
+            names_global.set_constant(true);
+            names_global.set_initializer(&names_array);
+            let order_values: Vec<_> = order.iter().map(|at| state.i32_type.const_int(*at as u64, false)).collect();
+            let order_array = state.i32_type.const_array(&order_values);
+            let order_global = state.module.add_global(order_array.get_type(), None, "pyib_slot_order");
+            order_global.set_linkage(Linkage::Internal);
+            order_global.set_constant(true);
+            order_global.set_initializer(&order_array);
+            state
+                .builder
+                .build_call(
+                    state.rt.get("pyib_register_class_slots"),
+                    &[
+                        state.i32_type.const_int(index, false).into(),
+                        state.i32_type.const_int(slots.len() as u64, false).into(),
+                        names_global.as_pointer_value().into(),
+                        order_global.as_pointer_value().into(),
+                    ],
+                    "",
+                )
+                .map_err(builder_error)?;
+        }
     }
     // Before any module body runs, so a collection at the first safepoint
     // already sees every root.
@@ -2269,4 +2312,60 @@ pub(crate) fn emit_trap<'ctx>(
         .map_err(builder_error)?;
     state.builder.build_unreachable().map_err(builder_error)?;
     Ok(())
+}
+
+/// The order `__dict__` lists `class`'s slots in: CPython's insertion order as
+/// far as the code shows it -- the attributes the `__init__` chain assigns, in
+/// the order it assigns them, following `super().__init__` into the next class
+/// of the MRO -- then every other slot in layout order.
+fn dict_order(
+    units: &[CodeUnit],
+    classes: &HashMap<String, ClassInfo>,
+    class: &str,
+    slots: &[String],
+) -> Vec<usize> {
+    fn walk(units: &[CodeUnit], classes: &HashMap<String, ClassInfo>, mro: &[String], out: &mut Vec<String>, depth: usize) {
+        if depth > 32 {
+            return;
+        }
+        let Some(position) = mro
+            .iter()
+            .position(|name| classes.get(name).is_some_and(|info| info.methods.contains_key("__init__")))
+        else {
+            return;
+        };
+        let unit_name = format!("{}.__init__", mro[position]);
+        let Some(unit) = units.iter().find(|unit| unit.name == unit_name) else {
+            return;
+        };
+        for instruction in &unit.instructions {
+            let last = instruction.argrepr.rsplit(' ').next().unwrap_or("").trim();
+            match instruction.opname.as_str() {
+                "STORE_ATTR" => {
+                    if let Some(name) = extract_name(instruction) {
+                        if !out.contains(&name) {
+                            out.push(name);
+                        }
+                    }
+                }
+                "LOAD_SUPER_ATTR" | "LOAD_ATTR" | "LOAD_METHOD" if last == "__init__" => {
+                    walk(units, classes, &mro[position + 1..], out, depth + 1);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mro = mro_over(classes, class);
+    let mut assigned = Vec::new();
+    walk(units, classes, &mro, &mut assigned, 0);
+    let mut order: Vec<usize> = assigned
+        .iter()
+        .filter_map(|name| slots.iter().position(|slot| slot == name))
+        .collect();
+    for index in 0..slots.len() {
+        if !order.contains(&index) {
+            order.push(index);
+        }
+    }
+    order
 }
