@@ -1,7 +1,7 @@
 // The snapshot schema: instruction kinds and their field layout. `SCHEMA`
 // identifies this layout in each snapshot header; change it with the layout.
 use super::*;
-pub const SCHEMA: &str = "afa5fbce463350d2e6b6b519eb2e9e9efd406d56a4b8fe9cc25044a153480749";
+pub const SCHEMA: &str = "28140cddb880b8fcb5dfbc700cc21df4a66700c4144e5477ae8ce2b648d534bb";
 pub const INST_KINDS: usize = 57;
 #[cfg(feature = "compact-ir")]
 pub const INST_NAMES: [&str; INST_KINDS] = ["Const", "Bin", "Un", "Cmp", "LoadLocal", "StoreLocal", "LoadGlobal", "CheckBound", "StoreGlobal", "MakeFunction", "CallSuper", "MakeClosure", "BindClosure", "FunctionRef", "GetAttr", "SetAttr", "Construct", "ClassRef", "Subscript", "Slice", "IndexTuple", "SetSubscript", "SetSlice", "BuildSeq", "BuildConstKeyMap", "BuildMap", "BuildSet", "SetAdd", "SetUpdate", "ListExtend", "ListAppend", "MakeRange", "GetIter", "CallMethod", "CallStatic", "CallValue", "ContextExit", "CallStar", "MakeGenerator", "SetSent", "SentValue", "CallBuiltin", "FormatValue", "Import", "ModuleMember", "CallStdlib", "ImportFrom", "Catch", "ExcClass", "MakeExc", "SetCause", "Raise", "Reraise", "ExcPush", "ExcMatches", "ExcHandled", "BuildString"];
@@ -209,6 +209,7 @@ Self::Map => { w.push(32);  },
 Self::Input => { w.push(33);  },
 Self::Next => { w.push(34);  },
 Self::Bytes => { w.push(35);  },
+Self::Type => { w.push(36);  },
 } Ok(()) }
 fn get(r: &mut Reader) -> Result<Self, Error> { Ok(match r.byte()? {
 0 => Self::Print,
@@ -247,6 +248,7 @@ fn get(r: &mut Reader) -> Result<Self, Error> { Ok(match r.byte()? {
 33 => Self::Input,
 34 => Self::Next,
 35 => Self::Bytes,
+36 => Self::Type,
 _ => return Err(Error::Tag), }) }
 fn skip(r: &mut Reader) -> Result<(), Error> { match r.byte()? {
 0 => {  },
@@ -285,6 +287,7 @@ fn skip(r: &mut Reader) -> Result<(), Error> { match r.byte()? {
 33 => {  },
 34 => {  },
 35 => {  },
+36 => {  },
 _ => return Err(Error::Tag), } Ok(()) }
 }
 impl Wire for Tag {
@@ -799,6 +802,7 @@ Builtin::Map,
 Builtin::Input,
 Builtin::Next,
 Builtin::Bytes,
+Builtin::Type,
 ] }
 #[cfg(test)]
 pub fn samples_tag()->Vec<Tag> { vec![

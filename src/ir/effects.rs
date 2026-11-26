@@ -54,6 +54,7 @@ pub fn numpy_fresh(member: &str, positional: usize, kwnames: &[String]) -> bool 
         | "maximum" | "minimum" | "matmul" => 2,
         "where" => 3,
         "tril" | "argmax" | "argmin" => 2,
+        "argsort" => 3,
         "var" => 1,
         // sum(a, axis, dtype, out) but max(a, axis, out).
         "sum" | "mean" => 3,

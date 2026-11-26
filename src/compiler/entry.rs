@@ -28,6 +28,10 @@ pub(crate) fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool, bool) {
                 // constructors below.
                 "BUILD_SET" | "SET_ADD" | "SET_UPDATE" => uses_set = true,
                 "LOAD_CONST" if instr.argval.is_array() => uses_list = true,
+                // A bytes constant lives in the list tables.
+                "LOAD_CONST" | "RETURN_CONST" if instr.argval.get("__pyib_bytes__").is_some() => {
+                    uses_list = true
+                }
                 // A stdlib member reached by its bare name: `from os.path
                 // import normpath` then `normpath(p)`. The registry says which
                 // tables it needs, so a name that is also an ordinary local
@@ -344,8 +348,8 @@ fn compile_units_inner<'ctx>(
             matches!(instr.opname.as_str(), "LOAD_ATTR" | "LOAD_METHOD")
                 && matches!(
                     instr.argrepr.rsplit(' ').next().unwrap_or("").trim(),
-                    // All three read the dict, so all three need it built.
-                    "environ" | "getenv" | "expanduser"
+                    // Each reads the dict, so each needs it built.
+                    "environ" | "environb" | "getenv" | "getenvb" | "expanduser"
                 )
         })
     });

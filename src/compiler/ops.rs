@@ -668,7 +668,7 @@ pub(crate) fn emit_binary_op<'ctx>(
         let rhs_bytes = emit_tag_in(state, rhs.runtime.tag(), &[TAG_BYTES])?;
         let any_bytes = state.builder.build_or(lhs_bytes, rhs_bytes, "binary_bytes").map_err(builder_error)?;
         let fast = state.builder.build_not(any_bytes, "binary_not_bytes").map_err(builder_error)?;
-        let result = emit_fast_or_protocol(
+        let result = emit_branch_value(
             state,
             unit,
             fast,

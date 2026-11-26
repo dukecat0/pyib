@@ -3708,3 +3708,79 @@ double pyib_array_tril(double packed, int64_t k) {
     }
     return array_id_of(out);
 }
+
+/* ------------------------------------------------------------- argsort */
+
+/* Whether element `a` sorts strictly before `b`: NaN after every number, as
+ * NumPy orders it. */
+static bool argsort_before(int32_t id, bool integral, int64_t a, int64_t b) {
+    if (integral) return array_get_i64_at(id, a) < array_get_i64_at(id, b);
+    double x = array_get_at(id, a), y = array_get_at(id, b);
+    if (isnan(x)) return false;
+    if (isnan(y)) return true;
+    return x < y;
+}
+
+/* Stable merge sort of `count` positions `base + k * stride`, as lane offsets
+ * `k` in `order`, with `scratch` the same size. */
+static void argsort_lane(int32_t id, bool integral, int64_t base, int64_t stride, int64_t count,
+                         int64_t *order, int64_t *scratch) {
+    for (int64_t k = 0; k < count; k++) order[k] = k;
+    for (int64_t width = 1; width < count; width *= 2) {
+        for (int64_t lo = 0; lo < count; lo += 2 * width) {
+            int64_t mid = lo + width < count ? lo + width : count;
+            int64_t hi = lo + 2 * width < count ? lo + 2 * width : count;
+            int64_t i = lo, j = mid, out = lo;
+            while (i < mid && j < hi) {
+                /* Take from the right only when strictly smaller: stable. */
+                if (argsort_before(id, integral, base + order[j] * stride, base + order[i] * stride))
+                    scratch[out++] = order[j++];
+                else
+                    scratch[out++] = order[i++];
+            }
+            while (i < mid) scratch[out++] = order[i++];
+            while (j < hi) scratch[out++] = order[j++];
+        }
+        memcpy(order, scratch, (size_t)count * sizeof *order);
+    }
+}
+
+/* `np.argsort(a, axis)`: int64 indices that sort each lane along `axis`, or
+ * the flattened array when `axis_given` is false. Stable, so equal elements
+ * keep their order -- NumPy's `kind="stable"`; its default quicksort leaves
+ * the order of equal elements unspecified. */
+double pyib_array_argsort(double packed, bool axis_given, int64_t axis) {
+    int32_t id = array_index(packed);
+    int32_t rank = array_ndims[id];
+    bool integral = !dtype_float(array_dtypes[id]);
+    int64_t shape[PYIB_ARRAY_MAX_NDIM] = {0};
+    for (int32_t a = 0; a < rank; a++) shape[a] = array_shapes[id][a];
+    int64_t outer = 1, extent, inner = 1;
+    int32_t out_rank = rank;
+    int64_t out_shape[PYIB_ARRAY_MAX_NDIM];
+    for (int32_t a = 0; a < rank; a++) out_shape[a] = shape[a];
+    if (!axis_given || rank == 0) {
+        if (axis_given && axis != 0 && axis != -1) array_fail("numpy: axis is out of bounds");
+        extent = array_size_at(id);
+        out_rank = 1;
+        out_shape[0] = extent;
+    } else {
+        if (axis < 0) axis += rank;
+        if (axis < 0 || axis >= rank) array_fail("numpy: axis is out of bounds");
+        extent = shape[axis];
+        for (int32_t a = 0; a < (int32_t)axis; a++) outer *= shape[a];
+        for (int32_t a = (int32_t)axis + 1; a < rank; a++) inner *= shape[a];
+    }
+    int32_t out = array_new_shape_at(PYIB_DTYPE_I64, out_rank, out_shape);
+    int64_t *order = malloc((size_t)(extent ? extent : 1) * 2 * sizeof *order);
+    if (!order) array_fail("numpy: out of memory in argsort");
+    for (int64_t o = 0; o < outer; o++) {
+        for (int64_t i = 0; i < inner; i++) {
+            int64_t base = o * extent * inner + i;
+            argsort_lane(id, integral, base, inner, extent, order, order + extent);
+            for (int64_t k = 0; k < extent; k++) array_set_i64_at(out, base + k * inner, order[k]);
+        }
+    }
+    free(order);
+    return array_id_of(out);
+}

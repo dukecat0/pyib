@@ -147,12 +147,10 @@ def normalize(value):
     # are running the interpreter whose hashes they are.
     if isinstance(value, (set, frozenset)):
         return [normalize(item) for item in value]
-    # pyib has no bytes type: a bytes literal is a str. Decoding rather than
-    # `repr` keeps `b"HOME"` the string "HOME", which is what `os.getenvb` and
-    # the like look up -- repr would have handed over `b'HOME'` (the quotes and
-    # prefix included) and the env dict never matches it.
+    # A bytes constant goes over as its byte values, tagged so it can never be
+    # mistaken for a list or a str; `lower_const` builds it with `bytes(...)`.
     if isinstance(value, bytes):
-        return value.decode("utf-8", "replace")
+        return {"__pyib_bytes__": list(value)}
     # A complex constant (`0j`, or one the peephole folded) would otherwise go
     # over as `repr(value)` -- indistinguishable from the *string* `"0j"`. The
     # tag is what `const_from` in src/ir/lower.rs looks for.
@@ -285,6 +283,17 @@ def convert_code(code_obj, module, is_package, seen, rename_from="", rename_to="
         if hasattr(const, "co_code"):
             units.extend(convert_code(const, module, is_package, children,
                                       original + ".", qualname + "."))
+
+    # A genexp that closes over its scope's variables is a generator, and a
+    # generator has no function value to carry a closure. Its cells arrive
+    # instead as a second parameter, `.closure`, which the enclosing unit's
+    # lowering passes beside the iterable (see `PendingGenexp::cells`).
+    if (code_obj.co_name == "<genexpr>" and code_obj.co_freevars
+            and code_obj.co_flags & CO_GENERATOR):
+        unit = units[0]
+        unit["arg_count"] += 1
+        unit["positional_count"] += 1
+        unit["varnames"].insert(code_obj.co_argcount, ".closure")
 
     return units
 

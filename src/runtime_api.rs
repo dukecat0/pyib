@@ -643,6 +643,8 @@ runtime_api! {
     fn pyib_numpy_binary(left: F64, left_tag: I32, right: F64, right_tag: I32, op: I32, out: F64, out_tag: I32, mask: F64, mask_tag: I32) -> F64;
     fn pyib_array_reduce(id: F64, op: I32, axis_count: I32, axes: Ptr, keepdims: Bool, dtype: I32, out: F64) -> F64;
     fn pyib_numpy_reduce(value: F64, tag: I32, op: I32, axis: F64, axis_tag: I32, keepdims: F64, keepdims_tag: I32, dtype: F64, dtype_tag: I32, out: F64, out_tag: I32) -> F64;
+    fn pyib_numpy_argsort(value: F64, tag: I32, axis: F64, axis_tag: I32) -> F64;
+    fn pyib_numpy_index_operand(value: F64, tag: I32, out_tag: Ptr) -> F64;
     fn pyib_numpy_arg_reduce(value: F64, tag: I32, want_max: I32, axis: F64, axis_tag: I32, keepdims: F64, keepdims_tag: I32) -> F64;
     fn pyib_numpy_where(condition: F64, condition_tag: I32, x: F64, x_tag: I32, y: F64, y_tag: I32) -> F64;
     fn pyib_numpy_tril(value: F64, tag: I32, k: F64, k_tag: I32) -> F64;

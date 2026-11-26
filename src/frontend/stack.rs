@@ -2187,6 +2187,10 @@ fn literal(expr: &ast::Expr) -> Option<Value> {
             _ => None,
         },
         ast::Expr::StringLiteral(s) => Some(json!(s.value.to_str())),
+        // Tagged the way the bridge tags it (`normalize` in python_bridge.rs).
+        ast::Expr::BytesLiteral(s) => {
+            Some(json!({"__pyib_bytes__": s.value.bytes().collect::<Vec<u8>>()}))
+        }
         ast::Expr::BooleanLiteral(s) => Some(json!(s.value)),
         ast::Expr::NoneLiteral(_) => Some(Value::Null),
         ast::Expr::BinOp(s) if s.op == ast::Operator::Mult => {

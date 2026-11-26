@@ -534,7 +534,7 @@ fn emit_untyped_list_subscript<'ctx>(
 ) -> Result<RuntimeValue<'ctx>, String> {
     let slow = emit_tag_in(state, container.tag(), &PROTOCOL_SUBSCRIPT_TAGS)?;
     let fast = state.builder.build_not(slow, "subscr_is_sequence").map_err(builder_error)?;
-    emit_fast_or_protocol(
+    emit_branch_value(
         state,
         unit,
         fast,

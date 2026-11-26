@@ -149,6 +149,13 @@ pub(crate) fn emit_builtin_type_call<'ctx>(
     args: &[StackValueInfo<'ctx>],
     keywords: Option<&[String]>,
 ) -> Result<Option<RuntimeValue<'ctx>>, String> {
+    if !BuiltinType::ALL.contains(&ty) {
+        emit_trap(
+            state,
+            &format!("pyib: calling the '{}' type through a value is not supported", ty.name()),
+        )?;
+        return Ok(None);
+    }
     if args.len() > 1 || keywords.is_some() {
         emit_trap(
             state,
@@ -170,6 +177,7 @@ pub(crate) fn emit_builtin_type_call<'ctx>(
             BuiltinType::Tuple => {
                 return emit_build_sequence_value(state, unit, &[], TAG_TUPLE).map(Some);
             }
+            _ => unreachable!("only the constructible types reach here"),
         };
         return Ok(Some(RuntimeValue::new(
             state.f64_type.const_zero(),
@@ -220,6 +228,7 @@ pub(crate) fn emit_builtin_type_call<'ctx>(
                 "pyib_tuple_from_iterable", Some("pyib_tuple_finish"))?;
             RuntimeValue::new(value, tag_const(state, TAG_TUPLE))
         }
+        _ => unreachable!("only the constructible types reach here"),
     };
     Ok(Some(result))
 }

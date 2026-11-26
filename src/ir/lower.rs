@@ -320,6 +320,9 @@ struct PendingGenexp {
     value: ValueId,
     /// The unit the generator's body lives in.
     func: String,
+    /// The cell tuple of a genexp that closes over its scope: passed as the
+    /// body's `.closure` parameter, after the iterable.
+    cells: Option<ValueId>,
 }
 
 /// `xs[a:b:c]`'s three operands, as values rather than as a slice object.
@@ -415,6 +418,12 @@ struct Lowering<'a> {
 const CLOSURE_LOCAL: &str = ".closure";
 
 impl<'a> Lowering<'a> {
+    /// Whether this unit receives its closure as the `.closure` parameter
+    /// (a genexp closing over its scope; see `convert_code` in the bridge).
+    fn closure_is_parameter(&self) -> bool {
+        self.unit.is_generator && self.unit.varnames.iter().any(|name| name == CLOSURE_LOCAL)
+    }
+
     /// The cell a `LOAD_DEREF`/`STORE_DEREF` of `name` reads through.
     ///
     /// Two cases and one rule: a name this unit made a cell for lives in its
@@ -446,10 +455,13 @@ impl<'a> Lowering<'a> {
         let local = self.func.local(CLOSURE_LOCAL);
         let closure = self.func.new_value();
         self.func.block_mut(block).insts.push(Inst::LoadLocal { dst: closure, local });
+        // A genexp's closure is its parameter: the bare cell tuple, with no
+        // function index in front.
+        let offset = if self.closure_is_parameter() { 0 } else { 1 };
         let index = self.func.new_value();
         self.func.block_mut(block).insts.push(Inst::Const {
             dst: index,
-            value: Const::Int(slot as i64 + 1),
+            value: Const::Int(slot as i64 + offset),
         });
         let cell = self.func.new_value();
         self.func.block_mut(block).insts.push(Inst::Subscript {
@@ -1375,6 +1387,15 @@ pub fn lower_unit(
         )?;
     }
 
+    // A closing genexp's value is a placeholder until its call builds it; one
+    // that is stored or passed instead of called would hand out `None`.
+    if lowering.pending_genexp.iter().any(|pending| pending.cells.is_some()) {
+        return Err(lowering.refuse(
+            None,
+            "a generator expression that closes over its scope must be iterated where it is made",
+        ));
+    }
+
     Ok(lowering.func)
 }
 
@@ -2205,6 +2226,32 @@ fn lower_const(
     instruction: &PyInstruction,
     block: super::types::BlockId,
 ) -> Result<ValueId, LowerError> {
+    // `b"..."`: its byte values, built into a bytes object the way
+    // `bytes([...])` builds one (the bridge tags it; see `normalize`).
+    if let Some(JsonValue::Array(octets)) = instruction.argval.get("__pyib_bytes__") {
+        let mut items = Vec::with_capacity(octets.len());
+        for octet in octets {
+            let Some(octet) = octet.as_i64() else {
+                return Err(lowering.refuse(Some(instruction), "malformed bytes constant"));
+            };
+            let item = lowering.func.new_value();
+            lowering.func.block_mut(block).insts.push(Inst::Const { dst: item, value: Const::Int(octet) });
+            items.push(item);
+        }
+        let list = lowering.func.new_value();
+        lowering.func.block_mut(block).insts.push(Inst::BuildSeq { dst: list, items, tuple: false });
+        let dst = lowering.func.new_value();
+        lowering.func.block_mut(block).insts.push(Inst::CallBuiltin {
+            dst,
+            builtin: Builtin::Bytes,
+            args: vec![list],
+            key: None,
+            reverse: None,
+            sep: None,
+            end: None,
+        });
+        return Ok(dst);
+    }
     crate::numeric::validate_json_constants(&instruction.argval)
         .map_err(|message| lowering.refuse(Some(instruction), message))?;
     let Some(value) = const_from(instruction) else {
@@ -2442,7 +2489,7 @@ fn lower_inst(
                     || (instruction.opname == "LOAD_GLOBAL"
                         && instruction.arg.is_some_and(|arg| arg & 1 == 1));
                 if !in_call {
-                    if let Some(ty) = super::builtin_types::BuiltinType::from_name(&name) {
+                    if let Some(ty) = super::builtin_types::BuiltinType::identity_from_name(&name) {
                         let dst = lowering.func.new_value();
                         lowering.func.block_mut(block).insts.push(Inst::ClassRef {
                             dst,
@@ -2605,6 +2652,10 @@ fn lower_inst(
         // that a call the body makes later cannot disturb it -- the global it
         // is read from belongs to whichever call is being dispatched *now*.
         "COPY_FREE_VARS" => {
+            if lowering.closure_is_parameter() {
+                // Already in its local: the parameter of the same name.
+                return Ok(());
+            }
             let dst = lowering.func.new_value();
             lowering.func.block_mut(block).insts.push(Inst::BindClosure { dst });
             let local = lowering.func.local(CLOSURE_LOCAL);
@@ -3867,7 +3918,11 @@ fn lower_inst(
                 .unwrap_or_else(|| lowering.symbols.resolve(&lowering.unit.module, &name));
             let qualified = resolve_unit_instance(lowering, &qualified);
             let dst = lowering.func.new_value();
+            let genexp_cells = cells.filter(|_| lowering.symbols.is_generator(&qualified));
             let inst = match cells {
+                // A closing genexp: the generator is built at its call, with
+                // the cells as a parameter, so its value is a placeholder.
+                Some(_) if genexp_cells.is_some() => Inst::Const { dst, value: Const::None },
                 Some(cells) => {
                     if defaults.is_some() || kwdefaults.is_some() {
                         return Err(lowering.refuse(
@@ -3892,7 +3947,9 @@ fn lower_inst(
                 lowering.pending_genexp.push(PendingGenexp {
                     value: dst,
                     func: qualified,
+                    cells: genexp_cells,
                 });
+
             }
         }
         // Names the trailing arguments of the next `CALL`, with no stack
@@ -3981,10 +4038,12 @@ fn lower_inst(
                 // stack effect says, and never read again.
                 lowering.pop(instruction)?;
                 let dst = lowering.func.new_value();
+                let mut args = vec![iterable];
+                args.extend(pending.cells);
                 lowering.func.block_mut(block).insts.push(Inst::MakeGenerator {
                     dst,
                     func: pending.func,
-                    args: vec![iterable],
+                    args,
                     kwnames,
                 });
                 lowering.push(dst);

@@ -734,6 +734,41 @@ fn emit_array_index<'ctx>(
     Ok(index)
 }
 
+/// A 0-d integer array used as an index becomes the int it holds; a value
+/// that may be an array is converted at run time, so `refuse_non_scalar_index`
+/// sees an int and only a real mask or index array is refused.
+fn emit_index_operand<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    index: StackValueInfo<'ctx>,
+) -> Result<StackValueInfo<'ctx>, String> {
+    let settled = index.known_tag.or_else(|| index.runtime.tag().get_zero_extended_constant());
+    if settled.is_some_and(|tag| tag != TAG_ARRAY) {
+        return Ok(index);
+    }
+    let tag_slot = entry_alloca(state, state.i32_type, "index_operand_tag")?;
+    let payload = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_numpy_index_operand"),
+            &[index.runtime.payload().into(), index.runtime.tag().into(), tag_slot.into()],
+            "index_operand",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or("pyib_numpy_index_operand returned void")?
+        .into_float_value();
+    let tag = state
+        .builder
+        .build_load(state.i32_type, tag_slot, "index_operand_tag_value")
+        .map_err(builder_error)?
+        .into_int_value();
+    let mut index = index;
+    index.runtime = RuntimeValue::new(payload, tag);
+    index.known_tag = None;
+    Ok(index)
+}
+
 /// Refuse a subscript that is not a single number.
 ///
 /// `a[mask]` and `a[[0, 2]]` -- a boolean mask and fancy indexing -- are both
@@ -838,6 +873,7 @@ pub(crate) fn emit_array_subscript<'ctx>(
         )?;
         return Ok(array_value(state, id));
     }
+    let index = emit_index_operand(state, index)?;
     refuse_non_scalar_index(state, instruction, &index)?;
     let id = array.payload();
     let position = emit_array_index(state, unit, instruction, id, index.runtime.payload())?;
@@ -952,6 +988,7 @@ pub(crate) fn emit_array_store<'ctx>(
             .map_err(builder_error)?;
         return Ok(());
     }
+    let index = emit_index_operand(state, index)?;
     refuse_non_scalar_index(state, instruction, &index)?;
     let id = array.payload();
     emit_array_dimension_guard(
@@ -1304,8 +1341,12 @@ pub(crate) fn emit_numpy_dtype_attribute<'ctx>(
 }
 
 pub(crate) fn numpy_members() -> Vec<super::stdlib::StdlibMember> {
-    use super::stdlib::{function, value, Arity};
+    use super::stdlib::{function, number, value, Arity};
     let mut members = vec![
+        number("nan", f64::NAN),
+        number("inf", f64::INFINITY),
+        number("pi", std::f64::consts::PI),
+        number("e", std::f64::consts::E),
         function("dtype", Arity::Exactly(1), TAG_NUMPY_DTYPE, emit_np_dtype),
         value("float64", TAG_NUMPY_DTYPE, emit_numpy_type::<DTYPE_F64>),
         value("double", TAG_NUMPY_DTYPE, emit_numpy_type::<DTYPE_F64>),
@@ -1403,6 +1444,9 @@ pub(crate) fn numpy_members() -> Vec<super::stdlib::StdlibMember> {
             .with_lists(),
         function("argmin", Arity::Between(1, 3), TAG_ARRAY, emit_np_arg_reduce::<0>)
             .keywords(&["axis", "keepdims", "out"])
+            .with_lists(),
+        function("argsort", Arity::Between(1, 3), TAG_ARRAY, emit_np_argsort)
+            .keywords(&["axis", "kind"])
             .with_lists(),
         function("where", Arity::Between(1, 3), TAG_ARRAY, emit_np_where).with_lists(),
         function("tril", Arity::Between(1, 2), TAG_ARRAY, emit_np_tril)
@@ -1621,6 +1665,28 @@ fn emit_np_arg_reduce<'ctx, const MAX: u64>(
             keepdims.tag().into(),
         ],
         "numpy_arg_reduce",
+    )?;
+    Ok(array_value(state, result))
+}
+
+/// `np.argsort(a, axis=-1, kind=None)`. Every `kind` sorts stably: NumPy
+/// leaves the order of equal elements unspecified for its default quicksort,
+/// and `"stable"`/`"mergesort"` are exactly this.
+fn emit_np_argsort<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let last = RuntimeValue::new(state.f64_type.const_float(-1.0), tag_const(state, TAG_INT));
+    let axis = numpy_optional(state, args, names, "axis", Some(1), last)?;
+    let a = args[0].runtime;
+    let result = call_array(
+        state,
+        "pyib_numpy_argsort",
+        &[a.payload().into(), a.tag().into(), axis.payload().into(), axis.tag().into()],
+        "numpy_argsort",
     )?;
     Ok(array_value(state, result))
 }

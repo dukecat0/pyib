@@ -434,3 +434,20 @@ double pyib_value_bytes_binary(double lhs, int32_t lhs_tag, double rhs, int32_t 
     fail(status, message, -2, text);
     return 0;
 }
+
+/* ----------------------------------------------------------- class repr */
+
+/* What `<class '...'>` shows: `int`, `numpy.ndarray`, `__main__.Point`. */
+const char *pyib_class_display_name(double class_payload, char *buffer, size_t size) {
+    const char *builtin = pyib_builtin_type_name(class_payload);
+    if (builtin) {
+        if ((int32_t)class_payload == PYIB_TYPE_NDARRAY) return "numpy.ndarray";
+        return builtin;
+    }
+    int32_t index = (int32_t)class_payload;
+    if (index >= 0 && index < class_capacity && class_names[index]) {
+        snprintf(buffer, size, "%s.%s", class_modules[index], class_names[index]);
+        return buffer;
+    }
+    return "object";
+}
