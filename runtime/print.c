@@ -567,7 +567,7 @@ double pyib_object_text_of(double object, int32_t repr) {
     if (pyib_object_text != NULL) {
         return pyib_object_text(object, repr);
     }
-    return pyib_str_new("<object>", 8);
+    return pyib_object_default_repr(object);
 }
 
 static void render_value_inner(pyib_render *r, double value, int32_t tag, int32_t repr) {
@@ -580,7 +580,8 @@ static void render_value_inner(pyib_render *r, double value, int32_t tag, int32_
             double text = pyib_object_text(value, repr);
             if (!pyib_exception_pending()) print_string_id(r, text, 0);
         } else {
-            render_text(r, "<object>");
+            double text = pyib_object_default_repr(value);
+            render_bytes(r, pyib_str_buffer(text), pyib_str_length(text));
         }
         return;
 

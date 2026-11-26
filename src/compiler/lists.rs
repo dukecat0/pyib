@@ -1246,6 +1246,13 @@ pub(crate) fn emit_list_slice<'ctx>(
     emit_list_slice_operands(state, unit, instruction, list, operands)
 }
 
+/// Kinds no emitted slice handles: `pyib_value_getslice` slices a range,
+/// fails a dict's key lookup, and raises "not subscriptable" for the rest.
+const PROTOCOL_SLICE_TAGS: [u64; 10] = [
+    TAG_NONE, TAG_INT, TAG_FLOAT, TAG_BOOL, TAG_SET, TAG_OBJECT, TAG_RANGE, TAG_BIGINT, TAG_COMPLEX,
+    TAG_DICT,
+];
+
 pub(crate) fn emit_list_slice_operands<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
@@ -1260,6 +1267,9 @@ pub(crate) fn emit_list_slice_operands<'ctx>(
     // unsettled value that turns out to be a string still gets a string.
     match list.tag().get_zero_extended_constant() {
         Some(TAG_STRING) => return emit_str_slice_operands(state, list, operands),
+        Some(tag) if PROTOCOL_SLICE_TAGS.contains(&tag) => {
+            return emit_protocol_getslice(state, unit, list, operands)
+        }
         Some(_) => return emit_sequence_slice_operands(state, unit, instruction, list, operands),
         None => {}
     }
@@ -1279,7 +1289,15 @@ pub(crate) fn emit_list_slice_operands<'ctx>(
     state.builder.build_store(tag, string.tag()).map_err(builder_error)?;
     state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
     state.builder.position_at_end(other_bb);
-    let other = emit_sequence_slice_operands(state, unit, instruction, list, operands)?;
+    let slow = emit_tag_in(state, list.tag(), &PROTOCOL_SLICE_TAGS)?;
+    let fast = state.builder.build_not(slow, "slice_is_sequence").map_err(builder_error)?;
+    let other = emit_fast_or_protocol(
+        state,
+        unit,
+        fast,
+        |state, unit| emit_sequence_slice_operands(state, unit, instruction, list, operands),
+        |state, unit| emit_protocol_getslice(state, unit, list, operands),
+    )?;
     state.builder.build_store(payload, other.payload()).map_err(builder_error)?;
     state.builder.build_store(tag, other.tag()).map_err(builder_error)?;
     state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;

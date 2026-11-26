@@ -652,15 +652,59 @@ pub(crate) fn emit_binary_op<'ctx>(
     let lhs = emit_capi_scalar_operand(state, lhs)?;
     let rhs = emit_capi_scalar_operand(state, rhs)?;
 
-    // Bytes have their own immutable tag. Until byte arithmetic is modeled,
-    // refuse it explicitly rather than performing arithmetic on list row ids.
-    let unsupported = state.exc_classes.builtin_code("NotImplementedError")
-        .ok_or("missing NotImplementedError")?;
-    for value in [lhs, rhs] {
-        emit_runtime_status_check(state, unit, instruction, value.runtime.tag(), TAG_BYTES,
-            unsupported, "binary arithmetic on bytes is not supported")?;
+    // Bytes arithmetic is the protocol's (`pyib_value_bytes_binary`): a
+    // settled bytes operand goes there outright, an unsettled one branches
+    // there at runtime, and neither ever reaches arithmetic on list row ids.
+    let constant = |value: StackValueInfo<'ctx>| {
+        value.known_tag.or_else(|| value.runtime.tag().get_zero_extended_constant())
+    };
+    let (lhs_kind, rhs_kind) = (constant(lhs), constant(rhs));
+    if lhs_kind == Some(TAG_BYTES) || rhs_kind == Some(TAG_BYTES) {
+        let result = emit_protocol_bytes_binary(state, unit, lhs.runtime, rhs.runtime, symbol)?;
+        return push_value(state, unit, result);
     }
+    if lhs_kind.is_none() || rhs_kind.is_none() {
+        let lhs_bytes = emit_tag_in(state, lhs.runtime.tag(), &[TAG_BYTES])?;
+        let rhs_bytes = emit_tag_in(state, rhs.runtime.tag(), &[TAG_BYTES])?;
+        let any_bytes = state.builder.build_or(lhs_bytes, rhs_bytes, "binary_bytes").map_err(builder_error)?;
+        let fast = state.builder.build_not(any_bytes, "binary_not_bytes").map_err(builder_error)?;
+        let result = emit_fast_or_protocol(
+            state,
+            unit,
+            fast,
+            |state, unit| {
+                push_value_info(state, unit, lhs)?;
+                push_value_info(state, unit, rhs)?;
+                emit_binary_op_from_stack(state, unit, instruction, symbol)?;
+                pop_value(state, unit)
+            },
+            |state, unit| emit_protocol_bytes_binary(state, unit, lhs.runtime, rhs.runtime, symbol),
+        )?;
+        return push_value(state, unit, result);
+    }
+    emit_binary_op_operands(state, unit, instruction, symbol, lhs, rhs)
+}
 
+/// `emit_binary_op` once bytes are ruled out: pops its own operands.
+fn emit_binary_op_from_stack<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    symbol: &str,
+) -> Result<(), String> {
+    let rhs = pop_value_info(state, unit)?;
+    let lhs = pop_value_info(state, unit)?;
+    emit_binary_op_operands(state, unit, instruction, symbol, lhs, rhs)
+}
+
+fn emit_binary_op_operands<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    symbol: &str,
+    lhs: StackValueInfo<'ctx>,
+    rhs: StackValueInfo<'ctx>,
+) -> Result<(), String> {
     if symbol.ends_with('=') {
         // Mutable list addition has its own branch even with unsettled tags.
         // Other mutable in-place operations are refused until modelled.
@@ -1998,6 +2042,11 @@ pub(crate) fn emit_contains_op<'ctx>(
             emit_dict_contains(state, unit, container.runtime, needle)?
         }
         Some(TAG_LIST) | Some(TAG_TUPLE) | Some(TAG_BYTES) => {
+            if container.known_tag == Some(TAG_BYTES)
+                || container.runtime.tag().get_zero_extended_constant() == Some(TAG_BYTES)
+            {
+                emit_protocol_contains_check(state, unit, container.runtime, needle)?;
+            }
             if !state.uses_list {
                 return Err(error_at(instruction, "'in' on non-sequence value"));
             }
@@ -2008,7 +2057,17 @@ pub(crate) fn emit_contains_op<'ctx>(
         Some(TAG_SET) => emit_set_contains(state, container.runtime, needle)?,
         // `sub in s` is a substring test, not an element test -- the one case
         // where `in` does not mean "is one of the items".
-        Some(TAG_STRING) => emit_string_contains(state, container.runtime, needle)?,
+        Some(TAG_STRING) => {
+            if needle.tag().get_zero_extended_constant() != Some(TAG_STRING) {
+                emit_protocol_contains_check(state, unit, container.runtime, needle)?;
+            }
+            emit_string_contains(state, container.runtime, needle)?
+        }
+        // Not a container at all: the protocol raises CPython's TypeError.
+        Some(TAG_NONE | TAG_INT | TAG_FLOAT | TAG_BOOL | TAG_BIGINT | TAG_COMPLEX | TAG_OBJECT) => {
+            emit_protocol_contains_check(state, unit, container.runtime, needle)?;
+            state.context.bool_type().const_zero()
+        }
         Some(other) => {
             return Err(error_at(
                 instruction,
@@ -2017,7 +2076,10 @@ pub(crate) fn emit_contains_op<'ctx>(
                 ),
             ));
         }
-        None => emit_contains_dynamic(state, unit, instruction, container.runtime, needle)?,
+        None => {
+            emit_protocol_contains_check(state, unit, container.runtime, needle)?;
+            emit_contains_dynamic(state, unit, instruction, container.runtime, needle)?
+        }
     };
 
     let result_bit = if negate {

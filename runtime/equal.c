@@ -222,6 +222,10 @@ int32_t pyib_value_cmp(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag)
     if (lhs_sequence && rhs_sequence) {
         return sequence_cmp(lhs, rhs);
     }
+    /* A one-element ndarray (a NumPy scalar most often) orders by its value;
+     * `pyib_value_order_check` has refused anything larger already. */
+    if (lhs_tag == PYIB_TAG_ARRAY) lhs = pyib_array_scalar_value(lhs);
+    if (rhs_tag == PYIB_TAG_ARRAY) rhs = pyib_array_scalar_value(rhs);
     if (lhs < rhs) {
         return -1;
     }

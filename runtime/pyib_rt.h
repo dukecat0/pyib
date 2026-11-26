@@ -661,6 +661,26 @@ int32_t pyib_tuple_attr_tag(double value, double name);
 double pyib_dict_new(void);
 double pyib_dict_from(double value, int32_t tag, int32_t *status, double *message);
 double pyib_str_encode_utf8(double text);
+/* The dynamic value protocol (runtime/protocol.c). */
+void pyib_register_class_name(int32_t index, const char *module, const char *qualname);
+const char *pyib_type_name(double value, int32_t tag);
+double pyib_object_default_repr(double value);
+double pyib_value_len(double value, int32_t tag, int32_t *status, double *message);
+double pyib_value_iter_list(double value, int32_t tag, int32_t *status, double *message);
+double pyib_value_iter_copy(double value, int32_t tag, int32_t *status, double *message);
+double pyib_value_sum_check(double items, int32_t tag, int32_t *status, double *message);
+double pyib_value_order_check(double items, int32_t tag, int32_t *status, double *message);
+double pyib_value_min_check(double items, int32_t tag, int32_t *status, double *message);
+double pyib_value_max_check(double items, int32_t tag, int32_t *status, double *message);
+double pyib_value_getitem(double value, int32_t tag, double index, int32_t index_tag,
+                          int32_t *out_tag, int32_t *status, double *message);
+double pyib_value_getslice(double value, int32_t tag, double start, int32_t start_none,
+                           double end, int32_t end_none, double step, int32_t step_none,
+                           int32_t *out_tag, int32_t *status, double *message);
+double pyib_value_contains_check(double container, int32_t tag, double needle, int32_t needle_tag,
+                                 int32_t *out_tag, int32_t *status, double *message);
+double pyib_value_bytes_binary(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag,
+                               int32_t op, int32_t *out_tag, int32_t *status, double *message);
 double pyib_bytes_from(double value, int32_t tag, int32_t *status, double *message);
 double pyib_bytes_decode_utf8(double bytes, int32_t mode, int32_t *status, double *message);
 PYIB_COLD _Noreturn void pyib_fail_status(int32_t kind, const char *value_error,

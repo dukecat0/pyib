@@ -56,7 +56,7 @@ fn emit_decode<'ctx>(
 }
 
 /// Raise when a runtime call reported failure through a negative `status`:
-/// -1 is ValueError and -2 TypeError, with the message the call left in
+/// -1 is ValueError, -2 TypeError, -3 IndexError and -4 KeyError, with the message the call left in
 /// `message_slot`. Shared by `json.loads` and `dict(pairs)`, whose runtime
 /// halves build CPython's exact text. A program with no exception handling
 /// prints `<uncaught_value_error>: message` (TypeError for -2) and exits 1.
@@ -95,25 +95,26 @@ pub(crate) fn emit_negative_status_raise<'ctx>(
             .exc_classes
             .builtin_code("TypeError")
             .ok_or("missing TypeError")?;
-        let is_type_error = state
-            .builder
-            .build_int_compare(
-                inkwell::IntPredicate::EQ,
-                tag,
-                state.i32_type.const_int((-2i64) as u64, true),
-                "status_type_error",
-            )
-            .map_err(builder_error)?;
-        let code = state
-            .builder
-            .build_select(
-                is_type_error,
-                state.i32_type.const_int(type_error, false),
-                state.i32_type.const_int(EXC_CODE_VALUE, false),
-                "status_error_code",
-            )
-            .map_err(builder_error)?
-            .into_int_value();
+        // -1 ValueError, -2 TypeError, -3 IndexError, -4 KeyError.
+        let index_error = state.exc_classes.builtin_code("IndexError").ok_or("missing IndexError")?;
+        let key_error = state.exc_classes.builtin_code("KeyError").ok_or("missing KeyError")?;
+        let mut code = state.i32_type.const_int(EXC_CODE_VALUE, false);
+        for (status, class) in [(-2i64, type_error), (-3, index_error), (-4, key_error)] {
+            let matches = state
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::EQ,
+                    tag,
+                    state.i32_type.const_int(status as u64, true),
+                    "status_kind",
+                )
+                .map_err(builder_error)?;
+            code = state
+                .builder
+                .build_select(matches, state.i32_type.const_int(class, false), code, "status_error_code")
+                .map_err(builder_error)?
+                .into_int_value();
+        }
         let instance = emit_construct_exception(
             state,
             unit,

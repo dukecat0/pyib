@@ -1771,6 +1771,32 @@ fn compile_units_inner<'ctx>(
             )
             .map_err(builder_error)?;
     }
+    // Each class's module and name, for the protocol's messages and an
+    // instance's default repr (runtime/protocol.c).
+    let mut class_rows: Vec<(u64, String)> =
+        state.classes.iter().map(|(qual, info)| (info.index, qual.clone())).collect();
+    class_rows.sort();
+    for (index, qual) in class_rows {
+        let (module, name) = qual.split_once(':').unwrap_or(("__main__", qual.as_str()));
+        let module_ptr = state
+            .builder
+            .build_global_string_ptr(module, "class_module_text")
+            .map_err(builder_error)?
+            .as_pointer_value();
+        let name_ptr = state
+            .builder
+            .build_global_string_ptr(name, "class_name_text")
+            .map_err(builder_error)?
+            .as_pointer_value();
+        state
+            .builder
+            .build_call(
+                state.rt.get("pyib_register_class_name"),
+                &[state.i32_type.const_int(index, false).into(), module_ptr.into(), name_ptr.into()],
+                "",
+            )
+            .map_err(builder_error)?;
+    }
     // Before any module body runs, so a collection at the first safepoint
     // already sees every root.
     emit_gc_init(&mut state, uses_environ)?;

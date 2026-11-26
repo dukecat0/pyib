@@ -517,6 +517,43 @@ pub(crate) fn emit_build_sequence<'ctx>(
 
 
 
+/// Kinds no emitted subscript handles: `pyib_value_getitem` indexes a range
+/// and raises CPython's "not subscriptable" for the rest.
+const PROTOCOL_SUBSCRIPT_TAGS: [u64; 9] = [
+    TAG_NONE, TAG_INT, TAG_FLOAT, TAG_BOOL, TAG_SET, TAG_OBJECT, TAG_RANGE, TAG_BIGINT, TAG_COMPLEX,
+];
+
+/// `v[i]` on an untyped value that is not a str, array or dict: the list
+/// tables for a list, tuple or bytes, the protocol for every other kind.
+fn emit_untyped_list_subscript<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    container: RuntimeValue<'ctx>,
+    index: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let slow = emit_tag_in(state, container.tag(), &PROTOCOL_SUBSCRIPT_TAGS)?;
+    let fast = state.builder.build_not(slow, "subscr_is_sequence").map_err(builder_error)?;
+    emit_fast_or_protocol(
+        state,
+        unit,
+        fast,
+        |state, unit| {
+            let list_index = emit_normalize_list_index(
+                state,
+                unit,
+                container,
+                index.payload(),
+                "subscr_index",
+                Some((instruction, "list index out of range")),
+            )?;
+            emit_list_load_index(state, unit, container, list_index)
+                .map_err(|msg| error_at(instruction, msg))
+        },
+        |state, unit| emit_protocol_getitem(state, unit, container, index),
+    )
+}
+
 pub(crate) fn emit_binary_subscr<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
@@ -562,6 +599,10 @@ pub(crate) fn emit_binary_subscr<'ctx>(
         Some(TAG_ARRAY) => {
             let value =
                 emit_array_subscript(state, unit, instruction, container.runtime, index_info)?;
+            push_value(state, unit, value)
+        }
+        Some(tag) if PROTOCOL_SUBSCRIPT_TAGS.contains(&tag) => {
+            let value = emit_protocol_getitem(state, unit, container.runtime, index)?;
             push_value(state, unit, value)
         }
         Some(_) => {
@@ -758,16 +799,8 @@ pub(crate) fn emit_binary_subscr<'ctx>(
                     .map_err(builder_error)?;
 
                 state.builder.position_at_end(list_bb);
-                let list_index = emit_normalize_list_index(
-                    state,
-                    unit,
-                    container.runtime,
-                    index.payload(),
-                    "subscr_index",
-                    Some((instruction, "list index out of range")),
-                )?;
-                let list_value = emit_list_load_index(state, unit, container.runtime, list_index)
-                    .map_err(|msg| error_at(instruction, msg))?;
+                let list_value =
+                    emit_untyped_list_subscript(state, unit, instruction, container.runtime, index)?;
                 state
                     .builder
                     .build_store(value_ptr, list_value.payload())
@@ -796,16 +829,8 @@ pub(crate) fn emit_binary_subscr<'ctx>(
                     .build_unconditional_branch(after_bb)
                     .map_err(builder_error)?;
             } else if state.uses_list {
-                let list_index = emit_normalize_list_index(
-                    state,
-                    unit,
-                    container.runtime,
-                    index.payload(),
-                    "subscr_index",
-                    Some((instruction, "list index out of range")),
-                )?;
-                let list_value = emit_list_load_index(state, unit, container.runtime, list_index)
-                    .map_err(|msg| error_at(instruction, msg))?;
+                let list_value =
+                    emit_untyped_list_subscript(state, unit, instruction, container.runtime, index)?;
                 state
                     .builder
                     .build_store(value_ptr, list_value.payload())

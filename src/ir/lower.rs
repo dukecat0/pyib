@@ -2010,8 +2010,12 @@ fn lower_for_iter(
     // carry their own copy of the stack, and by then the iterator rides block
     // parameters rather than anyone's definition.
     let iter = match lowering.stack.last() {
+        // A delegation's sub-iterator always comes from the
+        // `GET_YIELD_FROM_ITER` before it; the edge's last value is the sent
+        // one, so the predecessor check would wrongly iterate *that*.
         Some(&found)
-            if lowering.iter_values.contains(&found)
+            if delegating
+                || lowering.iter_values.contains(&found)
                 || predecessor_ends_with_get_iter(lowering, block) =>
         {
             found

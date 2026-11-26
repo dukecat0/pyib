@@ -592,54 +592,6 @@ fn dynamic_method_kind(state: &CompilerState<'_>, name: &str) -> Option<BuiltinM
     None
 }
 
-/// `value` unchanged, or -- when its runtime tag is `TAG_ARRAY` -- the list
-/// `pyib_iterable_to_list` makes of it (NumPy scalars of a 1-D array, row
-/// views of a deeper one).
-fn emit_array_as_list_if<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    value: RuntimeValue<'ctx>,
-) -> Result<RuntimeValue<'ctx>, String> {
-    let function = state
-        .builder
-        .get_insert_block()
-        .and_then(|block| block.get_parent())
-        .ok_or_else(|| "no function while starting a loop".to_owned())?;
-    let is_array = state
-        .builder
-        .build_int_compare(inkwell::IntPredicate::EQ, value.tag(), tag_const(state, TAG_ARRAY), "iter_is_array")
-        .map_err(builder_error)?;
-    let array_bb = state.context.append_basic_block(function, "iter_array_rows");
-    let other_bb = state.context.append_basic_block(function, "iter_not_array");
-    let merge_bb = state.context.append_basic_block(function, "iter_source_ready");
-    state.builder.build_conditional_branch(is_array, array_bb, other_bb).map_err(builder_error)?;
-    state.builder.position_at_end(array_bb);
-    let list = state
-        .builder
-        .build_call(
-            state.rt.get("pyib_iterable_to_list"),
-            &[value.payload().into(), value.tag().into()],
-            "array_rows",
-        )
-        .map_err(builder_error)?
-        .try_as_basic_value()
-        .basic()
-        .ok_or_else(|| "pyib_iterable_to_list returned void".to_owned())?
-        .into_float_value();
-    let array_end = state.builder.get_insert_block().ok_or("no block after array rows")?;
-    state.builder.build_unconditional_branch(merge_bb).map_err(builder_error)?;
-    state.builder.position_at_end(other_bb);
-    state.builder.build_unconditional_branch(merge_bb).map_err(builder_error)?;
-    state.builder.position_at_end(merge_bb);
-    let payload = state.builder.build_phi(state.f64_type, "iter_payload").map_err(builder_error)?;
-    payload.add_incoming(&[(&list, array_end), (&value.payload(), other_bb)]);
-    let tag = state.builder.build_phi(state.i32_type, "iter_tag").map_err(builder_error)?;
-    tag.add_incoming(&[(&tag_const(state, TAG_LIST), array_end), (&value.tag(), other_bb)]);
-    Ok(RuntimeValue::new(
-        payload.as_basic_value().into_float_value(),
-        tag.as_basic_value().into_int_value(),
-    ))
-}
-
 /// Before a builtin emitter that reads its receiver's payload as one table's
 /// id, check that an unsettled receiver really carries `tag`: AttributeError
 /// otherwise, as CPython raises for a method the object does not have.
@@ -6436,8 +6388,40 @@ fn emit_inst<'ctx>(
             // counted loop below sizes and indexes by tag, and had no array
             // arm: it read the array id as a list id. So the array becomes the
             // list of its NumPy scalars or rows first, once per loop.
-            if state.uses_arrays() && known_tag_of(tags.tag(*iterable)).is_none() {
-                value = emit_array_as_list_if(state, value)?;
+            //
+            // More generally: any iterable whose kind has no counted-loop arm
+            // -- untyped, or settled as something that is not iterable (None,
+            // a number, an instance) -- becomes the protocol's list, which is
+            // the value itself for a list and CPython's TypeError for what
+            // cannot be iterated.
+            const COUNTED: [u64; 6] = [TAG_LIST, TAG_TUPLE, TAG_STRING, TAG_DICT, TAG_RANGE, TAG_BYTES];
+            let settled = value
+                .tag()
+                .get_zero_extended_constant()
+                .or_else(|| known_tag_of(tags.tag(*iterable)));
+            let counted = settled.is_some_and(|tag| COUNTED.contains(&tag))
+                || tags.tag(*iterable) == ir::tags::Tag::Range
+                || ranges.contains_key(iterable)
+                || enumerate_sources.contains_key(iterable);
+            if !counted && settled.is_some() {
+                let list = emit_protocol_call(state, scratch, "pyib_value_iter_list", value)?;
+                value = RuntimeValue::new(list, tag_const(state, TAG_LIST));
+            } else if !counted {
+                // Untyped: a kind the counted loop walks natively stays
+                // itself -- a dict keeps its size-change check -- and every
+                // other kind becomes the protocol's list.
+                let native = emit_tag_in(state, value.tag(), &COUNTED)?;
+                let original = value;
+                value = emit_fast_or_protocol(
+                    state,
+                    scratch,
+                    native,
+                    |_, _| Ok(original),
+                    |state, unit| {
+                        let list = emit_protocol_call(state, unit, "pyib_value_iter_list", original)?;
+                        Ok(RuntimeValue::new(list, tag_const(state, TAG_LIST)))
+                    },
+                )?;
             }
             // A loop in a generator keeps its place in the frame. An alloca is
             // fresh on every resume, so a loop spanning a `yield` would start
@@ -7217,11 +7201,14 @@ fn emit_inst<'ctx>(
             // walked. Everything else finishes its walk inside one runtime call,
             // or inside a loop that re-reads the source's columns every
             // iteration.
+            // The protocol's materialisers: a TypeError for what is not
+            // iterable rather than a stop, and a copy where user code runs
+            // during the walk.
             let materialiser = match builtin {
-                ir::Builtin::Map => "pyib_iterable_to_list",
+                ir::Builtin::Map => "pyib_value_iter_copy",
                 ir::Builtin::Sorted | ir::Builtin::Min | ir::Builtin::Max
-                    if sorted_key.is_some() => "pyib_iterable_to_list",
-                _ => "pyib_iterable_borrow",
+                    if sorted_key.is_some() => "pyib_value_iter_copy",
+                _ => "pyib_value_iter_list",
             };
             let bound = match walks {
                 false => bound,
@@ -7297,6 +7284,20 @@ fn emit_inst<'ctx>(
                                         known_tag: Some(TAG_LIST),
                                         ..arg
                                     }
+                                })
+                            }
+                            // Settled as something that is not iterable at
+                            // all -- None, a number, an instance: the
+                            // protocol raises CPython's TypeError.
+                            // An ndarray walks its leading axis as NumPy
+                            // scalars or rows, which is what CPython's
+                            // builtins see -- not the raw values.
+                            (Some(TAG_NONE | TAG_INT | TAG_FLOAT | TAG_BOOL | TAG_OBJECT | TAG_BIGINT | TAG_ARRAY), _) => {
+                                let list = emit_protocol_call(state, scratch, "pyib_value_iter_list", arg.runtime)?;
+                                Ok(StackValueInfo {
+                                    runtime: RuntimeValue::new(list, tag_const(state, TAG_LIST)),
+                                    known_tag: Some(TAG_LIST),
+                                    ..arg
                                 })
                             }
                             (Some(TAG_RANGE | TAG_DICT), _) | (_, true) => {
@@ -7438,6 +7439,53 @@ fn emit_inst<'ctx>(
                     let instruction = placeholder_instruction("CALL", 0);
                     emit_dunder_len(state, scratch, &instruction, bound[0].runtime)?
                 }
+                // A kind with a fast path stays on it; anything else -- an
+                // untyped value, None, a number, an instance without
+                // `__len__` -- asks the protocol, which raises TypeError for
+                // what has no length. An untyped value in a program with a
+                // `__len__` goes to the dunder when it is an instance.
+                ir::Builtin::Len
+                    if !matches!(
+                        bound[0].known_tag,
+                        Some(TAG_STRING | TAG_ARRAY | TAG_RANGE | TAG_DICT | TAG_SET | TAG_LIST
+                            | TAG_TUPLE | TAG_BYTES)
+                    ) =>
+                {
+                    let instruction = placeholder_instruction("CALL", 0);
+                    let value = bound[0].runtime;
+                    if bound[0].known_tag.is_none()
+                        && !state.member_implementations("__len__", false).is_empty()
+                    {
+                        let function = state
+                            .builder
+                            .get_insert_block()
+                            .and_then(|block| block.get_parent())
+                            .ok_or("no function for len")?;
+                        let object_bb = state.context.append_basic_block(function, "len_object");
+                        let other_bb = state.context.append_basic_block(function, "len_protocol");
+                        let merge_bb = state.context.append_basic_block(function, "len_done");
+                        let is_object = state
+                            .builder
+                            .build_int_compare(inkwell::IntPredicate::EQ, value.tag(), tag_const(state, TAG_OBJECT), "len_is_object")
+                            .map_err(builder_error)?;
+                        state.builder.build_conditional_branch(is_object, object_bb, other_bb).map_err(builder_error)?;
+                        state.builder.position_at_end(object_bb);
+                        let from_dunder = emit_dunder_len(state, scratch, &instruction, value)?.payload();
+                        let object_end = state.builder.get_insert_block().ok_or("no block after __len__")?;
+                        state.builder.build_unconditional_branch(merge_bb).map_err(builder_error)?;
+                        state.builder.position_at_end(other_bb);
+                        let from_protocol = emit_protocol_call(state, scratch, "pyib_value_len", value)?;
+                        let other_end = state.builder.get_insert_block().ok_or("no block after len")?;
+                        state.builder.build_unconditional_branch(merge_bb).map_err(builder_error)?;
+                        state.builder.position_at_end(merge_bb);
+                        let phi = state.builder.build_phi(state.f64_type, "len_value").map_err(builder_error)?;
+                        phi.add_incoming(&[(&from_dunder, object_end), (&from_protocol, other_end)]);
+                        RuntimeValue::new(phi.as_basic_value().into_float_value(), tag_const(state, TAG_INT))
+                    } else {
+                        let len = emit_protocol_call(state, scratch, "pyib_value_len", value)?;
+                        RuntimeValue::new(len, tag_const(state, TAG_INT))
+                    }
+                }
                 ir::Builtin::Len => {
                     let len = emit_len_value(state, scratch, bound[0])?;
                     RuntimeValue::new(len, tag_const(state, TAG_INT))
@@ -7502,7 +7550,11 @@ fn emit_inst<'ctx>(
                     }
                 }
                 ir::Builtin::Str => emit_to_string(state, bound[0])?,
-                ir::Builtin::Sum => emit_list_sum(state, scratch, bound[0].runtime)?,
+                ir::Builtin::Sum => {
+                    let items = RuntimeValue::new(bound[0].runtime.payload(), tag_const(state, TAG_LIST));
+                    emit_protocol_call(state, scratch, "pyib_value_sum_check", items)?;
+                    emit_list_sum(state, scratch, bound[0].runtime)?
+                }
                 ir::Builtin::Min | ir::Builtin::Max if sorted_key.is_some() => {
                     // `min(xs, key=f)`: the keys are one `map` call, as a keyed
                     // `sorted` builds them, and the runtime picks the first
@@ -7560,6 +7612,9 @@ fn emit_inst<'ctx>(
                             want_max,
                         )?
                     } else {
+                        let items = RuntimeValue::new(bound[0].runtime.payload(), tag_const(state, TAG_LIST));
+                        let check = if want_max { "pyib_value_max_check" } else { "pyib_value_min_check" };
+                        emit_protocol_call(state, scratch, check, items)?;
                         emit_list_min_max(state, scratch, bound[0].runtime, want_max)?
                     }
                 }
@@ -7748,6 +7803,10 @@ fn emit_inst<'ctx>(
                 // stable ascending, reversed after.
                 ir::Builtin::Sorted => {
                     let instruction = placeholder_instruction("CALL", 0);
+                    if sorted_key.is_none() {
+                        let items = RuntimeValue::new(bound[0].runtime.payload(), tag_const(state, TAG_LIST));
+                        emit_protocol_call(state, scratch, "pyib_value_order_check", items)?;
+                    }
                     match (sorted_key, sorted_reverse) {
                         (None, None) => {
                             let out = state
@@ -7770,7 +7829,10 @@ fn emit_inst<'ctx>(
                                 Some(k) => {
                                     let callee =
                                         tagged_by(lookup(values, *k, &func.name)?, tags, *k);
-                                    emit_map_call(state, scratch, &instruction, callee, items)?
+                                    let keys = emit_map_call(state, scratch, &instruction, callee, items)?;
+                                    let key_list = RuntimeValue::new(keys.payload(), tag_const(state, TAG_LIST));
+                                    emit_protocol_call(state, scratch, "pyib_value_order_check", key_list)?;
+                                    keys
                                 }
                                 None => items,
                             };
@@ -8342,7 +8404,15 @@ fn emit_inst<'ctx>(
                 ir::tags::Tag::Top | ir::tags::Tag::Bottom if state.uses_arrays() => {
                     emit_untyped_slice(state, scratch, &instruction, source, operands)?
                 }
-                _ => emit_list_slice_operands(state, scratch, &instruction, source, operands)?,
+                lattice => {
+                    // A settled kind the loaded tag hides: retag it so the
+                    // constant-tag dispatch (protocol kinds included) sees it.
+                    let source = match known_tag_of(lattice) {
+                        Some(tag) => RuntimeValue::new(source.payload(), tag_const(state, tag)),
+                        None => source,
+                    };
+                    emit_list_slice_operands(state, scratch, &instruction, source, operands)?
+                }
             };
             // A slice builds a fresh container, and `escape.rs` has always
             // called this site an allocation (`Inst::Slice => Some("slice")`),
