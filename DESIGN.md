@@ -320,14 +320,11 @@ objects across CFG joins, or materialization of escaping virtual objects.
 ### Source map and future structure
 
 The optional `compact-ir` Cargo feature exposes lowered-body snapshot export
-and compact instruction analysis. `--ir-analyze=goose` validates the envelope,
-releases Rust's temporary validation index, then calls Goose once to load and
-traverse typed compact values. `--ir-analyze=rust` keeps an offset index over
-the same bytes. Neither path rebuilds `Vec<Func>` for analysis. Snapshot export
-uses the compiler's pruned units and symbol tables before Program verification,
-degen and optimization; it refuses incomplete exports. See [the format, CLI and
-limits](docs/goose-snapshot.md). Ordinary AOT and JIT compilation do not use this
-storage backend. Snapshots omit full program metadata and cannot execute alone.
+and compact instruction analysis. `--ir-analyze` validates the envelope and
+keeps an offset index over the snapshot bytes; it does not rebuild `Vec<Func>`.
+Snapshot export uses the compiler's pruned units and symbol tables before
+Program verification, degen and optimization; it refuses incomplete exports.
+Ordinary AOT and JIT compilation do not use this storage backend. Snapshots omit full program metadata and cannot execute alone.
 
 | Concern | Current location |
 | --- | --- |

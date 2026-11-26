@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Exercise compact IR export and the actual optional Goose analysis backend."""
+"""Exercise compact IR export and its analysis (`--features compact-ir` builds)."""
 import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from native_toolchain import compiler_command
 
 ROOT = Path(__file__).resolve().parent.parent
 PYIB = ROOT / "target/release/pyib"
@@ -15,8 +14,6 @@ PYIB = ROOT / "target/release/pyib"
 class CompactIrTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        if not os.environ.get("PYIB_GOOSE_SNAPSHOT"):
-            raise RuntimeError("Run tools/setup_goose_snapshot.sh and source its activation file")
         cls.env = {**os.environ, "PYIB_FRONTEND": "source-only"}
         for key in ("PYIB_TIMINGS", "PYIB_EMIT_IR", "PYIB_STRICT"):
             cls.env.pop(key, None)
@@ -34,7 +31,7 @@ class CompactIrTests(unittest.TestCase):
         self.assertTrue(output.read_bytes().startswith(b"PYIBSNAP"))
         return output
 
-    def test_export_and_analysis_parity(self):
+    def test_export_and_analysis(self):
         source = '''
 class Box:
     def __init__(self, value):
@@ -53,48 +50,21 @@ print(Box(divide(2)).value, sum(g(10)))
             path = self.export(directory, source)
             Path(directory, "input.py").unlink()
             for passes in (1, 10):
-                results = []
-                for backend in ("rust", "goose"):
-                    actual = self.run_pyib(f"--ir-analyze={backend}", path, "--passes", passes)
-                    self.assertEqual((actual.returncode, actual.stderr), (0, b""))
-                    row = json.loads(actual.stdout)
-                    self.assertEqual(row.pop("backend"), backend)
-                    self.assertGreater(row["instructions"], 0)
-                    self.assertEqual(sum(row["histogram"].values()), passes * row["instructions"])
-                    results.append(row)
-                self.assertEqual(*results)
+                actual = self.run_pyib("--ir-analyze=rust", path, "--passes", passes)
+                self.assertEqual((actual.returncode, actual.stderr), (0, b""))
+                row = json.loads(actual.stdout)
+                self.assertEqual(row["backend"], "rust")
+                self.assertGreater(row["instructions"], 0)
+                self.assertEqual(sum(row["histogram"].values()), passes * row["instructions"])
 
-    def test_default_analysis_uses_rust_without_goose(self):
+    def test_default_analysis_is_rust(self):
         with tempfile.TemporaryDirectory() as directory:
             path = self.export(directory)
-            result = self.run_pyib("--ir-analyze", path, env={"PYIB_GOOSE_SNAPSHOT": "/absent.so"})
+            result = self.run_pyib("--ir-analyze", path)
             self.assertEqual((result.returncode, result.stderr), (0, b""))
             self.assertEqual(json.loads(result.stdout)["backend"], "rust")
 
-    def test_missing_library_is_an_error_without_fallback(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = self.export(directory)
-            result = self.run_pyib("--ir-analyze=goose", path, env={"PYIB_GOOSE_SNAPSHOT": "/absent.so"})
-            self.assertNotEqual(result.returncode, 0)
-            self.assertEqual(result.stdout, b"")
-            self.assertIn(b"cannot load Goose snapshot library", result.stderr)
-
-    def test_schema_mismatch_rejected_before_initialization(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = self.export(directory)
-            source = Path(directory, "wrong.c")
-            source.write_text('int pyib_snapshot_abi(void) { return 1; }\n'
-                              'const char *pyib_snapshot_schema_fingerprint(void) { return "wrong"; }\n')
-            library = Path(directory, "wrong.so")
-            subprocess.run([*compiler_command(os.environ.get("PYIB_GOOSE_CC", os.environ.get("CC", "clang"))),
-                            "-shared", "-fPIC", source, "-o", library],
-                           check=True, capture_output=True, timeout=30)
-            result = self.run_pyib("--ir-analyze=goose", path, env={"PYIB_GOOSE_SNAPSHOT": str(library)})
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn(b"ABI/schema mismatch", result.stderr)
-            self.assertEqual(result.stdout, b"")
-
-    def test_corrupt_envelopes_fail_before_loading_backend(self):
+    def test_corrupt_envelopes_are_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             path = self.export(directory)
             original = path.read_bytes()
@@ -102,12 +72,11 @@ print(Box(divide(2)).value, sum(g(10)))
                 changed = bytearray(original)
                 changed[offset] ^= 1
                 path.write_bytes(changed)
-                for backend in ("rust", "goose"):
-                    with self.subTest(offset=offset, backend=backend):
-                        result = self.run_pyib(f"--ir-analyze={backend}", path, env={"PYIB_GOOSE_SNAPSHOT": "/absent.so"})
-                        self.assertNotEqual(result.returncode, 0)
-                        self.assertEqual(result.stdout, b"")
-                        self.assertIn(error, result.stderr)
+                with self.subTest(offset=offset):
+                    result = self.run_pyib("--ir-analyze", path)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, b"")
+                    self.assertIn(error, result.stderr)
             path.write_bytes(original[:-1])
             self.assertNotEqual(self.run_pyib("--ir-analyze", path).returncode, 0)
 
@@ -116,7 +85,7 @@ print(Box(divide(2)).value, sum(g(10)))
             path = Path(directory, "oversized.pysnap")
             with path.open("wb") as stream:
                 stream.truncate(96 + 16 * 1024 * 1024 * 5 + 1)
-            result = self.run_pyib("--ir-analyze=goose", path, env={"PYIB_GOOSE_SNAPSHOT": "/absent.so"})
+            result = self.run_pyib("--ir-analyze", path)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(b"Limit", result.stderr)
 
@@ -148,11 +117,11 @@ print(Box(divide(2)).value, sum(g(10)))
             self.assertNotEqual(self.run_pyib("--ir-snapshot", source, alias).returncode, 0)
             self.assertEqual(source.read_text(), "print(42)\n")
 
-    def test_normal_jit_remains_available_without_goose(self):
+    def test_normal_jit_remains_available(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory, "input.py")
             source.write_text("print(42)\n")
-            result = self.run_pyib("--jit", source, env={"PYIB_GOOSE_SNAPSHOT": "/absent.so"})
+            result = self.run_pyib("--jit", source)
             self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"42\n", b""))
 
 
