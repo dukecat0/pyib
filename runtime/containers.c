@@ -1333,6 +1333,32 @@ double pyib_list_min_max(double id_value, bool want_max, int32_t *out_tag) {
     return best;
 }
 
+/* `min(xs, key=f)` / `max(xs, key=f)`: `keys` is `f` mapped over `items`.
+ * The element whose key is strictly best wins, so the first of several equal
+ * keys does, as in CPython. An empty `items` sets `*out_tag` to -1, which the
+ * caller raises as ValueError. */
+double pyib_list_min_max_by(double items_id, double keys_id, bool want_max, int32_t *out_tag) {
+    int32_t items = pyib_list_index(items_id);
+    int32_t keys = pyib_list_index(keys_id);
+    int32_t length = pyib_list_lengths[items];
+    if (length <= 0) {
+        *out_tag = -1;
+        return 0.0;
+    }
+    if (pyib_list_lengths[keys] != length) {
+        pyib_trap_math("min()/max(): key count does not match element count");
+    }
+    const double *key_values = pyib_list_value_ptrs[keys];
+    const int32_t *key_tags = pyib_list_tag_ptrs[keys];
+    int32_t best = 0;
+    for (int32_t i = 1; i < length; i++) {
+        int32_t order = pyib_value_cmp(key_values[i], key_tags[i], key_values[best], key_tags[best]);
+        if (want_max ? order > 0 : order < 0) best = i;
+    }
+    *out_tag = pyib_list_tag_ptrs[items][best];
+    return pyib_list_value_ptrs[items][best];
+}
+
 /* `min(a, b)` / `max(a, b)`: the two-argument form. The winning element's tag
  * goes out through `out_tag`, exactly as the list form does, and equal elements
  * keep the first argument -- which is what CPython returns. */

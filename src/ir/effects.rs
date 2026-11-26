@@ -47,10 +47,14 @@ pub fn numpy_fresh(member: &str, positional: usize, kwnames: &[String]) -> bool 
     let limit = match name {
         "array" | "zeros" | "ones" | "arange" | "linspace" | "load" => usize::MAX,
         "negative" | "positive" | "absolute" | "abs" | "sqrt" | "exp" | "sin" | "cos" | "tan"
-        | "log" | "log10" | "floor" | "ceil" | "square" | "isfinite" | "isnan" | "isinf" => 1,
+        | "log" | "log10" | "floor" | "ceil" | "square" | "isfinite" | "isnan" | "isinf"
+        | "tanh" => 1,
         "add" | "subtract" | "multiply" | "divide" | "true_divide" | "floor_divide" | "power"
         | "equal" | "not_equal" | "less" | "less_equal" | "greater" | "greater_equal"
-        | "matmul" => 2,
+        | "maximum" | "minimum" | "matmul" => 2,
+        "where" => 3,
+        "tril" | "argmax" | "argmin" => 2,
+        "var" => 1,
         // sum(a, axis, dtype, out) but max(a, axis, out).
         "sum" | "mean" => 3,
         "min" | "amin" | "max" | "amax" | "any" | "all" => 2,

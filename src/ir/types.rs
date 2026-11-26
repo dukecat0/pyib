@@ -904,6 +904,9 @@ pub enum Builtin {
     /// and the questions only the type answers -- printing, hashability --
     /// are runtime reads anyway.
     Frozenset,
+    /// `bytes()`, `bytes(n)`, `bytes(ints)`: an immutable byte sequence, the
+    /// list-backed `Tag::Bytes`.
+    Bytes,
     /// `repr(x)`: the same rendering the printer gives a container element,
     /// as a string value instead of a trip to stdout.
     Repr,
@@ -968,6 +971,7 @@ impl Builtin {
             Builtin::Dict => "dict",
             Builtin::Set => "set",
             Builtin::Frozenset => "frozenset",
+            Builtin::Bytes => "bytes",
             Builtin::Repr => "repr",
             Builtin::IsInstance => "isinstance",
             Builtin::Ord => "ord",
@@ -1018,6 +1022,7 @@ impl Builtin {
             "dict" => Some(Builtin::Dict),
             "set" => Some(Builtin::Set),
             "frozenset" => Some(Builtin::Frozenset),
+            "bytes" => Some(Builtin::Bytes),
             "repr" => Some(Builtin::Repr),
             "isinstance" => Some(Builtin::IsInstance),
             "ord" => Some(Builtin::Ord),

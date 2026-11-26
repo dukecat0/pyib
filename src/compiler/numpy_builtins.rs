@@ -1389,12 +1389,29 @@ pub(crate) fn numpy_members() -> Vec<super::stdlib::StdlibMember> {
         ("less_equal", emit_np_binary::<9>),
         ("greater", emit_np_binary::<10>),
         ("greater_equal", emit_np_binary::<11>),
+        ("maximum", emit_np_binary::<12>),
+        ("minimum", emit_np_binary::<13>),
     ];
     members.extend(binary.into_iter().map(|(name, emit)| {
         function(name, Arity::Between(2, 3), TAG_ARRAY, emit)
             .keywords(&["out", "where"])
             .with_lists()
     }));
+    members.extend([
+        function("argmax", Arity::Between(1, 3), TAG_ARRAY, emit_np_arg_reduce::<1>)
+            .keywords(&["axis", "keepdims", "out"])
+            .with_lists(),
+        function("argmin", Arity::Between(1, 3), TAG_ARRAY, emit_np_arg_reduce::<0>)
+            .keywords(&["axis", "keepdims", "out"])
+            .with_lists(),
+        function("where", Arity::Between(1, 3), TAG_ARRAY, emit_np_where).with_lists(),
+        function("tril", Arity::Between(1, 2), TAG_ARRAY, emit_np_tril)
+            .keywords(&["k"])
+            .with_lists(),
+        function("var", Arity::Between(1, 4), TAG_ARRAY, emit_np_var)
+            .keywords(&["axis", "ddof", "keepdims"])
+            .with_lists(),
+    ]);
     members.extend(UNARY_UFUNCS.iter().map(|op| {
         function(op.name, Arity::Between(1, 2), TAG_ARRAY, op.emit)
             .keywords(&["out", "where"])
@@ -1573,6 +1590,125 @@ fn emit_np_reduce<'ctx, const OP: u64>(
     names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
     emit_numpy_reduction(state, args[0].runtime, &args[1..], names, OP)
+}
+
+/// `np.argmax(a, axis=None, keepdims=False)` and `np.argmin`: `MAX` picks.
+fn emit_np_arg_reduce<'ctx, const MAX: u64>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    if names.iter().any(|name| name == "out") {
+        return Err("numpy: argmax/argmin with out= is not supported".to_owned());
+    }
+    let none = numpy_none(state);
+    let axis = numpy_optional(state, args, names, "axis", Some(1), none)?;
+    let no = RuntimeValue::new(state.f64_type.const_zero(), tag_const(state, TAG_BOOL));
+    let keepdims = numpy_optional(state, args, names, "keepdims", None, no)?;
+    let a = args[0].runtime;
+    let result = call_array(
+        state,
+        "pyib_numpy_arg_reduce",
+        &[
+            a.payload().into(),
+            a.tag().into(),
+            state.i32_type.const_int(MAX, false).into(),
+            axis.payload().into(),
+            axis.tag().into(),
+            keepdims.payload().into(),
+            keepdims.tag().into(),
+        ],
+        "numpy_arg_reduce",
+    )?;
+    Ok(array_value(state, result))
+}
+
+/// `np.where(condition, x, y)`. The one-argument form is `nonzero`, a tuple
+/// of index arrays, and is refused by name.
+fn emit_np_where<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    if args.len() - names.len() != 3 || !names.is_empty() {
+        return Err("numpy: only the three-argument np.where(condition, x, y) is supported".to_owned());
+    }
+    let (c, x, y) = (args[0].runtime, args[1].runtime, args[2].runtime);
+    let result = call_array(
+        state,
+        "pyib_numpy_where",
+        &[
+            c.payload().into(),
+            c.tag().into(),
+            x.payload().into(),
+            x.tag().into(),
+            y.payload().into(),
+            y.tag().into(),
+        ],
+        "numpy_where",
+    )?;
+    Ok(array_value(state, result))
+}
+
+/// `np.tril(m, k=0)`.
+fn emit_np_tril<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let zero = RuntimeValue::new(state.f64_type.const_zero(), tag_const(state, TAG_INT));
+    let k = numpy_optional(state, args, names, "k", Some(1), zero)?;
+    let m = args[0].runtime;
+    let result = call_array(
+        state,
+        "pyib_numpy_tril",
+        &[m.payload().into(), m.tag().into(), k.payload().into(), k.tag().into()],
+        "numpy_tril",
+    )?;
+    Ok(array_value(state, result))
+}
+
+/// `np.var(a, axis=None, ddof=0, keepdims=False)`; `dtype`, `out`, `where`
+/// and `mean` are not accepted.
+fn emit_np_var<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    if args.len() - names.len() > 2 {
+        return Err("numpy: np.var takes the array and an axis positionally; pass ddof and keepdims by name".to_owned());
+    }
+    let none = numpy_none(state);
+    let axis = numpy_optional(state, args, names, "axis", Some(1), none)?;
+    let zero = RuntimeValue::new(state.f64_type.const_zero(), tag_const(state, TAG_INT));
+    let ddof = numpy_optional(state, args, names, "ddof", None, zero)?;
+    let no = RuntimeValue::new(state.f64_type.const_zero(), tag_const(state, TAG_BOOL));
+    let keepdims = numpy_optional(state, args, names, "keepdims", None, no)?;
+    let a = args[0].runtime;
+    let result = call_array(
+        state,
+        "pyib_numpy_var",
+        &[
+            a.payload().into(),
+            a.tag().into(),
+            axis.payload().into(),
+            axis.tag().into(),
+            ddof.payload().into(),
+            ddof.tag().into(),
+            keepdims.payload().into(),
+            keepdims.tag().into(),
+        ],
+        "numpy_var",
+    )?;
+    Ok(array_value(state, result))
 }
 
 fn emit_np_binary<'ctx, const OP: u64>(

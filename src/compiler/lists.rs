@@ -1887,3 +1887,74 @@ pub(crate) fn emit_grow_id_table<'ctx>(
     state.builder.position_at_end(after_bb);
     Ok(())
 }
+
+/// An iterable argument as a list row, for the emitters whose runtime half
+/// reads one (`str.join`, `list.extend`). A list passes through. A generator
+/// -- `"".join(f(x) for x in xs)`, the commonest shape -- is drained here,
+/// since that runs emitted code; anything else (a tuple, set, dict, str) is
+/// materialised by `pyib_iterable_borrow`. When the kind is only known at run
+/// time, both are emitted behind a tag test. Handing a non-list payload over
+/// as a list id read another table's row: "list id 0 is out of range".
+pub(crate) fn emit_iterable_as_list<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    value: StackValueInfo<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    match value.known_tag {
+        Some(TAG_LIST) => return Ok(value.runtime),
+        Some(TAG_GENERATOR) => return emit_drain_generator(state, unit, value.runtime),
+        Some(_) => {
+            let list = state
+                .builder
+                .build_call(
+                    state.rt.get("pyib_iterable_borrow"),
+                    &[value.runtime.payload().into(), value.runtime.tag().into()],
+                    "iterable_items",
+                )
+                .map_err(builder_error)?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| "pyib_iterable_borrow returned void".to_owned())?
+                .into_float_value();
+            return Ok(RuntimeValue::new(list, tag_const(state, TAG_LIST)));
+        }
+        None => {}
+    }
+    let value = value.runtime;
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| "no current function for an iterable argument".to_owned())?;
+    let is_generator = state
+        .builder
+        .build_int_compare(inkwell::IntPredicate::EQ, value.tag(), tag_const(state, TAG_GENERATOR), "join_is_gen")
+        .map_err(builder_error)?;
+    let gen_bb = state.context.append_basic_block(function, "join_drain");
+    let other_bb = state.context.append_basic_block(function, "join_borrow");
+    let merge_bb = state.context.append_basic_block(function, "join_items_ready");
+    state.builder.build_conditional_branch(is_generator, gen_bb, other_bb).map_err(builder_error)?;
+    state.builder.position_at_end(gen_bb);
+    let drained = emit_drain_generator(state, unit, value)?.payload();
+    let gen_end = state.builder.get_insert_block().ok_or("no block after draining")?;
+    state.builder.build_unconditional_branch(merge_bb).map_err(builder_error)?;
+    state.builder.position_at_end(other_bb);
+    let borrowed = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_iterable_borrow"),
+            &[value.payload().into(), value.tag().into()],
+            "join_items",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_iterable_borrow returned void".to_owned())?
+        .into_float_value();
+    let other_end = state.builder.get_insert_block().ok_or("no block after borrowing")?;
+    state.builder.build_unconditional_branch(merge_bb).map_err(builder_error)?;
+    state.builder.position_at_end(merge_bb);
+    let phi = state.builder.build_phi(state.f64_type, "join_list").map_err(builder_error)?;
+    phi.add_incoming(&[(&drained, gen_end), (&borrowed, other_end)]);
+    Ok(RuntimeValue::new(phi.as_basic_value().into_float_value(), tag_const(state, TAG_LIST)))
+}

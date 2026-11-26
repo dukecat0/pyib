@@ -51,17 +51,34 @@ fn emit_decode<'ctx>(
         .map_err(builder_error)?
         .into_int_value();
 
+    emit_negative_status_raise(state, unit, instruction, tag, message_slot, "json.decoder.JSONDecodeError")?;
+    Ok(RuntimeValue::new(payload, tag))
+}
+
+/// Raise when a runtime call reported failure through a negative `status`:
+/// -1 is ValueError and -2 TypeError, with the message the call left in
+/// `message_slot`. Shared by `json.loads` and `dict(pairs)`, whose runtime
+/// halves build CPython's exact text. A program with no exception handling
+/// prints `<uncaught_value_error>: message` (TypeError for -2) and exits 1.
+pub(crate) fn emit_negative_status_raise<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    tag: IntValue<'ctx>,
+    message_slot: PointerValue<'ctx>,
+    uncaught_value_error: &str,
+) -> Result<(), String> {
     let function = state
         .builder
         .get_insert_block()
         .and_then(|block| block.get_parent())
-        .ok_or_else(|| error_at(instruction, "no current function for json.loads"))?;
+        .ok_or_else(|| error_at(instruction, "no current function for a runtime status"))?;
     let failed = state
         .builder
-        .build_int_compare(inkwell::IntPredicate::SLT, tag, state.i32_type.const_zero(), "json_failed")
+        .build_int_compare(inkwell::IntPredicate::SLT, tag, state.i32_type.const_zero(), "status_failed")
         .map_err(builder_error)?;
-    let bad_bb = state.context.append_basic_block(function, "json_bad");
-    let ok_bb = state.context.append_basic_block(function, "json_ok");
+    let bad_bb = state.context.append_basic_block(function, "status_bad");
+    let ok_bb = state.context.append_basic_block(function, "status_ok");
     state
         .builder
         .build_conditional_branch(failed, bad_bb, ok_bb)
@@ -70,7 +87,7 @@ fn emit_decode<'ctx>(
     state.builder.position_at_end(bad_bb);
     let message = state
         .builder
-        .build_load(state.f64_type, message_slot, "json_message")
+        .build_load(state.f64_type, message_slot, "status_message")
         .map_err(builder_error)?
         .into_float_value();
     if state.uses_exceptions {
@@ -84,7 +101,7 @@ fn emit_decode<'ctx>(
                 inkwell::IntPredicate::EQ,
                 tag,
                 state.i32_type.const_int((-2i64) as u64, true),
-                "json_type_error",
+                "status_type_error",
             )
             .map_err(builder_error)?;
         let code = state
@@ -93,7 +110,7 @@ fn emit_decode<'ctx>(
                 is_type_error,
                 state.i32_type.const_int(type_error, false),
                 state.i32_type.const_int(EXC_CODE_VALUE, false),
-                "json_error_code",
+                "status_error_code",
             )
             .map_err(builder_error)?
             .into_int_value();
@@ -109,19 +126,24 @@ fn emit_decode<'ctx>(
                 known_global_name: None,
             }],
         )?;
-        let instance_id = emit_id_index(state, instance.payload(), "json_error_instance")?;
+        let instance_id = emit_id_index(state, instance.payload(), "status_error_instance")?;
         store_raised(state, code, instance_id)?;
         emit_raise_transfer(state, unit, instruction)?;
     } else {
+        let (name, length) = intern_cstr_global(state, uncaught_value_error);
+        let length = state.i32_type.const_int(length as u64, false);
         state
             .builder
-            .build_call(state.rt.get("pyib_json_fail"), &[tag.into(), message.into()], "")
+            .build_call(
+                state.rt.get("pyib_fail_status"),
+                &[tag.into(), name.into(), length.into(), message.into()],
+                "",
+            )
             .map_err(builder_error)?;
         state.builder.build_unreachable().map_err(builder_error)?;
     }
-
     state.builder.position_at_end(ok_bb);
-    Ok(RuntimeValue::new(payload, tag))
+    Ok(())
 }
 
 /// `json.loads(s)`.

@@ -4,14 +4,14 @@
  * CPython's `re` is -- explores alternatives one at a time and can take
  * exponential time on a pattern that is perfectly ordinary to write:
  * `(a|a)*b` against forty `a`s does not finish. The Thompson construction runs
- * *every* alternative at once, one input byte at a time, so the cost is
+ * *every* alternative at once, one input character at a time, so the cost is
  * O(len(pattern) x len(subject)) with no input that makes it worse. That is the
  * whole reason `re` is here as C rather than as a port of CPython's `sre`.
  *
  * The simulation is a Pike VM: the NFA is a small bytecode program, and a
  * "thread" is a program counter plus the capture slots recorded so far. All
- * live threads advance together over each byte, and a thread list never holds
- * the same pc twice -- which is what bounds the work.
+ * live threads advance together over each character, and a thread list never
+ * holds the same pc twice -- which is what bounds the work.
  *
  * **The order threads are added is the language semantics.** Python is
  * leftmost-*first*: `a|ab` matches `a`, not the longer `ab`. A Thompson
@@ -21,13 +21,28 @@
  * kills every lower-priority thread behind it. That is the same rule a
  * backtracker gets from its search order, reached without the backtracking.
  *
- * What that costs is the two features backtracking has and this cannot:
- * backreferences (`\1`) and lookaround (`(?=...)`). Both need to re-run part of
- * the match against a captured span, which a single left-to-right pass has no
- * way to do. They are refused by name at `re.compile` rather than approximated
- * -- DESIGN.md#standard-library's rule, and the alternative would be a second engine.
+ * **Characters, not bytes.** The subject is decoded to code points once per
+ * call, the VM steps over those, and every position it reports -- `m.start()`,
+ * `m.span()` -- is a character index, as in CPython. `\w`, `\d`, `\s` and `\b`
+ * are Unicode's, from the same CPython-generated tables `str.isalnum()` and
+ * `str.isspace()` use (`pyib_cp_is`), unless `re.ASCII` narrows them.
+ * IGNORECASE compares simple case mappings.
  *
- * ASCII only, like the rest of pyib's strings.
+ * Lookahead -- `(?=...)` and `(?!...)` -- is an assertion like `^`: when a
+ * thread reaches it, a separate anchored run of its body answers yes or no at
+ * that position. That run costs up to the rest of the subject, so a pattern
+ * with lookahead is no longer strictly linear, but it cannot go exponential:
+ * each position asks each lookahead at most once per step. A capturing group
+ * inside a lookahead is refused (its captures would be discarded here, while
+ * CPython keeps them), as are lookbehind and backreferences, which need the
+ * match re-run against a captured span. Each is refused by name at
+ * `re.compile` rather than approximated -- DESIGN.md#standard-library's rule.
+ *
+ * One known difference is not refused: a repeat over a group that can match
+ * the empty string, such as `(?:a*?)*`. sre stops such a loop after an empty
+ * iteration where the NFA can still take a longer path, so the two may choose
+ * different matches. Nothing that splits text on ordinary patterns -- GPT-2's
+ * included -- is shaped like that.
  */
 
 #include "pyib_rt.h"
@@ -41,13 +56,14 @@
 #define RE_IGNORECASE 2
 #define RE_MULTILINE 8
 #define RE_DOTALL 16
+#define RE_ASCII 256
 
 /* ------------------------------------------------------------ the program */
 
 enum {
-    OP_CHAR,   /* one byte equal to `x` */
-    OP_CLASS,  /* one byte whose bit is set in class `x` */
-    OP_ANY,    /* one byte; `.` excludes \n unless DOTALL */
+    OP_CHAR,   /* one code point equal to `x` */
+    OP_CLASS,  /* one code point in class `x` */
+    OP_ANY,    /* one code point; `.` excludes \n unless DOTALL */
     OP_SPLIT,  /* try `x` first, then `y` -- priority is the semantics */
     OP_JMP,    /* to `x` */
     OP_SAVE,   /* record the position in capture slot `x` */
@@ -57,7 +73,8 @@ enum {
     OP_BOS,    /* \A */
     OP_EOS,    /* \Z */
     OP_WORDB,  /* \b */
-    OP_NWORDB  /* \B */
+    OP_NWORDB, /* \B */
+    OP_LOOK    /* lookahead: body at `x`, negated when `y` */
 };
 
 typedef struct {
@@ -66,14 +83,34 @@ typedef struct {
     int32_t y;
 } ReInst;
 
+/* `[...]` or an escape class. `ascii` answers every code point below 128 --
+ * the whole question for most subjects -- and the rest goes through the
+ * ranges and categories. */
+#define CAT_WORD 1
+#define CAT_NWORD 2
+#define CAT_DIGIT 4
+#define CAT_NDIGIT 8
+#define CAT_SPACE 16
+#define CAT_NSPACE 32
+
+typedef struct {
+    uint8_t ascii[16];
+    int32_t *ranges; /* low, high pairs */
+    int32_t nranges;
+    int32_t cap;
+    int32_t cats;
+    int32_t negate;
+    int32_t fold;    /* IGNORECASE: also try the code point's other cases */
+    int32_t ascii_only;
+} ReClass;
+
 /* A compiled pattern. `PYIB_TAG_PATTERN`'s payload indexes the table of these,
  * which is why one has to outlive the call that built it. */
 typedef struct {
     ReInst *prog;
     int32_t len;
     int32_t cap;
-    /* One 256-bit bitmap per `[...]`, packed 32 bytes each. */
-    uint8_t *classes;
+    ReClass *classes;
     int32_t nclasses;
     int32_t class_cap;
     int32_t ngroups; /* capturing groups, not counting group 0 */
@@ -89,7 +126,7 @@ typedef struct {
     double subject;
     double pattern; /* the pattern row, so `m.group("name")` can resolve one */
     int32_t ngroups;
-    int32_t *slots; /* 2 * (ngroups + 1) offsets, -1 for a group that did not take part */
+    int32_t *slots; /* 2 * (ngroups + 1) character offsets, -1 for a group that did not take part */
 } ReMatch;
 
 typedef struct { void *value; uint32_t generation; int32_t next; uint8_t marked; } ReRow;
@@ -143,7 +180,8 @@ typedef enum {
     N_BOS,
     N_EOS,
     N_WORDB,
-    N_NWORDB
+    N_NWORDB,
+    N_LOOK
 } NodeKind;
 
 typedef struct Node {
@@ -154,6 +192,7 @@ typedef struct Node {
     int32_t min;   /* N_REP */
     int32_t max;   /* N_REP, -1 for unbounded */
     int32_t greedy;
+    int32_t negate; /* N_LOOK */
     struct Node *a;
     struct Node *b;
 } Node;
@@ -166,13 +205,15 @@ typedef struct {
     int32_t cap;
 } Arena;
 
+/* The pattern as code points, so a non-ASCII literal or range is one atom. */
 typedef struct {
-    const char *src;
+    const uint32_t *src;
     int32_t len;
     int32_t at;
     ReProg *prog;
     Arena arena;
     int32_t ngroups;
+    int32_t look_depth; /* inside a lookahead, where a capture is refused */
 } Parser;
 
 static Node *node_new(Parser *p, NodeKind kind) {
@@ -198,85 +239,120 @@ static void arena_free(Arena *a) {
 
 /* ------------------------------------------------------- character classes */
 
+static int re_is_word(const ReProg *prog, uint32_t c) {
+    if (c < 128 || (prog->flags & RE_ASCII)) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+               c == '_';
+    }
+    return pyib_cp_is(c, 0);
+}
+
+static int re_is_digit(const ReProg *prog, uint32_t c) {
+    if (c < 128 || (prog->flags & RE_ASCII)) return c >= '0' && c <= '9';
+    return pyib_cp_is(c, 1);
+}
+
+static int re_is_space(const ReProg *prog, uint32_t c) {
+    if (c < 128) {
+        return c == ' ' || (c >= '\t' && c <= '\r') || (c >= 0x1c && c <= 0x1f && !(prog->flags & RE_ASCII));
+    }
+    if (prog->flags & RE_ASCII) return 0;
+    return pyib_cp_is(c, 2);
+}
+
 static int32_t class_new(ReProg *prog) {
     if (prog->nclasses == prog->class_cap) {
         prog->class_cap = prog->class_cap ? prog->class_cap * 2 : 8;
-        prog->classes = re_grow(prog->classes, (size_t)prog->class_cap * 32);
+        prog->classes = re_grow(prog->classes, (size_t)prog->class_cap * sizeof(ReClass));
     }
-    uint8_t *bits = prog->classes + (size_t)prog->nclasses * 32;
-    memset(bits, 0, 32);
+    ReClass *cls = &prog->classes[prog->nclasses];
+    memset(cls, 0, sizeof *cls);
+    cls->fold = (prog->flags & RE_IGNORECASE) != 0;
+    cls->ascii_only = (prog->flags & RE_ASCII) != 0;
     return prog->nclasses++;
 }
 
-static void class_add(uint8_t *bits, int32_t byte) {
-    bits[(byte & 0xff) >> 3] |= (uint8_t)(1 << (byte & 7));
+static void class_add_range(ReClass *cls, int32_t low, int32_t high) {
+    if (cls->nranges == cls->cap) {
+        cls->cap = cls->cap ? cls->cap * 2 : 4;
+        cls->ranges = re_grow(cls->ranges, (size_t)cls->cap * 2 * sizeof(int32_t));
+    }
+    cls->ranges[cls->nranges * 2] = low;
+    cls->ranges[cls->nranges * 2 + 1] = high;
+    cls->nranges++;
 }
 
-static void class_add_range(uint8_t *bits, int32_t low, int32_t high) {
-    for (int32_t c = low; c <= high; c++) {
-        class_add(bits, c);
+/* Membership before case folding and negation. */
+static int class_raw(const ReProg *prog, const ReClass *cls, uint32_t c) {
+    for (int32_t i = 0; i < cls->nranges; i++) {
+        if ((int32_t)c >= cls->ranges[i * 2] && (int32_t)c <= cls->ranges[i * 2 + 1]) return 1;
+    }
+    if (!cls->cats) return 0;
+    if ((cls->cats & CAT_WORD) && re_is_word(prog, c)) return 1;
+    if ((cls->cats & CAT_NWORD) && !re_is_word(prog, c)) return 1;
+    if ((cls->cats & CAT_DIGIT) && re_is_digit(prog, c)) return 1;
+    if ((cls->cats & CAT_NDIGIT) && !re_is_digit(prog, c)) return 1;
+    if ((cls->cats & CAT_SPACE) && re_is_space(prog, c)) return 1;
+    if ((cls->cats & CAT_NSPACE) && !re_is_space(prog, c)) return 1;
+    return 0;
+}
+
+static uint32_t re_case(const ReProg *prog, uint32_t c, int upper) {
+    if (c < 128 || (prog->flags & RE_ASCII)) {
+        if (upper && c >= 'a' && c <= 'z') return c - 'a' + 'A';
+        if (!upper && c >= 'A' && c <= 'Z') return c - 'A' + 'a';
+        return c;
+    }
+    return pyib_cp_simple_case(c, upper != 0);
+}
+
+static int class_slow(const ReProg *prog, const ReClass *cls, uint32_t c) {
+    int in = class_raw(prog, cls, c);
+    if (!in && cls->fold) {
+        uint32_t lower = re_case(prog, c, 0), upper = re_case(prog, c, 1);
+        in = (lower != c && class_raw(prog, cls, lower)) || (upper != c && class_raw(prog, cls, upper));
+        /* `[k]` with IGNORECASE also takes U+212A KELVIN SIGN, whose lower
+         * case is `k`: a member's other cases count too. */
+        if (!in) {
+            for (int32_t i = 0; i < cls->nranges && !in; i++) {
+                int32_t low = cls->ranges[i * 2], high = cls->ranges[i * 2 + 1];
+                if (high - low > 4096) continue;
+                for (int32_t m = low; m <= high && !in; m++) {
+                    in = re_case(prog, (uint32_t)m, 0) == lower || re_case(prog, (uint32_t)m, 1) == upper;
+                }
+            }
+        }
+    }
+    return in != cls->negate;
+}
+
+/* Fill the ASCII bitmap once the class is complete. */
+static void class_finish(const ReProg *prog, ReClass *cls) {
+    for (uint32_t c = 0; c < 128; c++) {
+        if (class_slow(prog, cls, c)) cls->ascii[c >> 3] |= (uint8_t)(1 << (c & 7));
     }
 }
 
-static int re_is_word(int32_t c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-           c == '_';
+static int class_has(const ReProg *prog, const ReClass *cls, uint32_t c) {
+    if (c < 128) return (cls->ascii[c >> 3] >> (c & 7)) & 1;
+    return class_slow(prog, cls, c);
 }
 
-static int re_is_space(int32_t c) {
-    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
-}
-
-/* `\d`, `\w`, `\s` and their negations, as bits. Returns 0 when `esc` is not
- * one of them. */
-static int class_add_escape(uint8_t *bits, char esc) {
-    int32_t c;
+/* `\d`, `\w`, `\s` and their negations. Returns 0 when `esc` is not one. */
+static int class_add_escape(ReClass *cls, uint32_t esc) {
     switch (esc) {
-    case 'd':
-        class_add_range(bits, '0', '9');
-        return 1;
-    case 'D':
-        for (c = 0; c < 256; c++) {
-            if (c < '0' || c > '9') {
-                class_add(bits, c);
-            }
-        }
-        return 1;
-    case 'w':
-        for (c = 0; c < 256; c++) {
-            if (re_is_word(c)) {
-                class_add(bits, c);
-            }
-        }
-        return 1;
-    case 'W':
-        for (c = 0; c < 256; c++) {
-            if (!re_is_word(c)) {
-                class_add(bits, c);
-            }
-        }
-        return 1;
-    case 's':
-        for (c = 0; c < 256; c++) {
-            if (re_is_space(c)) {
-                class_add(bits, c);
-            }
-        }
-        return 1;
-    case 'S':
-        for (c = 0; c < 256; c++) {
-            if (!re_is_space(c)) {
-                class_add(bits, c);
-            }
-        }
-        return 1;
-    default:
-        return 0;
+    case 'd': cls->cats |= CAT_DIGIT; return 1;
+    case 'D': cls->cats |= CAT_NDIGIT; return 1;
+    case 'w': cls->cats |= CAT_WORD; return 1;
+    case 'W': cls->cats |= CAT_NWORD; return 1;
+    case 's': cls->cats |= CAT_SPACE; return 1;
+    case 'S': cls->cats |= CAT_NSPACE; return 1;
+    default: return 0;
     }
 }
 
 /* The byte an escape stands for, or -1 when it is not a single byte. */
-static int32_t escape_byte(char esc) {
+static int32_t escape_byte(uint32_t esc) {
     switch (esc) {
     case 'n':
         return '\n';
@@ -323,7 +399,7 @@ static int32_t escape_byte(char esc) {
     case '%':
     case '@':
     case ';':
-        return (unsigned char)esc;
+        return (int32_t)esc;
     default:
         return -1;
     }
@@ -334,18 +410,39 @@ static int32_t escape_byte(char esc) {
 static Node *parse_alt(Parser *p);
 
 static int at_end(Parser *p) { return p->at >= p->len; }
-static char peek(Parser *p) { return p->at < p->len ? p->src[p->at] : '\0'; }
-static char take(Parser *p) { return p->src[p->at++]; }
+static uint32_t peek(Parser *p) { return p->at < p->len ? p->src[p->at] : 0; }
+static uint32_t take(Parser *p) { return p->src[p->at++]; }
+
+static int hex_value(uint32_t c) {
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+    return -1;
+}
+
+/* The code point a literal escape stands for: `\n` and the punctuation
+ * escapes, `\xhh`, `\uXXXX`, `\UXXXXXXXX`. -1 when `esc` is none of them. */
+static int32_t escape_code_point(Parser *p, uint32_t esc) {
+    int digits = esc == 'x' ? 2 : esc == 'u' ? 4 : esc == 'U' ? 8 : 0;
+    if (!digits) return escape_byte(esc);
+    int32_t value = 0;
+    for (int i = 0; i < digits; i++) {
+        int d = at_end(p) ? -1 : hex_value(peek(p));
+        if (d < 0) re_fail("incomplete escape", esc == 'x' ? "\\x needs two hex digits" : "\\u needs four hex digits, \\U eight");
+        p->at++;
+        value = value * 16 + d;
+    }
+    if (value > 0x10FFFF) re_fail("bad escape", "code point out of range");
+    return value;
+}
 
 /* `[...]`, into a fresh class. Ranges, negation, escapes, and the two places a
  * `]` or a `-` is an ordinary character rather than syntax. */
 static Node *parse_class(Parser *p) {
     int32_t index = class_new(p->prog);
-    uint8_t *bits = p->prog->classes + (size_t)index * 32;
-    int negate = 0;
     if (peek(p) == '^') {
         p->at++;
-        negate = 1;
+        p->prog->classes[index].negate = 1;
     }
     /* A `]` first is a literal, which is what CPython does too. */
     int first = 1;
@@ -357,11 +454,11 @@ static Node *parse_class(Parser *p) {
             if (at_end(p)) {
                 re_fail("pattern ends with a backslash", NULL);
             }
-            char esc = take(p);
-            if (class_add_escape(bits, esc)) {
+            uint32_t esc = take(p);
+            if (class_add_escape(&p->prog->classes[index], esc)) {
                 continue;
             }
-            low = escape_byte(esc);
+            low = escape_code_point(p, esc);
             if (low < 0) {
                 if (esc >= '1' && esc <= '9') {
                     re_fail("a backreference is not supported", "the NFA runs one pass");
@@ -369,7 +466,7 @@ static Node *parse_class(Parser *p) {
                 re_fail("unsupported escape in a character class", NULL);
             }
         } else {
-            low = (unsigned char)take(p);
+            low = (int32_t)take(p);
         }
         /* `a-z`, but a `-` at the end of the set is a literal. */
         if (peek(p) == '-' && p->at + 1 < p->len && p->src[p->at + 1] != ']') {
@@ -377,57 +474,42 @@ static Node *parse_class(Parser *p) {
             int32_t high;
             if (peek(p) == '\\') {
                 p->at++;
-                char esc = take(p);
-                high = escape_byte(esc);
+                if (at_end(p)) {
+                    re_fail("pattern ends with a backslash", NULL);
+                }
+                high = escape_code_point(p, take(p));
                 if (high < 0) {
                     re_fail("unsupported escape in a character range", NULL);
                 }
             } else {
-                high = (unsigned char)take(p);
+                high = (int32_t)take(p);
             }
             if (high < low) {
                 re_fail("bad character range", NULL);
             }
-            class_add_range(bits, low, high);
+            class_add_range(&p->prog->classes[index], low, high);
         } else {
-            class_add(bits, low);
+            class_add_range(&p->prog->classes[index], low, low);
         }
     }
     if (at_end(p)) {
         re_fail("unterminated character set", NULL);
     }
     p->at++; /* the ] */
-
-    if (p->prog->flags & RE_IGNORECASE) {
-        for (int32_t c = 'a'; c <= 'z'; c++) {
-            int lower = (bits[c >> 3] >> (c & 7)) & 1;
-            int32_t upper = c - 'a' + 'A';
-            int up = (bits[upper >> 3] >> (upper & 7)) & 1;
-            if (lower || up) {
-                class_add(bits, c);
-                class_add(bits, upper);
-            }
-        }
-    }
-    if (negate) {
-        for (int32_t i = 0; i < 32; i++) {
-            bits[i] = (uint8_t)~bits[i];
-        }
-    }
+    class_finish(p->prog, &p->prog->classes[index]);
     Node *n = node_new(p, N_CLASS);
     n->cls = index;
     return n;
 }
 
-/* A single-byte class holding `ch` and its other case, for IGNORECASE. */
+/* One literal; under IGNORECASE a one-member class that folds, when the
+ * character has another case. */
 static Node *char_node(Parser *p, int32_t ch) {
     if ((p->prog->flags & RE_IGNORECASE) &&
-        ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z'))) {
+        (re_case(p->prog, (uint32_t)ch, 0) != (uint32_t)ch || re_case(p->prog, (uint32_t)ch, 1) != (uint32_t)ch)) {
         int32_t index = class_new(p->prog);
-        uint8_t *bits = p->prog->classes + (size_t)index * 32;
-        int32_t lower = (ch >= 'A' && ch <= 'Z') ? ch - 'A' + 'a' : ch;
-        class_add(bits, lower);
-        class_add(bits, lower - 'a' + 'A');
+        class_add_range(&p->prog->classes[index], ch, ch);
+        class_finish(p->prog, &p->prog->classes[index]);
         Node *n = node_new(p, N_CLASS);
         n->cls = index;
         return n;
@@ -438,13 +520,14 @@ static Node *char_node(Parser *p, int32_t ch) {
 }
 
 static Node *parse_atom(Parser *p) {
-    char c = peek(p);
+    uint32_t c = peek(p);
     if (c == '(') {
         p->at++;
         int32_t group = -1;
+        int look = 0, negate = 0;
         if (peek(p) == '?') {
             p->at++;
-            char kind = peek(p);
+            uint32_t kind = peek(p);
             if (kind == ':') {
                 p->at++;
             } else if (kind == 'P') {
@@ -464,11 +547,33 @@ static Node *parse_atom(Parser *p) {
                 if (at_end(p)) {
                     re_fail("unterminated group name", NULL);
                 }
-                int32_t name_len = p->at - start;
+                if (p->look_depth) {
+                    re_fail("a capturing group inside a lookahead is not supported",
+                            "use (?:...) there");
+                }
+                int32_t name_cps = p->at - start;
                 p->at++; /* the > */
                 group = ++p->ngroups;
-                char *name = re_alloc((size_t)name_len + 1);
-                memcpy(name, p->src + start, (size_t)name_len);
+                char *name = re_alloc((size_t)name_cps * 4 + 1);
+                int32_t name_len = 0;
+                for (int32_t k = 0; k < name_cps; k++) {
+                    uint32_t cp = p->src[start + k];
+                    if (cp < 0x80) {
+                        name[name_len++] = (char)cp;
+                    } else if (cp < 0x800) {
+                        name[name_len++] = (char)(0xC0 | (cp >> 6));
+                        name[name_len++] = (char)(0x80 | (cp & 0x3F));
+                    } else if (cp < 0x10000) {
+                        name[name_len++] = (char)(0xE0 | (cp >> 12));
+                        name[name_len++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                        name[name_len++] = (char)(0x80 | (cp & 0x3F));
+                    } else {
+                        name[name_len++] = (char)(0xF0 | (cp >> 18));
+                        name[name_len++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+                        name[name_len++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                        name[name_len++] = (char)(0x80 | (cp & 0x3F));
+                    }
+                }
                 name[name_len] = '\0';
                 p->prog->names =
                     re_grow(p->prog->names, (size_t)(p->prog->nnames + 1) * sizeof(char *));
@@ -478,11 +583,12 @@ static Node *parse_atom(Parser *p) {
                 p->prog->name_group[p->prog->nnames] = group;
                 p->prog->nnames++;
             } else if (kind == '=' || kind == '!') {
-                re_fail("lookahead is not supported",
-                        "it needs to re-run the match, which one pass cannot");
+                p->at++;
+                look = 1;
+                negate = kind == '!';
             } else if (kind == '<') {
                 re_fail("lookbehind is not supported",
-                        "it needs to re-run the match, which one pass cannot");
+                        "it needs the match re-run backwards, which one pass cannot");
             } else if (kind == '#') {
                 while (!at_end(p) && peek(p) != ')') {
                     p->at++;
@@ -496,15 +602,22 @@ static Node *parse_atom(Parser *p) {
                 re_fail("unsupported group syntax", NULL);
             }
         } else {
+            if (p->look_depth) {
+                re_fail("a capturing group inside a lookahead is not supported",
+                        "use (?:...) there");
+            }
             group = ++p->ngroups;
         }
+        p->look_depth += look;
         Node *body = parse_alt(p);
+        p->look_depth -= look;
         if (peek(p) != ')') {
             re_fail("unbalanced parenthesis", NULL);
         }
         p->at++;
-        Node *n = node_new(p, N_GROUP);
+        Node *n = node_new(p, look ? N_LOOK : N_GROUP);
         n->group = group;
+        n->negate = negate;
         n->a = body;
         return n;
     }
@@ -529,7 +642,7 @@ static Node *parse_atom(Parser *p) {
         if (at_end(p)) {
             re_fail("pattern ends with a backslash", NULL);
         }
-        char esc = take(p);
+        uint32_t esc = take(p);
         if (esc >= '1' && esc <= '9') {
             re_fail("a backreference is not supported", "the NFA runs one pass");
         }
@@ -546,28 +659,28 @@ static Node *parse_atom(Parser *p) {
             return node_new(p, N_EOS);
         }
         int32_t index = class_new(p->prog);
-        uint8_t *bits = p->prog->classes + (size_t)index * 32;
-        if (class_add_escape(bits, esc)) {
+        if (class_add_escape(&p->prog->classes[index], esc)) {
+            class_finish(p->prog, &p->prog->classes[index]);
             Node *n = node_new(p, N_CLASS);
             n->cls = index;
             return n;
         }
         p->prog->nclasses--; /* the class was not needed */
-        int32_t byte = escape_byte(esc);
-        if (byte < 0) {
+        int32_t cp = escape_code_point(p, esc);
+        if (cp < 0) {
             re_fail("unsupported escape", NULL);
         }
-        return char_node(p, byte);
+        return char_node(p, cp);
     }
     p->at++;
-    return char_node(p, (unsigned char)c);
+    return char_node(p, (int32_t)c);
 }
 
 /* `*`, `+`, `?` and `{m,n}`, greedy or, with a trailing `?`, lazy. */
 static Node *parse_repeat(Parser *p) {
     Node *atom = parse_atom(p);
     for (;;) {
-        char c = peek(p);
+        uint32_t c = peek(p);
         int32_t min, max;
         if (c == '*') {
             p->at++;
@@ -589,7 +702,7 @@ static Node *parse_repeat(Parser *p) {
             int32_t low = 0;
             int digits = 0;
             while (!at_end(p) && peek(p) >= '0' && peek(p) <= '9') {
-                low = low * 10 + (take(p) - '0');
+                low = low * 10 + (int32_t)(take(p) - '0');
                 digits++;
             }
             if (!digits) {
@@ -605,7 +718,7 @@ static Node *parse_repeat(Parser *p) {
                     high = 0;
                     int more = 0;
                     while (!at_end(p) && peek(p) >= '0' && peek(p) <= '9') {
-                        high = high * 10 + (take(p) - '0');
+                        high = high * 10 + (int32_t)(take(p) - '0');
                         more++;
                     }
                     if (!more) {
@@ -816,10 +929,61 @@ static void compile_node(ReProg *prog, Node *n) {
     case N_REP:
         compile_repeat(prog, n);
         return;
+    case N_LOOK: {
+        /* LOOK body, negate   JMP out   body: ... MATCH   out:
+         * The body is only ever run by the sub-run `addthread` starts at LOOK;
+         * the JMP keeps the main run's threads out of it. */
+        int32_t look = emit(prog, OP_LOOK, 0, n->negate);
+        int32_t jump = emit(prog, OP_JMP, 0, 0);
+        prog->prog[look].x = prog->len;
+        compile_node(prog, n->a);
+        emit(prog, OP_MATCH, 0, 0);
+        prog->prog[jump].x = prog->len;
+        return;
+    }
     }
 }
 
 /* ------------------------------------------------------------- the Pike VM */
+
+/* The subject as code points, with the byte offset of each so a span can be
+ * cut from the UTF-8 again. `byte[n]` is the total length. */
+typedef struct {
+    uint32_t *cp;
+    int32_t *byte;
+    int32_t n;
+    const char *s;
+} Subject;
+
+static void subject_open(Subject *subject, double text) {
+    const char *s = pyib_str_buffer(text);
+    int32_t len = pyib_str_length(text);
+    subject->s = s;
+    subject->cp = re_alloc(((size_t)len + 1) * sizeof(uint32_t));
+    subject->byte = re_alloc(((size_t)len + 1) * sizeof(int32_t));
+    int32_t n = 0;
+    for (int32_t at = 0; at < len;) {
+        uint32_t cp;
+        int32_t step = pyib_next_code_point(s, len, at, &cp);
+        if (step <= 0) { cp = (unsigned char)s[at]; step = 1; }
+        subject->cp[n] = cp;
+        subject->byte[n] = at;
+        n++;
+        at += step;
+    }
+    subject->byte[n] = len;
+    subject->n = n;
+}
+
+static void subject_close(Subject *subject) {
+    free(subject->cp);
+    free(subject->byte);
+}
+
+/* The str for characters [start, end). */
+static double subject_slice(const Subject *subject, int32_t start, int32_t end) {
+    return pyib_str_new(subject->s + subject->byte[start], subject->byte[end] - subject->byte[start]);
+}
 
 /* Capture slots are shared between threads and copied on write, because a
  * SPLIT would otherwise duplicate the whole array at every branch. */
@@ -874,14 +1038,18 @@ typedef struct {
     int32_t *seen; /* the generation each pc was last added in */
 } ThreadList;
 
-/* Whether the byte before and the byte at `at` straddle a word boundary. */
-static int at_word_boundary(const char *s, int32_t len, int32_t at) {
-    int before = at > 0 && re_is_word((unsigned char)s[at - 1]);
-    int after = at < len && re_is_word((unsigned char)s[at]);
+/* Whether the characters before and at `at` straddle a word boundary. */
+static int at_word_boundary(const ReProg *prog, const Subject *subject, int32_t at) {
+    int before = at > 0 && re_is_word(prog, subject->cp[at - 1]);
+    int after = at < subject->n && re_is_word(prog, subject->cp[at]);
     return before != after;
 }
 
-/* Add `pc` and everything reachable from it without consuming a byte.
+static int re_run_from(ReProg *prog, const Subject *subject, int32_t start_pc, int32_t from,
+                       int anchored, int fullmatch, int32_t no_empty_at, int32_t *out,
+                       int32_t nslots);
+
+/* Add `pc` and everything reachable from it without consuming a character.
  *
  * Recursive through SPLIT/JMP/SAVE and the assertions, in *priority* order: the
  * preferred branch of a SPLIT goes in first, so the list stays ordered by the
@@ -889,57 +1057,70 @@ static int at_word_boundary(const char *s, int32_t len, int32_t at) {
  * Python's answer. `seen` keeps a pc from being added twice in one step, which
  * is what makes the whole simulation linear. */
 static void addthread(ThreadList *list, ReProg *prog, int32_t pc, Caps *caps,
-                      const char *s, int32_t len, int32_t at, int32_t gen) {
+                      const Subject *subject, int32_t at, int32_t gen) {
     if (list->seen[pc] == gen) {
         return;
     }
     list->seen[pc] = gen;
     ReInst *inst = &prog->prog[pc];
+    const uint32_t *s = subject->cp;
+    int32_t len = subject->n;
     switch (inst->op) {
     case OP_JMP:
-        addthread(list, prog, inst->x, caps, s, len, at, gen);
+        addthread(list, prog, inst->x, caps, subject, at, gen);
         return;
     case OP_SPLIT:
-        addthread(list, prog, inst->x, caps, s, len, at, gen);
-        addthread(list, prog, inst->y, caps, s, len, at, gen);
+        addthread(list, prog, inst->x, caps, subject, at, gen);
+        addthread(list, prog, inst->y, caps, subject, at, gen);
         return;
     case OP_SAVE: {
         Caps *next = caps_write(caps_hold(caps), inst->x, at);
-        addthread(list, prog, pc + 1, next, s, len, at, gen);
+        addthread(list, prog, pc + 1, next, subject, at, gen);
         caps_drop(next);
         return;
     }
     case OP_BOL:
         if (at == 0 || ((prog->flags & RE_MULTILINE) && s[at - 1] == '\n')) {
-            addthread(list, prog, pc + 1, caps, s, len, at, gen);
+            addthread(list, prog, pc + 1, caps, subject, at, gen);
         }
         return;
     case OP_EOL:
         if (at == len || ((prog->flags & RE_MULTILINE) && s[at] == '\n') ||
             (at == len - 1 && s[at] == '\n')) {
-            addthread(list, prog, pc + 1, caps, s, len, at, gen);
+            addthread(list, prog, pc + 1, caps, subject, at, gen);
         }
         return;
     case OP_BOS:
         if (at == 0) {
-            addthread(list, prog, pc + 1, caps, s, len, at, gen);
+            addthread(list, prog, pc + 1, caps, subject, at, gen);
         }
         return;
     case OP_EOS:
-        if (at == len || (at == len - 1 && s[at] == '\n')) {
-            addthread(list, prog, pc + 1, caps, s, len, at, gen);
+        if (at == len) {
+            addthread(list, prog, pc + 1, caps, subject, at, gen);
         }
         return;
     case OP_WORDB:
-        if (at_word_boundary(s, len, at)) {
-            addthread(list, prog, pc + 1, caps, s, len, at, gen);
+        if (at_word_boundary(prog, subject, at)) {
+            addthread(list, prog, pc + 1, caps, subject, at, gen);
         }
         return;
     case OP_NWORDB:
-        if (!at_word_boundary(s, len, at)) {
-            addthread(list, prog, pc + 1, caps, s, len, at, gen);
+        /* sre's special case: `\B` never matches an empty subject. */
+        if (len > 0 && !at_word_boundary(prog, subject, at)) {
+            addthread(list, prog, pc + 1, caps, subject, at, gen);
         }
         return;
+    case OP_LOOK: {
+        int32_t nslots = 2 * (prog->ngroups + 1);
+        int32_t *scratch = re_alloc((size_t)nslots * sizeof(int32_t));
+        int found = re_run_from(prog, subject, inst->x, at, 1, 0, -1, scratch, nslots);
+        free(scratch);
+        if (found != inst->y) {
+            addthread(list, prog, pc + 1, caps, subject, at, gen);
+        }
+        return;
+    }
     default:
         list->threads[list->n].pc = pc;
         list->threads[list->n].caps = caps_hold(caps);
@@ -955,18 +1136,21 @@ static void list_clear(ThreadList *list) {
     list->n = 0;
 }
 
-/* Run the program over `s` starting at `from`.
+/* Run the program from `start_pc` over the subject starting at `from`.
  *
- * `anchored` pins the match to `from` (`re.match`); otherwise the start is
- * searched for, which the VM does by seeding a fresh thread at every position
- * until one matches. `out` receives the capture slots on success.
+ * `anchored` pins the match to `from` (`re.match`, and a lookahead's body);
+ * otherwise the start is searched for, which the VM does by seeding a fresh
+ * thread at every position until one matches. `out` receives the capture
+ * slots on success.
  *
  * The seeding is what a real `.*?` prefix would do and is written out instead,
  * so that the *first* position that can match wins -- leftmost, then, among
  * matches at that position, first by priority. Once any thread has matched, no
  * new start is seeded, which is what keeps a later start from winning. */
-static int re_run(ReProg *prog, const char *s, int32_t len, int32_t from, int anchored,
-                  int fullmatch, int32_t *out, int32_t nslots) {
+static int re_run_from(ReProg *prog, const Subject *subject, int32_t start_pc, int32_t from,
+                       int anchored, int fullmatch, int32_t no_empty_at, int32_t *out,
+                       int32_t nslots) {
+    int32_t len = subject->n;
     ThreadList current, next;
     current.threads = re_alloc((size_t)prog->len * sizeof(Thread));
     next.threads = re_alloc((size_t)prog->len * sizeof(Thread));
@@ -986,32 +1170,33 @@ static int re_run(ReProg *prog, const char *s, int32_t len, int32_t from, int an
     for (int32_t at = from;; at++) {
         if (!matched && (at == from || !anchored)) {
             Caps *seed = caps_write(caps_hold(empty), 0, at);
-            addthread(&current, prog, 0, seed, s, len, at, gen);
+            addthread(&current, prog, start_pc, seed, subject, at, gen);
             caps_drop(seed);
         }
-        if (current.n == 0 && matched) {
+        if (current.n == 0 && (matched || anchored)) {
             break;
         }
         gen++;
-        int32_t byte = at < len ? (unsigned char)s[at] : -1;
+        int64_t ch = at < len ? (int64_t)subject->cp[at] : -1;
         for (int32_t i = 0; i < current.n; i++) {
             Thread *t = &current.threads[i];
             ReInst *inst = &prog->prog[t->pc];
             int advance = 0;
             switch (inst->op) {
             case OP_CHAR:
-                advance = byte >= 0 && byte == inst->x;
+                advance = ch >= 0 && ch == inst->x;
                 break;
             case OP_ANY:
-                advance = byte >= 0 && ((prog->flags & RE_DOTALL) || byte != '\n');
+                advance = ch >= 0 && ((prog->flags & RE_DOTALL) || ch != '\n');
                 break;
-            case OP_CLASS: {
-                const uint8_t *bits = prog->classes + (size_t)inst->x * 32;
-                advance = byte >= 0 && ((bits[byte >> 3] >> (byte & 7)) & 1);
+            case OP_CLASS:
+                advance = ch >= 0 && class_has(prog, &prog->classes[inst->x], (uint32_t)ch);
                 break;
-            }
             case OP_MATCH:
-                if (!fullmatch || at == len) {
+                /* `no_empty_at` is sre's must_advance: the scan just found an
+                 * empty match there, so another one at the same place is not
+                 * an answer -- but a longer match from it is. */
+                if ((!fullmatch || at == len) && !(at == no_empty_at && t->caps->slots[0] == at)) {
                     /* Every thread behind this one is lower priority, so its
                      * answer can no longer win. Cutting them here is what makes
                      * `a|ab` answer `a`. */
@@ -1027,7 +1212,7 @@ static int re_run(ReProg *prog, const char *s, int32_t len, int32_t from, int an
                 break;
             }
             if (advance) {
-                addthread(&next, prog, t->pc + 1, t->caps, s, len, at + 1, gen);
+                addthread(&next, prog, t->pc + 1, t->caps, subject, at + 1, gen);
             }
         }
         list_clear(&current);
@@ -1052,6 +1237,24 @@ static int re_run(ReProg *prog, const char *s, int32_t len, int32_t from, int an
     free(current.seen);
     free(next.seen);
     return found;
+}
+
+static int re_run(ReProg *prog, const Subject *subject, int32_t from, int anchored,
+                  int fullmatch, int32_t *out, int32_t nslots) {
+    return re_run_from(prog, subject, 0, from, anchored, fullmatch, -1, out, nslots);
+}
+
+/* The next match of a scan (`findall`, `sub`, `split`) from `pos`, where the
+ * previous match was empty when `*must_advance` is set. Python 3.7's rule: a
+ * scan resumes where the last match ended, and only an empty match exactly
+ * there is excluded -- so `re.findall(".*?", "ab")` is `['', 'a', '', 'b', '']`. */
+static int re_scan(ReProg *prog, const Subject *subject, int32_t pos, int *must_advance,
+                   int32_t *out, int32_t nslots) {
+    if (!re_run_from(prog, subject, 0, pos, 0, 0, *must_advance ? pos : -1, out, nslots)) {
+        return 0;
+    }
+    *must_advance = out[0] == out[1];
+    return 1;
 }
 
 /* --------------------------------------------------------------- the API */
@@ -1106,10 +1309,12 @@ double pyib_re_compile(double pattern_id, int32_t flags) {
     prog->flags = flags;
     prog->source = pattern_id;
 
+    Subject pattern;
+    subject_open(&pattern, pattern_id);
     Parser p;
     memset(&p, 0, sizeof(Parser));
-    p.src = pyib_str_buffer(pattern_id);
-    p.len = pyib_str_length(pattern_id);
+    p.src = pattern.cp;
+    p.len = pattern.n;
     p.prog = prog;
 
     Node *root = parse_alt(&p);
@@ -1117,9 +1322,12 @@ double pyib_re_compile(double pattern_id, int32_t flags) {
         re_fail("unbalanced parenthesis", NULL);
     }
     prog->ngroups = p.ngroups;
+    /* The pattern proper first, so a run starts at pc 0; lookahead bodies are
+     * placed inline behind a jump (`compile_node`). */
     compile_node(prog, root);
     emit(prog, OP_MATCH, 0, 0);
     arena_free(&p.arena);
+    subject_close(&pattern);
 
     return re_row_new(&re_progs, &re_prog_count, &re_prog_cap, &re_prog_free, prog);
 }
@@ -1189,6 +1397,7 @@ int32_t pyib_re_gc_sweep(void) {
         if (!prog) continue;
         if (re_progs[i].marked) { live++; continue; }
         free(prog->prog);
+        for (int32_t c = 0; c < prog->nclasses; c++) free(prog->classes[c].ranges);
         free(prog->classes);
         for (int32_t n = 0; n < prog->nnames; n++) free(prog->names[n]);
         free(prog->names);
@@ -1206,16 +1415,17 @@ int32_t pyib_re_gc_sweep(void) {
 static double re_apply(double pattern, double subject, int32_t from, int anchored,
                        int fullmatch) {
     ReProg *prog = prog_at(pattern, "pattern");
-    const char *s = pyib_str_buffer(subject);
-    int32_t len = pyib_str_length(subject);
+    Subject subj;
+    subject_open(&subj, subject);
     int32_t nslots = 2 * (prog->ngroups + 1);
     int32_t *slots = re_alloc((size_t)nslots * sizeof(int32_t));
-    int found = re_run(prog, s, len, from, anchored, fullmatch, slots, nslots);
+    int found = re_run(prog, &subj, from, anchored, fullmatch, slots, nslots);
     double out = -1.0;
     if (found) {
         out = match_new(prog, pattern, subject, slots);
     }
     free(slots);
+    subject_close(&subj);
     return out;
 }
 
@@ -1254,6 +1464,32 @@ static int32_t group_index(ReMatch *m, double which, int32_t is_name) {
     return index;
 }
 
+/* The byte offset of character `index` in a match's subject. */
+static int32_t match_byte(ReMatch *m, int32_t index) {
+    const char *s = pyib_str_buffer(m->subject);
+    int32_t len = pyib_str_length(m->subject);
+    int32_t at = 0;
+    for (int32_t k = 0; k < index && at < len; k++) {
+        uint32_t cp;
+        int32_t step = pyib_next_code_point(s, len, at, &cp);
+        at += step > 0 ? step : 1;
+    }
+    return at;
+}
+
+static double match_text(ReMatch *m, int32_t start, int32_t end) {
+    int32_t from = match_byte(m, start);
+    int32_t to = from;
+    const char *s = pyib_str_buffer(m->subject);
+    int32_t len = pyib_str_length(m->subject);
+    for (int32_t k = start; k < end && to < len; k++) {
+        uint32_t cp;
+        int32_t step = pyib_next_code_point(s, len, to, &cp);
+        to += step > 0 ? step : 1;
+    }
+    return pyib_str_new(s + from, to - from);
+}
+
 /* `m.group(n)` -- the string, or -1 for a group that did not take part, which
  * the emitter turns into `None`. */
 double pyib_re_group(double match, double which, int32_t is_name) {
@@ -1264,7 +1500,7 @@ double pyib_re_group(double match, double which, int32_t is_name) {
     if (start < 0 || end < 0) {
         return -1.0;
     }
-    return pyib_str_new(pyib_str_buffer(m->subject) + start, end - start);
+    return match_text(m, start, end);
 }
 
 double pyib_re_start(double match, double which, int32_t is_name) {
@@ -1288,8 +1524,7 @@ double pyib_re_groups(double match) {
         if (start < 0 || end < 0) {
             pyib_list_append(out, 0.0, PYIB_TAG_NONE);
         } else {
-            double text = pyib_str_new(pyib_str_buffer(m->subject) + start, end - start);
-            pyib_list_append(out, text, PYIB_TAG_STRING);
+            pyib_list_append(out, match_text(m, start, end), PYIB_TAG_STRING);
         }
     }
     return out;
@@ -1306,40 +1541,30 @@ double pyib_re_span(double match, double which, int32_t is_name) {
 
 /* ------------------------------------------------------------- scanning */
 
-/* Where the next scan starts after a match ending at `end` and starting at
- * `start`.
- *
- * An empty match has to advance by one or the loop never moves. Advancing only
- * for an empty one is what gives `re.findall("a*", "abc")` its four answers --
- * `["a", "", "", ""]` -- rather than one or infinitely many. */
-static int32_t scan_next(int32_t start, int32_t end) {
-    return end == start ? end + 1 : end;
-}
-
 /* `re.findall`. With no groups the whole match, with one that group, with more
  * a tuple of them -- CPython's rule, and the reason this cannot just return
  * spans. */
 double pyib_re_findall(double pattern, double subject) {
     ReProg *prog = prog_at(pattern, "pattern");
-    const char *s = pyib_str_buffer(subject);
-    int32_t len = pyib_str_length(subject);
+    Subject subj;
+    subject_open(&subj, subject);
+    int32_t len = subj.n;
     int32_t nslots = 2 * (prog->ngroups + 1);
     int32_t *slots = re_alloc((size_t)nslots * sizeof(int32_t));
     double out = pyib_list_new();
     int32_t pos = 0;
+    int must_advance = 0;
     while (pos <= len) {
-        if (!re_run(prog, s, len, pos, 0, 0, slots, nslots)) {
+        if (!re_scan(prog, &subj, pos, &must_advance, slots, nslots)) {
             break;
         }
         if (prog->ngroups == 0) {
-            double text = pyib_str_new(s + slots[0], slots[1] - slots[0]);
-            pyib_list_append(out, text, PYIB_TAG_STRING);
+            pyib_list_append(out, subject_slice(&subj, slots[0], slots[1]), PYIB_TAG_STRING);
         } else if (prog->ngroups == 1) {
             if (slots[2] < 0) {
                 pyib_list_append(out, pyib_str_new("", 0), PYIB_TAG_STRING);
             } else {
-                double text = pyib_str_new(s + slots[2], slots[3] - slots[2]);
-                pyib_list_append(out, text, PYIB_TAG_STRING);
+                pyib_list_append(out, subject_slice(&subj, slots[2], slots[3]), PYIB_TAG_STRING);
             }
         } else {
             double row = pyib_list_new_reserved(prog->ngroups);
@@ -1347,16 +1572,16 @@ double pyib_re_findall(double pattern, double subject) {
                 if (slots[g * 2] < 0) {
                     pyib_list_append(row, pyib_str_new("", 0), PYIB_TAG_STRING);
                 } else {
-                    double text =
-                        pyib_str_new(s + slots[g * 2], slots[g * 2 + 1] - slots[g * 2]);
-                    pyib_list_append(row, text, PYIB_TAG_STRING);
+                    pyib_list_append(row, subject_slice(&subj, slots[g * 2], slots[g * 2 + 1]),
+                                     PYIB_TAG_STRING);
                 }
             }
             pyib_list_append(out, row, PYIB_TAG_TUPLE);
         }
-        pos = scan_next(slots[0], slots[1]);
+        pos = slots[1];
     }
     free(slots);
+    subject_close(&subj);
     return out;
 }
 
@@ -1387,7 +1612,7 @@ static void buf_add(Buf *b, const char *data, int32_t len) {
 /* One replacement, with `\1`, `\g<1>`, `\g<name>` and the character escapes
  * expanded against the slots this match filled. */
 static void expand_template(Buf *out, ReProg *prog, const char *repl, int32_t repl_len,
-                            const char *s, const int32_t *slots) {
+                            const Subject *subj, const int32_t *slots) {
     for (int32_t i = 0; i < repl_len;) {
         if (repl[i] != '\\') {
             buf_add(out, repl + i, 1);
@@ -1443,7 +1668,7 @@ static void expand_template(Buf *out, ReProg *prog, const char *repl, int32_t re
                 }
             }
         } else {
-            int32_t byte = escape_byte(c);
+            int32_t byte = escape_byte((unsigned char)c);
             if (byte < 0) {
                 re_fail("unsupported escape in a replacement", NULL);
             }
@@ -1459,7 +1684,7 @@ static void expand_template(Buf *out, ReProg *prog, const char *repl, int32_t re
         /* A group that did not take part contributes nothing, which is what
          * CPython does for `\1` on an unmatched optional group. */
         if (start >= 0 && end >= 0) {
-            buf_add(out, s + start, end - start);
+            buf_add(out, subj->s + subj->byte[start], subj->byte[end] - subj->byte[start]);
         }
     }
 }
@@ -1469,8 +1694,11 @@ static void expand_template(Buf *out, ReProg *prog, const char *repl, int32_t re
 static double re_sub_inner(double pattern, double repl_id, double subject, int32_t count,
                            int32_t *replaced) {
     ReProg *prog = prog_at(pattern, "pattern");
-    const char *s = pyib_str_buffer(subject);
-    int32_t len = pyib_str_length(subject);
+    Subject subj;
+    subject_open(&subj, subject);
+    const char *s = subj.s;
+    int32_t len = subj.n;
+    const int32_t *byte = subj.byte;
     const char *repl = pyib_str_buffer(repl_id);
     int32_t repl_len = pyib_str_length(repl_id);
     int32_t nslots = 2 * (prog->ngroups + 1);
@@ -1481,28 +1709,24 @@ static double re_sub_inner(double pattern, double repl_id, double subject, int32
     int32_t pos = 0;
     int32_t copied = 0;
     int32_t made = 0;
+    int must_advance = 0;
     while (pos <= len && (count <= 0 || made < count)) {
-        if (!re_run(prog, s, len, pos, 0, 0, slots, nslots)) {
+        if (!re_scan(prog, &subj, pos, &must_advance, slots, nslots)) {
             break;
         }
-        buf_add(&out, s + copied, slots[0] - copied);
-        expand_template(&out, prog, repl, repl_len, s, slots);
+        buf_add(&out, s + byte[copied], byte[slots[0]] - byte[copied]);
+        expand_template(&out, prog, repl, repl_len, &subj, slots);
         copied = slots[1];
         made++;
-        int32_t next = scan_next(slots[0], slots[1]);
-        /* The byte an empty match stepped over still belongs in the output. */
-        if (next > slots[1] && slots[1] < len) {
-            buf_add(&out, s + slots[1], next - slots[1]);
-            copied = next;
-        }
-        pos = next;
+        pos = slots[1];
     }
     if (copied < len) {
-        buf_add(&out, s + copied, len - copied);
+        buf_add(&out, s + byte[copied], byte[len] - byte[copied]);
     }
     double result = pyib_str_new(out.data ? out.data : "", out.len);
     free(out.data);
     free(slots);
+    subject_close(&subj);
     *replaced = made;
     return result;
 }
@@ -1527,34 +1751,36 @@ double pyib_re_subn(double pattern, double repl, double subject, int32_t count) 
  * and since 3.7 a pattern that can match empty splits on those too. */
 double pyib_re_split(double pattern, double subject, int32_t maxsplit) {
     ReProg *prog = prog_at(pattern, "pattern");
-    const char *s = pyib_str_buffer(subject);
-    int32_t len = pyib_str_length(subject);
+    Subject subj;
+    subject_open(&subj, subject);
+    int32_t len = subj.n;
     int32_t nslots = 2 * (prog->ngroups + 1);
     int32_t *slots = re_alloc((size_t)nslots * sizeof(int32_t));
     double out = pyib_list_new();
     int32_t pos = 0;
     int32_t copied = 0;
     int32_t made = 0;
+    int must_advance = 0;
     while (pos <= len && (maxsplit <= 0 || made < maxsplit)) {
-        if (!re_run(prog, s, len, pos, 0, 0, slots, nslots)) {
+        if (!re_scan(prog, &subj, pos, &must_advance, slots, nslots)) {
             break;
         }
-        pyib_list_append(out, pyib_str_new(s + copied, slots[0] - copied), PYIB_TAG_STRING);
+        pyib_list_append(out, subject_slice(&subj, copied, slots[0]), PYIB_TAG_STRING);
         for (int32_t g = 1; g <= prog->ngroups; g++) {
             if (slots[g * 2] < 0) {
                 pyib_list_append(out, 0.0, PYIB_TAG_NONE);
             } else {
-                pyib_list_append(
-                    out, pyib_str_new(s + slots[g * 2], slots[g * 2 + 1] - slots[g * 2]),
-                    PYIB_TAG_STRING);
+                pyib_list_append(out, subject_slice(&subj, slots[g * 2], slots[g * 2 + 1]),
+                                 PYIB_TAG_STRING);
             }
         }
         copied = slots[1];
         made++;
-        pos = scan_next(slots[0], slots[1]);
+        pos = slots[1];
     }
-    pyib_list_append(out, pyib_str_new(s + copied, len - copied), PYIB_TAG_STRING);
+    pyib_list_append(out, subject_slice(&subj, copied, len), PYIB_TAG_STRING);
     free(slots);
+    subject_close(&subj);
     return out;
 }
 

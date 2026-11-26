@@ -732,6 +732,45 @@ pub(crate) fn emit_string_method<'ctx>(
     }
 
     let result = match name {
+        // `s.encode()`: UTF-8 is what a pyib str already holds, so encoding is
+        // a copy of its bytes into a `bytes` value. Any other encoding is
+        // refused by name; `errors` cannot matter, since a str here never
+        // holds a lone surrogate.
+        "encode" => {
+            let positional = args.len() - kwnames.len();
+            if positional > 2 {
+                return Err(error_at(instruction, "str.encode() takes at most 2 arguments"));
+            }
+            let encoding = if positional >= 1 {
+                Some(args[0])
+            } else {
+                kwnames.iter().position(|n| n == "encoding").map(|i| args[positional + i])
+            };
+            if let Some(encoding) = encoding {
+                let text = encoding
+                    .known_string_id
+                    .or_else(|| const_string_id(state, encoding.runtime.payload()))
+                    .map(|id| state.string_values[id].to_ascii_lowercase().replace('_', "-"));
+                if !matches!(text.as_deref(), Some("utf-8" | "utf8")) {
+                    return Err(error_at(
+                        instruction,
+                        "str.encode: only a literal \"utf-8\" encoding is supported",
+                    ));
+                }
+            }
+            let valid = string_argument_has_tag(state, receiver, TAG_STRING)?;
+            require_string_argument(state, unit, instruction, valid, EXC_CODE_ATTRIBUTE,
+                "string method requires a string receiver")?;
+            let bytes = state
+                .builder
+                .build_call(state.rt.get("pyib_str_encode_utf8"), &[receiver.payload().into()], "encode")
+                .map_err(builder_error)?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| "pyib_str_encode_utf8 returned void".to_owned())?
+                .into_float_value();
+            RuntimeValue::new(bytes, tag_const(state, TAG_BYTES))
+        }
         "startswith" => {
             expect(1)?;
             emit_rt_bool(
@@ -1046,7 +1085,14 @@ pub(crate) fn emit_string_method<'ctx>(
                     "str.join() needs list support, which this program does not enable",
                 ));
             }
-            emit_string_join(state, unit, receiver, args[0].runtime)?
+            // The runtime join reads a list row. A generator -- `"".join(f(x)
+            // for x in xs)`, the commonest shape -- is drained first, since
+            // that runs emitted code; anything else that is not already a
+            // list (a tuple, set, dict, str, or a value only the runtime can
+            // type) is materialised. Handing either payload over as a list
+            // id read another table's row.
+            let items = emit_iterable_as_list(state, unit, args[0])?;
+            emit_string_join(state, unit, receiver, items)?
         }
         "replace" => {
             if !(2..=3).contains(&args.len()) {

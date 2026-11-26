@@ -722,6 +722,7 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
             // table, one flag apart -- so it is the same allocation and was
             // missing only because the tag arm above was written for `set`.
             Builtin::Set | Builtin::Frozenset => Some("set"),
+            Builtin::Bytes => Some("list"),
             // Custom __repr__ can return an existing string. The structural
             // and scalar renderers build fresh strings.
             Builtin::Repr => (!matches!(tags.tag(args[0]), Tag::Tuple | Tag::Object | Tag::Top | Tag::Bottom)).then_some("string"),
@@ -733,12 +734,17 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
             // nothing here.
             _ => None,
         },
-        // A method on a settled receiver is a *builtin* method, and those that
-        // build a fresh value return a concrete heap tag -- `s.upper()` a
-        // string, `xs.split()` a list. One that hands a value back (`d.get`,
-        // `xs.pop`) returns `Top`, and a user method's return was built in the
-        // callee, so neither is this frame's allocation.
-        Inst::CallMethod { dst, .. } => match tags.tag(*dst) {
+        // A builtin method on a builtin receiver that builds a fresh value
+        // returns a concrete heap tag -- `s.upper()` a string, `xs.split()` a
+        // list. One that hands a value back (`d.get`, `xs.pop`) returns `Top`.
+        // A *user* method is not this frame's allocation even when its return
+        // tag is concrete: `self.get(k)` returning a tuple from a cache, judged
+        // by its `Tuple` tag alone, was freed at the end of the caller's loop
+        // iteration while the cache still held it (`tests/cases/
+        // cached_method_result.py`). So the receiver must be a builtin type
+        // that has this method.
+        Inst::CallMethod { dst, obj, name, .. }
+            if super::builtins::has_method(tags.tag(*obj), name) => match tags.tag(*dst) {
             Tag::Str => Some("string"),
             Tag::List => Some("list"),
             Tag::Tuple => Some("tuple"),

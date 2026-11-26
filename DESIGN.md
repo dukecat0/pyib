@@ -1442,8 +1442,11 @@ covers each path.
 `tests/fuzz_safetensors.py` checks it against a pure-Python reader.
 
 Public names are `negative`, `positive`, `absolute`, `abs`, `sqrt`, `exp`,
-`sin`, `cos`, `tan`, `log`, `log10`, `floor`, `ceil`, `square`, `isfinite`,
-`isnan` and `isinf`. Predicates produce bool. `floor`/`ceil` preserve integer and
+`sin`, `cos`, `tan`, `tanh`, `log`, `log10`, `floor`, `ceil`, `square`,
+`isfinite`, `isnan` and `isinf`. `tanh` computes in double for every dtype,
+float32 included: glibc's `tanhf` is up to 2 ulp from the rounded double
+result, and NumPy's own float32/float64 SIMD `tanh` on x86 is within one ulp
+of it, so the fuzzer holds float32 `tanh` to that bound like `exp` and `tan`. Predicates produce bool. `floor`/`ceil` preserve integer and
 bool dtypes. Real math on bool/int8 produces float16; `square(bool)` produces
 int8. Bool negation/positive remain invalid operations in NumPy. Integer
 arithmetic wraps in its stored width; int64 kernels retain all stored bits.
@@ -1507,8 +1510,19 @@ NumPy 2.5's warning for `where` without explicit `out` is not emitted by pyib.
 ### Binary ufuncs, axes and views
 
 Public binary names are `add`, `subtract`, `multiply`, `divide`, `true_divide`,
-`floor_divide`, `power`, `equal`, `not_equal`, `less`, `less_equal`, `greater`
-and `greater_equal`. The shared ufunc traversal supplies `out`, `where`,
+`floor_divide`, `power`, `equal`, `not_equal`, `less`, `less_equal`, `greater`,
+`greater_equal`, `maximum` and `minimum`. `maximum`/`minimum` propagate NaN
+with NumPy's `(a >= b || isnan(a)) ? a : b` rule, using the quiet comparison so
+no floating-point flag is raised.
+
+`argmax`/`argmin` (`axis`, `keepdims`), three-argument `where`, `tril` (`k`)
+and `var` (`axis`, `ddof`, `keepdims`) are separate entries in
+`runtime/array_bridge.c`. `where` applies the same weak-scalar promotion as the
+binary ufuncs. `var` follows `numpy/_core/_methods.py::_var` step by step -- a
+keepdims sum divided by the count, the deviations, their squares, a second sum,
+a division by `count - ddof` -- in float64 for integer input and float32 for
+float16, so it rounds exactly as NumPy does. `where(cond)` (nonzero),
+`argmax(out=)` and `var(dtype=/out=/where=)` are refused by name. The shared ufunc traversal supplies `out`, `where`,
 broadcasting and overlap protection. Python scalars follow weak promotion:
 float16 arrays with Python numbers retain float16; Python integers outside
 int8 bounds are refused. Strong int64/float16 operands promote to float64.

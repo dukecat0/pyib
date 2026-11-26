@@ -364,6 +364,34 @@ pub(crate) fn emit_path_method<'ctx>(
             emit_runtime_status_check(state, unit, instruction, status, 1, code, "cannot read file")?;
             Ok(RuntimeValue::new(payload, tag_const(state, TAG_BYTES)))
         }
+        // `read_text()` is `open().read()`: the snapshot `Path.open` reads,
+        // retagged as the str it already is. UTF-8 is the only encoding
+        // pyib's strings hold, so only it may be named.
+        "read_text" => {
+            if let Some(unknown) = names.iter().find(|name| name.as_str() != "encoding") {
+                return Err(error_at(
+                    instruction,
+                    format!("Path.read_text does not support the '{unknown}' argument"),
+                ));
+            }
+            if args.len() > 1 {
+                return Err(error_at(instruction, "Path.read_text() takes at most an encoding"));
+            }
+            if let Some(encoding) = args.first() {
+                let text = encoding
+                    .known_string_id
+                    .or_else(|| const_string_id(state, encoding.runtime.payload()))
+                    .map(|id| state.string_values[id].to_ascii_lowercase());
+                if !matches!(text.as_deref(), Some("utf-8" | "utf8" | "utf_8")) {
+                    return Err(error_at(
+                        instruction,
+                        "Path.read_text: only a literal encoding=\"utf-8\" is supported",
+                    ));
+                }
+            }
+            let file = emit_path_open(state, instruction, receiver, false)?;
+            Ok(RuntimeValue::new(file.payload(), tag_const(state, TAG_STRING)))
+        }
         "open" => {
             if let Some(unknown) = names.iter().find(|name| name.as_str() != "mode") {
                 return Err(error_at(
@@ -1120,7 +1148,8 @@ pub(crate) fn emit_list_method<'ctx>(
             if args.len() != 1 {
                 return Err(error_at(instruction, "extend expects one argument"));
             }
-            emit_list_extend_method(state, unit, receiver, args[0].runtime)?;
+            let source = emit_iterable_as_list(state, unit, args[0])?;
+            emit_list_extend_method(state, unit, receiver, source)?;
             push_number(state, unit, state.f64_type.const_float(0.0))
         }
         _ => Err(error_at(
