@@ -1474,6 +1474,12 @@ ir::Inst::GetIter { iterable, .. } => {
                         if !kwnames.is_empty()
                             && !(matches!(kind, BuiltinMethod::Str)
                                 && string_keywords_supported(name, args.len(), kwnames))
+                            // `move_to_end(key, last=False)`, `popitem(last=False)`:
+                            // the one keyword is the next positional slot.
+                            && !(matches!(kind, BuiltinMethod::Dict)
+                                && matches!(name.as_str(), "move_to_end" | "popitem")
+                                && kwnames.len() == 1
+                                && kwnames[0] == "last")
                             && !matches!(
                                 kind,
                                 BuiltinMethod::Path
@@ -6046,7 +6052,11 @@ fn emit_inst<'ctx>(
                     index_value,
                     Some(&placeholder_instruction("BINARY_SUBSCR", 0)),
                 )?;
-                dict_indices.insert(*dst, entry);
+                // A collections miss leaves `entry` at the miss sentinel even
+                // though the read produced a value, so a store must not reuse it.
+                if !state.uses_collections {
+                    dict_indices.insert(*dst, entry);
+                }
                 let result = match known_tag_of(tags.tag(*dst)) {
                     Some(tag) => RuntimeValue::new(result.payload(), tag_const(state, tag)),
                     None => result,

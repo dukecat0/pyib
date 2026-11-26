@@ -548,6 +548,21 @@ pub(crate) fn emit_dict_method<'ctx>(
     args: Vec<StackValueInfo<'ctx>>,
 ) -> Result<(), String> {
     let receiver = pop_value(state, unit)?;
+    // `popitem` is a plain dict method too; the rest are Counter's and
+    // OrderedDict's, and `update` adds counts on a Counter.
+    if state.uses_collections || name == "popitem" {
+        if name == "update" && args.len() == 1 {
+            crate::compiler::collections_builtins::emit_counter_aware_update(
+                state, unit, instruction, receiver, args[0],
+            )?;
+            return push_value(state, unit, none_value(state));
+        }
+        if let Some(value) = crate::compiler::collections_builtins::emit_collections_method(
+            state, unit, instruction, name, receiver, &args,
+        )? {
+            return push_value(state, unit, value);
+        }
+    }
     match name {
         "get" => {
             if args.is_empty() || args.len() > 2 {

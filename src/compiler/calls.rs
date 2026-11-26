@@ -183,7 +183,7 @@ pub(crate) fn bind_call_arguments<'ctx>(
                 .is_some_and(|names| names.contains(&params[index])) => {
                 let dictionary = emit_default_component(state, unit, instruction, name, 1, TAG_DICT)?;
                 let key = runtime_string_value(state, string_id(state, &params[index])?)?;
-                bound.push(emit_dict_load_key(state, unit, dictionary, key, Some(instruction))?);
+                bound.push(emit_plain_dict_load_key(state, unit, dictionary, key, Some(instruction))?);
             }
             None => {
                 return Err(error_at(

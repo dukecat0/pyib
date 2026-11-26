@@ -22,16 +22,19 @@ pub enum BuiltinType {
     NoneType,
     NdArray,
     Function,
+    DefaultDict,
+    Counter,
+    OrderedDict,
 }
 
 impl BuiltinType {
     /// Constructible and subclassable through a class value.
     pub const ALL: [Self; 5] = [Self::Str, Self::Int, Self::Float, Self::Bool, Self::Tuple];
     /// Every identity, the five above first.
-    pub const IDENTITIES: [Self; 15] = [
+    pub const IDENTITIES: [Self; 18] = [
         Self::Str, Self::Int, Self::Float, Self::Bool, Self::Tuple, Self::List, Self::Dict,
         Self::Set, Self::Frozenset, Self::Bytes, Self::Range, Self::Complex, Self::NoneType,
-        Self::NdArray, Self::Function,
+        Self::NdArray, Self::Function, Self::DefaultDict, Self::Counter, Self::OrderedDict,
     ];
     pub const BASE: u64 = 1 << 30;
 
@@ -71,12 +74,19 @@ impl BuiltinType {
             Self::NoneType => "NoneType",
             Self::NdArray => "ndarray",
             Self::Function => "function",
+            Self::DefaultDict => "defaultdict",
+            Self::Counter => "Counter",
+            Self::OrderedDict => "OrderedDict",
         }
     }
 
     /// Whether the name is bound in `builtins` (`NoneType` and friends are not).
     fn is_builtin_name(self) -> bool {
-        !matches!(self, Self::NoneType | Self::NdArray | Self::Function)
+        !matches!(
+            self,
+            Self::NoneType | Self::NdArray | Self::Function | Self::DefaultDict | Self::Counter
+                | Self::OrderedDict
+        )
     }
 
     pub fn reference(self) -> String {

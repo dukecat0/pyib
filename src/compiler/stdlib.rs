@@ -777,6 +777,25 @@ fn build_registry() -> Vec<StdlibModule> {
                     .with_dicts(),
             ],
         ),
+        // `collections`: defaultdict, Counter and OrderedDict as dict rows
+        // with a kind (`runtime/collections.c`, `collections_builtins.rs`).
+        module(
+            "collections",
+            vec![
+                function("defaultdict", Arity::Between(0, 2), TAG_DICT,
+                    super::collections_builtins::emit_defaultdict)
+                    .with_lists()
+                    .with_dicts(),
+                function("Counter", Arity::Between(0, 1), TAG_DICT,
+                    super::collections_builtins::emit_counter)
+                    .with_lists()
+                    .with_dicts(),
+                function("OrderedDict", Arity::Between(0, 1), TAG_DICT,
+                    super::collections_builtins::emit_ordereddict)
+                    .with_lists()
+                    .with_dicts(),
+            ],
+        ),
         module("urllib", Vec::new()),
         module(
             "urllib.parse",

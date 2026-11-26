@@ -378,6 +378,18 @@ knows user class names (`pyib_register_class_name`, called once per class at
 start-up), so messages and the default `repr` name the class:
 `<__main__.Thing object at 0x...>`.
 
+`collections.defaultdict`, `Counter` and `OrderedDict` are dict rows with a
+kind beside them (`runtime/collections.c`): table, hashing, iteration and
+every dict method stay the dict's own. In a program that imports
+`collections`, a missing key asks the row's kind before raising KeyError -- a
+Counter reads 0, a defaultdict builds its default (in the runtime for a
+builtin type, by calling the factory for a class or function) and stores it.
+Programs without the import keep the plain miss path unchanged. The kind also
+decides the repr (`Counter({...})` in count order, `defaultdict(<class
+'list'>, {...})`), `type()` and the methods the subclasses add. A factory
+that captures variables is refused: the side column holding it is not traced
+by the collector.
+
 `type(v)` answers the same class identity `v.__class__` reads
 (`pyib_instance_class`): a user class index, or one of the reserved built-in
 identities in `src/ir/builtin_types.rs` (`int`, `str`, `list`, `dict`,

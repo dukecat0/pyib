@@ -63,7 +63,10 @@ const char *pyib_type_name(double value, int32_t tag) {
     case PYIB_TAG_STRING: return "str";
     case PYIB_TAG_LIST: return "list";
     case PYIB_TAG_TUPLE: return "tuple";
-    case PYIB_TAG_DICT: return "dict";
+    case PYIB_TAG_DICT: {
+        const char *name = pyib_builtin_type_name(pyib_dict_class(value));
+        return name ? name : "dict";
+    }
     case PYIB_TAG_SET: return pyib_set_is_frozen(value) ? "frozenset" : "set";
     case PYIB_TAG_BYTES: return "bytes";
     case PYIB_TAG_RANGE: return "range";
@@ -353,6 +356,13 @@ double pyib_value_getslice(double value, int32_t tag, double start, int32_t star
         return pyib_range_new(first + lo * stride, first + hi * stride, stride * by);
     }
     if (tag == PYIB_TAG_DICT) {
+        /* The slice is the key. A Counter reads a missing key as 0; a
+         * defaultdict would store a slice key, which pyib cannot hold, so it
+         * fails like a plain dict (tests/fuzz_type_matrix.py KNOWN). */
+        if (pyib_dict_class(value) == PYIB_TYPE_COUNTER) {
+            *out_tag = PYIB_TAG_INT;
+            return 0;
+        }
         char text[128];
         char a[32], b[32], c[32];
         snprintf(a, sizeof a, start_none ? "None" : "%.17g", start);
@@ -441,7 +451,12 @@ double pyib_value_bytes_binary(double lhs, int32_t lhs_tag, double rhs, int32_t 
 const char *pyib_class_display_name(double class_payload, char *buffer, size_t size) {
     const char *builtin = pyib_builtin_type_name(class_payload);
     if (builtin) {
-        if ((int32_t)class_payload == PYIB_TYPE_NDARRAY) return "numpy.ndarray";
+        switch ((int32_t)class_payload) {
+        case PYIB_TYPE_NDARRAY: return "numpy.ndarray";
+        case PYIB_TYPE_DEFAULTDICT: return "collections.defaultdict";
+        case PYIB_TYPE_COUNTER: return "collections.Counter";
+        case PYIB_TYPE_ORDEREDDICT: return "collections.OrderedDict";
+        }
         return builtin;
     }
     int32_t index = (int32_t)class_payload;

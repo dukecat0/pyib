@@ -1147,6 +1147,34 @@ double pyib_class_is(double value, int32_t tag, double class_payload);
 #define PYIB_TYPE_NONE (PYIB_BUILTIN_TYPE_BASE + 12)
 #define PYIB_TYPE_NDARRAY (PYIB_BUILTIN_TYPE_BASE + 13)
 #define PYIB_TYPE_FUNCTION (PYIB_BUILTIN_TYPE_BASE + 14)
+#define PYIB_TYPE_DEFAULTDICT (PYIB_BUILTIN_TYPE_BASE + 15)
+#define PYIB_TYPE_COUNTER (PYIB_BUILTIN_TYPE_BASE + 16)
+#define PYIB_TYPE_ORDEREDDICT (PYIB_BUILTIN_TYPE_BASE + 17)
+
+/* runtime/collections.c: defaultdict, Counter and OrderedDict as dict rows
+ * with a kind beside them. */
+int32_t pyib_dict_kind(double dict);
+void pyib_collections_forget(int32_t id);
+double pyib_defaultdict_new(double factory, int32_t factory_tag, double src, int32_t src_tag,
+                            int32_t *status, double *message);
+double pyib_defaultdict_factory(double dict, int32_t *out_tag);
+double pyib_dict_missing(double dict, double key, int32_t key_tag, int32_t *out_tag);
+void pyib_counter_update(double counter, double src, int32_t tag, int32_t sign,
+                         int32_t *status, double *message);
+double pyib_counter_new(double src, int32_t tag, int32_t *status, double *message);
+double pyib_counter_most_common(double counter, double n, int32_t n_tag);
+double pyib_counter_total(double counter, int32_t *out_tag);
+double pyib_counter_elements(double counter);
+double pyib_ordereddict_new(double src, int32_t tag, int32_t *status, double *message);
+void pyib_ordereddict_move_to_end(double dict, double key, int32_t key_tag, double last,
+                                  int32_t *status, double *message);
+double pyib_dict_popitem(double dict, double last, int32_t *status, double *message);
+double pyib_dict_class(double dict);
+int32_t pyib_dict_repr_frame(double dict, const char **open, const char **close,
+                             double *factory, int32_t *factory_tag);
+int32_t *pyib_dict_repr_order(double dict);
+void pyib_collections_update(double dict, double src, int32_t tag, int32_t sign,
+                             int32_t *status, double *message);
 /* `module.qualname` of a class value for its repr, or NULL for an index no
  * class registered (runtime/protocol.c). */
 const char *pyib_class_display_name(double class_payload, char *buffer, size_t size);
