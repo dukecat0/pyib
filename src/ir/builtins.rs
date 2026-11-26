@@ -134,6 +134,8 @@ static DICT: BuiltinType = BuiltinType {
         method("values", Tag::List),
         method("items", Tag::List),
         method("popitem", Tag::Tuple),
+        // `DICT_MERGE`'s update, which takes only a mapping.
+        method("$merge", Tag::None),
         // Counter's and OrderedDict's (`collections_builtins.rs`).
         method("most_common", Tag::List),
         method("elements", Tag::List),
@@ -341,6 +343,7 @@ static ARRAY: BuiltinType = BuiltinType {
         method("min", Tag::Array),
         method("max", Tag::Array),
         method("copy", Tag::Array),
+        method("round", Tag::Array),
         method("astype", Tag::Array),
         method("item", Tag::Number),
         method("reshape", Tag::Array),

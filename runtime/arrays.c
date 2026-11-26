@@ -3784,3 +3784,112 @@ double pyib_array_argsort(double packed, bool axis_given, int64_t axis) {
     free(order);
     return array_id_of(out);
 }
+
+/* `np.round(a, decimals)` / `a.round(decimals)`: NumPy's
+ * `rint(a * 10**d) / 10**d` (round half to even), or `rint(a / 10**-d) *
+ * 10**-d` for negative `decimals`, in the array's own dtype. An integer
+ * array with non-negative `decimals` is a copy. */
+double pyib_array_round(double packed, int64_t decimals) {
+    int32_t id = array_index(packed);
+    int32_t copy = array_copy_at(id);
+    int32_t dtype = array_dtypes[copy];
+    int64_t size = array_size_at(copy);
+    if (!dtype_float(dtype)) {
+        if (decimals >= 0) return array_value(copy);
+        double factor = pow(10.0, (double)-decimals);
+        for (int64_t i = 0; i < size; i++) {
+            double value = (double)array_get_i64_at(copy, i);
+            array_set_i64_at(copy, i, (int64_t)(rint(value / factor) * factor));
+        }
+        return array_value(copy);
+    }
+    double factor = pow(10.0, (double)(decimals >= 0 ? decimals : -decimals));
+    for (int64_t i = 0; i < size; i++) {
+        double value = array_get_at(copy, i);
+        double rounded = decimals >= 0 ? rint(value * factor) / factor : rint(value / factor) * factor;
+        array_set_at(copy, i, rounded);
+    }
+    return array_value(copy);
+}
+
+/* NumPy's advanced indexing with one index array, always a copy:
+ *   integer `idx` -- gather along axis 0, shape idx.shape + a.shape[1:],
+ *                    negative indices counted from the end;
+ *   boolean `idx` -- a mask over a's leading idx.ndim axes, shape
+ *                    (count,) + a.shape[idx.ndim:], C order.
+ * Returns the result's packed id, or NaN with NumPy's message in `error`. */
+double pyib_array_fancy_index(double packed, double index_packed, char *error, size_t error_size) {
+    int32_t a = array_index(packed), idx = array_index(index_packed);
+    int32_t rank = array_ndims[a], idx_rank = array_ndims[idx];
+    int32_t dtype = array_dtypes[a];
+    bool floating = dtype_float(dtype);
+    if (rank == 0) {
+        snprintf(error, error_size, "too many indices for array: array is 0-dimensional, but 1 were indexed");
+        return NAN;
+    }
+    int32_t idx_dtype = array_dtypes[idx];
+    int64_t inner = 1;
+    if (idx_dtype == PYIB_DTYPE_BOOL) {
+        if (idx_rank > rank) {
+            snprintf(error, error_size, "too many indices for array");
+            return NAN;
+        }
+        for (int32_t axis = 0; axis < idx_rank; axis++) {
+            if (array_shapes[idx][axis] != array_shapes[a][axis]) {
+                snprintf(error, error_size,
+                         "boolean index did not match indexed array along axis %d; size of axis is %lld but size of corresponding boolean axis is %lld",
+                         axis, (long long)array_shapes[a][axis], (long long)array_shapes[idx][axis]);
+                return NAN;
+            }
+        }
+        for (int32_t axis = idx_rank; axis < rank; axis++) inner *= array_shapes[a][axis];
+        int64_t cells = array_size_at(idx), count = 0;
+        for (int64_t i = 0; i < cells; i++) count += array_get_at(idx, i) != 0;
+        int64_t shape[PYIB_ARRAY_MAX_NDIM];
+        shape[0] = count;
+        for (int32_t axis = idx_rank; axis < rank; axis++) shape[1 + axis - idx_rank] = array_shapes[a][axis];
+        int32_t out = array_new_shape_at(dtype, 1 + rank - idx_rank, shape);
+        int64_t at = 0;
+        for (int64_t i = 0; i < cells; i++) {
+            if (array_get_at(idx, i) == 0) continue;
+            for (int64_t k = 0; k < inner; k++, at++) {
+                if (floating) array_set_at(out, at, array_get_at(a, i * inner + k));
+                else array_set_i64_at(out, at, array_get_i64_at(a, i * inner + k));
+            }
+        }
+        return array_value(out);
+    }
+    if (dtype_float(idx_dtype)) {
+        snprintf(error, error_size, "arrays used as indices must be of integer (or boolean) type");
+        return NAN;
+    }
+    if (idx_rank + rank - 1 > PYIB_ARRAY_MAX_NDIM) {
+        snprintf(error, error_size, "array: rank exceeds the supported maximum");
+        return NAN;
+    }
+    int64_t extent = array_shapes[a][0];
+    for (int32_t axis = 1; axis < rank; axis++) inner *= array_shapes[a][axis];
+    int64_t shape[PYIB_ARRAY_MAX_NDIM];
+    for (int32_t axis = 0; axis < idx_rank; axis++) shape[axis] = array_shapes[idx][axis];
+    for (int32_t axis = 1; axis < rank; axis++) shape[idx_rank + axis - 1] = array_shapes[a][axis];
+    int64_t count = array_size_at(idx);
+    for (int64_t i = 0; i < count; i++) {
+        int64_t at = array_get_i64_at(idx, i);
+        if (at < -extent || at >= extent) {
+            snprintf(error, error_size, "index %lld is out of bounds for axis 0 with size %lld",
+                     (long long)at, (long long)extent);
+            return NAN;
+        }
+    }
+    int32_t out = array_new_shape_at(dtype, idx_rank + rank - 1, shape);
+    for (int64_t i = 0; i < count; i++) {
+        int64_t row = array_get_i64_at(idx, i);
+        if (row < 0) row += extent;
+        for (int64_t k = 0; k < inner; k++) {
+            if (floating) array_set_at(out, i * inner + k, array_get_at(a, row * inner + k));
+            else array_set_i64_at(out, i * inner + k, array_get_i64_at(a, row * inner + k));
+        }
+    }
+    array_scalars[out] = false;
+    return array_value(out);
+}

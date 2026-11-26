@@ -775,6 +775,10 @@ fn build_registry() -> Vec<StdlibModule> {
                 untagged_function("load", Arity::Exactly(1), emit_json_load)
                     .with_lists()
                     .with_dicts(),
+                function("dumps", Arity::Between(1, 5), TAG_STRING, emit_json_dumps)
+                    .keywords(&["indent", "sort_keys", "ensure_ascii", "separators"])
+                    .with_lists()
+                    .with_dicts(),
             ],
         ),
         // `collections`: defaultdict, Counter and OrderedDict as dict rows

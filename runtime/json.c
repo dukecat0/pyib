@@ -478,3 +478,256 @@ double pyib_json_loads(double text, int32_t text_tag, int32_t *out_tag, double *
     free((void *)p.s);
     return value;
 }
+
+/* ================================================================ encoding
+ *
+ * `json.dumps(obj, indent=None, sort_keys=False, ensure_ascii=True,
+ * separators=None)`, as CPython 3.12's encoder writes it: dicts (str, int,
+ * float, bool and None keys), lists and tuples, str with `ensure_ascii`'s
+ * \uXXXX escapes (surrogate pairs above the BMP), ints of any size, floats by
+ * `repr` with NaN/Infinity, true/false/null. Anything else is CPython's
+ * TypeError "Object of type X is not JSON serializable".
+ */
+
+typedef struct {
+    char *data;
+    size_t length, capacity;
+    int32_t indent;          /* -1: no newlines */
+    const char *item_sep;    /* ", " or "," */
+    const char *key_sep;     /* ": " */
+    bool sort_keys, ensure_ascii;
+    int32_t *status;
+    double *message;
+    int depth;
+} json_out;
+
+static void out_bytes(json_out *o, const char *text, size_t length) {
+    if (o->length + length + 1 > o->capacity) {
+        size_t capacity = o->capacity ? o->capacity : 64;
+        while (o->length + length + 1 > capacity) capacity *= 2;
+        char *grown = realloc(o->data, capacity);
+        if (!grown) { fputs("pyib: out of memory in json.dumps\n", stderr); exit(1); }
+        o->data = grown;
+        o->capacity = capacity;
+    }
+    memcpy(o->data + o->length, text, length);
+    o->length += length;
+}
+
+static void out_text(json_out *o, const char *text) { out_bytes(o, text, strlen(text)); }
+
+static void out_fail(json_out *o, const char *text) {
+    if (*o->status) return;
+    *o->status = -2;
+    *o->message = pyib_str_new(text, (int32_t)strlen(text));
+}
+
+static void out_newline(json_out *o) {
+    if (o->indent < 0) return;
+    out_text(o, "\n");
+    for (int i = 0; i < o->depth * o->indent; i++) out_text(o, " ");
+}
+
+/* A str's JSON form, from its UTF-8 bytes. */
+static void out_string(json_out *o, const char *text, int32_t length) {
+    out_text(o, "\"");
+    for (int32_t i = 0; i < length;) {
+        unsigned char c = (unsigned char)text[i];
+        char escaped[16];
+        switch (c) {
+        case '"': out_text(o, "\\\""); i++; continue;
+        case '\\': out_text(o, "\\\\"); i++; continue;
+        case '\n': out_text(o, "\\n"); i++; continue;
+        case '\r': out_text(o, "\\r"); i++; continue;
+        case '\t': out_text(o, "\\t"); i++; continue;
+        case '\b': out_text(o, "\\b"); i++; continue;
+        case '\f': out_text(o, "\\f"); i++; continue;
+        }
+        if (c < 0x20) {
+            snprintf(escaped, sizeof escaped, "\\u%04x", c);
+            out_text(o, escaped);
+            i++;
+            continue;
+        }
+        if (c < 0x80 || !o->ensure_ascii) {
+            out_bytes(o, text + i, 1);
+            i++;
+            continue;
+        }
+        /* Decode one UTF-8 sequence and escape the code point. */
+        int extra = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : 1;
+        uint32_t cp = c & (extra == 3 ? 0x07 : extra == 2 ? 0x0F : 0x1F);
+        for (int k = 1; k <= extra && i + k < length; k++) cp = (cp << 6) | ((unsigned char)text[i + k] & 0x3F);
+        i += extra + 1;
+        if (cp >= 0x10000) {
+            cp -= 0x10000;
+            snprintf(escaped, sizeof escaped, "\\u%04x\\u%04x", 0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF));
+        } else {
+            snprintf(escaped, sizeof escaped, "\\u%04x", cp);
+        }
+        out_text(o, escaped);
+    }
+    out_text(o, "\"");
+}
+
+static void out_str_value(json_out *o, double value) {
+    out_string(o, pyib_str_buffer(value), pyib_str_length(value));
+}
+
+static void out_float(json_out *o, double value) {
+    if (isnan(value)) { out_text(o, "NaN"); return; }
+    if (isinf(value)) { out_text(o, value > 0 ? "Infinity" : "-Infinity"); return; }
+    char buffer[PYIB_NUMBER_BUFFER];
+    pyib_format_number(buffer, value);
+    out_text(o, buffer);
+}
+
+static void out_value(json_out *o, double value, int32_t tag);
+
+/* A dict key's text: str as is; int, float, bool and None by their JSON
+ * spelling. Returns false for a key JSON cannot have. */
+static bool key_text(json_out *o, double key, int32_t tag) {
+    char buffer[PYIB_NUMBER_BUFFER];
+    switch (tag) {
+    case PYIB_TAG_STRING: out_str_value(o, key); return true;
+    case PYIB_TAG_INT: pyib_format_int(buffer, key); break;
+    case PYIB_TAG_FLOAT:
+        if (isnan(key)) strcpy(buffer, "NaN");
+        else if (isinf(key)) strcpy(buffer, key > 0 ? "Infinity" : "-Infinity");
+        else pyib_format_number(buffer, key);
+        break;
+    case PYIB_TAG_BOOL: strcpy(buffer, key != 0 ? "true" : "false"); break;
+    case PYIB_TAG_NONE: strcpy(buffer, "null"); break;
+    default: return false;
+    }
+    out_string(o, buffer, (int32_t)strlen(buffer));
+    return true;
+}
+
+static int32_t sort_dict_id;
+static int compare_keys(const void *a, const void *b) {
+    int32_t x = *(const int32_t *)a, y = *(const int32_t *)b;
+    int32_t c = pyib_value_cmp(pyib_dict_key_values[sort_dict_id][x], pyib_dict_key_tags[sort_dict_id][x],
+                               pyib_dict_key_values[sort_dict_id][y], pyib_dict_key_tags[sort_dict_id][y]);
+    return c != 0 ? c : (x > y) - (x < y);
+}
+
+static void out_dict(json_out *o, double dict) {
+    int32_t id = pyib_dict_index(dict);
+    int32_t length = pyib_dict_lengths[id];
+    if (length == 0) { out_text(o, "{}"); return; }
+    int32_t *order = malloc((size_t)length * sizeof *order);
+    if (!order) { fputs("pyib: out of memory in json.dumps\n", stderr); exit(1); }
+    for (int32_t i = 0; i < length; i++) order[i] = i;
+    if (o->sort_keys) {
+        for (int32_t i = 1; i < length; i++) {
+            if (pyib_dict_key_tags[id][i] != pyib_dict_key_tags[id][0]) {
+                free(order);
+                out_fail(o, "'<' not supported between instances of different key types");
+                return;
+            }
+        }
+        sort_dict_id = id;
+        qsort(order, (size_t)length, sizeof *order, compare_keys);
+    }
+    out_text(o, "{");
+    o->depth++;
+    for (int32_t k = 0; k < length && !*o->status; k++) {
+        int32_t i = order[k];
+        if (k > 0) out_text(o, o->item_sep);
+        out_newline(o);
+        int32_t key_tag = pyib_dict_key_tags[id][i];
+        if (!key_text(o, pyib_dict_key_values[id][i], key_tag)) {
+            char text[160];
+            snprintf(text, sizeof text, "keys must be str, int, float, bool or None, not %s",
+                     pyib_type_name(pyib_dict_key_values[id][i], key_tag));
+            out_fail(o, text);
+            break;
+        }
+        out_text(o, o->key_sep);
+        out_value(o, pyib_dict_values[id][i], pyib_dict_value_tags[id][i]);
+    }
+    o->depth--;
+    free(order);
+    out_newline(o);
+    out_text(o, "}");
+}
+
+static void out_list(json_out *o, double list_value) {
+    int32_t list = pyib_list_index(list_value);
+    int32_t length = pyib_list_lengths[list];
+    if (length == 0) { out_text(o, "[]"); return; }
+    out_text(o, "[");
+    o->depth++;
+    for (int32_t i = 0; i < length && !*o->status; i++) {
+        if (i > 0) out_text(o, o->item_sep);
+        out_newline(o);
+        out_value(o, pyib_list_value_ptrs[list][i], pyib_list_tag_ptrs[list][i]);
+    }
+    o->depth--;
+    out_newline(o);
+    out_text(o, "]");
+}
+
+static void out_value(json_out *o, double value, int32_t tag) {
+    if (*o->status) return;
+    if (o->depth > 1000) { out_fail(o, "maximum recursion depth exceeded while encoding a JSON object"); return; }
+    char buffer[PYIB_NUMBER_BUFFER];
+    switch (tag) {
+    case PYIB_TAG_NONE: out_text(o, "null"); return;
+    case PYIB_TAG_BOOL: out_text(o, value != 0 ? "true" : "false"); return;
+    case PYIB_TAG_INT: pyib_format_int(buffer, value); out_text(o, buffer); return;
+    case PYIB_TAG_BIGINT: {
+        double text = pyib_bigint_to_string(value);
+        out_bytes(o, pyib_str_buffer(text), (size_t)pyib_str_length(text));
+        return;
+    }
+    case PYIB_TAG_FLOAT: out_float(o, value); return;
+    case PYIB_TAG_STRING: out_str_value(o, value); return;
+    case PYIB_TAG_LIST: case PYIB_TAG_TUPLE: out_list(o, value); return;
+    case PYIB_TAG_DICT: out_dict(o, value); return;
+    default: {
+        char text[160];
+        snprintf(text, sizeof text, "Object of type %s is not JSON serializable", pyib_type_name(value, tag));
+        out_fail(o, text);
+    }
+    }
+}
+
+/* The text of `separators` given as a (item, key) tuple of str, or NULL. */
+static const char *separator_at(double tuple, int32_t index, char *out, size_t size) {
+    int32_t list = pyib_list_index(tuple);
+    if (pyib_list_lengths[list] != 2 || pyib_list_tag_ptrs[list][index] != PYIB_TAG_STRING) return NULL;
+    double text = pyib_list_value_ptrs[list][index];
+    int32_t length = pyib_str_length(text);
+    if ((size_t)length >= size) length = (int32_t)size - 1;
+    memcpy(out, pyib_str_buffer(text), (size_t)length);
+    out[length] = '\0';
+    return out;
+}
+
+double pyib_json_dumps(double value, int32_t tag, double indent, int32_t indent_tag,
+                       double sort_keys, double ensure_ascii, double separators, int32_t separators_tag,
+                       int32_t *status, double *message) {
+    *status = 0;
+    char item_sep[32], key_sep[32];
+    json_out o = {NULL, 0, 0, -1, ", ", ": ", sort_keys != 0, ensure_ascii != 0, status, message, 0};
+    if (indent_tag == PYIB_TAG_INT || indent_tag == PYIB_TAG_BOOL) {
+        o.indent = indent < 0 ? 0 : (int32_t)indent;
+        o.item_sep = ",";
+    } else if (indent_tag != PYIB_TAG_NONE) {
+        out_fail(&o, "json.dumps(indent=...) here takes an int or None");
+        return 0;
+    }
+    if (separators_tag == PYIB_TAG_TUPLE || separators_tag == PYIB_TAG_LIST) {
+        const char *item = separator_at(separators, 0, item_sep, sizeof item_sep);
+        const char *key = separator_at(separators, 1, key_sep, sizeof key_sep);
+        if (!item || !key) { out_fail(&o, "json.dumps(separators=...) takes two str"); return 0; }
+        o.item_sep = item;
+        o.key_sep = key;
+    }
+    out_value(&o, value, tag);
+    double result = *status ? 0 : pyib_str_new(o.data ? o.data : "", (int32_t)o.length);
+    free(o.data);
+    return result;
+}

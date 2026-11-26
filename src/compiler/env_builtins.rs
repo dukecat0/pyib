@@ -548,6 +548,23 @@ pub(crate) fn emit_dict_method<'ctx>(
     args: Vec<StackValueInfo<'ctx>>,
 ) -> Result<(), String> {
     let receiver = pop_value(state, unit)?;
+    if name == "$merge" {
+        let source = args[0].runtime;
+        let status = entry_alloca(state, state.i32_type, "merge_status")?;
+        let message = entry_alloca(state, state.f64_type, "merge_message")?;
+        state
+            .builder
+            .build_call(
+                state.rt.get("pyib_dict_merge"),
+                &[receiver.payload().into(), source.payload().into(), source.tag().into(), status.into(), message.into()],
+                "dict_merge",
+            )
+            .map_err(builder_error)?;
+        let code = state.builder.build_load(state.i32_type, status, "merge_status_value")
+            .map_err(builder_error)?.into_int_value();
+        emit_negative_status_raise(state, unit, instruction, code, message, "TypeError")?;
+        return push_value(state, unit, none_value(state));
+    }
     // `popitem` is a plain dict method too; the rest are Counter's and
     // OrderedDict's, and `update` adds counts on a Counter.
     if state.uses_collections || name == "popitem" {

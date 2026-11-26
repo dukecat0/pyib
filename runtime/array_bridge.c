@@ -978,3 +978,30 @@ double pyib_numpy_var(double value, int32_t tag, double axis, int32_t axis_tag, 
     if (tag != PYIB_TAG_ARRAY) pyib_array_release(input);
     return result;
 }
+
+/* `np.round(x, decimals)` for any operand: a Python number becomes an array
+ * scalar first, as NumPy's `around` does. */
+double pyib_numpy_round(double value, int32_t tag, double decimals, int32_t decimals_tag) {
+    if (decimals_tag != PYIB_TAG_INT && decimals_tag != PYIB_TAG_BOOL)
+        pyib_array_trap("numpy: round's decimals needs an integer");
+    double input = pyib_numpy_array_operand(value, tag);
+    double result = pyib_array_round(input, (int64_t)decimals);
+    if (tag != PYIB_TAG_ARRAY) pyib_array_release(input);
+    return result;
+}
+
+/* `a[index]` with an index array or list (`pyib_array_fancy_index`):
+ * IndexError (-3) with NumPy's message on a bad index. */
+double pyib_numpy_fancy_index(double value, double index, int32_t index_tag, int32_t *status, double *message) {
+    *status = 0;
+    double operand = pyib_numpy_array_operand(index, index_tag);
+    char error[256] = "";
+    double result = pyib_array_fancy_index(value, operand, error, sizeof error);
+    if (index_tag != PYIB_TAG_ARRAY) pyib_array_release(operand);
+    if (isnan(result)) {
+        *status = -3;
+        *message = pyib_str_new(error, (int32_t)strlen(error));
+        return 0;
+    }
+    return result;
+}

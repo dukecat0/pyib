@@ -236,9 +236,13 @@ pub(crate) fn emit_np_arange<'ctx>(
     state: &mut CompilerState<'ctx>,
     _unit: &mut UnitState<'ctx>,
     _instruction: &PyInstruction,
-    args: &[StackValueInfo<'ctx>],
-    _names: &[String],
+    all_args: &[StackValueInfo<'ctx>],
+    names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
+    // `dtype=` converts the range afterwards: the values are integers or
+    // evenly stepped floats either way, so the cast is exact.
+    let args = &all_args[..all_args.len() - names.len()];
+    let dtype_arg = names.iter().position(|name| name == "dtype").map(|at| all_args[args.len() + at].runtime);
     let zero = state.f64_type.const_float(0.0);
     let one = state.f64_type.const_float(1.0);
     let (start, stop) = if args.len() == 1 {
@@ -267,6 +271,15 @@ pub(crate) fn emit_np_arange<'ctx>(
         ],
         "np_arange",
     )?;
+    let id = match dtype_arg {
+        Some(dtype) => call_array(
+            state,
+            "pyib_numpy_astype",
+            &[id.into(), dtype.payload().into(), dtype.tag().into()],
+            "np_arange_dtype",
+        )?,
+        None => id,
+    };
     Ok(array_value(state, id))
 }
 
@@ -473,6 +486,20 @@ pub(crate) fn emit_array_method<'ctx>(
             arity(0)?;
             let copied = call_array(state, "pyib_array_copy", &[id.into()], "array_copy")?;
             array_value(state, copied)
+        }
+        // `a.round(decimals=0)`.
+        "round" => {
+            if args.len() > 1 {
+                return Err(error_at(instruction, "ndarray.round() takes at most one argument"));
+            }
+            let decimals = args
+                .first()
+                .map(|arg| arg.runtime)
+                .unwrap_or_else(|| RuntimeValue::new(state.f64_type.const_zero(), tag_const(state, TAG_INT)));
+            let rounded = call_array(state, "pyib_numpy_round", &[
+                id.into(), tag_const(state, TAG_ARRAY).into(), decimals.payload().into(), decimals.tag().into(),
+            ], "array_round")?;
+            array_value(state, rounded)
         }
         // Tuple/list shapes and separate dimensions share runtime validation.
         "reshape" => {
@@ -854,6 +881,41 @@ fn refuse_non_scalar_index<'ctx>(
 /// both branches return an Array descriptor: a row view or an independent
 /// scalar preserving dtype and integer bits.
 pub(crate) fn emit_array_subscript<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    array: RuntimeValue<'ctx>,
+    index: StackValueInfo<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    // An index array or list (`embed[ids]`, `a[a > 0]`): advanced indexing.
+    let index = emit_index_operand(state, index)?;
+    let fancy = |state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>| -> Result<RuntimeValue<'ctx>, String> {
+        let status = entry_alloca(state, state.i32_type, "fancy_status")?;
+        let message = entry_alloca(state, state.f64_type, "fancy_message")?;
+        let id = state.builder.build_call(state.rt.get("pyib_numpy_fancy_index"), &[
+            array.payload().into(), index.runtime.payload().into(), index.runtime.tag().into(),
+            status.into(), message.into(),
+        ], "fancy_index").map_err(builder_error)?.try_as_basic_value().basic()
+            .ok_or("pyib_numpy_fancy_index returned void")?.into_float_value();
+        let code = state.builder.build_load(state.i32_type, status, "fancy_status_value")
+            .map_err(builder_error)?.into_int_value();
+        emit_negative_status_raise(state, unit, instruction, code, message, "IndexError")?;
+        Ok(array_value(state, id))
+    };
+    match index.known_tag {
+        Some(TAG_ARRAY | TAG_LIST) => fancy(state, unit),
+        Some(_) => emit_array_subscript_scalar(state, unit, instruction, array, index),
+        None => {
+            let is_fancy = emit_tag_in(state, index.runtime.tag(), &[TAG_ARRAY, TAG_LIST])?;
+            emit_branch_value(state, unit, is_fancy, fancy, |state, unit| {
+                emit_array_subscript_scalar(state, unit, instruction, array, index)
+            })
+        }
+    }
+}
+
+/// `a[i]` with a number (or a tuple of them): an element or a row view.
+fn emit_array_subscript_scalar<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -1266,6 +1328,13 @@ fn emit_numpy_type<'ctx, const CODE: u64>(
     ))
 }
 
+/// `np.ndarray`: the class value `type(a)` answers for an array, so
+/// `isinstance(x, np.ndarray)` and `type(x) is np.ndarray` work.
+fn emit_ndarray_class<'ctx>(state: &mut CompilerState<'ctx>) -> Result<RuntimeValue<'ctx>, String> {
+    let identity = crate::ir::builtin_types::BuiltinType::NdArray.index();
+    Ok(RuntimeValue::new(state.f64_type.const_float(identity as f64), tag_const(state, TAG_CLASS)))
+}
+
 fn emit_np_dtype<'ctx>(
     state: &mut CompilerState<'ctx>,
     _unit: &mut UnitState<'ctx>,
@@ -1348,6 +1417,7 @@ pub(crate) fn numpy_members() -> Vec<super::stdlib::StdlibMember> {
         number("pi", std::f64::consts::PI),
         number("e", std::f64::consts::E),
         function("dtype", Arity::Exactly(1), TAG_NUMPY_DTYPE, emit_np_dtype),
+        value("ndarray", TAG_CLASS, emit_ndarray_class),
         value("float64", TAG_NUMPY_DTYPE, emit_numpy_type::<DTYPE_F64>),
         value("double", TAG_NUMPY_DTYPE, emit_numpy_type::<DTYPE_F64>),
         value("float16", TAG_NUMPY_DTYPE, emit_numpy_type::<DTYPE_F16>),
@@ -1372,7 +1442,7 @@ pub(crate) fn numpy_members() -> Vec<super::stdlib::StdlibMember> {
         function("matmul", Arity::Between(2, 3), TAG_ARRAY, emit_np_matmul)
             .keywords(&["out", "dtype", "casting"])
             .with_lists(),
-        function("arange", Arity::Between(1, 3), TAG_ARRAY, emit_np_arange),
+        function("arange", Arity::Between(1, 4), TAG_ARRAY, emit_np_arange).keywords(&["dtype"]),
         function("load", Arity::Exactly(1), TAG_ARRAY, emit_np_load),
         function(
             "linspace",
@@ -1444,6 +1514,12 @@ pub(crate) fn numpy_members() -> Vec<super::stdlib::StdlibMember> {
             .with_lists(),
         function("argmin", Arity::Between(1, 3), TAG_ARRAY, emit_np_arg_reduce::<0>)
             .keywords(&["axis", "keepdims", "out"])
+            .with_lists(),
+        function("round", Arity::Between(1, 2), TAG_ARRAY, emit_np_round)
+            .keywords(&["decimals"])
+            .with_lists(),
+        function("around", Arity::Between(1, 2), TAG_ARRAY, emit_np_round)
+            .keywords(&["decimals"])
             .with_lists(),
         function("argsort", Arity::Between(1, 3), TAG_ARRAY, emit_np_argsort)
             .keywords(&["axis", "kind"])
@@ -1666,6 +1742,23 @@ fn emit_np_arg_reduce<'ctx, const MAX: u64>(
         ],
         "numpy_arg_reduce",
     )?;
+    Ok(array_value(state, result))
+}
+
+/// `np.round(a, decimals=0)` (and `np.around`).
+fn emit_np_round<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let zero = RuntimeValue::new(state.f64_type.const_zero(), tag_const(state, TAG_INT));
+    let decimals = numpy_optional(state, args, names, "decimals", Some(1), zero)?;
+    let a = args[0].runtime;
+    let result = call_array(state, "pyib_numpy_round", &[
+        a.payload().into(), a.tag().into(), decimals.payload().into(), decimals.tag().into(),
+    ], "numpy_round")?;
     Ok(array_value(state, result))
 }
 

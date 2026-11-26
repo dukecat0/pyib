@@ -198,10 +198,28 @@ pub(crate) fn emit_runtime_method_call<'ctx>(
                 let tag = state.builder.build_load(state.i32_type, tag, "method_shadow_tag").map_err(builder_error)?.into_int_value();
                 let present = state.builder.build_int_compare(inkwell::IntPredicate::NE, tag, tag_const(state, TAG_UNSET), "method_shadow_present")
                     .map_err(builder_error)?;
-                let bad = state.context.append_basic_block(function, "method_shadow_unsupported");
-                state.builder.build_conditional_branch(present, bad, next).map_err(builder_error)?;
-                state.builder.position_at_end(bad);
-                emit_trap(state, "pyib: calls through instance fields shadowing class methods are not supported")?;
+                // The field holds the callable -- `self.fc1(x)` with an
+                // instance (`__call__`), a function or a class in `fc1` --
+                // and is called as a value, not as the class's method.
+                let field_call = state.context.append_basic_block(function, "method_field_call");
+                state.builder.build_conditional_branch(present, field_call, next).map_err(builder_error)?;
+                state.builder.position_at_end(field_call);
+                let value_ptr = emit_slot_value_ptr(state, slots, state.i32_type.const_int(slot as u64, false))?;
+                let payload = state.builder.build_load(state.f64_type, value_ptr, "method_field_value")
+                    .map_err(builder_error)?.into_float_value();
+                let callee = StackValueInfo {
+                    runtime: RuntimeValue::new(payload, tag),
+                    known_tag: None,
+                    known_string_id: None,
+                    known_argparser_id: None,
+                    known_global_name: None,
+                };
+                let result = emit_call_unknown(state, unit, instruction, callee, args, keywords)?;
+                if !block_has_terminator(state) {
+                    state.builder.build_store(result_ptr, result.payload()).map_err(builder_error)?;
+                    state.builder.build_store(tag_ptr, result.tag()).map_err(builder_error)?;
+                    state.builder.build_unconditional_branch(after).map_err(builder_error)?;
+                }
                 state.builder.position_at_end(next);
             }
         }

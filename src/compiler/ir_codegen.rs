@@ -108,7 +108,8 @@ fn unknown_keyword<'a>(
     if state.function_kwargs.contains_key(qualname) {
         return None;
     }
-    kwnames.iter().find(|keyword| !params.contains(keyword))
+    // "**" is a `**mapping`, whose keys are checked at run time.
+    kwnames.iter().find(|keyword| *keyword != "**" && *keyword != "*" && !params.contains(keyword))
 }
 
 /// The keyword names in the shape `bind_call_arguments` wants: `None` where
@@ -2007,6 +2008,10 @@ ir::Inst::GetIter { iterable, .. } => {
                             | ir::Builtin::Max
                             | ir::Builtin::Map
                             | ir::Builtin::Next
+                            | ir::Builtin::GetAttr
+                            | ir::Builtin::SetAttr
+                            | ir::Builtin::HasAttr
+                            | ir::Builtin::IsSubclass
                             | ir::Builtin::Tuple
                             // `complex(re, im)`: the two-argument form only.
                             | ir::Builtin::Complex
@@ -6303,6 +6308,15 @@ fn emit_inst<'ctx>(
         }
         ir::Inst::GetIter { dst, iterable } => {
             let mut value = lookup(values, *iterable, &func.name)?;
+            // An instance whose class defines `__iter__`: iterate what it
+            // returns.
+            if matches!(tags.tag(*iterable), ir::tags::Tag::Object | ir::tags::Tag::Top | ir::tags::Tag::Bottom)
+                && value.tag().get_zero_extended_constant().is_none_or(|tag| tag == TAG_OBJECT)
+            {
+                if let Some(list) = emit_dunder_iter_list(state, scratch, value)? {
+                    value = list;
+                }
+            }
             // A set has nothing to count between: its members sit in slots with
             // holes between them, and the hole pattern is the table's business.
             // So the walk is over a list of them, materialised once here -- the
@@ -8337,6 +8351,64 @@ fn emit_inst<'ctx>(
 
                     state.builder.position_at_end(done_bb);
                     RuntimeValue::new(line, tag_const(state, TAG_STRING))
+                }
+                // Attributes named at run time (`runtime/protocol.c`); a
+                // literal name was lowered to an ordinary attribute access.
+                ir::Builtin::GetAttr => {
+                    if !(2..=3).contains(&bound.len()) {
+                        return Err(format!("getattr takes two or three arguments, got {}", bound.len()));
+                    }
+                    let (object, name) = (bound[0].runtime, bound[1].runtime);
+                    let fallback = bound.get(2).map(|arg| arg.runtime).unwrap_or_else(|| none_value(state));
+                    let has_default = state.i32_type.const_int(u64::from(bound.len() == 3), false);
+                    let tag_slot = entry_alloca(state, state.i32_type, "getattr_tag")?;
+                    let payload = emit_attribute_call(state, scratch, "pyib_object_getattr", &[
+                        object.payload().into(), object.tag().into(), name.payload().into(), name.tag().into(),
+                        has_default.into(), fallback.payload().into(), fallback.tag().into(), tag_slot.into(),
+                    ])?;
+                    let tag = state.builder.build_load(state.i32_type, tag_slot, "getattr_tag_value")
+                        .map_err(builder_error)?.into_int_value();
+                    RuntimeValue::new(payload, tag)
+                }
+                ir::Builtin::SetAttr => {
+                    if bound.len() != 3 {
+                        return Err(format!("setattr takes three arguments, got {}", bound.len()));
+                    }
+                    let (object, name, value) = (bound[0].runtime, bound[1].runtime, bound[2].runtime);
+                    emit_attribute_call(state, scratch, "pyib_object_setattr", &[
+                        object.payload().into(), object.tag().into(), name.payload().into(), name.tag().into(),
+                        value.payload().into(), value.tag().into(),
+                    ])?;
+                    none_value(state)
+                }
+                ir::Builtin::HasAttr => {
+                    if bound.len() != 2 {
+                        return Err(format!("hasattr takes two arguments, got {}", bound.len()));
+                    }
+                    let (object, name) = (bound[0].runtime, bound[1].runtime);
+                    let found = state.builder.build_call(state.rt.get("pyib_object_hasattr"), &[
+                        object.payload().into(), object.tag().into(), name.payload().into(), name.tag().into(),
+                    ], "hasattr").map_err(builder_error)?.try_as_basic_value().basic()
+                        .ok_or("pyib_object_hasattr returned void")?.into_float_value();
+                    RuntimeValue::new(found, tag_const(state, TAG_BOOL))
+                }
+                ir::Builtin::Iter => {
+                    let mut value = bound[0].runtime;
+                    if let Some(list) = emit_dunder_iter_list(state, scratch, value)? {
+                        value = list;
+                    }
+                    let list = emit_dynamic_iterable(state, scratch, value, "pyib_value_iter_list", None)?;
+                    RuntimeValue::new(list, tag_const(state, TAG_LIST))
+                }
+                ir::Builtin::IsSubclass => {
+                    if bound.len() != 2 {
+                        return Err(format!("issubclass takes two arguments, got {}", bound.len()));
+                    }
+                    let (cls, base) = (bound[0].runtime, bound[1].runtime);
+                    let answer = emit_attribute_call(state, scratch, "pyib_issubclass", &[
+                        cls.payload().into(), cls.tag().into(), base.payload().into(), base.tag().into(),
+                    ])?;
+                    RuntimeValue::new(answer, tag_const(state, TAG_BOOL))
                 }
                 // `type(v)`: the same class identity `v.__class__` reads.
                 ir::Builtin::Type => {

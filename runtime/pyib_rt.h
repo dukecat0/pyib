@@ -418,6 +418,9 @@ double pyib_str_join(double separator, double items);
 /* `json.loads` (runtime/json.c): the decoded value, its tag in `*out_tag`;
  * or -1 (ValueError) / -2 (TypeError) there and the message id in `*message`. */
 double pyib_json_loads(double text, int32_t text_tag, int32_t *out_tag, double *message);
+double pyib_json_dumps(double value, int32_t tag, double indent, int32_t indent_tag,
+                       double sort_keys, double ensure_ascii, double separators, int32_t separators_tag,
+                       int32_t *status, double *message);
 
 /* `int(s)` / `float(s)`. Writes the value through `out` and returns whether the
  * whole string was a valid literal; a partial parse is a ValueError in CPython,
@@ -674,6 +677,30 @@ double pyib_value_min_check(double items, int32_t tag, int32_t *status, double *
 double pyib_value_max_check(double items, int32_t tag, int32_t *status, double *message);
 double pyib_value_tuple_of(double value, int32_t tag, int32_t *status, double *message);
 double pyib_value_join_check(double items, int32_t tag, int32_t *status, double *message);
+double pyib_kwargs_copy(double mapping, int32_t tag, double function, int32_t *status, double *message);
+double pyib_kwargs_take(double copy, double key, double function, int32_t mode,
+                        int32_t *out_tag, int32_t *status, double *message);
+double pyib_kwargs_finish(double copy, int32_t tag, double function, int32_t *status, double *message);
+double pyib_dict_merge(double dict, double source, int32_t tag, int32_t *status, double *message);
+void pyib_register_class_slots(int32_t index, int32_t count, const char *const *names,
+                               const int32_t *order);
+double pyib_object_getattr(double value, int32_t tag, double name, int32_t name_tag, int32_t has_default,
+                           double fallback, int32_t fallback_tag, int32_t *out_tag,
+                           int32_t *status, double *message);
+double pyib_object_setattr(double object, int32_t tag, double name, int32_t name_tag, double value,
+                           int32_t value_tag, int32_t *status, double *message);
+double pyib_object_hasattr(double value, int32_t tag, double name, int32_t name_tag);
+double pyib_object_dict(double value, int32_t tag, int32_t *status, double *message);
+void pyib_object_note_slot(double object, int32_t at);
+double pyib_args_take(double tuple, int32_t index, int32_t *out_tag);
+double pyib_args_tuple(double value, int32_t tag, double function, int32_t *status, double *message);
+double pyib_args_rest(double tuple, int32_t from);
+double pyib_args_count_check(double tuple, int32_t room, int32_t limit, int32_t explicit_count,
+                             double function, int32_t *status, double *message);
+double pyib_bind_check(int32_t tuple_tag, int32_t dict_tag, int32_t has_default, int32_t kind,
+                       double function, double key, int32_t *status, double *message);
+double pyib_issubclass(double cls, int32_t tag, double base, int32_t base_tag,
+                       int32_t *status, double *message);
 double pyib_value_contains(double container, int32_t tag, double needle, int32_t needle_tag,
                            int32_t *out_tag, int32_t *status, double *message);
 double pyib_value_getitem(double value, int32_t tag, double index, int32_t index_tag,

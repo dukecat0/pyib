@@ -943,6 +943,18 @@ pub enum Builtin {
     /// `type(v)`: the class value of `v` -- a user class, or one of the
     /// reserved built-in identities (`ir/builtin_types.rs`).
     Type,
+    /// `getattr(obj, name[, default])`, `setattr(obj, name, value)` and
+    /// `hasattr(obj, name)` with a name only the run time knows -- a literal
+    /// name lowers to an ordinary attribute access instead (see the `CALL`
+    /// arm in lower.rs).
+    GetAttr,
+    SetAttr,
+    HasAttr,
+    /// `issubclass(cls, base_or_tuple)`.
+    IsSubclass,
+    /// `iter(v)`: here, the elements as a list -- what every consumer of an
+    /// iterator in pyib walks (an instance's `__iter__` is called).
+    Iter,
 }
 
 impl Builtin {
@@ -985,6 +997,11 @@ impl Builtin {
             Builtin::Input => "input",
             Builtin::Next => "next",
             Builtin::Type => "type",
+            Builtin::GetAttr => "getattr",
+            Builtin::SetAttr => "setattr",
+            Builtin::HasAttr => "hasattr",
+            Builtin::IsSubclass => "issubclass",
+            Builtin::Iter => "iter",
         }
     }
 
@@ -1037,6 +1054,11 @@ impl Builtin {
             "input" => Some(Builtin::Input),
             "next" => Some(Builtin::Next),
             "type" => Some(Builtin::Type),
+            "getattr" => Some(Builtin::GetAttr),
+            "setattr" => Some(Builtin::SetAttr),
+            "hasattr" => Some(Builtin::HasAttr),
+            "issubclass" => Some(Builtin::IsSubclass),
+            "iter" => Some(Builtin::Iter),
             _ => None,
         }
     }

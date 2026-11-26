@@ -322,6 +322,7 @@ runtime_api! {
     // malformed document (ValueError), -2 a non-str argument (TypeError), and
     // `message` then holds the exception's text.
     fn pyib_json_loads(text: F64, text_tag: I32, out_tag: Ptr, message: Ptr) -> F64;
+    fn pyib_json_dumps(value: F64, tag: I32, indent: F64, indent_tag: I32, sort_keys: F64, ensure_ascii: F64, separators: F64, separators_tag: I32, status: Ptr, message: Ptr) -> F64;
 
     // Regular expressions -- runtime/regex.c. `pyib_re_compile` mints a row a
     // `TAG_PATTERN` payload indexes; the three entry points mint a match row or
@@ -506,6 +507,22 @@ runtime_api! {
     fn pyib_value_max_check(items: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
     fn pyib_value_tuple_of(value: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
     fn pyib_value_join_check(items: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_kwargs_copy(mapping: F64, tag: I32, function: F64, status: Ptr, message: Ptr) -> F64;
+    fn pyib_kwargs_take(copy: F64, key: F64, function: F64, mode: I32, out_tag: Ptr, status: Ptr, message: Ptr) -> F64;
+    fn pyib_kwargs_finish(copy: F64, tag: I32, function: F64, status: Ptr, message: Ptr) -> F64;
+    fn pyib_dict_merge(dict: F64, source: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_register_class_slots(index: I32, count: I32, names: Ptr, order: Ptr) -> Void;
+    fn pyib_object_getattr(value: F64, tag: I32, name: F64, name_tag: I32, has_default: I32, fallback: F64, fallback_tag: I32, out_tag: Ptr, status: Ptr, message: Ptr) -> F64;
+    fn pyib_object_setattr(object: F64, tag: I32, name: F64, name_tag: I32, value: F64, value_tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_object_hasattr(value: F64, tag: I32, name: F64, name_tag: I32) -> F64;
+    fn pyib_object_dict(value: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_object_note_slot(object: F64, at: I32) -> Void;
+    fn pyib_args_take(tuple: F64, index: I32, out_tag: Ptr) -> F64;
+    fn pyib_args_tuple(value: F64, tag: I32, function: F64, status: Ptr, message: Ptr) -> F64;
+    fn pyib_args_rest(tuple: F64, from: I32) -> F64;
+    fn pyib_args_count_check(tuple: F64, room: I32, limit: I32, explicit_count: I32, function: F64, status: Ptr, message: Ptr) -> F64;
+    fn pyib_bind_check(tuple_tag: I32, dict_tag: I32, has_default: I32, kind: I32, function: F64, key: F64, status: Ptr, message: Ptr) -> F64;
+    fn pyib_issubclass(cls: F64, tag: I32, base: F64, base_tag: I32, status: Ptr, message: Ptr) -> F64;
     fn pyib_value_contains(container: F64, tag: I32, needle: F64, needle_tag: I32, out_tag: Ptr, status: Ptr, message: Ptr) -> F64;
     fn pyib_value_getitem(value: F64, tag: I32, index: F64, index_tag: I32, out_tag: Ptr, status: Ptr, message: Ptr) -> F64;
     fn pyib_value_getslice(value: F64, tag: I32, start: F64, start_none: I32, end: F64, end_none: I32, step: F64, step_none: I32, out_tag: Ptr, status: Ptr, message: Ptr) -> F64;
@@ -660,6 +677,8 @@ runtime_api! {
     fn pyib_dict_popitem(dict: F64, last: F64, status: Ptr, message: Ptr) -> F64;
     fn pyib_collections_update(dict: F64, src: F64, tag: I32, sign: I32, status: Ptr, message: Ptr) -> Void;
     fn pyib_numpy_argsort(value: F64, tag: I32, axis: F64, axis_tag: I32) -> F64;
+    fn pyib_numpy_round(value: F64, tag: I32, decimals: F64, decimals_tag: I32) -> F64;
+    fn pyib_numpy_fancy_index(value: F64, index: F64, index_tag: I32, status: Ptr, message: Ptr) -> F64;
     fn pyib_numpy_index_operand(value: F64, tag: I32, out_tag: Ptr) -> F64;
     fn pyib_numpy_arg_reduce(value: F64, tag: I32, want_max: I32, axis: F64, axis_tag: I32, keepdims: F64, keepdims_tag: I32) -> F64;
     fn pyib_numpy_where(condition: F64, condition_tag: I32, x: F64, x_tag: I32, y: F64, y_tag: I32) -> F64;

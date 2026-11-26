@@ -15,6 +15,26 @@ pub(crate) fn emit_protocol_call<'ctx>(
     name: &str,
     value: RuntimeValue<'ctx>,
 ) -> Result<FloatValue<'ctx>, String> {
+    // Iterating a value that may be an instance whose class defines
+    // `__iter__`: what `__iter__()` returns is what is iterated.
+    let mut value = value;
+    if matches!(name, "pyib_value_iter_list" | "pyib_value_iter_copy")
+        && value.tag().get_zero_extended_constant().is_none_or(|tag| tag == TAG_OBJECT)
+    {
+        if let Some(list) = emit_dunder_iter_list(state, unit, value)? {
+            value = list;
+        }
+    }
+    emit_protocol_call_raw(state, unit, name, value)
+}
+
+/// `emit_protocol_call` without the `__iter__` hook.
+fn emit_protocol_call_raw<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    name: &str,
+    value: RuntimeValue<'ctx>,
+) -> Result<FloatValue<'ctx>, String> {
     let status_slot = entry_alloca(state, state.i32_type, "protocol_status")?;
     let message_slot = entry_alloca(state, state.f64_type, "protocol_message")?;
     let result = state
@@ -263,4 +283,119 @@ pub(crate) fn emit_sequence_or_protocol_contains<'ctx>(
         .builder
         .build_float_compare(FloatPredicate::ONE, merged.payload(), state.f64_type.const_zero(), "contains_merged")
         .map_err(builder_error)
+}
+
+/// `name(args..., &status, &message)` for the attribute-by-name entries,
+/// raising on a negative status (AttributeError is -5).
+pub(crate) fn emit_attribute_call<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    name: &str,
+    args: &[inkwell::values::BasicMetadataValueEnum<'ctx>],
+) -> Result<FloatValue<'ctx>, String> {
+    let status_slot = entry_alloca(state, state.i32_type, "attribute_status")?;
+    let message_slot = entry_alloca(state, state.f64_type, "attribute_message")?;
+    let mut call_args = args.to_vec();
+    call_args.extend::<[inkwell::values::BasicMetadataValueEnum<'ctx>; 2]>([status_slot.into(), message_slot.into()]);
+    let result = state
+        .builder
+        .build_call(state.rt.get(name), &call_args, "attribute")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| format!("{name} returned void"))?
+        .into_float_value();
+    let status = state
+        .builder
+        .build_load(state.i32_type, status_slot, "attribute_status_value")
+        .map_err(builder_error)?
+        .into_int_value();
+    let instruction = placeholder_instruction("CALL", 0);
+    emit_negative_status_raise(state, unit, &instruction, status, message_slot, "AttributeError")?;
+    Ok(result)
+}
+
+/// `iter(v)` / `for x in v` when some class defines `__iter__` and `v` may be
+/// an instance: an instance's `__iter__()` result, materialised as a list (a
+/// generator it returns is drained), and any other value unchanged for the
+/// caller's own iteration. `None` when no class defines `__iter__`.
+pub(crate) fn emit_dunder_iter_list<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    value: RuntimeValue<'ctx>,
+) -> Result<Option<RuntimeValue<'ctx>>, String> {
+    if state.member_implementations("__iter__", false).is_empty() {
+        return Ok(None);
+    }
+    let is_object = emit_tag_in(state, value.tag(), &[TAG_OBJECT])?;
+    let other = state.builder.build_not(is_object, "iter_not_object").map_err(builder_error)?;
+    emit_branch_value(
+        state,
+        unit,
+        other,
+        |_, _| Ok(value),
+        |state, unit| {
+            let instruction = placeholder_instruction("CALL", 0);
+            push_value(state, unit, value)?;
+            emit_method_call(state, unit, &instruction, "__iter__", &[], None, None)?;
+            let iterator = pop_value(state, unit)?;
+            emit_propagation_check(state, unit, &instruction)?;
+            // A generator is drained; anything else goes through the raw
+            // protocol (no second `__iter__` round).
+            let list = if state.generators.is_empty() {
+                emit_protocol_call_raw(state, unit, "pyib_value_iter_list", iterator)?
+            } else {
+                let is_generator = emit_tag_in(state, iterator.tag(), &[TAG_GENERATOR])?;
+                emit_branch_value(
+                    state,
+                    unit,
+                    is_generator,
+                    |state, unit| emit_drain_generator(state, unit, iterator),
+                    |state, unit| {
+                        let list = emit_protocol_call_raw(state, unit, "pyib_value_iter_list", iterator)?;
+                        Ok(RuntimeValue::new(list, tag_const(state, TAG_LIST)))
+                    },
+                )?
+                .payload()
+            };
+            Ok(RuntimeValue::new(list, tag_const(state, TAG_LIST)))
+        },
+    )
+    .map(Some)
+}
+
+/// `container[index]` for a kind with no emitted subscript: an instance whose
+/// class defines `__getitem__` calls it, and everything else is the
+/// protocol's (`pyib_value_getitem`).
+pub(crate) fn emit_subscript_fallback<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    container: RuntimeValue<'ctx>,
+    index: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    if state.member_implementations("__getitem__", false).is_empty() {
+        return emit_protocol_getitem(state, unit, container, index);
+    }
+    let is_object = emit_tag_in(state, container.tag(), &[TAG_OBJECT])?;
+    emit_branch_value(
+        state,
+        unit,
+        is_object,
+        |state, unit| {
+            let instruction = placeholder_instruction("CALL", 0);
+            push_value(state, unit, container)?;
+            let argument = StackValueInfo {
+                runtime: index,
+                known_tag: None,
+                known_string_id: None,
+                known_argparser_id: None,
+                known_global_name: None,
+            };
+            emit_method_call(state, unit, &instruction, "__getitem__", &[argument], None, None)?;
+            let item = pop_value(state, unit)?;
+            emit_propagation_check(state, unit, &instruction)?;
+            Ok(item)
+        },
+        |state, unit| emit_protocol_getitem(state, unit, container, index),
+    )
 }
