@@ -592,6 +592,54 @@ fn dynamic_method_kind(state: &CompilerState<'_>, name: &str) -> Option<BuiltinM
     None
 }
 
+/// `value` unchanged, or -- when its runtime tag is `TAG_ARRAY` -- the list
+/// `pyib_iterable_to_list` makes of it (NumPy scalars of a 1-D array, row
+/// views of a deeper one).
+fn emit_array_as_list_if<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    value: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| "no function while starting a loop".to_owned())?;
+    let is_array = state
+        .builder
+        .build_int_compare(inkwell::IntPredicate::EQ, value.tag(), tag_const(state, TAG_ARRAY), "iter_is_array")
+        .map_err(builder_error)?;
+    let array_bb = state.context.append_basic_block(function, "iter_array_rows");
+    let other_bb = state.context.append_basic_block(function, "iter_not_array");
+    let merge_bb = state.context.append_basic_block(function, "iter_source_ready");
+    state.builder.build_conditional_branch(is_array, array_bb, other_bb).map_err(builder_error)?;
+    state.builder.position_at_end(array_bb);
+    let list = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_iterable_to_list"),
+            &[value.payload().into(), value.tag().into()],
+            "array_rows",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_iterable_to_list returned void".to_owned())?
+        .into_float_value();
+    let array_end = state.builder.get_insert_block().ok_or("no block after array rows")?;
+    state.builder.build_unconditional_branch(merge_bb).map_err(builder_error)?;
+    state.builder.position_at_end(other_bb);
+    state.builder.build_unconditional_branch(merge_bb).map_err(builder_error)?;
+    state.builder.position_at_end(merge_bb);
+    let payload = state.builder.build_phi(state.f64_type, "iter_payload").map_err(builder_error)?;
+    payload.add_incoming(&[(&list, array_end), (&value.payload(), other_bb)]);
+    let tag = state.builder.build_phi(state.i32_type, "iter_tag").map_err(builder_error)?;
+    tag.add_incoming(&[(&tag_const(state, TAG_LIST), array_end), (&value.tag(), other_bb)]);
+    Ok(RuntimeValue::new(
+        payload.as_basic_value().into_float_value(),
+        tag.as_basic_value().into_int_value(),
+    ))
+}
+
 /// Before a builtin emitter that reads its receiver's payload as one table's
 /// id, check that an unsettled receiver really carries `tag`: AttributeError
 /// otherwise, as CPython raises for a method the object does not have.
@@ -6382,6 +6430,14 @@ fn emit_inst<'ctx>(
                      iterate the call directly or hold it in a local",
                 )?;
                 state.builder.position_at_end(ok_bb);
+            }
+            // An unsettled iterable that is an ndarray at run time -- a
+            // parameter called with an array -- walks its leading axis. The
+            // counted loop below sizes and indexes by tag, and had no array
+            // arm: it read the array id as a list id. So the array becomes the
+            // list of its NumPy scalars or rows first, once per loop.
+            if state.uses_arrays() && known_tag_of(tags.tag(*iterable)).is_none() {
+                value = emit_array_as_list_if(state, value)?;
             }
             // A loop in a generator keeps its place in the frame. An alloca is
             // fresh on every resume, so a loop spanning a `yield` would start

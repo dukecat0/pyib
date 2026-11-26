@@ -90,6 +90,8 @@ double pyib_array_new_shape(int32_t dtype, int32_t ndim, const int64_t *shape);
 double pyib_array_reshape_shape(double id, int32_t ndim, const int64_t *shape);
 double pyib_array_index_tuple(double id, int32_t count, const int64_t *indices);
 size_t pyib_array_format_ndim(int32_t dtype, const void *values, int32_t ndim, const int64_t *shape, char *out, size_t cap);
+size_t pyib_array_format_repr(int32_t dtype, const void *values, int32_t ndim, const int64_t *shape,
+                              const char *dtype_name, bool implied, char *out, size_t cap);
 double pyib_array_zeros(double count);
 double pyib_array_ones(double count);
 double pyib_array_arange(double start, double stop, double step, int32_t dtype);
@@ -204,5 +206,8 @@ size_t pyib_array_format_shaped(int32_t dtype, const void *values, int64_t rows,
  * fills with a second, so an array renders the same in `print(a)`, `str(a)`,
  * an f-string and inside a list. */
 int32_t pyib_array_text(double id, char *out, int32_t cap);
+/* `repr(a)` of an array with at least one dimension: `array([...])`, with a
+ * `dtype=` suffix unless NumPy implies it. */
+int32_t pyib_array_repr_text(double id, char *out, int32_t cap);
 
 #endif /* PYIB_ARRAYS_H */

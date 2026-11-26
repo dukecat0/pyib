@@ -1495,8 +1495,13 @@ pub(crate) fn emit_len_value<'ctx>(
     value: StackValueInfo<'ctx>,
 ) -> Result<FloatValue<'ctx>, String> {
     super::ir_codegen::refuse_bigint(state, value.runtime, "len()")?;
+    // An untyped value may be an ndarray at run time in any program that has
+    // arrays -- a parameter called with one, a `load_file` value -- not only
+    // one that imports `pyib_capi`. Without this check `len` read the array id
+    // as a list id: right by accident in a small program, 0 or 1 once the list
+    // table held other rows.
     if value.known_tag.or_else(|| value.runtime.tag().get_zero_extended_constant()).is_none()
-        && state.import_names.values().any(|module| module == "pyib_capi")
+        && state.uses_arrays()
     {
         let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
             .ok_or("missing function for extension array length")?;

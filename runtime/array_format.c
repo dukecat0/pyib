@@ -735,3 +735,195 @@ size_t pyib_array_format_ndim(int32_t dtype, const void *values, int32_t ndim, c
     free(p.picked); free(p.cells);
     return emitter.written;
 }
+
+/* ------------------------------------------------------------------ repr */
+
+/* `repr(a)`: NumPy's `_array_repr_implementation` around `_formatArray` with
+ * `separator=', '` and `prefix='array('`, ported step for step from
+ * numpy/_core/arrayprint.py (non-legacy mode) so the wrap points match: the
+ * line width is 75 less the suffix, continuation lines hang under the first
+ * element, a line ending in a separator is right-stripped before the break,
+ * and rows of a deeper array are joined by `,` and one newline per remaining
+ * axis. The words are the same cells `str` uses, so notation, precision and
+ * width agree between the two. The dtype is named unless it is one NumPy
+ * implies (float64, int64, bool) and the array is non-empty. */
+typedef struct {
+    char *data;
+    size_t len, cap;
+} ReprText;
+
+static void repr_add(ReprText *t, const char *text, size_t len) {
+    if (t->len + len + 1 > t->cap) {
+        size_t cap = t->cap ? t->cap : 64;
+        while (cap < t->len + len + 1) cap *= 2;
+        char *grown = realloc(t->data, cap);
+        if (!grown) { fprintf(stderr, "pyib: array: out of memory while printing\n"); exit(1); }
+        t->data = grown;
+        t->cap = cap;
+    }
+    memcpy(t->data + t->len, text, len);
+    t->len += len;
+    t->data[t->len] = 0;
+}
+static void repr_adds(ReprText *t, const char *text) { repr_add(t, text, strlen(text)); }
+
+typedef struct {
+    const int64_t *shape;
+    int32_t ndim;
+    bool summary;
+    const Cell *cells;
+    size_t cursor;
+    size_t prefix_len; /* the hanging indent `next_line_prefix`, in spaces */
+} ReprFormat;
+
+/* `_extendLine`: `line` and `s` grow; a wrap moves `line` to `s`. */
+static void repr_extend(ReprText *s, ReprText *line, const char *word, size_t width, size_t indent) {
+    bool wrap = line->len + strlen(word) > width;
+    if (line->len <= indent) wrap = false;
+    if (wrap) {
+        size_t keep = line->len;
+        while (keep > 0 && line->data[keep - 1] == ' ') keep--;
+        repr_add(s, line->data, keep);
+        repr_adds(s, "\n");
+        line->len = 0;
+        for (size_t i = 0; i < indent; i++) repr_adds(line, " ");
+    }
+    repr_adds(line, word);
+}
+
+static void repr_recurse(ReprFormat *f, int32_t axis, size_t hanging, size_t width, ReprText *out) {
+    int32_t left = f->ndim - axis;
+    int64_t length = f->shape[axis];
+    bool summary = f->summary && 2 * PYIB_NP_EDGE_ITEMS < length;
+    int64_t leading = summary ? PYIB_NP_EDGE_ITEMS : 0;
+    int64_t trailing = summary ? PYIB_NP_EDGE_ITEMS : length;
+    ReprText s = {0};
+    repr_adds(&s, "");
+    if (left == 1) {
+        size_t elem_width = width - 1;
+        ReprText line = {0};
+        for (size_t i = 0; i < hanging; i++) repr_adds(&line, " ");
+        if (!line.data) repr_adds(&line, "");
+        for (int64_t i = 0; i < leading; i++) {
+            repr_extend(&s, &line, f->cells[f->cursor++].text, elem_width, hanging);
+            repr_adds(&line, ", ");
+        }
+        if (summary) {
+            repr_extend(&s, &line, "...", elem_width, hanging);
+            repr_adds(&line, ", ");
+        }
+        for (int64_t i = trailing; i > 1; i--) {
+            repr_extend(&s, &line, f->cells[f->cursor++].text, elem_width, hanging);
+            repr_adds(&line, ", ");
+        }
+        repr_extend(&s, &line, f->cells[f->cursor++].text, elem_width, hanging);
+        repr_add(&s, line.data, line.len);
+        free(line.data);
+    } else {
+        char separator[72] = ",";
+        for (int32_t i = 0; i < left - 1 && i < 64; i++) strcat(separator, "\n");
+        char *indent = malloc(hanging + 1);
+        if (!indent) { fprintf(stderr, "pyib: array: out of memory while printing\n"); exit(1); }
+        memset(indent, ' ', hanging);
+        indent[hanging] = 0;
+        int64_t count = leading + (summary ? 1 : 0) + (trailing > 0 ? trailing : 0);
+        int64_t done = 0;
+        for (int64_t i = 0; i < count; i++) {
+            repr_adds(&s, indent);
+            if (summary && i == leading) {
+                repr_adds(&s, "...");
+            } else {
+                ReprText nested = {0};
+                repr_recurse(f, axis + 1, hanging + 1, width - 1, &nested);
+                repr_add(&s, nested.data, nested.len);
+                free(nested.data);
+                done++;
+            }
+            if (i + 1 < count) repr_adds(&s, separator);
+        }
+        (void)done;
+        free(indent);
+    }
+    /* s[len(hanging_indent):], bracketed. */
+    repr_adds(out, "[");
+    repr_add(out, s.data + (s.len >= hanging ? hanging : s.len), s.len >= hanging ? s.len - hanging : 0);
+    repr_adds(out, "]");
+    free(s.data);
+}
+
+size_t pyib_array_format_repr(int32_t dtype, const void *values, int32_t ndim, const int64_t *shape,
+                              const char *dtype_name, bool implied, char *out, size_t cap) {
+    int64_t count = 1;
+    for (int32_t axis = 0; axis < ndim; axis++) count *= shape[axis];
+    /* `array2string(..., suffix=")")`: the width leaves room for one closing
+     * character whatever follows. */
+    size_t width = PYIB_NP_LINE_WIDTH - 1;
+    ReprText text = {0};
+    repr_adds(&text, "array(");
+    if (count == 0) {
+        repr_adds(&text, "[]");
+    } else {
+        NdFormat p = {.ndim = ndim, .dtype = dtype, .shape = shape, .source = values,
+                      .item = dtype == PYIB_FMT_BOOL ? 1 : 8};
+        int64_t stride = 1;
+        for (int32_t axis = ndim - 1; axis >= 0; axis--) {
+            p.strides[axis] = stride;
+            stride *= shape[axis];
+        }
+        p.summary = count > PYIB_NP_SUMMARY_THRESHOLD;
+        size_t shown = 1;
+        for (int32_t axis = 0; axis < ndim; axis++) shown *= (size_t)shown_extent(&p, axis);
+        p.picked = malloc(shown * p.item);
+        p.cells = malloc(shown * sizeof(Cell));
+        if (!p.picked || !p.cells) { fprintf(stderr, "pyib: array: out of memory while printing\n"); exit(1); }
+        pick_nd(&p, 0, 0);
+        size_t cell_width = 0;
+        if (dtype == PYIB_FMT_BOOL) build_boolean(p.picked, shown, p.cells, &cell_width);
+        else if (dtype == PYIB_FMT_I64) build_integer((const int64_t *)p.picked, shown, p.cells, &cell_width);
+        else if (use_exponent((const double *)p.picked, shown, narrow_of(dtype)))
+            build_exponential((const double *)p.picked, shown, p.cells, &cell_width, narrow_of(dtype));
+        else build_positional((const double *)p.picked, shown, p.cells, &cell_width, narrow_of(dtype));
+        ReprFormat f = {.shape = shape, .ndim = ndim, .summary = p.summary, .cells = p.cells,
+                        .prefix_len = 7};
+        repr_recurse(&f, 0, 7, width, &text);
+        free(p.picked);
+        free(p.cells);
+    }
+    /* What the text cannot show: the shape of an empty (other than (0,)) or
+     * summarised array, and a dtype NumPy does not imply or an empty one's. */
+    ReprText extras = {0};
+    repr_adds(&extras, "");
+    if ((count == 0 && !(ndim == 1)) || count > PYIB_NP_SUMMARY_THRESHOLD) {
+        repr_adds(&extras, "shape=(");
+        for (int32_t axis = 0; axis < ndim; axis++) {
+            char number[32];
+            snprintf(number, sizeof number, axis ? ", %lld" : "%lld", (long long)shape[axis]);
+            repr_adds(&extras, number);
+        }
+        repr_adds(&extras, ndim == 1 ? ",)" : ")");
+    }
+    if (!implied || count == 0) {
+        if (extras.len) repr_adds(&extras, ", ");
+        repr_adds(&extras, "dtype=");
+        repr_adds(&extras, dtype_name);
+    }
+    if (!extras.len) {
+        repr_adds(&text, ")");
+    } else {
+        repr_adds(&extras, ")");
+        repr_adds(&text, ",");
+        const char *last = strrchr(text.data, '\n');
+        size_t last_len = last ? strlen(last + 1) : text.len;
+        repr_adds(&text, last_len + extras.len + 1 > PYIB_NP_LINE_WIDTH ? "\n      " : " ");
+        repr_add(&text, extras.data, extras.len);
+    }
+    free(extras.data);
+    if (cap) {
+        size_t n = text.len < cap - 1 ? text.len : cap - 1;
+        memcpy(out, text.data, n);
+        out[n] = 0;
+    }
+    size_t needed = text.len;
+    free(text.data);
+    return needed;
+}

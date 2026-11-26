@@ -2361,6 +2361,28 @@ int32_t pyib_array_text(double id, char *out, int32_t cap) {
     return (int32_t)array_format_at(array_index(id), out, (size_t)(cap < 0 ? 0 : cap));
 }
 
+int32_t pyib_array_repr_text(double packed, char *out, int32_t cap) {
+    int32_t id = array_index(packed);
+    int64_t size = array_size_at(id);
+    int32_t dtype = array_dtypes[id];
+    int32_t format_dtype = dtype == PYIB_DTYPE_I8 ? PYIB_DTYPE_I64 : dtype;
+    void *values = array_alloc((size_t)(size == 0 ? 1 : size) * (dtype == PYIB_DTYPE_BOOL ? 1 : 8));
+    if (values == NULL) array_fail("array: out of memory while printing");
+    for (int64_t i = 0; i < size; i++) {
+        if (dtype_float(dtype)) ((double *)values)[i] = array_get_at(id, i);
+        else if (dtype == PYIB_DTYPE_BOOL) ((uint8_t *)values)[i] = array_get_i64_at(id, i) != 0;
+        else ((int64_t *)values)[i] = array_get_i64_at(id, i);
+    }
+    const char *name = dtype == PYIB_DTYPE_F64 ? "float64" : dtype == PYIB_DTYPE_F32 ? "float32"
+                     : dtype == PYIB_DTYPE_F16 ? "float16" : dtype == PYIB_DTYPE_I64 ? "int64"
+                     : dtype == PYIB_DTYPE_I8 ? "int8" : "bool";
+    bool implied = dtype == PYIB_DTYPE_F64 || dtype == PYIB_DTYPE_I64 || dtype == PYIB_DTYPE_BOOL;
+    size_t needed = pyib_array_format_repr(format_dtype, values, array_ndims[id], array_shapes[id],
+                                           name, implied, out, (size_t)(cap < 0 ? 0 : cap));
+    array_free(values);
+    return (int32_t)needed;
+}
+
 /* Shared cast/0-D boundaries also serve constructors and ndarray methods. */
 double pyib_array_cast(double packed, int32_t dtype) {
     int32_t id = array_index(packed);

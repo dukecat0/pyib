@@ -5,8 +5,7 @@ np.tril and np.var against NumPy.
 Random arrays of float64, float32, int64 and bool -- with NaN, signed zeros
 and ties among the floats -- in one to three dimensions, broadcast against
 each other and against Python scalars, reduced along every axis with and
-without keepdims. Elements are read by index: iterating an array that
-arrives as an untyped parameter is a separate, known gap. var is printed with repr of each element, so its exact
+without keepdims. var is printed with repr of each element, so its exact
 rounding is compared, not just the first eight digits.
 
 Run directly; `run_compare.py` picks it up as a `fuzz_*` harness.
@@ -36,8 +35,7 @@ def literal(rng: random.Random, dtype: str, shape: tuple) -> str:
 
 def program() -> str:
     rng = random.Random(20261127)
-    lines = ["import numpy as np", "def show(x):", "    flat = x.reshape(-1)",
-             "    print(x.dtype, x.shape, [repr(float(flat[i])) for i in range(flat.size)])", ""]
+    lines = ["import numpy as np", "def show(x):", "    print(x.dtype, x.shape, [repr(float(v)) for v in x.reshape(-1)])", ""]
     for case in range(300):
         rank = rng.randrange(1, 4)
         shape = tuple(rng.randrange(1, 4) for _ in range(rank))
