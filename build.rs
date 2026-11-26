@@ -167,6 +167,7 @@ const RUNTIME_SOURCES: &[&str] = &[
     "runtime/csv.c",
     "runtime/json.c",
     "runtime/protocol.c",
+    "runtime/collections.c",
     "runtime/regex.c",
     "runtime/urllib.c",
     "runtime/builtins.c",

@@ -236,24 +236,44 @@ static void print_set(pyib_render *r, double id_value) {
 
 static void print_dict(pyib_render *r, double id_value) {
     int32_t id = pyib_dict_index(id_value);
+    /* A collections kind wraps the braces: `Counter({...})`,
+     * `defaultdict(<class 'list'>, {...})`, and an empty Counter or
+     * OrderedDict prints as just `Counter()`. A Counter lists by count. */
+    const char *open, *close;
+    double factory = 0;
+    int32_t factory_tag = PYIB_TAG_NONE;
+    int32_t kind = pyib_dict_repr_frame(id_value, &open, &close, &factory, &factory_tag);
+    render_text(r, open);
+    if (kind == 2) {
+        print_element(r, factory, factory_tag);
+        render_text(r, ", ");
+    } else if (kind != 0 && pyib_dict_lengths[id] == 0) {
+        render_text(r, close);
+        return;
+    }
+    int32_t *order = pyib_dict_repr_order(id_value);
 
     render_text(r, "{");
     for (int32_t i = 0; i < pyib_dict_lengths[id]; i++) {
         // A representation can clear or resize the dictionary. Capture this
         // pair before invoking either protocol, then reread the table on the
         // next step, as Python's dictionary repr iteration does.
-        double key = pyib_dict_key_values[id][i], value = pyib_dict_values[id][i];
-        int32_t key_tag = pyib_dict_key_tags[id][i], value_tag = pyib_dict_value_tags[id][i];
+        int32_t at = order ? order[i] : i;
+        double key = pyib_dict_key_values[id][at], value = pyib_dict_values[id][at];
+        int32_t key_tag = pyib_dict_key_tags[id][at], value_tag = pyib_dict_value_tags[id][at];
         if (i > 0) {
             render_text(r, ", ");
         }
         print_element(r, key, key_tag);
-        if (pyib_exception_pending()) return;
+        if (pyib_exception_pending()) break;
         render_text(r, ": ");
         print_element(r, value, value_tag);
-        if (pyib_exception_pending()) return;
+        if (pyib_exception_pending()) break;
     }
+    free(order);
+    if (pyib_exception_pending()) return;
     render_text(r, "}");
+    render_text(r, close);
 }
 
 /* The class name for a code. Code 0 is unused and anything past the table is a

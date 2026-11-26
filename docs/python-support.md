@@ -81,11 +81,15 @@ and [backend setup](../DESIGN.md#numpy).
   and `re.ASCII`; lookahead is supported, while backreferences and
   lookbehind are refused by name rather than approximated), and
   `json.loads`/`json.load` (CPython 3.12's decoder: the same values, numbers
-  and error messages, raised as ValueError; no `json.dumps` yet).
+  and error messages, raised as ValueError; no `json.dumps` yet), and
+  `collections.defaultdict`/`Counter`/`OrderedDict` (misses, reprs, `type()`,
+  `most_common`/`update`/`subtract`/`total`/`elements`, `move_to_end`,
+  `popitem(last=)`; a defaultdict factory may be a builtin type, a class or
+  a function that captures nothing; no Counter arithmetic or `deque` yet).
 - **Bytes**: `str.encode`, `bytes()`/`bytes(n)`/`bytes(ints)` and
   `bytes.decode` with UTF-8's `strict`, `replace` and `ignore` handling,
-  matching CPython's error text. A bytes *literal* (`b"..."`) is still
-  compiled as a str.
+  matching CPython's error text. Bytes literals (`b"..."`) are bytes, with
+  `+`, `*`, indexing, slicing and `in`.
 - **Context managers**: `with` over files opened via `Path.open()`.
 - **Terminal output**: `sys.stdout`/`sys.stderr` and their original-stream
   aliases, with `write`, `writelines`, `flush`, `fileno`, and `isatty` on POSIX.

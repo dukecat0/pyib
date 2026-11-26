@@ -59,6 +59,9 @@ VALUES = {
     "array_2d": (["import numpy as np"], "np.array([[3, 1], [2, 4]])"),
     "np_scalar": (["import numpy as np"], "np.float64(1.5)"),
     "object": (["class Thing:", "    pass"], "Thing()"),
+    "counter": (["from collections import Counter"], 'Counter("abca")'),
+    "defaultdict": (["from collections import defaultdict"], 'defaultdict(list, {"k": [1]})'),
+    "ordereddict": (["from collections import OrderedDict"], 'OrderedDict([("b", 1), ("a", 2)])'),
 }
 
 # name -> expression over `v`. Each result is printed with repr, after
@@ -93,7 +96,11 @@ EXCEPTIONS = ["TypeError", "ValueError", "KeyError", "IndexError", "AttributeErr
 # Cells whose pyib result is known to differ, so the matrix gates on new
 # regressions while the record of open gaps lives here. Key: (value, op,
 # context) with context "typed" or "untyped".
-KNOWN: dict[tuple[str, str, str], str] = {}
+KNOWN: dict[tuple[str, str, str], str] = {
+    ("defaultdict", "slice", context): "d[0:2] stores a default under the slice key; "
+    "pyib has no slice values to use as keys, so it raises KeyError"
+    for context in ("typed", "untyped")
+}
 
 
 def program(value: str, ops: list[str]) -> str:

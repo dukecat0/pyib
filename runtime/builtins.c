@@ -586,6 +586,8 @@ double pyib_class_is(double value, int32_t tag, double class_payload) {
     case PYIB_TYPE_TUPLE: return tag == PYIB_TAG_TUPLE;
     case PYIB_TYPE_LIST: return tag == PYIB_TAG_LIST;
     case PYIB_TYPE_DICT: return tag == PYIB_TAG_DICT;
+    case PYIB_TYPE_DEFAULTDICT: case PYIB_TYPE_COUNTER: case PYIB_TYPE_ORDEREDDICT:
+        return tag == PYIB_TAG_DICT && pyib_dict_class(value) == class_payload;
     case PYIB_TYPE_SET: return tag == PYIB_TAG_SET && !pyib_set_is_frozen(value);
     case PYIB_TYPE_FROZENSET: return tag == PYIB_TAG_SET && pyib_set_is_frozen(value);
     case PYIB_TYPE_BYTES: return tag == PYIB_TAG_BYTES;
@@ -644,6 +646,9 @@ const char *pyib_builtin_type_name(double class_payload) {
     case PYIB_TYPE_NONE: return "NoneType";
     case PYIB_TYPE_NDARRAY: return "ndarray";
     case PYIB_TYPE_FUNCTION: return "function";
+    case PYIB_TYPE_DEFAULTDICT: return "defaultdict";
+    case PYIB_TYPE_COUNTER: return "Counter";
+    case PYIB_TYPE_ORDEREDDICT: return "OrderedDict";
     default: return NULL;
     }
 }
@@ -668,7 +673,7 @@ double pyib_instance_class(double value, int32_t tag) {
         return pyib_object_class[row];
     }
     case PYIB_TAG_LIST: return PYIB_TYPE_LIST;
-    case PYIB_TAG_DICT: return PYIB_TYPE_DICT;
+    case PYIB_TAG_DICT: return pyib_dict_class(value);
     case PYIB_TAG_SET: return pyib_set_is_frozen(value) ? PYIB_TYPE_FROZENSET : PYIB_TYPE_SET;
     case PYIB_TAG_BYTES: return PYIB_TYPE_BYTES;
     case PYIB_TAG_RANGE: return PYIB_TYPE_RANGE;
@@ -690,7 +695,10 @@ double pyib_instance_class(double value, int32_t tag) {
 double pyib_builtin_type_attr(double class_payload, int32_t attribute) {
     const char *name = pyib_builtin_type_name(class_payload);
     if (!name) { fputs("pyib: invalid built-in type identity\n", stderr); exit(1); }
-    const char *module = (int32_t)class_payload == PYIB_TYPE_NDARRAY ? "numpy" : "builtins";
+    int32_t which = (int32_t)class_payload;
+    const char *module = which == PYIB_TYPE_NDARRAY ? "numpy"
+        : (which == PYIB_TYPE_DEFAULTDICT || which == PYIB_TYPE_COUNTER || which == PYIB_TYPE_ORDEREDDICT)
+            ? "collections" : "builtins";
     const char *text = attribute == 2 ? module : name;
     return pyib_str_new(text, (int32_t)strlen(text));
 }

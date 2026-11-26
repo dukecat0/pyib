@@ -133,6 +133,13 @@ static DICT: BuiltinType = BuiltinType {
         method("keys", Tag::List),
         method("values", Tag::List),
         method("items", Tag::List),
+        method("popitem", Tag::Tuple),
+        // Counter's and OrderedDict's (`collections_builtins.rs`).
+        method("most_common", Tag::List),
+        method("elements", Tag::List),
+        method("total", Tag::Number),
+        method("subtract", Tag::None),
+        method("move_to_end", Tag::None),
     ],
     attributes: &[],
 };

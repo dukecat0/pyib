@@ -1908,6 +1908,7 @@ void pyib_dict_release(double packed) {
     /* Bump the generation before the row is reachable again -- see
      * pyib_list_release and pyib_id.h. */
     pyib_dict_gens[id] = (uint32_t)((pyib_dict_gens[id] + 1) & PYIB_ID_GEN_MASK);
+    pyib_collections_forget(id);
     pyib_dict_lengths[id] = pyib_dict_free_head;
     pyib_dict_free_head = id;
 }

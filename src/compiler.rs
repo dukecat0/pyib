@@ -35,6 +35,7 @@ mod csv_builtins;
 mod json_builtins;
 mod bytes_builtins;
 mod protocol;
+mod collections_builtins;
 mod dunder;
 mod int_specialize;
 mod calls;

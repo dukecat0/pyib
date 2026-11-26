@@ -1374,6 +1374,11 @@ fn compile_units_inner<'ctx>(
         object_class_ptr,
         object_attrs_ptr,
         uses_exceptions,
+        uses_collections: units.iter().any(|unit| {
+            unit.instructions.iter().any(|instr| {
+                instr.opname == "IMPORT_NAME" && instr.argval.as_str() == Some("collections")
+            })
+        }),
         exc_type_ptr,
         exc_value_ptr,
         exc_current_ptr,
