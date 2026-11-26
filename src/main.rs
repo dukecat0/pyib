@@ -70,7 +70,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
         .as_deref()
         .is_some_and(|arg| arg == "--help" || arg == "-h")
     {
-        println!("Usage: pyib [script.py [output_executable]]\n       pyib --jit script.py [script_args...]\n       pyib --capi-config\n\nPYIB_CAPI_MODULES=JSON maps native module names to rebuilt C source/object files (executable mode).\n\nOptional compact-ir feature (64-bit Linux):\n       pyib --ir-snapshot script.py output.pysnap\n       pyib --ir-analyze[=rust|goose] input.pysnap [--passes N]");
+        println!("Usage: pyib [script.py [output_executable]]\n       pyib --jit script.py [script_args...]\n       pyib --capi-config\n\nPYIB_CAPI_MODULES=JSON maps native module names to rebuilt C source/object files (executable mode).\n\nOptional compact-ir feature (64-bit Linux):\n       pyib --ir-snapshot script.py output.pysnap\n       pyib --ir-analyze[=rust] input.pysnap [--passes N]");
         return Ok(0);
     }
     let use_jit = first.as_deref().is_some_and(|arg| arg == "--jit");

@@ -168,14 +168,12 @@ checks. `PYIB_CLANG_OPT` and `PYIB_PGO` apply only to executable mode, while
 Run the JIT regression checks after building with
 `python3.12 tests/run_jit.py` (also included in `tests/run_compare.py`).
 
-An optional compact IR backend loads lowered-body snapshots and analyzes their
-instruction mix in Goose or packed Rust, without rebuilding native Rust IR.
+An optional compact IR backend exports lowered-body snapshots and analyzes
+their instruction mix in packed Rust, without rebuilding native Rust IR.
 Build it with `cargo build --release --features compact-ir`, then use
 `pyib --ir-snapshot script.py output.pysnap` and
-`pyib --ir-analyze=goose output.pysnap`. Rust analysis is the default.
-See [setup and limits](docs/goose-snapshot.md) and the
-[RSS-budget comparison](docs/goose-memory.md). Ordinary compilation and JIT
-execution use their existing paths and require no Goose installation.
+`pyib --ir-analyze output.pysnap`. Ordinary compilation and JIT execution do
+not use it.
 
 Audit native compatibility against the complete pinned CPython 3.12.3 test
 corpus with `make cpython-audit`. The runner separates suite import blockers,
