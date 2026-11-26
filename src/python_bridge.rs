@@ -346,6 +346,55 @@ class EraseAnnotations(ast.NodeTransformer):
         return node
 
 
+# Builtins pyib can call but not hold as a value, by the arity a value of
+# them is called with: `sorted(xs, key=len)`, `map(int, parts)`. A use of one
+# of these names anywhere but a call's callee becomes a one-argument lambda,
+# which pyib passes around like any function -- unless the module binds the
+# name itself, in which case it is that binding and is left alone.
+# Types (`str`, `int`, `list`, ...) are not here: they are values already, and
+# `isinstance(x, list)` must keep receiving the type.
+BUILTIN_VALUES = ("len", "abs", "repr", "ord", "chr", "hex", "sorted", "reversed", "sum", "any",
+                  "all", "min", "max", "round")
+
+
+class WrapBuiltinValues(ast.NodeTransformer):
+    def __init__(self, tree):
+        bound = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                bound.add(node.id)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                bound.add(node.name)
+            elif isinstance(node, ast.arg):
+                bound.add(node.arg)
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                for alias in node.names:
+                    bound.add((alias.asname or alias.name).split(".")[0])
+            elif isinstance(node, ast.ExceptHandler) and node.name:
+                bound.add(node.name)
+            elif isinstance(node, (ast.Global, ast.Nonlocal)):
+                bound.update(node.names)
+        self.wrap = set(BUILTIN_VALUES) - bound
+
+    def visit_Call(self, node):
+        # The callee is a call, not a value; its arguments may be values.
+        if isinstance(node.func, ast.Name):
+            node.args = [self.visit(arg) for arg in node.args]
+            node.keywords = [self.visit(keyword) for keyword in node.keywords]
+            return node
+        return self.generic_visit(node)
+
+    def visit_Name(self, node):
+        if node.id not in self.wrap or not isinstance(node.ctx, ast.Load):
+            return node
+        parameter = "_pyib_value"
+        body = ast.Call(func=ast.Name(id=node.id, ctx=ast.Load()),
+                        args=[ast.Name(id=parameter, ctx=ast.Load())], keywords=[])
+        arguments = ast.arguments(posonlyargs=[], args=[ast.arg(arg=parameter)], vararg=None,
+                                  kwonlyargs=[], kw_defaults=[], kwarg=None, defaults=[])
+        return ast.copy_location(ast.Lambda(args=arguments, body=body), node)
+
+
 def package_prefix(module, is_package, level):
     """The dotted prefix a `level`-dot relative import resolves against.
 
@@ -445,6 +494,7 @@ def load(module, file_path, is_package):
     tree, method_defaults, method_default_errors, method_decorators, runtime_classes = lower_method_defaults(tree)
 
     tree = EraseAnnotations().visit(tree)
+    tree = WrapBuiltinValues(tree).visit(tree)
     ast.fix_missing_locations(tree)
     converted = convert_code(compile(tree, str(file_path), "exec"), module, is_package, {})
     for unit in converted:
