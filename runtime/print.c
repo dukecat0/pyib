@@ -715,17 +715,10 @@ static void render_value_inner(pyib_render *r, double value, int32_t tag, int32_
         return;
 
     case PYIB_TAG_CLASS: {
-        const char *name = pyib_builtin_type_name(value);
-        if (name) {
-            render_text(r, "<class '");
-            render_text(r, name);
-            render_text(r, "'>");
-            return;
-        }
-        /* User-class rendering remains on the existing path below. */
-        char buffer[PYIB_NUMBER_BUFFER];
-        pyib_format_number(buffer, value);
-        render_text(r, buffer);
+        char buffer[256];
+        render_text(r, "<class '");
+        render_text(r, pyib_class_display_name(value, buffer, sizeof buffer));
+        render_text(r, "'>");
         return;
     }
     /* Generators, files: no rendering of their own,

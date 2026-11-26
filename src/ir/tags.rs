@@ -844,6 +844,7 @@ fn builtin_tag(builtin: Builtin) -> Tag {
         Builtin::Chr | Builtin::Hex | Builtin::Input => Tag::Str,
         Builtin::Complex => Tag::Complex,
             Builtin::Next => Tag::Top,
+            Builtin::Type => Tag::Class,
     }
 }
 

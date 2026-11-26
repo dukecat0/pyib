@@ -153,6 +153,9 @@ double pyib_array_binop(double left, double right, int32_t op);
 double pyib_array_arg_reduce(double packed, bool want_max, bool axis_given, int64_t axis, bool keepdims);
 double pyib_array_where(double condition, double x, double y, int32_t dtype);
 double pyib_array_tril(double packed, int64_t k);
+double pyib_array_argsort(double packed, bool axis_given, int64_t axis);
+double pyib_numpy_argsort(double value, int32_t tag, double axis, int32_t axis_tag);
+double pyib_numpy_index_operand(double value, int32_t tag, int32_t *out_tag);
 /* axis=MAX_NDIM means flatten for concatenate; dtype=-1 means infer.
  * casting codes: no, equiv, safe, same_kind, unsafe. Inputs are packed ids. */
 double pyib_array_join(int32_t count, const double *inputs, int32_t axis, bool stack, int32_t dtype, double out, int32_t casting);

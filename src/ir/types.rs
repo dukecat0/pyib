@@ -940,6 +940,9 @@ pub enum Builtin {
     /// A generator is the one iterator this program can build, so this is a
     /// builtin row against generator machinery that already works.
     Next,
+    /// `type(v)`: the class value of `v` -- a user class, or one of the
+    /// reserved built-in identities (`ir/builtin_types.rs`).
+    Type,
 }
 
 impl Builtin {
@@ -981,6 +984,7 @@ impl Builtin {
             Builtin::Map => "map",
             Builtin::Input => "input",
             Builtin::Next => "next",
+            Builtin::Type => "type",
         }
     }
 
@@ -1032,6 +1036,7 @@ impl Builtin {
             "map" => Some(Builtin::Map),
             "input" => Some(Builtin::Input),
             "next" => Some(Builtin::Next),
+            "type" => Some(Builtin::Type),
             _ => None,
         }
     }

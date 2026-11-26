@@ -378,6 +378,15 @@ knows user class names (`pyib_register_class_name`, called once per class at
 start-up), so messages and the default `repr` name the class:
 `<__main__.Thing object at 0x...>`.
 
+`type(v)` answers the same class identity `v.__class__` reads
+(`pyib_instance_class`): a user class index, or one of the reserved built-in
+identities in `src/ir/builtin_types.rs` (`int`, `str`, `list`, `dict`,
+`NoneType`, `numpy.ndarray`, ...). Names like `list` and `dict` load as those
+identities when used as values, so `type(x) is list` and
+`type(self).__name__` work. Only `str`, `int`, `float`, `bool` and `tuple`
+can be called through a class value. A NumPy scalar's class (`float64`) has no
+identity yet, and `type()` on one stops with a message saying so.
+
 `tests/fuzz_type_matrix.py` checks the protocol. It applies every operation to
 every value kind twice, once with the kind settled and once untyped (taken out
 of a mixed list), and compares the printed result or exception type with
@@ -1578,7 +1587,14 @@ binary ufuncs. `var` follows `numpy/_core/_methods.py::_var` step by step -- a
 keepdims sum divided by the count, the deviations, their squares, a second sum,
 a division by `count - ddof` -- in float64 for integer input and float32 for
 float16, so it rounds exactly as NumPy does. `where(cond)` (nonzero),
-`argmax(out=)` and `var(dtype=/out=/where=)` are refused by name. The shared ufunc traversal supplies `out`, `where`,
+`argmax(out=)` and `var(dtype=/out=/where=)` are refused by name.
+`argsort` (`axis`, default -1, or `None` to flatten) is a stable merge sort
+with NaN last. Every `kind` sorts stably: NumPy leaves the order of equal
+elements unspecified for its default quicksort, so on ties the two can differ,
+while `kind="stable"` matches exactly. `np.nan`, `np.inf`, `np.pi` and `np.e`
+are float constants. A 0-d integer array used as an index (`a[np.argmax(a)]`)
+is the int it holds; a boolean mask or an index array is still refused, at run
+time when the compiler cannot tell it from a 0-d array. The shared ufunc traversal supplies `out`, `where`,
 broadcasting and overlap protection. Python scalars follow weak promotion:
 float16 arrays with Python numbers retain float16; Python integers outside
 int8 bounds are refused. Strong int64/float16 operands promote to float64.
@@ -2514,7 +2530,7 @@ then library breadth and measured performance.
   methods, dtype/casting overrides and warning/settings behavior deliberately.
 - Adapt `vstack`/`hstack`/`column_stack` to the shared join plan; add requested
   linear algebra, random, FFT and other submodules as separate operation families.
-- Extend requested selection, sorting/argsort, argmin/argmax, cumulative/product,
+- Extend requested selection, sorting (beyond the stable `argsort`), cumulative/product,
   clipping, min/max elementwise, repetition/tiling, unique/diff and comparison
   helpers against the registry's actual coverage. General `dot` is a separate
   contract from the supported vector/matrix `matmul` plan.

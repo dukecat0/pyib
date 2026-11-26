@@ -213,7 +213,7 @@ fn boolean(name: &'static str, value: bool) -> StdlibMember {
 }
 
 /// A float constant: `math.pi`.
-fn number(name: &'static str, value: f64) -> StdlibMember {
+pub(super) fn number(name: &'static str, value: f64) -> StdlibMember {
     member(name, MemberKind::Float(value))
 }
 
@@ -471,7 +471,7 @@ fn build_registry() -> Vec<StdlibModule> {
                 function("fsdecode", Arity::Exactly(1), TAG_STRING, emit_fsdecode),
                 function("putenv", Arity::Exactly(2), TAG_NONE, emit_putenv).with_dicts(),
                 function("unsetenv", Arity::Exactly(1), TAG_NONE, emit_unsetenv).with_dicts(),
-                untagged_function("getenvb", Arity::Between(1, 2), call_os_getenv)
+                untagged_function("getenvb", Arity::Between(1, 2), call_os_getenvb)
                     .posix()
                     .with_dicts(),
                 value("environb", TAG_DICT, emit_environ_member).with_dicts(),
@@ -1461,6 +1461,65 @@ fn call_os_getenv<'ctx>(
     _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
     emit_getenv(state, unit, instruction, args)
+}
+
+/// `os.getenvb(key)`: the environment is str-keyed here, so a bytes key is
+/// decoded for the lookup and a str result encoded back to bytes.
+fn call_os_getenvb<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let mut args = args.to_vec();
+    if let Some(key) = args.first_mut() {
+        let original = key.runtime;
+        let is_bytes = emit_tag_in(state, original.tag(), &[TAG_BYTES])?;
+        key.runtime = emit_branch_value(
+            state,
+            unit,
+            is_bytes,
+            |state, _| {
+                let status = entry_alloca(state, state.i32_type, "getenvb_status")?;
+                let message = entry_alloca(state, state.f64_type, "getenvb_message")?;
+                let text = state
+                    .builder
+                    .build_call(
+                        state.rt.get("pyib_bytes_decode_utf8"),
+                        &[original.payload().into(), state.i32_type.const_zero().into(), status.into(), message.into()],
+                        "getenvb_key",
+                    )
+                    .map_err(builder_error)?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or("pyib_bytes_decode_utf8 returned void")?
+                    .into_float_value();
+                Ok(RuntimeValue::new(text, tag_const(state, TAG_STRING)))
+            },
+            |_, _| Ok(original),
+        )?;
+        key.known_tag = None;
+    }
+    let value = emit_getenv(state, unit, instruction, &args)?;
+    let is_text = emit_tag_in(state, value.tag(), &[TAG_STRING])?;
+    emit_branch_value(
+        state,
+        unit,
+        is_text,
+        |state, _| {
+            let encoded = state
+                .builder
+                .build_call(state.rt.get("pyib_str_encode_utf8"), &[value.payload().into()], "getenvb_value")
+                .map_err(builder_error)?
+                .try_as_basic_value()
+                .basic()
+                .ok_or("pyib_str_encode_utf8 returned void")?
+                .into_float_value();
+            Ok(RuntimeValue::new(encoded, tag_const(state, TAG_BYTES)))
+        },
+        |_, _| Ok(value),
+    )
 }
 
 fn call_os_path_expanduser<'ctx>(

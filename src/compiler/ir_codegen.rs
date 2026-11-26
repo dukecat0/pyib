@@ -1111,7 +1111,8 @@ fn walks_a_sequence(builtin: &ir::Builtin) -> bool {
 }
 
 fn can_stringify(state: &CompilerState<'_>, tag: ir::tags::Tag) -> bool {
-    if tag == ir::tags::Tag::BuiltinType {
+    // A class value renders as `<class '...'>` (`pyib_class_display_name`).
+    if matches!(tag, ir::tags::Tag::BuiltinType | ir::tags::Tag::Class) {
         return true;
     }
     match known_tag_of(tag) {
@@ -6412,7 +6413,7 @@ fn emit_inst<'ctx>(
                 // other kind becomes the protocol's list.
                 let native = emit_tag_in(state, value.tag(), &COUNTED)?;
                 let original = value;
-                value = emit_fast_or_protocol(
+                value = emit_branch_value(
                     state,
                     scratch,
                     native,
@@ -8315,6 +8316,23 @@ fn emit_inst<'ctx>(
 
                     state.builder.position_at_end(done_bb);
                     RuntimeValue::new(line, tag_const(state, TAG_STRING))
+                }
+                // `type(v)`: the same class identity `v.__class__` reads.
+                ir::Builtin::Type => {
+                    let value = bound[0].runtime;
+                    let class = state
+                        .builder
+                        .build_call(
+                            state.rt.get("pyib_instance_class"),
+                            &[value.payload().into(), value.tag().into()],
+                            "type_of",
+                        )
+                        .map_err(builder_error)?
+                        .try_as_basic_value()
+                        .basic()
+                        .ok_or("pyib_instance_class returned void")?
+                        .into_float_value();
+                    RuntimeValue::new(class, tag_const(state, TAG_CLASS))
                 }
                 ir::Builtin::Next => {
                     crate::compiler::generators::emit_next(

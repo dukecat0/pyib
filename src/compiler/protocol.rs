@@ -132,9 +132,9 @@ pub(crate) fn emit_tag_in<'ctx>(
     Ok(any)
 }
 
-/// `then` when `cond`, else the protocol value `otherwise`, merged through
-/// slots: the shape every "fast path, else the protocol" site shares.
-pub(crate) fn emit_fast_or_protocol<'ctx>(
+/// `then` when `fast`, else `otherwise`, the two values merged through slots:
+/// the shape every "fast path, else the protocol" site shares.
+pub(crate) fn emit_branch_value<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     fast: IntValue<'ctx>,

@@ -884,6 +884,28 @@ double pyib_numpy_where(double condition, int32_t condition_tag, double x, int32
     return result;
 }
 
+/* An index operand: a 0-d integer array (`np.argmax(a)`, `order[-1]`) is an
+ * int, as `operator.index` makes it; anything else passes through for the
+ * caller's own checks, a mask or an index array among them. */
+double pyib_numpy_index_operand(double value, int32_t tag, int32_t *out_tag) {
+    *out_tag = tag;
+    if (tag != PYIB_TAG_ARRAY || !pyib_array_is_scalar(value)) return value;
+    int32_t dtype = pyib_array_dtype(value);
+    if (dtype != PYIB_DTYPE_I64 && dtype != PYIB_DTYPE_I8) return value;
+    *out_tag = PYIB_TAG_INT;
+    return pyib_array_scalar_value(value);
+}
+
+/* `np.argsort(a, axis=-1)`. */
+double pyib_numpy_argsort(double value, int32_t tag, double axis, int32_t axis_tag) {
+    double input = pyib_numpy_array_operand(value, tag);
+    int64_t which = 0;
+    bool given = numpy_single_axis(axis, axis_tag, &which);
+    double result = pyib_array_argsort(input, given, which);
+    if (tag != PYIB_TAG_ARRAY) pyib_array_release(input);
+    return result;
+}
+
 /* `np.tril(m, k=0)`. */
 double pyib_numpy_tril(double value, int32_t tag, double k, int32_t k_tag) {
     if (k_tag != PYIB_TAG_INT && k_tag != PYIB_TAG_BOOL) pyib_array_trap("numpy: tril's k needs an integer");

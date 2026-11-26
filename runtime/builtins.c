@@ -584,6 +584,16 @@ double pyib_class_is(double value, int32_t tag, double class_payload) {
                 pyib_array_dtype(value) == PYIB_DTYPE_F64);
     case PYIB_TYPE_BOOL: return tag == PYIB_TAG_BOOL;
     case PYIB_TYPE_TUPLE: return tag == PYIB_TAG_TUPLE;
+    case PYIB_TYPE_LIST: return tag == PYIB_TAG_LIST;
+    case PYIB_TYPE_DICT: return tag == PYIB_TAG_DICT;
+    case PYIB_TYPE_SET: return tag == PYIB_TAG_SET && !pyib_set_is_frozen(value);
+    case PYIB_TYPE_FROZENSET: return tag == PYIB_TAG_SET && pyib_set_is_frozen(value);
+    case PYIB_TYPE_BYTES: return tag == PYIB_TAG_BYTES;
+    case PYIB_TYPE_RANGE: return tag == PYIB_TAG_RANGE;
+    case PYIB_TYPE_COMPLEX: return tag == PYIB_TAG_COMPLEX;
+    case PYIB_TYPE_NONE: return tag == PYIB_TAG_NONE;
+    case PYIB_TYPE_NDARRAY: return tag == PYIB_TAG_ARRAY && !pyib_array_is_scalar(value);
+    case PYIB_TYPE_FUNCTION: return tag == PYIB_TAG_FUNCTION || tag == PYIB_TAG_CLOSURE;
     }
     if (tag == PYIB_TAG_STRING) {
         int32_t actual = pyib_str_type_id(value);
@@ -624,6 +634,16 @@ const char *pyib_builtin_type_name(double class_payload) {
     case PYIB_TYPE_FLOAT: return "float";
     case PYIB_TYPE_BOOL: return "bool";
     case PYIB_TYPE_TUPLE: return "tuple";
+    case PYIB_TYPE_LIST: return "list";
+    case PYIB_TYPE_DICT: return "dict";
+    case PYIB_TYPE_SET: return "set";
+    case PYIB_TYPE_FROZENSET: return "frozenset";
+    case PYIB_TYPE_BYTES: return "bytes";
+    case PYIB_TYPE_RANGE: return "range";
+    case PYIB_TYPE_COMPLEX: return "complex";
+    case PYIB_TYPE_NONE: return "NoneType";
+    case PYIB_TYPE_NDARRAY: return "ndarray";
+    case PYIB_TYPE_FUNCTION: return "function";
     default: return NULL;
     }
 }
@@ -647,6 +667,20 @@ double pyib_instance_class(double value, int32_t tag) {
         int32_t row = pyib_id_index_checked(value, "object", pyib_next_object_id, pyib_object_gens);
         return pyib_object_class[row];
     }
+    case PYIB_TAG_LIST: return PYIB_TYPE_LIST;
+    case PYIB_TAG_DICT: return PYIB_TYPE_DICT;
+    case PYIB_TAG_SET: return pyib_set_is_frozen(value) ? PYIB_TYPE_FROZENSET : PYIB_TYPE_SET;
+    case PYIB_TAG_BYTES: return PYIB_TYPE_BYTES;
+    case PYIB_TAG_RANGE: return PYIB_TYPE_RANGE;
+    case PYIB_TAG_COMPLEX: return PYIB_TYPE_COMPLEX;
+    case PYIB_TAG_NONE: return PYIB_TYPE_NONE;
+    case PYIB_TAG_FUNCTION: case PYIB_TAG_CLOSURE: return PYIB_TYPE_FUNCTION;
+    case PYIB_TAG_ARRAY:
+        /* A NumPy scalar's class is its dtype's (`float64`), which has no
+         * identity here yet. */
+        if (!pyib_array_is_scalar(value)) return PYIB_TYPE_NDARRAY;
+        fputs("pyib: the class of a NumPy scalar is not supported\n", stderr);
+        exit(1);
     default:
         fputs("pyib: __class__ of this native value is not supported\n", stderr);
         exit(1);
@@ -656,7 +690,8 @@ double pyib_instance_class(double value, int32_t tag) {
 double pyib_builtin_type_attr(double class_payload, int32_t attribute) {
     const char *name = pyib_builtin_type_name(class_payload);
     if (!name) { fputs("pyib: invalid built-in type identity\n", stderr); exit(1); }
-    const char *text = attribute == 2 ? "builtins" : name;
+    const char *module = (int32_t)class_payload == PYIB_TYPE_NDARRAY ? "numpy" : "builtins";
+    const char *text = attribute == 2 ? module : name;
     return pyib_str_new(text, (int32_t)strlen(text));
 }
 
@@ -669,8 +704,7 @@ double pyib_builtin_str(double value, int32_t tag) {
     case PYIB_TAG_SET: case PYIB_TAG_RANGE:
         return pyib_str_of(value, tag);
     case PYIB_TAG_CLASS:
-        if (pyib_builtin_type_name(value)) return pyib_str_of(value, tag);
-        break;
+        return pyib_str_of(value, tag);
     }
     fputs("pyib: str() of this native value is not supported\n", stderr);
     exit(1);

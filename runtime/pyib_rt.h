@@ -1136,6 +1136,20 @@ double pyib_class_is(double value, int32_t tag, double class_payload);
 #define PYIB_TYPE_FLOAT (PYIB_BUILTIN_TYPE_BASE + 2)
 #define PYIB_TYPE_BOOL (PYIB_BUILTIN_TYPE_BASE + 3)
 #define PYIB_TYPE_TUPLE (PYIB_BUILTIN_TYPE_BASE + 4)
+/* Identities only: what `type(v)` answers, never constructed through a value. */
+#define PYIB_TYPE_LIST (PYIB_BUILTIN_TYPE_BASE + 5)
+#define PYIB_TYPE_DICT (PYIB_BUILTIN_TYPE_BASE + 6)
+#define PYIB_TYPE_SET (PYIB_BUILTIN_TYPE_BASE + 7)
+#define PYIB_TYPE_FROZENSET (PYIB_BUILTIN_TYPE_BASE + 8)
+#define PYIB_TYPE_BYTES (PYIB_BUILTIN_TYPE_BASE + 9)
+#define PYIB_TYPE_RANGE (PYIB_BUILTIN_TYPE_BASE + 10)
+#define PYIB_TYPE_COMPLEX (PYIB_BUILTIN_TYPE_BASE + 11)
+#define PYIB_TYPE_NONE (PYIB_BUILTIN_TYPE_BASE + 12)
+#define PYIB_TYPE_NDARRAY (PYIB_BUILTIN_TYPE_BASE + 13)
+#define PYIB_TYPE_FUNCTION (PYIB_BUILTIN_TYPE_BASE + 14)
+/* `module.qualname` of a class value for its repr, or NULL for an index no
+ * class registered (runtime/protocol.c). */
+const char *pyib_class_display_name(double class_payload, char *buffer, size_t size);
 const char *pyib_builtin_type_name(double class_payload);
 double pyib_builtin_type_attr(double class_payload, int32_t attribute);
 double pyib_builtin_str(double value, int32_t tag);

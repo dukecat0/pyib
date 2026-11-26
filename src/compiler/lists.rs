@@ -1291,7 +1291,7 @@ pub(crate) fn emit_list_slice_operands<'ctx>(
     state.builder.position_at_end(other_bb);
     let slow = emit_tag_in(state, list.tag(), &PROTOCOL_SLICE_TAGS)?;
     let fast = state.builder.build_not(slow, "slice_is_sequence").map_err(builder_error)?;
-    let other = emit_fast_or_protocol(
+    let other = emit_branch_value(
         state,
         unit,
         fast,
