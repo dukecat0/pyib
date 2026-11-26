@@ -2197,6 +2197,41 @@ fn a_body_that_cannot_raise_still_names_its_handler() {
 }
 
 #[test]
+fn a_handler_target_on_an_extended_arg_prefix_settles_onto_its_instruction() {
+    // CPython points a handler at the first code unit of its instruction, and
+    // for a wide argument that is the `EXTENDED_ARG` prefix. `except E as name:`
+    // in a module with more than 256 constants reaches it: the cleanup handler
+    // opens with `LOAD_CONST None`, whose index needs the prefix. The lowerer
+    // drops the prefix, so an unsettled target named no block and the whole
+    // unit was refused with "an exception handler target is not a block leader".
+    let mut unit = function(
+        "m",
+        vec![
+            instruction("LOAD_CONST").val(json!(21)),
+            instruction("STORE_FAST").val(json!("z")),
+            instruction("LOAD_FAST").val(json!("z")),
+            instruction("RETURN_VALUE"),
+            instruction("EXTENDED_ARG").count(1),
+            instruction("PUSH_EXC_INFO"),
+            instruction("POP_TOP"),
+            instruction("POP_EXCEPT"),
+            instruction("LOAD_CONST").val(json!(0)),
+            instruction("RETURN_VALUE"),
+        ],
+    );
+    unit.exception_table = vec![entry(offset_of(0), offset_of(2), offset_of(4), 0)];
+
+    let func = lower_unit(&unit, &no_functions(), &no_classes(), &symbols()).expect("should lower");
+    verify_func(&func).expect("should verify");
+    let handler = func.blocks[0].handler.as_ref().expect("the covered block keeps its handler");
+    assert_eq!(
+        func.block_offsets[handler.block.0 as usize],
+        offset_of(5),
+        "the handler is entered at the instruction the prefix widens"
+    );
+}
+
+#[test]
 fn an_explicit_raise_transfers_through_the_same_edge() {
     // `raise ValueError("x")` inside a `try`: the class is a value, the call
     // that follows builds the instance, and the transfer is an ordinary jump

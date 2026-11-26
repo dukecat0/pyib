@@ -768,6 +768,62 @@ fn settle_jump_targets(instructions: &mut [PyInstruction]) {
     }
 }
 
+/// The exception table with every handler target that names an
+/// `EXTENDED_ARG` prefix moved onto the instruction the prefix widens, or
+/// `None` when no target needs it.
+///
+/// The same problem `settle_jump_targets` solves, for the edges the table
+/// draws rather than the ones a jump does. CPython's table points a handler at
+/// the first code unit of its instruction, and for an instruction with a wide
+/// argument that unit is the `EXTENDED_ARG` prefix -- which the filter in
+/// `lower_unit` drops. The shape that reaches it is `except E as name:` in a
+/// unit with more than 256 constants: the cleanup handler starts with
+/// `LOAD_CONST None`, `None` is interned after every literal before it, and its
+/// index needs the prefix. Left alone, the target resolved to no block and the
+/// whole unit was refused with "an exception handler target is not a block
+/// leader". The source frontend never emits the prefix, which is why only the
+/// bytecode frontend (the AOT default) hit it.
+///
+/// Only the prefix is skipped, unlike jump settling. A handler target that is a
+/// `NOP` is one pruning blanked, and its entry is stale rather than off by a
+/// prefix: moving it onto whatever live code follows would hang a handler's
+/// parameters off an unrelated block. That case stays refused (DESIGN.md,
+/// *NumPy breadth*).
+fn settle_handler_targets(
+    instructions: &[PyInstruction],
+    exception_table: &[ExceptionEntry],
+) -> Option<Vec<ExceptionEntry>> {
+    let index_of: HashMap<usize, usize> = instructions
+        .iter()
+        .enumerate()
+        .map(|(index, instruction)| (instruction.offset, index))
+        .collect();
+    let settle = |target: usize| {
+        let Some(&start) = index_of.get(&target) else {
+            return target;
+        };
+        instructions[start..]
+            .iter()
+            .find(|instruction| instruction.opname != "EXTENDED_ARG")
+            .map_or(target, |instruction| instruction.offset)
+    };
+    if exception_table
+        .iter()
+        .all(|entry| settle(entry.target) == entry.target)
+    {
+        return None;
+    }
+    Some(
+        exception_table
+            .iter()
+            .map(|entry| ExceptionEntry {
+                target: settle(entry.target),
+                ..entry.clone()
+            })
+            .collect(),
+    )
+}
+
 /// Block leaders: the entry, every jump target, whatever follows a terminator,
 /// every handler target, and every offset where the covering exception entry
 /// changes.
@@ -1167,6 +1223,20 @@ pub fn lower_unit(
         return Err(refuse_unit("no instructions"));
     }
     settle_jump_targets(&mut instructions);
+    // Every later use of the table -- leaders, the handler parameters, the
+    // edges a covered block hangs off -- goes through `unit`, so the settled
+    // table replaces it for the rest of the lowering.
+    let settled_unit;
+    let unit = match settle_handler_targets(&unit.instructions, &unit.exception_table) {
+        Some(exception_table) => {
+            settled_unit = CodeUnit {
+                exception_table,
+                ..unit.clone()
+            };
+            &settled_unit
+        }
+        None => unit,
+    };
     // `RETURN_GENERATOR` and the `POP_TOP` after it never run inside the
     // function: building the generator happens at the call site, and the entry
     // switch resumes past them. Dropping them here is what makes the first block
