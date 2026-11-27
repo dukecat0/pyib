@@ -1147,6 +1147,7 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
                     class_globals: std::collections::BTreeMap::new(),
                     enum_kind: None,
                     native_str: false,
+                    dict_base: false,
                     native_tuple_fields: None,
                     native_local: false,
                     enum_members: Vec::new(),
@@ -1639,6 +1640,9 @@ fn store_attr_receiver(instructions: &[PyInstruction], index: usize) -> Option<S
 ///
 /// The union runs over the MRO, because a subclass instance carries whatever the
 /// base's `__init__` sets on it.
+/// The hidden slot holding a dict subclass instance's dict.
+pub(crate) const DICT_BASE_SLOT: &str = "$base";
+
 /// The hidden slot holding an instance's dynamically named attributes.
 pub(crate) const DYNAMIC_ATTRIBUTE_SLOT: &str = "$dict";
 /// The hidden slot listing an instance's attributes in first-assignment
@@ -1723,6 +1727,9 @@ pub(crate) fn assign_attribute_slots(
         .iter()
         .map(|class| {
             let mut names = floating.clone();
+            if classes.get(class).is_some_and(|info| info.dict_base) {
+                names.insert(DICT_BASE_SLOT.to_owned());
+            }
             for ancestor in mro_over(classes, class) {
                 if let Some(found) = own.get(&ancestor) {
                     names.extend(found.iter().cloned());

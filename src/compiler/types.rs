@@ -416,6 +416,10 @@ pub(crate) struct ClassInfo {
     /// A marker-only subclass of str. Its instances use the string table,
     /// with a separate class-id column, rather than the object slot table.
     pub(crate) native_str: bool,
+    /// A subclass of `dict` (directly or through another): its instances are
+    /// ordinary objects whose hidden `$base` slot holds the dict, which every
+    /// dict operation without a dunder of its own falls back to.
+    pub(crate) dict_base: bool,
     /// Immutable field names in tuple element order; instances use TAG_TUPLE.
     pub(crate) native_tuple_fields: Option<Vec<String>>,
     /// Attributes live in the current OS thread's local-storage row.

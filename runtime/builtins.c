@@ -317,6 +317,11 @@ double pyib_divmod_value(double a, int32_t a_tag, double b, int32_t b_tag) {
  * code, not C -- and anything else was never iterable, which is a trap rather
  * than a silent empty list. */
 double pyib_iterable_to_list(double value, int32_t tag) {
+    /* A dict subclass instance iterates its base dict's keys. */
+    if (tag == PYIB_TAG_OBJECT && !isnan(pyib_dict_base(value, tag))) {
+        value = pyib_dict_base(value, tag);
+        tag = PYIB_TAG_DICT;
+    }
     switch (tag) {
     case PYIB_TAG_LIST:
     case PYIB_TAG_TUPLE:
@@ -409,6 +414,10 @@ double pyib_str_encode_utf8(double text) {
  * text, CPython's word for word. Later pairs replace earlier keys. */
 double pyib_dict_from(double value, int32_t tag, int32_t *status, double *message) {
     *status = 0;
+    if (tag == PYIB_TAG_OBJECT && !isnan(pyib_dict_base(value, tag))) {
+        value = pyib_dict_base(value, tag);
+        tag = PYIB_TAG_DICT;
+    }
     double out = pyib_dict_new();
     if (tag == PYIB_TAG_DICT) {
         pyib_dict_update(out, value);
@@ -585,7 +594,7 @@ double pyib_class_is(double value, int32_t tag, double class_payload) {
     case PYIB_TYPE_BOOL: return tag == PYIB_TAG_BOOL;
     case PYIB_TYPE_TUPLE: return tag == PYIB_TAG_TUPLE;
     case PYIB_TYPE_LIST: return tag == PYIB_TAG_LIST;
-    case PYIB_TYPE_DICT: return tag == PYIB_TAG_DICT;
+    case PYIB_TYPE_DICT: return tag == PYIB_TAG_DICT || !isnan(pyib_dict_base(value, tag));
     case PYIB_TYPE_DEFAULTDICT: case PYIB_TYPE_COUNTER: case PYIB_TYPE_ORDEREDDICT:
         return tag == PYIB_TAG_DICT && pyib_dict_class(value) == class_payload;
     case PYIB_TYPE_SET: return tag == PYIB_TAG_SET && !pyib_set_is_frozen(value);

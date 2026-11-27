@@ -201,7 +201,7 @@ pub(crate) fn allocate_object<'ctx>(
               state.i32_type.const_int(count as u64, false).into(), initialize.into()], "local_new")
             .map_err(builder_error)?.try_as_basic_value().basic().ok_or("local_new returned void")?.into_float_value());
     }
-    Ok(state
+    let object = state
         .builder
         .build_call(
             state.rt.get("pyib_object_new"),
@@ -215,7 +215,13 @@ pub(crate) fn allocate_object<'ctx>(
         .try_as_basic_value()
         .basic()
         .ok_or_else(|| "pyib_object_new returned void".to_owned())?
-        .into_float_value())
+        .into_float_value();
+    // A dict subclass's instance starts with an empty base dict.
+    if state.classes.values().any(|info| info.index == class_index && info.dict_base) {
+        state.builder.build_call(state.rt.get("pyib_dict_base_init"), &[object.into()], "")
+            .map_err(builder_error)?;
+    }
+    Ok(object)
 }
 
 pub(crate) fn emit_object_i32_slot<'ctx>(
@@ -1403,6 +1409,36 @@ pub(crate) fn emit_instantiate<'ctx>(
             emit_direct_call(state, unit, instruction, &qualname, &call_args, kw_names)?;
             emit_propagation_check(state, unit, instruction)?;
         }
+        // A dict subclass without `__init__` is `dict(source, **kw)`: the
+        // base takes the arguments.
+        None if !args.is_empty() && info.dict_base => {
+            let keywords = kw_names.unwrap_or(&[]);
+            let positional = args.len() - keywords.len();
+            if positional > 1 || keywords.iter().any(|k| k == "*" || k == "**") {
+                return Err(error_at(instruction, format!("dict subclass '{class_name}' with these arguments is not supported")));
+            }
+            let none = none_value(state);
+            let source = if positional == 1 { args[0].runtime } else { none };
+            let mapping = if keywords.is_empty() {
+                none
+            } else {
+                let dict = state.builder.build_call(state.rt.get("pyib_dict_new"), &[], "dict_keywords")
+                    .map_err(builder_error)?.try_as_basic_value().basic()
+                    .ok_or("pyib_dict_new returned void")?.into_float_value();
+                for (keyword, value) in keywords.iter().zip(&args[positional..]) {
+                    let key = runtime_string_value(state, string_id(state, keyword)?)?;
+                    state.builder.build_call(state.rt.get("pyib_dict_store"), &[
+                        dict.into(), key.payload().into(), key.tag().into(),
+                        value.runtime.payload().into(), value.runtime.tag().into(),
+                    ], "").map_err(builder_error)?;
+                }
+                RuntimeValue::new(dict, tag_const(state, TAG_DICT))
+            };
+            emit_attribute_call(state, unit, "pyib_dict_base_update", &[
+                object.payload().into(), source.payload().into(), source.tag().into(),
+                mapping.payload().into(), mapping.tag().into(),
+            ])?;
+        }
         None if !args.is_empty() => {
             return Err(error_at(
                 instruction,
@@ -2479,8 +2515,10 @@ pub(crate) fn emit_object_load_attr<'ctx>(
         // through `pyib_deep_equal`, making one attribute read cost a string compare
         // per attribute the instance had. `emit_attr_slot` traps when the receiver's
         // class has no such attribute.
-        let dynamic_bb = state
-            .uses_dynamic_attributes
+        // A miss looks further when attributes can be named at run time
+        // (`$dict`) or some class defines `__getattr__`.
+        let has_getattr = !state.member_implementations("__getattr__", false).is_empty() && name != "__getattr__";
+        let dynamic_bb = (state.uses_dynamic_attributes || has_getattr)
             .then(|| state.context.append_basic_block(function, "attr_dynamic"));
         let index = emit_attr_slot_or(state, unit, name, object, "attr", dynamic_bb)?;
         let value_ptr = emit_slot_value_ptr(state, slots_id, index)?;
@@ -2530,15 +2568,45 @@ pub(crate) fn emit_object_load_attr<'ctx>(
             ], "attr_name").map_err(builder_error)?.try_as_basic_value().basic()
                 .ok_or("pyib_str_new returned void")?.into_float_value();
             let out_tag = entry_alloca(state, state.i32_type, "attr_dynamic_out_tag")?;
-            let none = none_value(state);
-            let payload = emit_attribute_call(state, unit, "pyib_object_getattr", &[
-                object.payload().into(), object.tag().into(), name_value.into(), tag_const(state, TAG_STRING).into(),
-                state.i32_type.const_zero().into(), none.payload().into(), none.tag().into(), out_tag.into(),
-            ])?;
-            let dynamic_tag = state.builder.build_load(state.i32_type, out_tag, "attr_dynamic_tag_value")
-                .map_err(builder_error)?.into_int_value();
+            // The `$dict` first (with `__getattr__` to come, a miss there is
+            // the sentinel tag UNSET rather than AttributeError).
+            let unset = RuntimeValue::new(state.f64_type.const_zero(), tag_const(state, TAG_UNSET));
+            let (payload, dynamic_tag) = if state.uses_dynamic_attributes {
+                let payload = emit_attribute_call(state, unit, "pyib_object_getattr", &[
+                    object.payload().into(), object.tag().into(), name_value.into(), tag_const(state, TAG_STRING).into(),
+                    state.i32_type.const_int(u64::from(has_getattr), false).into(),
+                    unset.payload().into(), unset.tag().into(), out_tag.into(),
+                ])?;
+                let tag = state.builder.build_load(state.i32_type, out_tag, "attr_dynamic_tag_value")
+                    .map_err(builder_error)?.into_int_value();
+                (payload, tag)
+            } else {
+                (unset.payload(), unset.tag())
+            };
             state.builder.build_store(value_slot, payload).map_err(builder_error)?;
             state.builder.build_store(tag_slot, dynamic_tag).map_err(builder_error)?;
+            if has_getattr {
+                // `obj.__getattr__(name)`.
+                let missed = state.builder.build_int_compare(inkwell::IntPredicate::EQ, dynamic_tag,
+                    tag_const(state, TAG_UNSET), "attr_missed").map_err(builder_error)?;
+                let hook_bb = state.context.append_basic_block(function, "attr_getattr_hook");
+                state.builder.build_conditional_branch(missed, hook_bb, after_bb).map_err(builder_error)?;
+                state.builder.position_at_end(hook_bb);
+                let instruction = placeholder_instruction("CALL", 0);
+                push_value(state, unit, object)?;
+                let argument = StackValueInfo {
+                    runtime: RuntimeValue::new(name_value, tag_const(state, TAG_STRING)),
+                    known_tag: Some(TAG_STRING),
+                    known_string_id: None,
+                    known_argparser_id: None,
+                    known_global_name: None,
+                };
+                emit_method_call(state, unit, &instruction, "__getattr__", &[argument], None, None)?;
+                let hooked = pop_value(state, unit)?;
+                emit_propagation_check(state, unit, &instruction)?;
+                state.builder.build_store(value_slot, hooked.payload()).map_err(builder_error)?;
+                state.builder.build_store(tag_slot, hooked.tag()).map_err(builder_error)?;
+            }
             state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
             state.builder.position_at_end(after_bb);
             let payload = state.builder.build_load(state.f64_type, value_slot, "attr_result").map_err(builder_error)?.into_float_value();

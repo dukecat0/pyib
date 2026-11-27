@@ -1809,7 +1809,7 @@ fn compile_units_inner<'ctx>(
     }
     // Each class's attribute slot names and `__dict__` order, for attributes
     // named at run time (`getattr`/`setattr`/`hasattr`/`__dict__`).
-    if uses_dynamic_attributes(units) {
+    if uses_dynamic_attributes(units) || state.classes.values().any(|info| info.dict_base) {
         let mut rows: Vec<(u64, String)> =
             state.classes.iter().map(|(qual, info)| (info.index, qual.clone())).collect();
         rows.sort();

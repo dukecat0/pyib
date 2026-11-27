@@ -692,6 +692,13 @@ double pyib_object_setattr(double object, int32_t tag, double name, int32_t name
 double pyib_object_hasattr(double value, int32_t tag, double name, int32_t name_tag);
 double pyib_object_dict(double value, int32_t tag, int32_t *status, double *message);
 void pyib_object_note_slot(double object, int32_t at);
+double pyib_dict_base(double value, int32_t tag);
+void pyib_dict_base_init(double object);
+double pyib_dict_base_update(double object, double source, int32_t source_tag, double keywords,
+                             int32_t keywords_tag, int32_t *status, double *message);
+double pyib_value_setitem(double container, int32_t tag, double key, int32_t key_tag, double value,
+                          int32_t value_tag, int32_t *status, double *message);
+double pyib_dict_base_for(double value, int32_t tag, double name, int32_t *status, double *message);
 double pyib_args_take(double tuple, int32_t index, int32_t *out_tag);
 double pyib_args_tuple(double value, int32_t tag, double function, int32_t *status, double *message);
 double pyib_args_rest(double tuple, int32_t from);

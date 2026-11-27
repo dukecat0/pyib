@@ -2121,7 +2121,13 @@ pub(crate) fn emit_contains_op<'ctx>(
             emit_protocol_contains(state, unit, container.runtime, needle)?
         }
         // Not a container at all: the protocol raises CPython's TypeError.
-        Some(TAG_NONE | TAG_INT | TAG_FLOAT | TAG_BOOL | TAG_BIGINT | TAG_COMPLEX | TAG_OBJECT) => {
+        // An instance: a dict subclass answers from its base dict; any other
+        // instance is the check's TypeError.
+        Some(TAG_OBJECT) => {
+            emit_protocol_contains_check(state, unit, container.runtime, needle)?;
+            emit_protocol_contains(state, unit, container.runtime, needle)?
+        }
+        Some(TAG_NONE | TAG_INT | TAG_FLOAT | TAG_BOOL | TAG_BIGINT | TAG_COMPLEX) => {
             emit_protocol_contains_check(state, unit, container.runtime, needle)?;
             state.context.bool_type().const_zero()
         }

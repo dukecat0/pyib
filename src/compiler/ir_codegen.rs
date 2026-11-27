@@ -99,6 +99,27 @@ pub(crate) struct Slot<'ctx> {
 /// `None` when they all match, and also when the function has no recorded
 /// parameter list -- there is nothing to check against, and the same call
 /// through the emitter would report it.
+/// Whether `obj.name(...)` is a dict method on a dict subclass instance: some
+/// class here subclasses `dict`, the receiver is an instance, `name` is a dict
+/// method, and no class here defines a method of that name.
+fn dict_base_method(state: &CompilerState<'_>, receiver: ir::tags::Tag, name: &str) -> bool {
+    receiver == ir::tags::Tag::Object
+        && state.classes.values().any(|info| info.dict_base)
+        && ir::builtins::has_method(ir::tags::Tag::Dict, name)
+        && !state.is_method_name(name)
+}
+
+/// The same for a receiver whose type is not known: the call branches at run
+/// time between an instance's base dict and the ordinary dict method.
+/// Only the methods no other builtin has (`copy`, `pop` and `update` are a
+/// list's or a set's too), so the ordinary path is a dict's for certain.
+fn untyped_dict_base_method(state: &CompilerState<'_>, receiver: ir::tags::Tag, name: &str) -> bool {
+    matches!(receiver, ir::tags::Tag::Top | ir::tags::Tag::Bottom)
+        && state.classes.values().any(|info| info.dict_base)
+        && matches!(name, "keys" | "values" | "items" | "get" | "setdefault" | "popitem")
+        && !state.is_method_name(name)
+}
+
 fn unknown_keyword<'a>(
     state: &CompilerState<'_>,
     qualname: &str,
@@ -1495,6 +1516,9 @@ ir::Inst::GetIter { iterable, .. } => {
                         }
                         continue;
                     }
+                    if dict_base_method(state, tags.tag(*obj), name) {
+                        continue;
+                    }
                     if !state.uses_objects() || !state.is_method_name(name) {
                         return Err(format!("'{name}' is not a method of any class here"));
                     }
@@ -1618,6 +1642,8 @@ ir::Inst::GetIter { iterable, .. } => {
                         return Err(format!("super() in '{class}', which has no base class"));
                     }
                     if state.runtime_method_names.contains(name) { continue; }
+                    // `dict.__init__` of a dict subclass fills its base dict.
+                    if info.dict_base && name == "__init__" { continue; }
                     if !info
                         .bases
                         .iter()
@@ -6550,6 +6576,47 @@ fn emit_inst<'ctx>(
                 values.insert(*dst, none_value(state));
                 return Ok(());
             }
+            // A dict method on a value that may be a dict subclass instance:
+            // an instance takes its base dict, anything else stays itself,
+            // and the ordinary dict method runs on the result.
+            if untyped_dict_base_method(state, tags.tag(*obj), name) {
+                let instruction = placeholder_instruction("CALL", 0);
+                let is_object = emit_tag_in(state, receiver.tag(), &[TAG_OBJECT])?;
+                let target = emit_branch_value(state, scratch, is_object, |state, unit| {
+                    let text = state.builder.build_global_string_ptr(name, "dict_method_name").map_err(builder_error)?;
+                    let name_value = state.builder.build_call(state.rt.get("pyib_str_new"), &[
+                        text.as_pointer_value().into(), state.i32_type.const_int(name.len() as u64, false).into(),
+                    ], "dict_method_name_value").map_err(builder_error)?.try_as_basic_value().basic()
+                        .ok_or("pyib_str_new returned void")?.into_float_value();
+                    let base = emit_attribute_call(state, unit, "pyib_dict_base_for", &[
+                        receiver.payload().into(), receiver.tag().into(), name_value.into(),
+                    ])?;
+                    Ok(RuntimeValue::new(base, tag_const(state, TAG_DICT)))
+                }, |_, _| Ok(receiver))?;
+                push_value(state, scratch, target)?;
+                emit_dict_method(state, scratch, &instruction, name, bound)?;
+                let result = pop_value(state, scratch)?;
+                values.insert(*dst, result);
+                return Ok(());
+            }
+            // A dict method on a dict subclass instance whose class does not
+            // define it: the method of the instance's base dict.
+            if dict_base_method(state, tags.tag(*obj), name) {
+                let instruction = placeholder_instruction("CALL", 0);
+                let text = state.builder.build_global_string_ptr(name, "dict_method_name").map_err(builder_error)?;
+                let name_value = state.builder.build_call(state.rt.get("pyib_str_new"), &[
+                    text.as_pointer_value().into(), state.i32_type.const_int(name.len() as u64, false).into(),
+                ], "dict_method_name_value").map_err(builder_error)?.try_as_basic_value().basic()
+                    .ok_or("pyib_str_new returned void")?.into_float_value();
+                let base = emit_attribute_call(state, scratch, "pyib_dict_base_for", &[
+                    receiver.payload().into(), receiver.tag().into(), name_value.into(),
+                ])?;
+                push_value(state, scratch, RuntimeValue::new(base, tag_const(state, TAG_DICT)))?;
+                emit_dict_method(state, scratch, &instruction, name, bound)?;
+                let result = pop_value(state, scratch)?;
+                values.insert(*dst, result);
+                return Ok(());
+            }
             // A single reaching constructor proves the receiver's exact class.
             if state.new_optimizations && tags.tag(*obj) == ir::tags::Tag::Object {
                 let definition = origins.of(*obj).unwrap_or(*obj);
@@ -6959,11 +7026,45 @@ fn emit_inst<'ctx>(
                 values.insert(*dst, result);
                 return Ok(());
             }
-            let Some(qualname) = info
+            let resolved = info
                 .bases
                 .clone()
                 .iter()
-                .find_map(|base| state.resolve_member(base, name, false))
+                .find_map(|base| state.resolve_member(base, name, false));
+            // `super().__init__(source, **kw)` reaching `dict` itself: the
+            // instance's base dict takes `source` and the keywords.
+            if resolved.is_none() && info.dict_base && name == "__init__" {
+                let receiver = lookup(values, *obj, &func.name)?;
+                let bound: Vec<RuntimeValue<'ctx>> = args.iter().map(|arg| lookup(values, *arg, &func.name))
+                    .collect::<Result<_, _>>()?;
+                let positional = bound.len() - kwnames.len();
+                if positional > 1 || kwnames.iter().any(|k| k == "*" || k == "**") {
+                    return Err(format!("dict.__init__ in '{class}' with these arguments is not supported"));
+                }
+                let none = none_value(state);
+                let source = if positional == 1 { bound[0] } else { none };
+                let keywords = if kwnames.is_empty() {
+                    none
+                } else {
+                    let dict = state.builder.build_call(state.rt.get("pyib_dict_new"), &[], "init_keywords")
+                        .map_err(builder_error)?.try_as_basic_value().basic()
+                        .ok_or("pyib_dict_new returned void")?.into_float_value();
+                    for (keyword, value) in kwnames.iter().zip(&bound[positional..]) {
+                        let key = runtime_string_value(state, string_id(state, keyword)?)?;
+                        state.builder.build_call(state.rt.get("pyib_dict_store"), &[
+                            dict.into(), key.payload().into(), key.tag().into(), value.payload().into(), value.tag().into(),
+                        ], "").map_err(builder_error)?;
+                    }
+                    RuntimeValue::new(dict, tag_const(state, TAG_DICT))
+                };
+                emit_attribute_call(state, scratch, "pyib_dict_base_update", &[
+                    receiver.payload().into(), source.payload().into(), source.tag().into(),
+                    keywords.payload().into(), keywords.tag().into(),
+                ])?;
+                values.insert(*dst, none_value(state));
+                return Ok(());
+            }
+            let Some(qualname) = resolved
             else {
                 return Err(format!(
                     "super().{name}() in '{class}': no base of it defines '{name}'"

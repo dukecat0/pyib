@@ -517,6 +517,10 @@ runtime_api! {
     fn pyib_object_hasattr(value: F64, tag: I32, name: F64, name_tag: I32) -> F64;
     fn pyib_object_dict(value: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
     fn pyib_object_note_slot(object: F64, at: I32) -> Void;
+    fn pyib_dict_base_init(object: F64) -> Void;
+    fn pyib_dict_base_update(object: F64, source: F64, source_tag: I32, keywords: F64, keywords_tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_value_setitem(container: F64, tag: I32, key: F64, key_tag: I32, value: F64, value_tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_dict_base_for(value: F64, tag: I32, name: F64, status: Ptr, message: Ptr) -> F64;
     fn pyib_args_take(tuple: F64, index: I32, out_tag: Ptr) -> F64;
     fn pyib_args_tuple(value: F64, tag: I32, function: F64, status: Ptr, message: Ptr) -> F64;
     fn pyib_args_rest(tuple: F64, from: I32) -> F64;
@@ -679,6 +683,7 @@ runtime_api! {
     fn pyib_numpy_argsort(value: F64, tag: I32, axis: F64, axis_tag: I32) -> F64;
     fn pyib_numpy_round(value: F64, tag: I32, decimals: F64, decimals_tag: I32) -> F64;
     fn pyib_numpy_fancy_index(value: F64, index: F64, index_tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_array_tolist(id: F64, out_tag: Ptr) -> F64;
     fn pyib_numpy_index_operand(value: F64, tag: I32, out_tag: Ptr) -> F64;
     fn pyib_numpy_arg_reduce(value: F64, tag: I32, want_max: I32, axis: F64, axis_tag: I32, keepdims: F64, keepdims_tag: I32) -> F64;
     fn pyib_numpy_where(condition: F64, condition_tag: I32, x: F64, x_tag: I32, y: F64, y_tag: I32) -> F64;
