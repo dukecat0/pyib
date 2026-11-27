@@ -117,7 +117,9 @@ print(A(), B(), A(7) == A(value=7))
 
     def test_unsupported_shapes_are_named(self):
         bodies = [
-            "@dataclass(frozen=True)\nclass C:\n x: int = 1\n",
+            # A frozen dataclass compiles; assigning one of its fields cannot be
+            # intercepted, so a program that does is refused.
+            "@dataclass(frozen=True)\nclass C:\n x: int = 1\nC().x = 2\n",
             "@dataclass(order=True)\nclass C:\n x: int = 1\n",
             "@dataclass(slots=True)\nclass C:\n x: int = 1\n",
             "@dataclass(unsafe_hash=True)\nclass C:\n x: int = 1\n",
