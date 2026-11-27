@@ -58,6 +58,7 @@ static const char *numpy_scalar_name(double value);
 /* A dict subclass instance's dict (`$base`), or NaN; defined with the
  * attribute registry below. Every entry here that takes a dict takes one. */
 double pyib_dict_base(double value, int32_t tag);
+double pyib_builtin_base(double value, int32_t tag, int32_t *base_tag);
 
 /* `type(v).__name__`, as CPython's messages spell it. */
 const char *pyib_type_name(double value, int32_t tag) {
@@ -95,9 +96,41 @@ const char *pyib_type_name(double value, int32_t tag) {
  * object's id, which is as unique as CPython's while it lives. */
 double pyib_object_default_repr(double value) {
     /* A dict subclass without `__repr__` shows as its dict, as in CPython. */
-    double base = pyib_dict_base(value, PYIB_TAG_OBJECT);
-    if (!isnan(base)) return pyib_repr_of(base, PYIB_TAG_DICT);
+    int32_t base_tag = 0;
+    double base = pyib_builtin_base(value, PYIB_TAG_OBJECT, &base_tag);
     int32_t index = object_class(value);
+    /* An OrderedDict subclass shows as `Name({...})`, or `Name()` when empty. */
+    if (!isnan(base) && base_tag == PYIB_TAG_DICT && pyib_dict_kind(base) == 1 && index >= 0 && class_names[index]) {
+        char text[256];
+        if (pyib_dict_lengths[pyib_dict_index(base)] == 0) {
+            snprintf(text, sizeof text, "%s()", class_names[index]);
+            return pyib_str_new(text, (int32_t)strlen(text));
+        }
+        /* The row's own repr is `OrderedDict({...})`; the class name takes
+         * the place of `OrderedDict`. */
+        double inner = pyib_repr_of(base, base_tag);
+        const char *text_of = pyib_str_buffer(inner);
+        int32_t inner_length = pyib_str_length(inner);
+        static const char prefix[] = "OrderedDict";
+        int32_t skip = inner_length > (int32_t)sizeof prefix - 1
+            && memcmp(text_of, prefix, sizeof prefix - 1) == 0 ? (int32_t)sizeof prefix - 1 : -1;
+        int32_t name_length = (int32_t)strlen(class_names[index]);
+        int32_t body_length = skip >= 0 ? inner_length - skip : inner_length + 2;
+        char *buffer = malloc((size_t)name_length + (size_t)body_length + 1);
+        if (!buffer) { fputs("pyib: out of memory in repr\n", stderr); exit(1); }
+        memcpy(buffer, class_names[index], (size_t)name_length);
+        if (skip >= 0) {
+            memcpy(buffer + name_length, text_of + skip, (size_t)body_length);
+        } else {
+            buffer[name_length] = '(';
+            memcpy(buffer + name_length + 1, text_of, (size_t)inner_length);
+            buffer[name_length + 1 + inner_length] = ')';
+        }
+        double out = pyib_str_new(buffer, name_length + body_length);
+        free(buffer);
+        return out;
+    }
+    if (!isnan(base)) return pyib_repr_of(base, base_tag);
     char text[256];
     unsigned long long address = 0x7f0000000000ULL + (unsigned long long)value * 16ULL;
     if (index >= 0 && class_names[index]) {
@@ -128,8 +161,9 @@ static void fail_type(int32_t *status, double *message, const char *format, doub
 double pyib_value_len(double value, int32_t tag, int32_t *status, double *message) {
     *status = 0;
     if (tag == PYIB_TAG_OBJECT) {
-        double base = pyib_dict_base(value, tag);
-        if (!isnan(base)) return (double)pyib_dict_lengths[pyib_dict_index(base)];
+        int32_t base_tag = 0;
+        double base = pyib_builtin_base(value, tag, &base_tag);
+        if (!isnan(base)) return pyib_value_len(base, base_tag, status, message);
     }
     switch (tag) {
     case PYIB_TAG_STRING: return (double)pyib_str_char_count(value);
@@ -164,8 +198,9 @@ double pyib_value_len(double value, int32_t tag, int32_t *status, double *messag
 double pyib_value_iter_list(double value, int32_t tag, int32_t *status, double *message) {
     *status = 0;
     if (tag == PYIB_TAG_OBJECT) {
-        double base = pyib_dict_base(value, tag);
-        if (!isnan(base)) return pyib_iterable_to_list(base, PYIB_TAG_DICT);
+        int32_t base_tag = 0;
+        double base = pyib_builtin_base(value, tag, &base_tag);
+        if (!isnan(base)) return base_tag == PYIB_TAG_LIST ? base : pyib_iterable_to_list(base, base_tag);
     }
     switch (tag) {
     /* A list is walked where it lies, as the counted loop always has. */
@@ -323,6 +358,10 @@ double pyib_value_getitem(double value, int32_t tag, double index, int32_t index
                           int32_t *out_tag, int32_t *status, double *message) {
     *status = 0;
     if (tag == PYIB_TAG_OBJECT) {
+        int32_t base_tag = 0;
+        double list_base = pyib_builtin_base(value, tag, &base_tag);
+        if (!isnan(list_base) && base_tag == PYIB_TAG_LIST)
+            return pyib_value_getitem(list_base, base_tag, index, index_tag, out_tag, status, message);
         double base = pyib_dict_base(value, tag);
         if (!isnan(base)) {
             int32_t found = pyib_dict_find(base, index, index_tag);
@@ -339,6 +378,23 @@ double pyib_value_getitem(double value, int32_t tag, double index, int32_t index
         }
     }
     *out_tag = PYIB_TAG_NONE;
+    /* Reached for a list subclass's base list (an ordinary list subscript is
+     * emitted inline). */
+    if (tag == PYIB_TAG_LIST) {
+        if (index_tag != PYIB_TAG_INT && index_tag != PYIB_TAG_BOOL) {
+            fail_type(status, message, "list indices must be integers or slices, not %s", index, index_tag);
+            return 0;
+        }
+        int32_t row = pyib_list_index(value);
+        double length = (double)pyib_list_lengths[row];
+        double position = index < 0 ? index + length : index;
+        if (position < 0 || position >= length) {
+            fail(status, message, -3, "list index out of range");
+            return 0;
+        }
+        *out_tag = pyib_list_tag_ptrs[row][(int32_t)position];
+        return pyib_list_value_ptrs[row][(int32_t)position];
+    }
     if (tag == PYIB_TAG_RANGE) {
         if (index_tag != PYIB_TAG_INT && index_tag != PYIB_TAG_BOOL) {
             fail_type(status, message, "range indices must be integers or slices, not %s",
@@ -379,6 +435,28 @@ double pyib_value_getslice(double value, int32_t tag, double start, int32_t star
                            int32_t *out_tag, int32_t *status, double *message) {
     *status = 0;
     *out_tag = PYIB_TAG_NONE;
+    /* A list subclass slices its base list, and the slice is a plain list. */
+    if (tag == PYIB_TAG_OBJECT) {
+        int32_t base_tag = 0;
+        double base = pyib_builtin_base(value, tag, &base_tag);
+        if (!isnan(base) && base_tag == PYIB_TAG_LIST) {
+            double by = step_none ? 1 : step;
+            if (by == 0) {
+                fail(status, message, -1, "slice step cannot be zero");
+                return 0;
+            }
+            int32_t row = pyib_list_index(base);
+            double lo, hi;
+            slice_bounds((double)pyib_list_lengths[row], start, start_none, end, end_none, by, &lo, &hi);
+            double out = pyib_list_new();
+            for (double at = lo; by > 0 ? at < hi : at > hi; at += by) {
+                row = pyib_list_index(base);
+                pyib_list_append(out, pyib_list_value_ptrs[row][(int32_t)at], pyib_list_tag_ptrs[row][(int32_t)at]);
+            }
+            *out_tag = PYIB_TAG_LIST;
+            return out;
+        }
+    }
     if (tag == PYIB_TAG_RANGE) {
         double by = step_none ? 1 : step;
         if (by == 0) {
@@ -435,6 +513,10 @@ double pyib_value_contains_check(double container, int32_t tag, double needle, i
         return 0;
     case PYIB_TAG_OBJECT:
         if (!isnan(pyib_dict_base(container, tag))) return 0;
+        {
+            int32_t base_tag = 0;
+            if (!isnan(pyib_builtin_base(container, tag, &base_tag))) return 0;
+        }
         fail_type(status, message, "argument of type '%s' is not iterable", container, tag);
         return 0;
     case PYIB_TAG_NONE: case PYIB_TAG_INT: case PYIB_TAG_FLOAT: case PYIB_TAG_BOOL:
@@ -460,6 +542,43 @@ double pyib_value_binary_fallback(double lhs, int32_t lhs_tag, double rhs, int32
     *status = 0;
     double counted = pyib_counter_binary(lhs, lhs_tag, rhs, rhs_tag, op == 0 ? 0 : op == 1 ? 1 : 2);
     if (counted >= 0) { *out_tag = PYIB_TAG_DICT; return counted; }
+    /* `x += y` on a list subclass instance: `list.__iadd__` extends the base
+     * in place and the result is the instance itself. Anything else is `+`. */
+    if (op == 64) {
+        op = 0;
+        int32_t base_tag = 0;
+        double base = lhs_tag == PYIB_TAG_OBJECT ? pyib_builtin_base(lhs, lhs_tag, &base_tag) : NAN;
+        if (!isnan(base) && base_tag == PYIB_TAG_LIST) {
+            double items = pyib_value_iter_list(rhs, rhs_tag, status, message);
+            if (*status != 0) return 0;
+            int32_t row = pyib_list_index(items);
+            int32_t count = pyib_list_lengths[row];
+            for (int32_t i = 0; i < count; i++) {
+                row = pyib_list_index(items);
+                pyib_list_append(base, pyib_list_value_ptrs[row][i], pyib_list_tag_ptrs[row][i]);
+            }
+            *out_tag = PYIB_TAG_OBJECT;
+            return lhs;
+        }
+    }
+    /* A list subclass instance concatenates and repeats as its base list, and
+     * the result is a plain list, as `list.__add__` gives. */
+    for (int side = 0; side < 2; side++) {
+        double *value = side ? &rhs : &lhs;
+        int32_t *tag = side ? &rhs_tag : &lhs_tag;
+        if (*tag != PYIB_TAG_OBJECT) continue;
+        int32_t base_tag = 0;
+        double base = pyib_builtin_base(*value, *tag, &base_tag);
+        if (!isnan(base) && base_tag == PYIB_TAG_LIST) { *value = base; *tag = PYIB_TAG_LIST; }
+    }
+    {
+        int left_int = lhs_tag == PYIB_TAG_INT || lhs_tag == PYIB_TAG_BOOL;
+        int right_int = rhs_tag == PYIB_TAG_INT || rhs_tag == PYIB_TAG_BOOL;
+        *out_tag = PYIB_TAG_LIST;
+        if (op == 0 && lhs_tag == PYIB_TAG_LIST && rhs_tag == PYIB_TAG_LIST) return pyib_list_concat(lhs, rhs);
+        if (op == 2 && lhs_tag == PYIB_TAG_LIST && right_int) return pyib_list_repeat(lhs, (int32_t)fmax(rhs, 0));
+        if (op == 2 && rhs_tag == PYIB_TAG_LIST && left_int) return pyib_list_repeat(rhs, (int32_t)fmax(lhs, 0));
+    }
     *out_tag = PYIB_TAG_BYTES;
     int lhs_int = lhs_tag == PYIB_TAG_INT || lhs_tag == PYIB_TAG_BOOL;
     int rhs_int = rhs_tag == PYIB_TAG_INT || rhs_tag == PYIB_TAG_BOOL;
@@ -552,6 +671,9 @@ double pyib_value_contains(double container, int32_t tag, double needle, int32_t
     if (tag == PYIB_TAG_OBJECT) {
         double base = pyib_dict_base(container, tag);
         if (!isnan(base)) return pyib_dict_find(base, needle, needle_tag) >= 0 ? 1 : 0;
+        int32_t base_tag = 0;
+        base = pyib_builtin_base(container, tag, &base_tag);
+        if (!isnan(base)) return pyib_list_find(base, needle, needle_tag) >= 0 ? 1 : 0;
     }
     bool number = needle_tag == PYIB_TAG_INT || needle_tag == PYIB_TAG_FLOAT ||
                   needle_tag == PYIB_TAG_BOOL;
@@ -992,6 +1114,167 @@ double pyib_bind_check(int32_t tuple_tag, int32_t dict_tag, int32_t has_default,
     return 0;
 }
 
+/* The builtin value a dict or list subclass instance keeps in its `$base`
+ * slot, with its tag; NaN for anything else. */
+double pyib_builtin_base(double value, int32_t tag, int32_t *base_tag) {
+    int32_t class_index = -1;
+    int32_t slots = instance_slots(value, tag, &class_index);
+    if (slots < 0) return NAN;
+    int32_t at = slot_named(class_index, "$base", 5);
+    if (at < 0) return NAN;
+    int32_t held = pyib_slot_tags[slots][at];
+    if (held != PYIB_TAG_DICT && held != PYIB_TAG_LIST) return NAN;
+    *base_tag = held;
+    return pyib_slot_values[slots][at];
+}
+
+/* `bool(obj)` for an instance: a dict or list subclass is false when its
+ * base is empty (CPython's `__len__` fallback); any other instance is true. */
+double pyib_object_base_truth(double object) {
+    int32_t base_tag = 0;
+    double base = pyib_builtin_base(object, PYIB_TAG_OBJECT, &base_tag);
+    if (isnan(base)) return 1;
+    if (base_tag == PYIB_TAG_LIST) return pyib_list_lengths[pyib_list_index(base)] != 0;
+    return pyib_dict_lengths[pyib_dict_index(base)] != 0;
+}
+
+/* An instance's `$base` with its tag, or the value itself. */
+double pyib_builtin_base_or_self(double value, int32_t tag, int32_t *out_tag) {
+    *out_tag = tag;
+    if (tag != PYIB_TAG_OBJECT) return value;
+    double base = pyib_builtin_base(value, tag, out_tag);
+    if (isnan(base)) { *out_tag = tag; return value; }
+    return base;
+}
+
+/* `del container[key]` for everything but a class's own `__delitem__`: a
+ * list's element (IndexError past either end), a dict's key (KeyError), a
+ * dict or list subclass instance's base, or CPython's TypeError. */
+double pyib_value_delitem(double container, int32_t tag, double key, int32_t key_tag, int32_t *status,
+                          double *message) {
+    *status = 0;
+    if (tag == PYIB_TAG_OBJECT) {
+        int32_t base_tag = 0;
+        double base = pyib_builtin_base(container, tag, &base_tag);
+        if (!isnan(base)) return pyib_value_delitem(base, base_tag, key, key_tag, status, message);
+    }
+    if (tag == PYIB_TAG_LIST) {
+        if (key_tag != PYIB_TAG_INT && key_tag != PYIB_TAG_BOOL) {
+            fail_type(status, message, "list indices must be integers or slices, not %s", key, key_tag);
+            return 0;
+        }
+        double length = (double)pyib_list_lengths[pyib_list_index(container)];
+        double position = key < 0 ? key + length : key;
+        if (position < 0 || position >= length) {
+            fail(status, message, -3, "list assignment index out of range");
+            return 0;
+        }
+        pyib_list_delete_at(container, (int32_t)position);
+        return 0;
+    }
+    if (tag == PYIB_TAG_DICT) {
+        int32_t found = pyib_dict_find(container, key, key_tag);
+        if (found < 0) {
+            *status = -4;
+            *message = key_tag == PYIB_TAG_STRING ? key : pyib_str_of(key, key_tag);
+            return 0;
+        }
+        pyib_dict_remove_at(container, found);
+        return 0;
+    }
+    if (tag == PYIB_TAG_TUPLE || tag == PYIB_TAG_STRING || tag == PYIB_TAG_BYTES || tag == PYIB_TAG_RANGE
+        || tag == PYIB_TAG_OBJECT || tag == PYIB_TAG_SET) {
+        fail_type(status, message, "'%s' object doesn't support item deletion", container, tag);
+        return 0;
+    }
+    fail_type(status, message, "'%s' object does not support item deletion", container, tag);
+    return 0;
+}
+
+/* `round(x)`'s operand when its type was not known at compile time: a
+ * number as itself, a NumPy scalar as the Python number it holds (so its
+ * `str` matches; `repr` would be `np.float64(...)` in NumPy), anything else
+ * CPython's TypeError. */
+double pyib_value_round_operand(double value, int32_t tag, int32_t *out_tag, int32_t *status, double *message) {
+    *status = 0;
+    *out_tag = tag;
+    if (tag == PYIB_TAG_INT || tag == PYIB_TAG_FLOAT || tag == PYIB_TAG_BOOL) return value;
+    if (tag == PYIB_TAG_ARRAY && pyib_array_is_scalar(value)) {
+        int32_t dtype = pyib_array_dtype(value);
+        *out_tag = dtype == PYIB_DTYPE_I64 || dtype == PYIB_DTYPE_I8 ? PYIB_TAG_INT
+                 : dtype == PYIB_DTYPE_BOOL ? PYIB_TAG_BOOL : PYIB_TAG_FLOAT;
+        return pyib_array_scalar_value(value);
+    }
+    char text[160];
+    const char *name = tag == PYIB_TAG_ARRAY ? "numpy.ndarray" : pyib_type_name(value, tag);
+    snprintf(text, sizeof text, "type %s doesn't define __round__ method", name);
+    fail(status, message, -2, text);
+    return 0;
+}
+
+/* The tag of an instance's `$base` (DICT or LIST), or NONE without one. */
+int32_t pyib_builtin_base_tag(double value, int32_t tag) {
+    int32_t base_tag = PYIB_TAG_NONE;
+    if (isnan(pyib_builtin_base(value, tag, &base_tag))) return PYIB_TAG_NONE;
+    return base_tag;
+}
+
+/* An OrderedDict subclass's instance: its base dict is an OrderedDict row. */
+void pyib_ordered_base_init(double object) {
+    double base = pyib_dict_base(object, PYIB_TAG_OBJECT);
+    if (!isnan(base)) pyib_dict_mark_ordered(base);
+}
+
+/* A new instance of a list subclass: its `$base` starts as an empty list. */
+void pyib_list_base_init(double object) {
+    int32_t class_index = -1;
+    int32_t slots = instance_slots(object, PYIB_TAG_OBJECT, &class_index);
+    if (slots < 0) return;
+    int32_t at = slot_named(class_index, "$base", 5);
+    if (at < 0) return;
+    pyib_slot_values[slots][at] = pyib_list_new();
+    pyib_slot_tags[slots][at] = PYIB_TAG_LIST;
+}
+
+/* `list.__init__(self, iterable=())` for a list subclass: the base is
+ * cleared, then takes the iterable's elements, as CPython's does. */
+double pyib_list_base_update(double object, double source, int32_t source_tag, int32_t *status,
+                             double *message) {
+    *status = 0;
+    int32_t base_tag = 0;
+    double base = pyib_builtin_base(object, PYIB_TAG_OBJECT, &base_tag);
+    if (isnan(base) || base_tag != PYIB_TAG_LIST) {
+        fail(status, message, -2, "list.__init__ needs a list subclass instance");
+        return 0;
+    }
+    if (source_tag == PYIB_TAG_NONE) return 0;
+    double items = pyib_value_iter_list(source, source_tag, status, message);
+    if (*status != 0) return 0;
+    int32_t row = pyib_list_index(items);
+    int32_t count = pyib_list_lengths[row];
+    /* Read before clearing: `list.__init__(self, self)` empties the source. */
+    double copy = pyib_list_new_reserved(count);
+    for (int32_t i = 0; i < count; i++)
+        pyib_list_append(copy, pyib_list_value_ptrs[row][i], pyib_list_tag_ptrs[row][i]);
+    pyib_list_lengths[pyib_list_index(base)] = 0;
+    int32_t copied = pyib_list_index(copy);
+    for (int32_t i = 0; i < count; i++)
+        pyib_list_append(base, pyib_list_value_ptrs[copied][i], pyib_list_tag_ptrs[copied][i]);
+    return 0;
+}
+
+/* The base list for a list method called on a list subclass instance. */
+double pyib_list_base_for(double value, int32_t tag, double name, int32_t *status, double *message) {
+    *status = 0;
+    int32_t base_tag = 0;
+    double base = pyib_builtin_base(value, tag, &base_tag);
+    if (isnan(base) || base_tag != PYIB_TAG_LIST) {
+        attribute_error(status, message, value, tag, name);
+        return 0;
+    }
+    return base;
+}
+
 double pyib_dict_base(double value, int32_t tag) {
     int32_t class_index = -1;
     int32_t slots = instance_slots(value, tag, &class_index);
@@ -1045,6 +1328,26 @@ double pyib_dict_base_update(double object, double source, int32_t source_tag, d
 double pyib_value_setitem(double container, int32_t tag, double key, int32_t key_tag, double value,
                           int32_t value_tag, int32_t *status, double *message) {
     *status = 0;
+    if (tag == PYIB_TAG_OBJECT) {
+        int32_t base_tag = 0;
+        double list = pyib_builtin_base(container, tag, &base_tag);
+        if (!isnan(list) && base_tag == PYIB_TAG_LIST) {
+            if (key_tag != PYIB_TAG_INT && key_tag != PYIB_TAG_BOOL) {
+                fail_type(status, message, "list indices must be integers or slices, not %s", key, key_tag);
+                return 0;
+            }
+            int32_t row = pyib_list_index(list);
+            double length = (double)pyib_list_lengths[row];
+            double position = key < 0 ? key + length : key;
+            if (position < 0 || position >= length) {
+                fail(status, message, -3, "list assignment index out of range");
+                return 0;
+            }
+            pyib_list_value_ptrs[row][(int32_t)position] = value;
+            pyib_list_tag_ptrs[row][(int32_t)position] = value_tag;
+            return 0;
+        }
+    }
     double base = tag == PYIB_TAG_OBJECT ? pyib_dict_base(container, tag) : NAN;
     if (tag == PYIB_TAG_DICT) base = container;
     if (isnan(base)) {

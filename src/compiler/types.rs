@@ -420,6 +420,10 @@ pub(crate) struct ClassInfo {
     /// ordinary objects whose hidden `$base` slot holds the dict, which every
     /// dict operation without a dunder of its own falls back to.
     pub(crate) dict_base: bool,
+    /// A subclass of `list`, the same way: `$base` holds the list.
+    pub(crate) list_base: bool,
+    /// A `dict_base` class whose base is `collections.OrderedDict`.
+    pub(crate) ordered_base: bool,
     /// Immutable field names in tuple element order; instances use TAG_TUPLE.
     pub(crate) native_tuple_fields: Option<Vec<String>>,
     /// Attributes live in the current OS thread's local-storage row.
@@ -771,6 +775,12 @@ pub(crate) struct CompilerState<'ctx> {
     /// The program imports `collections`: a dict miss asks the row's kind
     /// (`runtime/collections.c`) before raising KeyError.
     pub(crate) uses_collections: bool,
+    /// A comparison that branched on whether an operand is an array at run
+    /// time: the array side already stored its answer here and jumps to the
+    /// block, and the instruction loop stores the scalar answer and joins.
+    /// See the `Cmp` arm of `emit_inst`.
+    pub(crate) pending_compare_join:
+        Option<(inkwell::basic_block::BasicBlock<'ctx>, PointerValue<'ctx>, PointerValue<'ctx>)>,
     /// The program names attributes at run time or reads `__dict__`: every
     /// class has a `$dict` slot, and an attribute miss looks there.
     pub(crate) uses_dynamic_attributes: bool,

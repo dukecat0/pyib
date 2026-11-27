@@ -168,6 +168,13 @@ impl Symbols {
         self.module_refs.get(&qualify(module, name)).map(String::as_str)
     }
 
+    /// Whether the program can hold NumPy arrays at all -- the same test as
+    /// the emitter's `uses_arrays`. Only then can an untyped comparison be
+    /// elementwise.
+    pub fn uses_arrays(&self) -> bool {
+        self.known_modules.contains("numpy") || self.known_modules.contains("pyib_capi")
+    }
+
     pub fn is_module(&self, name: &str) -> bool {
         self.known_modules.contains(name)
     }

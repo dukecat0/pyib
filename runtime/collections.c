@@ -57,6 +57,9 @@ static void set_kind(double dict, int32_t kind) {
     kinds[id] = (int8_t)kind;
 }
 
+/* An OrderedDict subclass's base dict. */
+void pyib_dict_mark_ordered(double dict) { set_kind(dict, KIND_ORDERED); }
+
 static void fail(int32_t *status, double *message, int32_t kind, const char *text) {
     *status = kind;
     *message = pyib_str_new(text, (int32_t)strlen(text));
@@ -68,6 +71,24 @@ static void fill_from(double out, double src, int32_t tag, int32_t *status, doub
     if (tag == PYIB_TAG_DICT) { pyib_dict_update(out, src); return; }
     double pairs = pyib_dict_from(src, tag, status, message);
     if (*status == 0) pyib_dict_update(out, pairs);
+}
+
+/* `d.copy()`: a new dict with the same entries and, for a defaultdict,
+ * Counter or OrderedDict, the same kind and factory -- `Counter.copy()` is a
+ * Counter. */
+double pyib_dict_copy(double dict) {
+    double out = pyib_dict_new();
+    pyib_dict_update(out, dict);
+    int32_t from = pyib_dict_index(dict);
+    int32_t kind = kind_of_row(from);
+    if (kind != KIND_DICT) {
+        int32_t id = pyib_dict_index(out);
+        ensure(id);
+        kinds[id] = (int8_t)kind;
+        factories[id] = factories[from];
+        factory_tags[id] = factory_tags[from];
+    }
+    return out;
 }
 
 /* ------------------------------------------------------------ defaultdict */

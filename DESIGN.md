@@ -416,6 +416,40 @@ slot. A literal name (`getattr(obj, "x")`) lowers to an ordinary attribute
 access, so properties, methods and class attributes resolve as `obj.x` does. An
 attribute miss raises AttributeError, where it used to exit silently.
 
+#### `del c[k]`, `__setitem__` and `list.sort(key=...)`
+
+`del c[k]` lowers to `c.__delitem__(k)` (`DELETE_SUBSCR` in `lower.rs`; the
+source frontend emits the same opcode). A step-less `del c[a:b]` is
+`c[a:b] = []` instead. The emitter sends `__delitem__` to
+`pyib_value_delitem`, which deletes a list element (IndexError), a dict key
+(KeyError), goes through a dict or list subclass's base, or raises CPython's
+TypeError. When a class defines `__delitem__`, an instance calls it instead.
+`c[k] = v` dispatches to a class's `__setitem__` the same way
+(`emit_store_subscr`). The dispatch's miss arm, for a class without the
+dunder, takes the protocol (`pyib_value_setitem`, `pyib_value_delitem`), so a
+dict subclass that overrides `__setitem__` and calls `super().__setitem__`
+works, and a plain object raises "does not support item assignment".
+`tests/cases/del_subscript.py`.
+
+`key=obj.method` (`max(scores, key=scores.get)`, `key=self.score`) becomes
+`key=lambda v: obj.method(v)` in the bytecode frontend (`BoundMethodKeys` in
+`python_bridge.rs`): pyib has no bound-method values, and a lambda is a
+function value it does have. A module or builtin type on the left is left
+alone (`tests/cases/bound_method_key.py`). `round()` of a value whose type is
+unknown checks its operand at run time (`pyib_value_round_operand`): a number
+passes, a NumPy scalar becomes the Python number it holds, and anything else
+raises CPython's TypeError (`tests/cases/round_untyped.py`).
+
+`xs.sort(key=f, reverse=r)`, when no class defines `sort`, lowers to
+`xs[:] = sorted(xs, key=f, reverse=r)`: the same stable sort `sorted` uses,
+written back into the same list (`tests/cases/list_sort_key.py`).
+`list.copy()` is `pyib_list_copy`; `dict.copy()` is `pyib_dict_copy`, which
+keeps a defaultdict's, Counter's or OrderedDict's kind and factory, and
+`dict.clear()` empties the row in place (`tests/cases/dict_copy_clear.py`).
+On a value whose type is unknown, `copy()`/`clear()` branch on the tag
+between a list, a set and a dict. `dict.fromkeys(iterable, value=None)` on
+the `dict` class is `pyib_dict_fromkeys`.
+
 #### `dict` subclasses and `__getattr__`
 
 An instance of a `dict` subclass (`class BatchEncoding(dict)`) is an ordinary
@@ -432,13 +466,53 @@ What falls back to `$base` when the class defines no dunder for it:
 `__init__`, fill `$base`. When some class defines `__getattr__`, an attribute
 miss calls it (after `$dict`, in dynamic programs) instead of raising.
 
-Not yet: a dict subclass that also defines `__getitem__` alongside other
-classes' dict fallbacks, `OrderedDict` and the `collections` kinds as bases,
-and subclasses of `list` or `set`.
+A `list` subclass (`class Stack(list)`) is the same shape, with a list in
+`$base` (`pyib_list_base_init`). Indexing, item assignment and slicing (a
+slice is a plain list), `in`, `len`, truth, iteration, `==`, `+` and `*` (a
+plain list again), repr, `json.dumps`, `isinstance(x, list)` and the list
+methods reach it; `super().__init__(iterable)` and the constructor of a
+subclass without `__init__` fill it, and `super().append(x)`, `super().__repr__()`
+and the other `super()` calls a class can make on `list` or `dict` itself
+(`__getitem__`, `__setitem__`, `__len__`, `__contains__`, the methods) go to
+the base. A method name some class does define still reaches the base for
+the classes that do not: the dispatch's miss arm asks the base before
+stopping. When both a dict and a list subclass exist, a name both have
+(`pop`, `copy`, `clear`) picks by the base's tag at run time
+(`emit_builtin_base_method`). `tests/cases/list_subclass.py`.
+
+A subclass of `collections.OrderedDict` (`class ModelOutput(OrderedDict)`) is
+a dict subclass whose base row is marked ordered (`pyib_ordered_base_init`),
+so `move_to_end` and `popitem(last=)` work and repr is `Name({...})`, or
+`Name()` when empty (`tests/cases/ordered_dict_subclass.py`,
+`tests/cases/hf_model_output.py`).
+
+A class's `__contains__` answers `in` for its instances (`emit_contains_op`).
+The method dispatch's miss arm sends `__getitem__`, `__contains__` and
+`__len__` to the protocol, the same way it does `__setitem__` and
+`__delitem__`, so an instance of a class without the dunder still answers
+from its builtin base or raises CPython's TypeError.
+
+`OrderedDict`, `defaultdict` and `Counter` imported from `collections` and
+read outside call position are their class identities (`ClassRef
+$builtins:...`), so `isinstance(x, OrderedDict)` works, alone or in a tuple,
+and an OrderedDict subclass instance answers from its base row's kind
+(`tests/cases/isinstance_collections.py`).
+
+Not yet: `defaultdict` and `Counter` as bases, calling such an identity held
+in a variable (`factory = defaultdict; factory(list)`), the attribute
+spelling `collections.OrderedDict` as a value,
+`*=` on a list subclass (CPython repeats in place and keeps the class; pyib
+rebinds to a plain list -- `+=` does extend in place), and subclasses of `set`
+or `tuple`.
 
 Class-level containers (`SPECIAL_TOKENS = ["bos", "eos"]`) are lifted to rooted
 module globals by the bridge (`python_defaults.py`), like other non-constant
 class data.
+
+The three constructors take keyword entries (`OrderedDict(a=1)`,
+`Counter(x=2)`), stored after the positional source; a stdlib member whose
+keyword list holds `"**"` accepts any keyword
+(`tests/cases/collections_keywords.py`).
 
 `collections.defaultdict`, `Counter` and `OrderedDict` are dict rows with a
 kind beside them (`runtime/collections.c`): table, hashing, iteration and
@@ -1562,10 +1636,17 @@ array attributes (`.T`, `.shape`, `.dtype`, ...) and methods (`.reshape`,
 path. So does a slice, `x[a:b]`: an array takes the array view, where before
 it reached the list machinery and was sliced as a list row. A method name another builtin also has (`copy` is a set's too) checks the
 tag before using that builtin, so a wrong type stops with a message instead of
-reading another table. Comparisons are the exception: the lattice types an
-untyped comparison as a bool, so one that meets an array at run time stops with
-a message asking for an `np.array(...)` wrap. `tests/cases/untyped_arrays.py`
-covers each path. Iteration (`for v in x`, comprehensions, `list`, `sum`) and
+reading another table. Comparisons branch too. The lattice types an
+`==`/`!=`/ordering with an untyped operand `Top` rather than `Bool` in such a
+program, since the answer may be an array of bools, and the emitter tests the
+operand tags: an array goes to `pyib_value_array_compare`, which broadcasts a
+number, list or tuple as `np.equal` would, answers all-False/all-True for `==`/`!=`
+against anything else, and raises NumPy's TypeError for an ordering against a
+string or `None`. The scalar side is the ordinary comparison, and the two join
+after the instruction (`pending_compare_join`). An operand the lattice never
+reached still leaves a `Bool` result, so an array there stops with a message
+asking for an `np.array(...)` wrap. `tests/cases/untyped_arrays.py` and
+`tests/cases/numpy_untyped_compare.py` cover each path. Iteration (`for v in x`, comprehensions, `list`, `sum`) and
 `len` test the tag too in every program with arrays: an array walks its leading
 axis, NumPy scalars or row views, and `sum` adds ndarray elements with `+`.
 Before, the counted loop and `len` read the array id as a list id unless the
@@ -1606,7 +1687,10 @@ errors rather than accessing an absent axis.
 A ufunc's 0-D result is a NumPy scalar unless an ndarray is supplied as
 `out`. Scalars share typed 0-D descriptors internally, preserving dtype,
 shape, numeric operations and scalar `str`/`repr`. Integer indexing returns
-a typed scalar for a one-dimensional array and a view for higher ranks. Tuple
+a typed scalar for a one-dimensional array and a view for higher ranks.
+Indexing, slicing or assigning into a NumPy scalar raises what NumPy raises
+(IndexError "invalid index to scalar variable.", or the item-assignment
+TypeError) before the index is read (`tests/cases/numpy_scalar_index.py`). Tuple
 integer indices may select a scalar or a partial view; element assignment accepts
 Python or NumPy scalars. Row, fancy, and boolean-index assignment remain unsupported. Passing an output keeps its ndarray
 identity, including a 0-D output.
@@ -2587,10 +2671,6 @@ then library breadth and measured performance.
   with "an exception handler target is not a block leader" (the inlined
   comprehension's exception-table entry survives its pruned block). The
   source frontend and `FLAG = True` are unaffected.
-- Let comparisons on an untyped value that is an array at run time return the
-  array of bools. They stop with a message today, because the lattice types an
-  untyped comparison's result as a bool; doing this soundly needs a result tag
-  that admits both. Operators, attributes and methods already dispatch.
 - Make `np.linspace` reproduce NumPy's values exactly. `np.linspace(-30.0,
   30.0, 4001)` differs from NumPy in 2,126 of 4,001 elements (for example
   -27.99 where NumPy gives -27.990000000000002, and values near zero), which

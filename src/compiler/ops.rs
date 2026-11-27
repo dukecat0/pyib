@@ -821,6 +821,27 @@ fn emit_binary_op_operands<'ctx>(
             state.builder.build_unconditional_branch(fallback_bb).map_err(builder_error)?;
             state.builder.position_at_end(fallback_bb);
         }
+        // `x += y` on a list subclass instance extends its base in place and
+        // stays the instance (`list.__iadd__`).
+        if symbol == "+=" && state.classes.values().any(|info| info.list_base)
+            && known_tag_of(lhs).is_none_or(|t| t == TAG_OBJECT)
+        {
+            let base_tag = state.builder.build_call(state.rt.get("pyib_builtin_base_tag"), &[
+                lhs.runtime.payload().into(), lhs.runtime.tag().into(),
+            ], "iadd_base_tag").map_err(builder_error)?.try_as_basic_value().basic()
+                .ok_or("pyib_builtin_base_tag returned void")?.into_int_value();
+            let is_list = state.builder.build_int_compare(inkwell::IntPredicate::EQ, base_tag,
+                tag_const(state, TAG_LIST), "iadd_list_base").map_err(builder_error)?;
+            let base_bb = state.context.append_basic_block(function, "inplace_list_base");
+            let rest_bb = state.context.append_basic_block(function, "inplace_not_list_base");
+            state.builder.build_conditional_branch(is_list, base_bb, rest_bb).map_err(builder_error)?;
+            state.builder.position_at_end(base_bb);
+            let value = emit_protocol_binary_fallback(state, unit, lhs.runtime, rhs.runtime, "+=")?;
+            state.builder.build_store(payload, value.payload()).map_err(builder_error)?;
+            state.builder.build_store(tag, value.tag()).map_err(builder_error)?;
+            state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
+            state.builder.position_at_end(rest_bb);
+        }
         push_value_info(state, unit, lhs)?;
         push_value_info(state, unit, rhs)?;
         emit_binary_op(state, unit, instruction, symbol.trim_end_matches('='))?;
@@ -1101,6 +1122,14 @@ fn emit_operator_dunder<'ctx>(
         state.builder.position_at_end(hit_bb);
         match forward {
             OperandSide::Dunder(name) => arm(state, unit, name, lhs, rhs)?,
+            _ if list_base_operand(state, symbol) => {
+                // A list subclass instance concatenates or repeats as its base
+                // list; anything else still raises in the protocol.
+                let value = emit_protocol_binary_fallback(state, unit, lhs.runtime, rhs.runtime, symbol)?;
+                state.builder.build_store(value_ptr, value.payload()).map_err(builder_error)?;
+                state.builder.build_store(tag_ptr, value.tag()).map_err(builder_error)?;
+                state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+            }
             _ => emit_operand_refusal(state, unit, symbol, lhs.runtime, rhs.runtime)?,
         }
         state.builder.position_at_end(next_bb);
@@ -1124,6 +1153,14 @@ fn emit_operator_dunder<'ctx>(
         state.builder.position_at_end(hit_bb);
         match reflected {
             OperandSide::Dunder(name) => arm(state, unit, name, rhs, lhs)?,
+            _ if list_base_operand(state, symbol) => {
+                // A list subclass instance concatenates or repeats as its base
+                // list; anything else still raises in the protocol.
+                let value = emit_protocol_binary_fallback(state, unit, lhs.runtime, rhs.runtime, symbol)?;
+                state.builder.build_store(value_ptr, value.payload()).map_err(builder_error)?;
+                state.builder.build_store(tag_ptr, value.tag()).map_err(builder_error)?;
+                state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+            }
             _ => emit_operand_refusal(state, unit, symbol, lhs.runtime, rhs.runtime)?,
         }
     } else {
@@ -1172,6 +1209,12 @@ fn emit_operator_dunder<'ctx>(
 
 /// An instance reached an operator no class in this program overloads:
 /// CPython's `TypeError: unsupported operand type(s) for +: 'A' and 'B'`,
+/// Whether `a <symbol> b` on an instance with no dunder may be a list
+/// subclass's `+` or `*`, which `pyib_value_binary_fallback` answers.
+fn list_base_operand(state: &CompilerState<'_>, symbol: &str) -> bool {
+    matches!(symbol, "+" | "*") && state.classes.values().any(|info| info.list_base)
+}
+
 /// raised through the protocol, which names both classes.
 fn emit_operand_refusal<'ctx>(
     state: &mut CompilerState<'ctx>,
@@ -2085,6 +2128,61 @@ pub(crate) fn emit_contains_op<'ctx>(
     let container = pop_value_info(state, unit)?;
     let needle = pop_value(state, unit)?;
 
+    // A class here defines `__contains__`: an instance asks it (a class that
+    // does not falls to the protocol in the dispatch's miss arm).
+    let known = container.known_tag.or_else(|| container.runtime.tag().get_zero_extended_constant());
+    let membership = if !state.member_implementations("__contains__", false).is_empty()
+        && known.is_none_or(|tag| tag == TAG_OBJECT)
+    {
+        let ask = |state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>| -> Result<RuntimeValue<'ctx>, String> {
+            push_value(state, unit, container.runtime)?;
+            let argument = StackValueInfo {
+                runtime: needle, known_tag: needle.tag().get_zero_extended_constant(), known_string_id: None,
+                known_argparser_id: None, known_global_name: None,
+            };
+            emit_method_call(state, unit, instruction, "__contains__", &[argument], None, None)?;
+            let answer = pop_value_info(state, unit)?;
+            emit_propagation_check(state, unit, instruction)?;
+            let bit = emit_truthy(state, unit, answer)?;
+            let value = state.builder.build_unsigned_int_to_float(bit, state.f64_type, "contains_dunder_bit")
+                .map_err(builder_error)?;
+            Ok(RuntimeValue::new(value, tag_const(state, TAG_BOOL)))
+        };
+        let answer = if known == Some(TAG_OBJECT) {
+            ask(state, unit)?
+        } else {
+            let is_object = emit_tag_in(state, container.runtime.tag(), &[TAG_OBJECT])?;
+            emit_branch_value(state, unit, is_object, ask, |state, unit| {
+                let bit = emit_contains_membership(state, unit, instruction, container, needle)?;
+                let value = state.builder.build_unsigned_int_to_float(bit, state.f64_type, "contains_bit")
+                    .map_err(builder_error)?;
+                Ok(RuntimeValue::new(value, tag_const(state, TAG_BOOL)))
+            })?
+        };
+        state.builder.build_float_compare(FloatPredicate::ONE, answer.payload(), state.f64_type.const_zero(), "contains_answer")
+            .map_err(builder_error)?
+    } else {
+        emit_contains_membership(state, unit, instruction, container, needle)?
+    };
+    let result_bit = if negate {
+        state
+            .builder
+            .build_not(membership, "not_in")
+            .map_err(builder_error)?
+    } else {
+        membership
+    };
+    emit_contains_result(state, unit, result_bit)
+}
+
+/// `needle in container` without a class's `__contains__`, as an `i1`.
+fn emit_contains_membership<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    container: StackValueInfo<'ctx>,
+    needle: RuntimeValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
     let membership = match container
         .known_tag
         .or_else(|| container.runtime.tag().get_zero_extended_constant())
@@ -2144,15 +2242,15 @@ pub(crate) fn emit_contains_op<'ctx>(
             emit_contains_dynamic(state, unit, instruction, container.runtime, needle)?
         }
     };
+    Ok(membership)
+}
 
-    let result_bit = if negate {
-        state
-            .builder
-            .build_not(membership, "not_in")
-            .map_err(builder_error)?
-    } else {
-        membership
-    };
+/// Push the answer of a membership test.
+fn emit_contains_result<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    result_bit: IntValue<'ctx>,
+) -> Result<(), String> {
     let result = state
         .builder
         .build_unsigned_int_to_float(result_bit, state.f64_type, "contains_f64")
@@ -2836,6 +2934,7 @@ pub(crate) fn emit_truthy<'ctx>(
                     .build_not(both_zero, "truthy_complex")
                     .map_err(builder_error)
             }
+            TAG_OBJECT if has_builtin_base_classes(state) => emit_object_base_truth(state, value.runtime),
             _ => Ok(bool_type.const_int(1, false)),
         };
     }
@@ -3016,6 +3115,16 @@ pub(crate) fn emit_truthy<'ctx>(
         rest_bb = miss_bb;
     }
 
+    // A dict or list subclass instance is false when its base is empty.
+    if has_builtin_base_classes(state) {
+        state.builder.position_at_end(rest_bb);
+        let (object_bb, miss_bb) = next_check(state, &[TAG_OBJECT], "object_base")?;
+        state.builder.position_at_end(object_bb);
+        let truth = emit_object_base_truth(state, value.runtime)?;
+        store_and_join!(state, truth);
+        rest_bb = miss_bb;
+    }
+
     // Instances, exceptions, slices: no emptiness to test, always true.
     state.builder.position_at_end(rest_bb);
     store_and_join!(state, bool_type.const_int(1, false));
@@ -3028,6 +3137,21 @@ pub(crate) fn emit_truthy<'ctx>(
         .into_int_value())
 }
 
+
+/// Whether some class here subclasses `dict` or `list`, whose instances take
+/// their truth from the base.
+fn has_builtin_base_classes(state: &CompilerState<'_>) -> bool {
+    state.classes.values().any(|info| info.dict_base || info.list_base)
+}
+
+/// An instance's truth: its base's emptiness for a dict or list subclass,
+/// true for any other instance.
+fn emit_object_base_truth<'ctx>(state: &CompilerState<'ctx>, value: RuntimeValue<'ctx>) -> Result<IntValue<'ctx>, String> {
+    let truth = state.builder.build_call(state.rt.get("pyib_object_base_truth"), &[value.payload().into()], "object_base_truth")
+        .map_err(builder_error)?.try_as_basic_value().basic().ok_or("pyib_object_base_truth returned void")?.into_float_value();
+    state.builder.build_float_compare(FloatPredicate::ONE, truth, state.f64_type.const_zero(), "object_base_truthy")
+        .map_err(builder_error)
+}
 
 fn emit_bigint_truthy<'ctx>(state: &CompilerState<'ctx>, value: RuntimeValue<'ctx>) -> Result<IntValue<'ctx>, String> {
     state.builder.build_call(state.rt.get("pyib_bigint_truthy"), &[value.payload().into()], "bigint_truthy")

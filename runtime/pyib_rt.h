@@ -693,6 +693,15 @@ double pyib_object_hasattr(double value, int32_t tag, double name, int32_t name_
 double pyib_object_dict(double value, int32_t tag, int32_t *status, double *message);
 void pyib_object_note_slot(double object, int32_t at);
 double pyib_dict_base(double value, int32_t tag);
+double pyib_builtin_base(double value, int32_t tag, int32_t *base_tag);
+void pyib_list_base_init(double object);
+double pyib_object_base_truth(double object);
+int32_t pyib_builtin_base_tag(double value, int32_t tag);
+double pyib_value_round_operand(double value, int32_t tag, int32_t *out_tag, int32_t *status, double *message);
+double pyib_value_delitem(double container, int32_t tag, double key, int32_t key_tag, int32_t *status, double *message);
+double pyib_builtin_base_or_self(double value, int32_t tag, int32_t *out_tag);
+double pyib_list_base_update(double object, double source, int32_t source_tag, int32_t *status, double *message);
+double pyib_list_base_for(double value, int32_t tag, double name, int32_t *status, double *message);
 void pyib_dict_base_init(double object);
 double pyib_dict_base_update(double object, double source, int32_t source_tag, double keywords,
                              int32_t keywords_tag, int32_t *status, double *message);
@@ -1209,6 +1218,11 @@ void pyib_ordereddict_move_to_end(double dict, double key, int32_t key_tag, doub
                                   int32_t *status, double *message);
 double pyib_dict_popitem(double dict, double last, int32_t *status, double *message);
 double pyib_dict_class(double dict);
+double pyib_dict_copy(double dict);
+void pyib_dict_mark_ordered(double dict);
+void pyib_ordered_base_init(double object);
+void pyib_dict_clear(double dict);
+double pyib_dict_fromkeys(double items, double value, int32_t tag);
 int32_t pyib_dict_repr_frame(double dict, const char **open, const char **close,
                              double *factory, int32_t *factory_tag);
 int32_t *pyib_dict_repr_order(double dict);

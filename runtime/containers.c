@@ -1445,10 +1445,9 @@ void pyib_list_extend(double list, double source) {
  * makes `[1] + (2,)`-shaped mistakes the emitter's business rather than ours.
  * One reservation covers both inputs; neither input's buffer is touched. */
 double pyib_list_iadd(double a, double b, int32_t tag) {
-    if (tag != PYIB_TAG_LIST && tag != PYIB_TAG_TUPLE) {
-        fprintf(stderr, "pyib: list += iterable: this iterable type is not supported\n");
-        exit(1);
-    }
+    /* A list subclass instance, a str, a set, a dict or a range: their
+     * elements as a list (`pyib_iterable_to_list` traps on the rest). */
+    if (tag != PYIB_TAG_LIST && tag != PYIB_TAG_TUPLE) b = pyib_iterable_to_list(b, tag);
     pyib_list_extend(a, b);
     return a;
 }
@@ -1840,6 +1839,26 @@ void pyib_dict_remove_at(double id_value, int32_t index) {
     }
     pyib_dict_lengths[id] = length - 1;
     dict_rebuild_index(id, length - 1);
+}
+
+/* `dict.fromkeys(items, value)`: every key mapped to the same value, later
+ * duplicates keeping the first position. `items` is a list. */
+double pyib_dict_fromkeys(double items, double value, int32_t tag) {
+    double out = pyib_dict_new();
+    int32_t row = pyib_list_index(items);
+    int32_t count = pyib_list_lengths[row];
+    for (int32_t i = 0; i < count; i++) {
+        row = pyib_list_index(items);
+        pyib_dict_store(out, pyib_list_value_ptrs[row][i], pyib_list_tag_ptrs[row][i], value, tag);
+    }
+    return out;
+}
+
+/* `d.clear()`: no entries, and an index that knows it. */
+void pyib_dict_clear(double id_value) {
+    int32_t id = pyib_dict_index(id_value);
+    pyib_dict_lengths[id] = 0;
+    dict_rebuild_index(id, 0);
 }
 
 /* `.keys()` / `.values()` as a fresh list, in insertion order -- which is what

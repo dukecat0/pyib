@@ -133,6 +133,9 @@ double pyib_numpy_index_parts(double id, int32_t id_tag, int32_t count, const ui
                               const double *values, const int32_t *tags);
 void pyib_numpy_scalar_set(double id, double index, int32_t tag, double value, int32_t value_tag);
 double pyib_numpy_binop_scalar(double array, double value, int32_t tag, int32_t op, bool left);
+void pyib_numpy_scalar_index_check(double id, bool store, int32_t *status, double *message);
+double pyib_value_array_compare(double left, int32_t left_tag, double right, int32_t right_tag,
+                                int32_t op, int32_t *status, double *message);
 int32_t pyib_array_scalar_text(double id, bool repr, char *out, int32_t cap);
 bool pyib_array_is_scalar(double id);
 

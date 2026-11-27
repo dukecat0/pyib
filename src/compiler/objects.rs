@@ -221,6 +221,14 @@ pub(crate) fn allocate_object<'ctx>(
         state.builder.build_call(state.rt.get("pyib_dict_base_init"), &[object.into()], "")
             .map_err(builder_error)?;
     }
+    if state.classes.values().any(|info| info.index == class_index && info.ordered_base) {
+        state.builder.build_call(state.rt.get("pyib_ordered_base_init"), &[object.into()], "")
+            .map_err(builder_error)?;
+    }
+    if state.classes.values().any(|info| info.index == class_index && info.list_base) {
+        state.builder.build_call(state.rt.get("pyib_list_base_init"), &[object.into()], "")
+            .map_err(builder_error)?;
+    }
     Ok(object)
 }
 
@@ -1437,6 +1445,15 @@ pub(crate) fn emit_instantiate<'ctx>(
             emit_attribute_call(state, unit, "pyib_dict_base_update", &[
                 object.payload().into(), source.payload().into(), source.tag().into(),
                 mapping.payload().into(), mapping.tag().into(),
+            ])?;
+        }
+        // A list subclass without `__init__` is `list(iterable)`.
+        None if !args.is_empty() && info.list_base => {
+            if args.len() > 1 || kw_names.is_some_and(|names| !names.is_empty()) {
+                return Err(error_at(instruction, format!("list subclass '{class_name}' takes at most one positional argument")));
+            }
+            emit_attribute_call(state, unit, "pyib_list_base_update", &[
+                object.payload().into(), args[0].runtime.payload().into(), args[0].runtime.tag().into(),
             ])?;
         }
         None if !args.is_empty() => {
@@ -3237,10 +3254,68 @@ pub(crate) fn emit_method_call<'ctx>(
     // to go on, which is the failure mode the whole list is ordered against: a
     // message naming the member costs a line of rodata and is the difference
     // between a diagnosis and a guess.
-    emit_trap(
-        state,
-        &format!("pyib: this object has no '{name}' taking these arguments"),
-    )?;
+    // A list or dict subclass whose class does not define the method: the
+    // method of its base, as in CPython (`pyib_list_base_for` raises
+    // AttributeError for an instance with no such base).
+    let base_kinds = if binding == MemberBinding::Instance && kw_names.is_none_or(|names| names.is_empty()) {
+        builtin_base_method_kinds(state, name)
+    } else {
+        None
+    };
+    // `obj[k] = v` / `del obj[k]` on an instance whose class has no such
+    // dunder: the runtime protocol, which takes a dict or list base or raises
+    // CPython's TypeError.
+    // The reads: `obj[k]`, `k in obj` and `len(obj)` go to the protocol too,
+    // which answers from a builtin base or raises CPython's TypeError.
+    let read_protocol = match (name, args.len()) {
+        ("__getitem__", 1) => Some("getitem"),
+        ("__contains__", 1) => Some("contains"),
+        ("__len__", 0) => Some("len"),
+        _ => None,
+    };
+    if let Some(kind) = read_protocol {
+        let result = match kind {
+            "getitem" => emit_protocol_getitem(state, unit, receiver, args[0].runtime)?,
+            "contains" => {
+                emit_protocol_contains_check(state, unit, receiver, args[0].runtime)?;
+                let found = emit_protocol_contains(state, unit, receiver, args[0].runtime)?;
+                let value = state.builder.build_unsigned_int_to_float(found, state.f64_type, "miss_contains")
+                    .map_err(builder_error)?;
+                RuntimeValue::new(value, tag_const(state, TAG_BOOL))
+            }
+            _ => {
+                let length = emit_protocol_call(state, unit, "pyib_value_len", receiver)?;
+                RuntimeValue::new(length, tag_const(state, TAG_INT))
+            }
+        };
+        state.builder.build_store(result_ptr, result.payload()).map_err(builder_error)?;
+        state.builder.build_store(result_tag_ptr, result.tag()).map_err(builder_error)?;
+        state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+    } else if matches!(name, "__setitem__" | "__delitem__") && args.len() == 2 - usize::from(name == "__delitem__") {
+        let helper = if name == "__setitem__" { "pyib_value_setitem" } else { "pyib_value_delitem" };
+        let mut call_args: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> = vec![
+            receiver.payload().into(), receiver.tag().into(),
+        ];
+        for arg in args {
+            call_args.push(arg.runtime.payload().into());
+            call_args.push(arg.runtime.tag().into());
+        }
+        emit_attribute_call(state, unit, helper, &call_args)?;
+        let none = none_value(state);
+        state.builder.build_store(result_ptr, none.payload()).map_err(builder_error)?;
+        state.builder.build_store(result_tag_ptr, none.tag()).map_err(builder_error)?;
+        state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+    } else if let Some(kinds) = base_kinds {
+        let result = emit_builtin_base_method(state, unit, instruction, receiver, name, args.to_vec(), kinds)?;
+        state.builder.build_store(result_ptr, result.payload()).map_err(builder_error)?;
+        state.builder.build_store(result_tag_ptr, result.tag()).map_err(builder_error)?;
+        state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+    } else {
+        emit_trap(
+            state,
+            &format!("pyib: this object has no '{name}' taking these arguments"),
+        )?;
+    }
 
     state.builder.position_at_end(after_bb);
     let value = state

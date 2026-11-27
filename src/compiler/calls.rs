@@ -1100,6 +1100,51 @@ pub(crate) fn emit_store_subscr<'ctx>(
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
 ) -> Result<(), String> {
+    // `obj[k] = v` where some class here defines `__setitem__`: an instance
+    // calls it (one whose class does not falls to the protocol in the
+    // dispatch's miss arm); anything else is the ordinary store.
+    if state.uses_objects() && state.is_method_name("__setitem__") {
+        let index_info = pop_value_info(state, unit)?;
+        let container = pop_value_info(state, unit)?;
+        let value = pop_value(state, unit)?;
+        let known = container.known_tag.or_else(|| container.runtime.tag().get_zero_extended_constant());
+        if known.is_none_or(|tag| tag == TAG_OBJECT) {
+            let value_info = StackValueInfo {
+                runtime: value, known_tag: value.tag().get_zero_extended_constant(), known_string_id: None,
+                known_argparser_id: None, known_global_name: None,
+            };
+            let dunder = |state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>| -> Result<RuntimeValue<'ctx>, String> {
+                push_value(state, unit, container.runtime)?;
+                emit_method_call(state, unit, instruction, "__setitem__", &[index_info, value_info], None, None)?;
+                pop_value(state, unit)
+            };
+            if known == Some(TAG_OBJECT) {
+                dunder(state, unit)?;
+                return Ok(());
+            }
+            let is_object = emit_tag_in(state, container.runtime.tag(), &[TAG_OBJECT])?;
+            emit_branch_value(state, unit, is_object, dunder, |state, unit| {
+                push_value(state, unit, value)?;
+                push_value_info(state, unit, container)?;
+                push_value_info(state, unit, index_info)?;
+                emit_plain_store_subscr(state, unit, instruction)?;
+                Ok(none_value(state))
+            })?;
+            return Ok(());
+        }
+        push_value(state, unit, value)?;
+        push_value_info(state, unit, container)?;
+        push_value_info(state, unit, index_info)?;
+    }
+    emit_plain_store_subscr(state, unit, instruction)
+}
+
+/// `container[index] = value` without a class's `__setitem__`.
+fn emit_plain_store_subscr<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+) -> Result<(), String> {
     let index_info = pop_value_info(state, unit)?;
     let index = index_info.runtime;
     let container = pop_value_info(state, unit)?;
@@ -1406,6 +1451,25 @@ pub(crate) fn emit_list_method<'ctx>(
             let source = emit_iterable_as_list(state, unit, args[0])?;
             emit_list_extend_method(state, unit, receiver, source)?;
             push_number(state, unit, state.f64_type.const_float(0.0))
+        }
+        // A shallow copy: a new list of the same elements.
+        "copy" => {
+            if !args.is_empty() {
+                return Err(error_at(instruction, "copy expects no arguments"));
+            }
+            let copy = state
+                .builder
+                .build_call(
+                    state.rt.get("pyib_list_copy"),
+                    &[receiver.payload().into(), state.context.bool_type().const_zero().into()],
+                    "list_copy",
+                )
+                .map_err(builder_error)?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| "pyib_list_copy returned void".to_owned())?
+                .into_float_value();
+            push_value(state, unit, RuntimeValue::new(copy, tag_const(state, TAG_LIST)))
         }
         _ => Err(error_at(
             instruction,

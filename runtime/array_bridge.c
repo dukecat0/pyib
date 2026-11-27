@@ -1036,3 +1036,90 @@ double pyib_array_tolist(double id, int32_t *out_tag) {
     *out_tag = PYIB_TAG_LIST;
     return tolist_level(id, 0, ndim, &flat, tag);
 }
+
+/* `x == y` (and the orderings) where the compiler could not tell whether an
+ * operand is an array, taken when one turns out to be. A number, a list or a
+ * tuple broadcasts the way the typed path does; anything else is not a
+ * numeric operand, so `==`/`!=` answer elementwise all-False/all-True (NumPy's
+ * object comparison) and an ordering is a TypeError with NumPy's text. The
+ * status protocol is `pyib_bytes_from`'s: -2 with `*message` set. */
+static const char *dtype_class_name(int32_t dtype) {
+    switch (dtype) {
+    case PYIB_DTYPE_F64: return "Float64DType";
+    case PYIB_DTYPE_I64: return "Int64DType";
+    case PYIB_DTYPE_BOOL: return "BoolDType";
+    case PYIB_DTYPE_F16: return "Float16DType";
+    case PYIB_DTYPE_I8: return "Int8DType";
+    case PYIB_DTYPE_F32: return "Float32DType";
+    default: return "ObjectDType";
+    }
+}
+static const char *dtype_element_name(int32_t dtype) {
+    switch (dtype) {
+    case PYIB_DTYPE_I64: case PYIB_DTYPE_I8: return "int";
+    case PYIB_DTYPE_BOOL: return "bool";
+    default: return "float";
+    }
+}
+double pyib_value_array_compare(double left, int32_t left_tag, double right, int32_t right_tag,
+                                int32_t op, int32_t *status, double *message) {
+    *status = 0;
+    bool array_left = left_tag == PYIB_TAG_ARRAY;
+    int32_t other_tag = array_left ? right_tag : left_tag;
+    if (other_tag == PYIB_TAG_ARRAY || other_tag == PYIB_TAG_INT || other_tag == PYIB_TAG_FLOAT ||
+        other_tag == PYIB_TAG_BOOL || other_tag == PYIB_TAG_LIST || other_tag == PYIB_TAG_TUPLE)
+        return pyib_numpy_binary(left, left_tag, right, right_tag, op, 0, PYIB_TAG_NONE, 1, PYIB_TAG_BOOL);
+    double array = array_left ? left : right;
+    if (op == PYIB_OP_EQ || op == PYIB_OP_NE) {
+        /* Any bool array of the right shape, then a comparison against False
+         * that every element answers the same way. */
+        double flags = pyib_array_cast(array, PYIB_DTYPE_BOOL);
+        double result = pyib_numpy_binop_scalar(flags, 0, PYIB_TAG_BOOL,
+                                                op == PYIB_OP_EQ ? PYIB_OP_LT : PYIB_OP_GE, false);
+        pyib_array_release(flags);
+        return result;
+    }
+    /* NumPy reports the array's side first, so the operator flips when the
+     * array was on the right. */
+    if (!array_left) {
+        if (op == PYIB_OP_LT) op = PYIB_OP_GT;
+        else if (op == PYIB_OP_GT) op = PYIB_OP_LT;
+        else if (op == PYIB_OP_LE) op = PYIB_OP_GE;
+        else if (op == PYIB_OP_GE) op = PYIB_OP_LE;
+    }
+    int32_t dtype = pyib_array_dtype(array);
+    char text[256];
+    if (other_tag == PYIB_TAG_STRING) {
+        static const char *const ufuncs[] = {"less", "less_equal", "greater", "greater_equal"};
+        snprintf(text, sizeof text,
+                 "ufunc '%s' did not contain a loop with signature matching types "
+                 "(<class 'numpy.dtypes.%s'>, <class 'numpy.dtypes.StrDType'>) -> None",
+                 ufuncs[op - PYIB_OP_LT], dtype_class_name(dtype));
+    } else {
+        static const char *const symbols[] = {"<", "<=", ">", ">="};
+        snprintf(text, sizeof text, "'%s' not supported between instances of '%s' and '%s'",
+                 symbols[op - PYIB_OP_LT], dtype_element_name(dtype),
+                 pyib_type_name(array_left ? right : left, other_tag));
+    }
+    *status = -2;
+    *message = pyib_str_new(text, (int32_t)strlen(text));
+    return 0;
+}
+
+/* `s[i]`, `s[a:b]` or `s[i] = v` on a NumPy scalar (`a[0]`, `a.sum()`): NumPy
+ * refuses both before looking at the index. `store` picks the assignment's
+ * TypeError over the read's IndexError. Status as `pyib_bytes_from`. */
+void pyib_numpy_scalar_index_check(double id, bool store, int32_t *status, double *message) {
+    *status = 0;
+    if (!pyib_array_is_scalar(id)) return;
+    char text[96];
+    if (store) {
+        snprintf(text, sizeof text, "'%s' object does not support item assignment",
+                 pyib_type_name(id, PYIB_TAG_ARRAY));
+        *status = -2;
+    } else {
+        snprintf(text, sizeof text, "invalid index to scalar variable.");
+        *status = -3;
+    }
+    *message = pyib_str_new(text, (int32_t)strlen(text));
+}

@@ -688,6 +688,11 @@ static void out_value(json_out *o, double value, int32_t tag) {
     case PYIB_TAG_DICT: out_dict(o, value); return;
     case PYIB_TAG_OBJECT:
         if (!isnan(pyib_dict_base(value, tag))) { out_dict(o, pyib_dict_base(value, tag)); return; }
+        {
+            int32_t base_tag = 0;
+            double base = pyib_builtin_base(value, tag, &base_tag);
+            if (!isnan(base) && base_tag == PYIB_TAG_LIST) { out_list(o, base); return; }
+        }
         /* fall through */
     default: {
         char text[160];

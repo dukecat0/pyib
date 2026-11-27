@@ -11,6 +11,7 @@
 
 #include "pyib_rt.h"
 
+#include <math.h>
 #include <string.h>
 static const int32_t *exception_state;
 void pyib_register_exception_state(const int32_t *state) { exception_state = state; }
@@ -115,8 +116,22 @@ bool pyib_deep_equal(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag) {
      * string or any other Python value. */
     if (lhs_tag == rhs_tag && lhs == rhs) return true;
     if (pyib_object_eq != NULL) {
-        if (lhs_tag == PYIB_TAG_OBJECT) return pyib_object_eq(lhs, rhs, rhs_tag);
-        if (rhs_tag == PYIB_TAG_OBJECT) return pyib_object_eq(rhs, lhs, lhs_tag);
+        if (lhs_tag == PYIB_TAG_OBJECT && pyib_object_eq(lhs, rhs, rhs_tag)) return true;
+        if (rhs_tag == PYIB_TAG_OBJECT && lhs_tag != PYIB_TAG_OBJECT && pyib_object_eq(rhs, lhs, lhs_tag)) return true;
+    }
+    /* A dict or list subclass instance compares as its base (`dict.__eq__`,
+     * `list.__eq__`), after the class's own `__eq__` had its say. */
+    if (lhs_tag == PYIB_TAG_OBJECT || rhs_tag == PYIB_TAG_OBJECT) {
+        int32_t base_tag = 0;
+        if (lhs_tag == PYIB_TAG_OBJECT) {
+            double base = pyib_builtin_base(lhs, lhs_tag, &base_tag);
+            if (!isnan(base)) return pyib_deep_equal(base, base_tag, rhs, rhs_tag);
+        }
+        if (rhs_tag == PYIB_TAG_OBJECT) {
+            double base = pyib_builtin_base(rhs, rhs_tag, &base_tag);
+            if (!isnan(base)) return pyib_deep_equal(lhs, lhs_tag, base, base_tag);
+        }
+        return false;
     }
     if (lhs_tag != rhs_tag) return false;
 

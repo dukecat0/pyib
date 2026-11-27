@@ -18,6 +18,10 @@ pub(crate) fn check_builtin_subclassing(
     }
     let mut string_classes = HashSet::new();
     let mut dict_classes: HashSet<String> = HashSet::new();
+    let mut list_classes: HashSet<String> = HashSet::new();
+    // `class ModelOutput(OrderedDict)`: dict-backed, with the base dict an
+    // OrderedDict row (kind, repr), when the name is collections'.
+    let mut ordered_classes: HashSet<String> = HashSet::new();
     let scalar_rebindings: HashSet<_> = units.iter().filter(|unit| unit.is_module_body)
         .flat_map(|unit| unit.instructions.iter().filter_map(|i| {
             if !matches!(i.opname.as_str(), "STORE_NAME" | "STORE_GLOBAL") { return None; }
@@ -94,6 +98,18 @@ pub(crate) fn check_builtin_subclassing(
                 if base_count == 1 && bases[0] == "dict" && !classes.contains_key(&qualify(&unit.module, "dict")) {
                     dict_classes.insert(name.clone());
                 }
+                let imports_ordered = unit.instructions.iter().any(|i| i.opname == "IMPORT_FROM"
+                    && extract_name(i).as_deref() == Some("OrderedDict"));
+                if base_count == 1
+                    && (bases[0] == "collections.OrderedDict" || (bases[0] == "OrderedDict" && imports_ordered))
+                    && !classes.contains_key(&qualify(&unit.module, "OrderedDict"))
+                {
+                    dict_classes.insert(name.clone());
+                    ordered_classes.insert(name.clone());
+                }
+                if base_count == 1 && bases[0] == "list" && !classes.contains_key(&qualify(&unit.module, "list")) {
+                    list_classes.insert(name.clone());
+                }
                 for (index, base) in bases.into_iter().enumerate() {
                     if scalar_aliases.contains(&qualify(&unit.module, &base))
                         && !classes.contains_key(&qualify(&unit.module, &base))
@@ -141,6 +157,30 @@ pub(crate) fn check_builtin_subclassing(
     for name in &dict_classes {
         if let Some(info) = classes.get_mut(name) {
             info.dict_base = true;
+        }
+    }
+    loop {
+        let inherited: Vec<_> = classes.iter().filter(|(name, info)| {
+            !ordered_classes.contains(*name) && info.bases.iter().any(|base| ordered_classes.contains(base))
+        }).map(|(name, _)| name.clone()).collect();
+        if inherited.is_empty() { break; }
+        ordered_classes.extend(inherited);
+    }
+    for name in &ordered_classes {
+        if let Some(info) = classes.get_mut(name) {
+            info.ordered_base = true;
+        }
+    }
+    loop {
+        let inherited: Vec<_> = classes.iter().filter(|(name, info)| {
+            !list_classes.contains(*name) && info.bases.iter().any(|base| list_classes.contains(base))
+        }).map(|(name, _)| name.clone()).collect();
+        if inherited.is_empty() { break; }
+        list_classes.extend(inherited);
+    }
+    for name in &list_classes {
+        if let Some(info) = classes.get_mut(name) {
+            info.list_base = true;
         }
     }
     for name in string_classes {

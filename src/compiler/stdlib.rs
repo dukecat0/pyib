@@ -788,14 +788,17 @@ fn build_registry() -> Vec<StdlibModule> {
             vec![
                 function("defaultdict", Arity::Between(0, 2), TAG_DICT,
                     super::collections_builtins::emit_defaultdict)
+                    .keywords(&["**"])
                     .with_lists()
                     .with_dicts(),
                 function("Counter", Arity::Between(0, 1), TAG_DICT,
                     super::collections_builtins::emit_counter)
+                    .keywords(&["**"])
                     .with_lists()
                     .with_dicts(),
                 function("OrderedDict", Arity::Between(0, 1), TAG_DICT,
                     super::collections_builtins::emit_ordereddict)
+                    .keywords(&["**"])
                     .with_lists()
                     .with_dicts(),
             ],
@@ -2021,7 +2024,7 @@ pub(crate) fn emit_builtin_call<'ctx>(
     }
     if let Some(unknown) = names
         .iter()
-        .find(|keyword| !found.keywords.contains(&keyword.as_str()))
+        .find(|keyword| !found.keywords.contains(&"**") && !found.keywords.contains(&keyword.as_str()))
     {
         return Err(error_at(
             instruction,
@@ -2070,7 +2073,7 @@ pub(crate) fn check_member(
     }
     if let Some(unknown) = kwnames
         .iter()
-        .find(|keyword| !found.keywords.contains(&keyword.as_str()))
+        .find(|keyword| !found.keywords.contains(&"**") && !found.keywords.contains(&keyword.as_str()))
     {
         return Err(format!("{qualified}() has no '{unknown}' keyword"));
     }
