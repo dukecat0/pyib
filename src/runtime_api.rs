@@ -390,6 +390,8 @@ runtime_api! {
     fn pyib_tuple_truth_of(value: F64) -> F64;
     fn pyib_register_object_eq(dispatch: Ptr) -> Void;
     fn pyib_register_object_hash_check(dispatch: Ptr) -> Void;
+    fn pyib_register_object_hash(dispatch: Ptr) -> Void;
+    fn pyib_value_hash(value: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
     // An enum class's member tables, registered from `main` before any module
     // body runs. `class_index` is the `ClassInfo.index` an enum member packs in
     // its payload's high half; `names` are string ids, `values`/`tags` the
@@ -521,6 +523,7 @@ runtime_api! {
     fn pyib_list_base_init(object: F64) -> Void;
     fn pyib_object_base_truth(object: F64) -> F64;
     fn pyib_builtin_base_tag(value: F64, tag: I32) -> I32;
+    fn pyib_exc_class_name_value(code: I32) -> F64;
     fn pyib_value_round_operand(value: F64, tag: I32, out_tag: Ptr, status: Ptr, message: Ptr) -> F64;
     fn pyib_value_delitem(container: F64, tag: I32, key: F64, key_tag: I32, status: Ptr, message: Ptr) -> F64;
     fn pyib_builtin_base_or_self(value: F64, tag: I32, out_tag: Ptr) -> F64;

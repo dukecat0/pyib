@@ -955,6 +955,8 @@ pub enum Builtin {
     /// `iter(v)`: here, the elements as a list -- what every consumer of an
     /// iterator in pyib walks (an instance's `__iter__` is called).
     Iter,
+    /// `hash(x)`.
+    Hash,
 }
 
 impl Builtin {
@@ -1002,6 +1004,7 @@ impl Builtin {
             Builtin::HasAttr => "hasattr",
             Builtin::IsSubclass => "issubclass",
             Builtin::Iter => "iter",
+            Builtin::Hash => "hash",
         }
     }
 
@@ -1059,6 +1062,7 @@ impl Builtin {
             "hasattr" => Some(Builtin::HasAttr),
             "issubclass" => Some(Builtin::IsSubclass),
             "iter" => Some(Builtin::Iter),
+            "hash" => Some(Builtin::Hash),
             _ => None,
         }
     }

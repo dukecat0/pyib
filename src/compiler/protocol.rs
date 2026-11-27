@@ -334,17 +334,95 @@ pub(crate) fn emit_dunder_iter_list<'ctx>(
     unit: &mut UnitState<'ctx>,
     value: RuntimeValue<'ctx>,
 ) -> Result<Option<RuntimeValue<'ctx>>, String> {
-    if state.member_implementations("__iter__", false).is_empty() {
+    let iter_classes: Vec<u64> = state.member_implementations("__iter__", false).into_iter().map(|(c, _)| c).collect();
+    // The old sequence protocol: a class with `__getitem__` and `__len__` but
+    // no `__iter__` iterates as `obj[0], obj[1], ...` up to its length.
+    let getitem_classes: Vec<u64> = if state.member_implementations("__len__", false).is_empty() {
+        Vec::new()
+    } else {
+        state.member_implementations("__getitem__", false).into_iter().map(|(c, _)| c)
+            .filter(|class| !iter_classes.contains(class)).collect()
+    };
+    if iter_classes.is_empty() && getitem_classes.is_empty() {
         return Ok(None);
     }
     let is_object = emit_tag_in(state, value.tag(), &[TAG_OBJECT])?;
     let other = state.builder.build_not(is_object, "iter_not_object").map_err(builder_error)?;
+    if !getitem_classes.is_empty() {
+        return emit_branch_value(state, unit, other, |_, _| Ok(value), |state, unit| {
+            let class_id = emit_object_class(state, unit, value)?;
+            let mut sequence = state.context.bool_type().const_zero();
+            for class in &getitem_classes {
+                let same = state.builder.build_int_compare(inkwell::IntPredicate::EQ, class_id,
+                    state.i32_type.const_int(*class, false), "sequence_class").map_err(builder_error)?;
+                sequence = state.builder.build_or(sequence, same, "sequence_protocol").map_err(builder_error)?;
+            }
+            let has_iter = !iter_classes.is_empty();
+            emit_branch_value(state, unit, sequence, |state, unit| emit_sequence_protocol_list(state, unit, value),
+                |state, unit| match has_iter {
+                    true => emit_dunder_iter_call(state, unit, value),
+                    // Neither: the protocol answers (a builtin base, or
+                    // CPython's "not iterable").
+                    false => Ok(value),
+                })
+        }).map(Some);
+    }
     emit_branch_value(
         state,
         unit,
         other,
         |_, _| Ok(value),
-        |state, unit| {
+        |state, unit| emit_dunder_iter_call(state, unit, value),
+    )
+    .map(Some)
+}
+
+/// `[obj[0], obj[1], ..., obj[len(obj) - 1]]` through the class's
+/// `__len__` and `__getitem__`.
+fn emit_sequence_protocol_list<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    value: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let instruction = placeholder_instruction("CALL", 0);
+    push_value(state, unit, value)?;
+    emit_method_call(state, unit, &instruction, "__len__", &[], None, None)?;
+    let length = pop_value(state, unit)?;
+    emit_propagation_check(state, unit, &instruction)?;
+    let count = float_to_i32(state, length.payload(), "sequence_length")?;
+    let list = state.builder.build_call(state.rt.get("pyib_list_new"), &[], "sequence_items")
+        .map_err(builder_error)?.try_as_basic_value().basic()
+        .ok_or("pyib_list_new returned void")?.into_float_value();
+    let list = RuntimeValue::new(list, tag_const(state, TAG_LIST));
+    let index_ptr = entry_alloca(state, state.i32_type, "sequence_index")?;
+    state.builder.build_store(index_ptr, state.i32_type.const_zero()).map_err(builder_error)?;
+    let unit_ref = &mut *unit;
+    emit_counted_loop(state, "sequence_protocol", index_ptr, count, |state| {
+        let index = state.builder.build_load(state.i32_type, index_ptr, "sequence_at")
+            .map_err(builder_error)?.into_int_value();
+        let position = state.builder.build_signed_int_to_float(index, state.f64_type, "sequence_position")
+            .map_err(builder_error)?;
+        push_value(state, unit_ref, value)?;
+        let argument = StackValueInfo {
+            runtime: RuntimeValue::new(position, tag_const(state, TAG_INT)),
+            known_tag: Some(TAG_INT), known_string_id: None, known_argparser_id: None, known_global_name: None,
+        };
+        emit_method_call(state, unit_ref, &instruction, "__getitem__", &[argument], None, None)?;
+        let item = pop_value(state, unit_ref)?;
+        emit_propagation_check(state, unit_ref, &instruction)?;
+        emit_list_append_value(state, unit_ref, list, item)
+    })?;
+    Ok(list)
+}
+
+/// `iter(obj)` through the class's `__iter__`, as the list it yields.
+fn emit_dunder_iter_call<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    value: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    {
+        {
             let instruction = placeholder_instruction("CALL", 0);
             push_value(state, unit, value)?;
             emit_method_call(state, unit, &instruction, "__iter__", &[], None, None)?;
@@ -369,9 +447,8 @@ pub(crate) fn emit_dunder_iter_list<'ctx>(
                 .payload()
             };
             Ok(RuntimeValue::new(list, tag_const(state, TAG_LIST)))
-        },
-    )
-    .map(Some)
+        }
+    }
 }
 
 /// `container[index]` for a kind with no emitted subscript: an instance whose

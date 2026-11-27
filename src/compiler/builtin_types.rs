@@ -206,6 +206,11 @@ pub(crate) fn emit_builtin_type_call<'ctx>(
     args: &[StackValueInfo<'ctx>],
     keywords: Option<&[String]>,
 ) -> Result<Option<RuntimeValue<'ctx>>, String> {
+    if matches!(ty, BuiltinType::List | BuiltinType::Set | BuiltinType::Dict
+        | BuiltinType::DefaultDict | BuiltinType::Counter | BuiltinType::OrderedDict)
+    {
+        return emit_container_type_call(state, unit, instruction, ty, args, keywords);
+    }
     if !BuiltinType::ALL.contains(&ty) {
         emit_trap(
             state,
@@ -291,6 +296,95 @@ pub(crate) fn emit_builtin_type_call<'ctx>(
     Ok(Some(result))
 }
 
+/// `t(...)` for a container or `collections` type held in a value: a fresh
+/// list, set or dict of the iterable's elements (a generator is drained
+/// first), or the collections constructor. `None` after the trap for a call
+/// shape these do not take.
+fn emit_container_type_call<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    ty: BuiltinType,
+    args: &[StackValueInfo<'ctx>],
+    keywords: Option<&[String]>,
+) -> Result<Option<RuntimeValue<'ctx>>, String> {
+    let call = |state: &mut CompilerState<'ctx>, name: &str, call_args: &[inkwell::values::BasicMetadataValueEnum<'ctx>]|
+        -> Result<FloatValue<'ctx>, String> {
+        Ok(state.builder.build_call(state.rt.get(name), call_args, "container_type_call")
+            .map_err(builder_error)?.try_as_basic_value().basic()
+            .ok_or_else(|| format!("{name} returned void"))?.into_float_value())
+    };
+    let limit = if ty == BuiltinType::DefaultDict { 2 } else { 1 };
+    if args.len() > limit || keywords.is_some_and(|names| !names.is_empty()) {
+        emit_trap(state, &format!(
+            "pyib: calling the '{}' type through a value takes at most {limit} positional argument(s)", ty.name()))?;
+        // The block is closed; the caller stores nothing after a trap.
+        return Ok(None);
+    }
+    // The iterable as a fresh list (a source of `None` stays `None`).
+    let source_at = if ty == BuiltinType::DefaultDict { 1 } else { 0 };
+    let items = |state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>| -> Result<RuntimeValue<'ctx>, String> {
+        match args.get(source_at) {
+            Some(arg) => {
+                let list = emit_dynamic_iterable(state, unit, arg.runtime, "pyib_value_iter_copy", None)?;
+                Ok(RuntimeValue::new(list, tag_const(state, TAG_LIST)))
+            }
+            None => Ok(none_value(state)),
+        }
+    };
+    let value = match ty {
+        BuiltinType::List => match args.first() {
+            Some(_) => items(state, unit)?,
+            None => RuntimeValue::new(call(state, "pyib_list_new", &[])?, tag_const(state, TAG_LIST)),
+        },
+        BuiltinType::Set => {
+            let set = match args.first() {
+                Some(_) => {
+                    let list = items(state, unit)?;
+                    call(state, "pyib_set_from_list", &[list.payload().into()])?
+                }
+                None => call(state, "pyib_set_new", &[])?,
+            };
+            RuntimeValue::new(set, tag_const(state, TAG_SET))
+        }
+        _ => {
+            // A mapping passes as itself (a Counter counts a dict's values);
+            // anything else is iterated into its pairs or elements.
+            let source = match args.get(source_at) {
+                Some(arg) if arg.runtime.tag().get_zero_extended_constant() == Some(TAG_DICT) => arg.runtime,
+                Some(arg) => {
+                    let is_dict = emit_tag_in(state, arg.runtime.tag(), &[TAG_DICT])?;
+                    let runtime = arg.runtime;
+                    emit_branch_value(state, unit, is_dict, |_, _| Ok(runtime), |state, unit| items(state, unit))?
+                }
+                None => none_value(state),
+            };
+            let payload = match ty {
+                BuiltinType::Dict => match args.first() {
+                    Some(_) => emit_attribute_call(state, unit, "pyib_dict_from", &[
+                        source.payload().into(), source.tag().into(),
+                    ])?,
+                    None => call(state, "pyib_dict_new", &[])?,
+                },
+                BuiltinType::Counter => emit_attribute_call(state, unit, "pyib_counter_new", &[
+                    source.payload().into(), source.tag().into(),
+                ])?,
+                BuiltinType::OrderedDict => emit_attribute_call(state, unit, "pyib_ordereddict_new", &[
+                    source.payload().into(), source.tag().into(),
+                ])?,
+                _ => {
+                    let factory = args.first().map(|arg| arg.runtime).unwrap_or_else(|| none_value(state));
+                    emit_attribute_call(state, unit, "pyib_defaultdict_new", &[
+                        factory.payload().into(), factory.tag().into(), source.payload().into(), source.tag().into(),
+                    ])?
+                }
+            };
+            RuntimeValue::new(payload, tag_const(state, TAG_DICT))
+        }
+    };
+    Ok(Some(value))
+}
+
 pub(crate) fn builtin_type_attribute(name: &str) -> Option<u64> {
     match name {
         "__name__" => Some(0),
@@ -329,6 +423,19 @@ pub(crate) fn emit_native_class_name<'ctx>(
     let builtin_bb = state.context.append_basic_block(function, "builtin_class_name");
     let after_bb = state.context.append_basic_block(function, "class_name_ready");
     let id = float_to_i32(state, value.payload(), "class_name_id")?;
+    // An exception class (`type(e).__name__`): its payload is a class code,
+    // named by the exception table's own name list.
+    let exception_bb = state.context.append_basic_block(function, "exception_class_name");
+    let native_bb = state.context.append_basic_block(function, "native_class_name_kind");
+    let is_exception = state.builder.build_int_compare(inkwell::IntPredicate::EQ, value.tag(),
+        tag_const(state, TAG_EXC_CLASS), "class_name_is_exception").map_err(builder_error)?;
+    state.builder.build_conditional_branch(is_exception, exception_bb, native_bb).map_err(builder_error)?;
+    state.builder.position_at_end(exception_bb);
+    let exception_name = state.builder.build_call(state.rt.get("pyib_exc_class_name_value"), &[id.into()],
+        "exception_class_name_value").map_err(builder_error)?.try_as_basic_value().basic()
+        .ok_or("pyib_exc_class_name_value returned void")?.into_float_value();
+    state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+    state.builder.position_at_end(native_bb);
     let user = state.builder.build_int_compare(inkwell::IntPredicate::ULT, id,
         state.i32_type.const_int(state.classes.len() as u64, false), "class_name_is_user")
         .map_err(builder_error)?;
@@ -344,7 +451,8 @@ pub(crate) fn emit_native_class_name<'ctx>(
     state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
     state.builder.position_at_end(after_bb);
     let result = state.builder.build_phi(state.f64_type, "native_class_name").map_err(builder_error)?;
-    result.add_incoming(&[(&name, user_bb), (&builtin.payload(), builtin_bb)]);
+    let builtin_end = builtin_bb;
+    result.add_incoming(&[(&name, user_bb), (&builtin.payload(), builtin_end), (&exception_name, exception_bb)]);
     Ok(RuntimeValue::new(result.as_basic_value().into_float_value(), tag_const(state, TAG_STRING)))
 }
 

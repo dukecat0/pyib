@@ -435,6 +435,307 @@ class BoundMethodKeys(ast.NodeTransformer):
         return node
 
 
+class FunctoolsLite(ast.NodeTransformer):
+    """The `functools` most programs use, without the module (pyib has no
+    source for it): `reduce` calls a helper added to the module, and the
+    `lru_cache`/`cache`/`wraps` decorators are removed -- caching changes how
+    often a pure function runs, not what it returns, and `wraps` copies
+    metadata. Applied only when every use of the module is one of those
+    and no `cache_info`/`cache_clear` is read; otherwise the program is left
+    alone and the import refuses as before. The import is dropped."""
+
+    SUPPORTED = {"reduce", "lru_cache", "cache", "wraps"}
+    DECORATORS = {"lru_cache", "cache", "wraps"}
+
+    def __init__(self, tree):
+        self.module_names = set()
+        self.member_names = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "functools":
+                        self.module_names.add(alias.asname or alias.name)
+            elif isinstance(node, ast.ImportFrom) and node.module == "functools" and node.level == 0:
+                for alias in node.names:
+                    self.member_names[alias.asname or alias.name] = alias.name
+        self.applies = bool(self.module_names or self.member_names) and self.check(tree)
+        self.needs_helper = False
+
+    def member(self, node):
+        """Which functools member `node` names, if it names one."""
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) \
+                and node.value.id in self.module_names:
+            return node.attr
+        if isinstance(node, ast.Name) and node.id in self.member_names:
+            return self.member_names[node.id]
+        return None
+
+    def check(self, tree):
+        if any(member not in self.SUPPORTED for member in self.member_names.values()):
+            return False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr in ("cache_info", "cache_clear", "cache_parameters"):
+                return False
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) \
+                    and node.value.id in self.module_names and node.attr not in self.SUPPORTED:
+                return False
+        # A bare module name anywhere but as `functools.member` is a use this
+        # cannot follow.
+        attribute_heads = {id(node.value) for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and node.id in self.module_names and id(node) not in attribute_heads:
+                return False
+        return True
+
+    def strip_decorators(self, node):
+        kept = []
+        for decorator in node.decorator_list:
+            target = decorator.func if isinstance(decorator, ast.Call) else decorator
+            if self.member(target) not in self.DECORATORS:
+                kept.append(decorator)
+        node.decorator_list = kept
+
+    def visit_FunctionDef(self, node):
+        self.generic_visit(node)
+        if self.applies:
+            self.strip_decorators(node)
+        return node
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_Call(self, node):
+        self.generic_visit(node)
+        if self.applies and self.member(node.func) == "reduce":
+            self.needs_helper = True
+            node.func = ast.copy_location(ast.Name(id="_pyib_reduce", ctx=ast.Load()), node.func)
+            # A builtin passed as the function (`reduce(max, xs)`) is called
+            # with two arguments; the one-argument wrapper the bridge gives a
+            # builtin value elsewhere would not take them.
+            if node.args and isinstance(node.args[0], ast.Name) and node.args[0].id in BUILTIN_VALUES:
+                first, second = "_pyib_left", "_pyib_right"
+                body = ast.Call(func=ast.Name(id=node.args[0].id, ctx=ast.Load()),
+                                args=[ast.Name(id=first, ctx=ast.Load()), ast.Name(id=second, ctx=ast.Load())],
+                                keywords=[])
+                arguments = ast.arguments(posonlyargs=[], args=[ast.arg(arg=first), ast.arg(arg=second)],
+                                          vararg=None, kwonlyargs=[], kw_defaults=[], kwarg=None, defaults=[])
+                node.args[0] = ast.copy_location(ast.Lambda(args=arguments, body=body), node.args[0])
+        return node
+
+    def visit_Import(self, node):
+        if not self.applies:
+            return node
+        node.names = [alias for alias in node.names if alias.name != "functools"]
+        return node if node.names else None
+
+    def visit_ImportFrom(self, node):
+        if self.applies and node.module == "functools" and node.level == 0:
+            return None
+        return node
+
+    def finish(self, tree):
+        if self.needs_helper:
+            helper = ast.parse(
+                "def _pyib_reduce(function, iterable, *initial):\n"
+                "    values = list(iterable)\n"
+                "    if initial:\n"
+                "        result = initial[0]\n"
+                "        rest = values\n"
+                "    else:\n"
+                "        if not values:\n"
+                "            raise TypeError('reduce() of empty iterable with no initial value')\n"
+                "        result = values[0]\n"
+                "        rest = values[1:]\n"
+                "    for value in rest:\n"
+                "        result = function(result, value)\n"
+                "    return result\n").body[0]
+            index = 0
+            if tree.body and isinstance(tree.body[0], ast.Expr) and isinstance(tree.body[0].value, ast.Constant):
+                index = 1
+            while index < len(tree.body) and isinstance(tree.body[index], ast.ImportFrom) \
+                    and tree.body[index].module == "__future__":
+                index += 1
+            tree.body.insert(index, helper)
+        return tree
+
+
+class AbstractInstantiation(ast.NodeTransformer):
+    """`Base()` for an abstract class -- an ABC with abstract methods it does
+    not implement (its own, or inherited and not overridden) -- raises
+    CPython's TypeError. pyib has no metaclass to make that check, so a direct
+    call to such a class by name calls a helper that raises it instead.
+    Construction through a class value is not covered."""
+
+    HELPER = "_pyib_abstract_class"
+
+    def __init__(self, tree):
+        self.abstract = {}
+        classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+        abc_names = {"ABC", "ABCMeta"}
+
+        def is_abstract_method(item):
+            return isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
+                (isinstance(d, ast.Name) and d.id == "abstractmethod")
+                or (isinstance(d, ast.Attribute) and d.attr == "abstractmethod")
+                for d in item.decorator_list)
+
+        memo = {}
+
+        def info(name, depth=0):
+            if name in memo:
+                return memo[name]
+            node = classes.get(name)
+            if node is None or depth > 50:
+                return (False, set())
+            is_abc = any(isinstance(k.value, (ast.Name, ast.Attribute)) and
+                         getattr(k.value, "id", getattr(k.value, "attr", None)) == "ABCMeta"
+                         for k in node.keywords if k.arg == "metaclass")
+            inherited = set()
+            for base in node.bases:
+                base_name = base.id if isinstance(base, ast.Name) else base.attr if isinstance(base, ast.Attribute) else None
+                if base_name in abc_names:
+                    is_abc = True
+                elif base_name in classes:
+                    base_abc, base_abstract = info(base_name, depth + 1)
+                    is_abc = is_abc or base_abc
+                    inherited |= base_abstract
+            defined = {item.name for item in node.body if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))}
+            defined |= {t.id for item in node.body if isinstance(item, ast.Assign)
+                        for t in item.targets if isinstance(t, ast.Name)}
+            own = {item.name for item in node.body if is_abstract_method(item)}
+            result = (is_abc, own | (inherited - defined))
+            memo[name] = result
+            return result
+
+        rebound = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)}
+        for name in classes:
+            is_abc, missing = info(name)
+            if is_abc and missing and name not in rebound:
+                names = sorted(missing)
+                noun = "method" if len(names) == 1 else "methods"
+                self.abstract[name] = ("Can't instantiate abstract class " + name +
+                                       " without an implementation for abstract " + noun + " " +
+                                       ", ".join("'" + n + "'" for n in names))
+        self.needs_helper = False
+
+    def visit_Call(self, node):
+        self.generic_visit(node)
+        if isinstance(node.func, ast.Name) and node.func.id in self.abstract:
+            self.needs_helper = True
+            node.args = [ast.Constant(value=self.abstract[node.func.id])] + node.args
+            node.func = ast.copy_location(ast.Name(id=self.HELPER, ctx=ast.Load()), node.func)
+            node.keywords = []
+        return node
+
+    def finish(self, tree):
+        if self.needs_helper:
+            helper = ast.parse("def _pyib_abstract_class(message, *args):\n"
+                               "    raise TypeError(message)\n").body[0]
+            index = 1 if tree.body and isinstance(tree.body[0], ast.Expr) \
+                and isinstance(tree.body[0].value, ast.Constant) else 0
+            tree.body.insert(index, helper)
+        return tree
+
+
+class StarredBuiltinCalls(ast.NodeTransformer):
+    """`print(*xs)` and `zip(*rows)`, the star calls to builtins programs
+    write most: pyib binds a run-time `*sequence` only against a compiled
+    signature. `print(*xs, sep=s, end=e)` is `print(s.join(map(str, xs)),
+    end=e)` -- the same text, an empty `xs` included -- when `sep` is absent
+    or a str constant. `zip(*rows)` calls a transpose helper added to the
+    module, which builds the tuples eagerly; consuming it reads the same."""
+
+    HELPER = "_pyib_zip_star"
+
+    def __init__(self, tree):
+        self.shadowed = {
+            node.id for node in ast.walk(tree)
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+        } | {
+            node.name for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef))
+        } | {
+            node.arg for node in ast.walk(tree) if isinstance(node, ast.arg)
+        }
+        self.needs_helper = False
+
+    @staticmethod
+    def sole_star(node):
+        return (len(node.args) == 1 and isinstance(node.args[0], ast.Starred))
+
+    def visit_Call(self, node):
+        self.generic_visit(node)
+        if isinstance(node.func, ast.Name) and node.func.id == "enumerate" \
+                and "enumerate" not in self.shadowed:
+            return self.visit_enumerate(node)
+        if not isinstance(node.func, ast.Name) or not self.sole_star(node):
+            return node
+        if node.func.id == "print" and "print" not in self.shadowed and "str" not in self.shadowed \
+                and "map" not in self.shadowed:
+            keywords = {k.arg: k for k in node.keywords}
+            if None in keywords or not set(keywords) <= {"sep", "end"}:
+                return node
+            sep = keywords.get("sep")
+            if sep is None:
+                separator = ast.Constant(value=" ")
+            elif isinstance(sep.value, ast.Constant) and isinstance(sep.value.value, str):
+                separator = sep.value
+            else:
+                return node
+            text = ast.Call(
+                func=ast.Attribute(value=separator, attr="join", ctx=ast.Load()),
+                args=[ast.Call(func=ast.Name(id="map", ctx=ast.Load()),
+                               args=[ast.Name(id="str", ctx=ast.Load()), node.args[0].value], keywords=[])],
+                keywords=[])
+            node.args = [text]
+            node.keywords = [k for k in node.keywords if k.arg == "end"]
+            return node
+        if node.func.id == "zip" and "zip" not in self.shadowed and not node.keywords:
+            self.needs_helper = True
+            return ast.copy_location(ast.Call(func=ast.Name(id=self.HELPER, ctx=ast.Load()),
+                                              args=[node.args[0].value], keywords=[]), node)
+        return node
+
+    def visit_enumerate(self, node):
+        """`enumerate(x, k)` / `enumerate(x, start=k)` as
+        `((i + k, v) for i, v in enumerate(x))`, for a constant or a name `k`
+        (read once per element, which is the same value)."""
+        start = None
+        if len(node.args) == 2 and not node.keywords:
+            start = node.args[1]
+        elif len(node.args) == 1 and len(node.keywords) == 1 and node.keywords[0].arg == "start":
+            start = node.keywords[0].value
+        simple = isinstance(start, (ast.Constant, ast.Name)) or (
+            isinstance(start, ast.UnaryOp) and isinstance(start.operand, ast.Constant))
+        if start is None or not simple or isinstance(node.args[0], ast.Starred):
+            return node
+        index, value = "_pyib_index", "_pyib_item"
+        inner = ast.Call(func=ast.Name(id="enumerate", ctx=ast.Load()), args=[node.args[0]], keywords=[])
+        element = ast.Tuple(elts=[ast.BinOp(left=ast.Name(id=index, ctx=ast.Load()), op=ast.Add(), right=start),
+                                  ast.Name(id=value, ctx=ast.Load())], ctx=ast.Load())
+        target = ast.Tuple(elts=[ast.Name(id=index, ctx=ast.Store()), ast.Name(id=value, ctx=ast.Store())],
+                           ctx=ast.Store())
+        generator = ast.GeneratorExp(elt=element, generators=[
+            ast.comprehension(target=target, iter=inner, ifs=[], is_async=0)])
+        return ast.copy_location(generator, node)
+
+    def finish(self, tree):
+        if self.needs_helper:
+            helper = ast.parse(
+                "def _pyib_zip_star(rows):\n"
+                "    columns = [list(row) for row in rows]\n"
+                "    if not columns:\n"
+                "        return []\n"
+                "    width = min(len(column) for column in columns)\n"
+                "    return [tuple(column[i] for column in columns) for i in range(width)]\n").body[0]
+            index = 0
+            while index < len(tree.body) and isinstance(tree.body[index], (ast.Import, ast.ImportFrom)) \
+                    or index < len(tree.body) and isinstance(tree.body[index], ast.Expr) \
+                    and isinstance(tree.body[index].value, ast.Constant) and index == 0:
+                index += 1
+            tree.body.insert(index, helper)
+        return tree
+
+
 class IterAsGenerator(ast.NodeTransformer):
     """`iter(x)` as `(v for v in x)`: a generator is pyib's iterator, so
     `next()`, loops and every consumer of an iterable work on it, lazily, and
@@ -526,6 +827,8 @@ def load(module, file_path, is_package):
         with tokenize.open(file_path) as stream:
             source = stream.read()
     tree = ast.parse(source, str(file_path))
+    functools_lite = FunctoolsLite(tree)
+    tree = ast.fix_missing_locations(functools_lite.finish(functools_lite.visit(tree)))
     tree = erase_type_checking(tree, module)
     try:
         tree, has_overloads = lower_overloads(tree, find_module)
@@ -561,6 +864,10 @@ def load(module, file_path, is_package):
     tree, method_defaults, method_default_errors, method_decorators, runtime_classes = lower_method_defaults(tree)
 
     tree = EraseAnnotations().visit(tree)
+    starred = StarredBuiltinCalls(tree)
+    tree = starred.finish(starred.visit(tree))
+    abstract = AbstractInstantiation(tree)
+    tree = abstract.finish(abstract.visit(tree))
     tree = WrapBuiltinValues(tree).visit(tree)
     tree = IterAsGenerator(tree).visit(tree)
     tree = BoundMethodKeys(tree).visit(tree)
@@ -609,21 +916,32 @@ pub fn extract_code_units(script_path: &Path) -> Result<Vec<CodeUnit>, Box<dyn E
             command.arg("-3");
         }
 
-        let output = match command
+        // The script arrives on stdin (`-`) rather than as a `-c` argument:
+        // past 128 KiB a single argument is refused by the kernel
+        // (`E2BIG`), and the bridge has grown beyond that.
+        let spawned = command
             // This helper only reads source and stdlib bytecode metadata. It
             // never imports the user's dependencies, so site initialization
             // and its arbitrary startup hooks have no work to do here.
             .arg("-S")
-            .arg("-c")
-            .arg(EXTRACT_SCRIPT)
+            .arg("-")
             .arg(script_path)
             .arg(serde_json::to_string(&crate::compiler::builtin_module_names())?)
-            .output()
-        {
-            Ok(output) => output,
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn();
+        let mut child = match spawned {
+            Ok(child) => child,
             Err(err) if err.kind() == io::ErrorKind::NotFound && explicit.is_none() => continue,
             Err(err) => return Err(err.into()),
         };
+        {
+            use std::io::Write;
+            let mut stdin = child.stdin.take().ok_or("python stdin was not captured")?;
+            stdin.write_all(EXTRACT_SCRIPT.as_bytes())?;
+        }
+        let output = child.wait_with_output()?;
 
         let stderr = String::from_utf8_lossy(&output.stderr);
         // Unsupported platform defaults may coexist with a supported

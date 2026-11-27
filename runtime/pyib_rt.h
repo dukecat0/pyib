@@ -892,6 +892,8 @@ void pyib_register_tuple_truth(double (*fn)(double));
 double pyib_tuple_text_of(double tuple);
 double pyib_tuple_truth_of(double tuple);
 void pyib_register_object_hash_check(void (*fn)(double));
+void pyib_register_object_hash(double (*fn)(double));
+double pyib_value_hash(double value, int32_t tag, int32_t *status, double *message);
 /* Instance equality receives the other operand with its original tag. */
 void pyib_register_object_eq(bool (*fn)(double, double, int32_t));
 /* The rendered text of an instance, as a string id. Shared by the printer and
@@ -1364,6 +1366,7 @@ static inline int32_t pyib_complex_index(double id) {
  * the builtins -- so the generated module emits it and this reads it. Code 0 is
  * unused; a code at or past the count renders as "BaseException". */
 extern const char *const pyib_exc_class_names[];
+double pyib_exc_class_name_value(int32_t code);
 extern const int32_t pyib_exc_class_count;
 extern const int32_t pyib_exc_parents[];
 
