@@ -243,7 +243,7 @@ static void print_dict(pyib_render *r, double id_value) {
     double factory = 0;
     int32_t factory_tag = PYIB_TAG_NONE;
     int32_t kind = pyib_dict_repr_frame(id_value, &open, &close, &factory, &factory_tag);
-    render_text(r, open);
+    if (*open) render_text(r, open);
     if (kind == 2) {
         print_element(r, factory, factory_tag);
         render_text(r, ", ");
@@ -273,7 +273,7 @@ static void print_dict(pyib_render *r, double id_value) {
     free(order);
     if (pyib_exception_pending()) return;
     render_text(r, "}");
-    render_text(r, close);
+    if (*close) render_text(r, close);
 }
 
 /* The class name for a code. Code 0 is unused and anything past the table is a
@@ -800,6 +800,9 @@ typedef struct {
 
 static void repr_write(const char *data, int32_t len, void *ctx) {
     repr_buffer *buffer = (repr_buffer *)ctx;
+    /* Nothing to copy -- and with no buffer yet, `memcpy` from NULL + 0 is
+     * undefined even for zero bytes. */
+    if (len <= 0) return;
     if (buffer->len + len > buffer->cap) {
         int32_t cap = buffer->cap == 0 ? 64 : buffer->cap * 2;
         while (cap < buffer->len + len) {
