@@ -22,6 +22,9 @@ pub(crate) fn check_builtin_subclassing(
     // `class ModelOutput(OrderedDict)`: dict-backed, with the base dict an
     // OrderedDict row (kind, repr), when the name is collections'.
     let mut ordered_classes: HashSet<String> = HashSet::new();
+    // `class Vocab(Counter)` / `class Groups(defaultdict)`: dict-backed too,
+    // with the base row a Counter or a defaultdict (kind 3 / 2).
+    let mut kinded_classes: HashMap<String, u8> = HashMap::new();
     let scalar_rebindings: HashSet<_> = units.iter().filter(|unit| unit.is_module_body)
         .flat_map(|unit| unit.instructions.iter().filter_map(|i| {
             if !matches!(i.opname.as_str(), "STORE_NAME" | "STORE_GLOBAL") { return None; }
@@ -100,6 +103,17 @@ pub(crate) fn check_builtin_subclassing(
                 }
                 let imports_ordered = unit.instructions.iter().any(|i| i.opname == "IMPORT_FROM"
                     && extract_name(i).as_deref() == Some("OrderedDict"));
+                for (member, kind) in [("Counter", 3u8), ("defaultdict", 2u8)] {
+                    let imported = unit.instructions.iter().any(|i| i.opname == "IMPORT_FROM"
+                        && extract_name(i).as_deref() == Some(member));
+                    if base_count == 1
+                        && (bases[0] == format!("collections.{member}") || (bases[0] == member && imported))
+                        && !classes.contains_key(&qualify(&unit.module, member))
+                    {
+                        dict_classes.insert(name.clone());
+                        kinded_classes.insert(name.clone(), kind);
+                    }
+                }
                 if base_count == 1
                     && (bases[0] == "collections.OrderedDict" || (bases[0] == "OrderedDict" && imports_ordered))
                     && !classes.contains_key(&qualify(&unit.module, "OrderedDict"))
@@ -169,6 +183,20 @@ pub(crate) fn check_builtin_subclassing(
     for name in &ordered_classes {
         if let Some(info) = classes.get_mut(name) {
             info.ordered_base = true;
+            info.dict_kind = 1;
+        }
+    }
+    loop {
+        let inherited: Vec<(String, u8)> = classes.iter().filter(|(name, _)| !kinded_classes.contains_key(*name))
+            .filter_map(|(name, info)| info.bases.iter().find_map(|base| kinded_classes.get(base))
+                .map(|kind| (name.clone(), *kind)))
+            .collect();
+        if inherited.is_empty() { break; }
+        kinded_classes.extend(inherited);
+    }
+    for (name, kind) in &kinded_classes {
+        if let Some(info) = classes.get_mut(name) {
+            info.dict_kind = *kind;
         }
     }
     loop {

@@ -154,6 +154,16 @@ fn builtin_base_super(info: &ClassInfo, name: &str) -> Option<ir::tags::Tag> {
     (ir::builtins::has_method(kind, name) || DUNDERS.contains(&name)).then_some(kind)
 }
 
+/// A str value for `text`, built at run time from a global constant (for
+/// names that may not be in the compile-time string table).
+fn emit_static_str<'ctx>(state: &mut CompilerState<'ctx>, text: &str) -> Result<FloatValue<'ctx>, String> {
+    let global = state.builder.build_global_string_ptr(text, "static_name").map_err(builder_error)?;
+    Ok(state.builder.build_call(state.rt.get("pyib_str_new"), &[
+        global.as_pointer_value().into(), state.i32_type.const_int(text.len() as u64, false).into(),
+    ], "static_name_value").map_err(builder_error)?.try_as_basic_value().basic()
+        .ok_or("pyib_str_new returned void")?.into_float_value())
+}
+
 fn unknown_keyword<'a>(
     state: &CompilerState<'_>,
     qualname: &str,
@@ -577,6 +587,27 @@ fn dynamic_method_kind(state: &CompilerState<'_>, name: &str) -> Option<BuiltinM
     if state.uses_objects() && state.is_method_name(name) {
         return None;
     }
+    builtin_method_kind_by_name(state, name)
+}
+
+/// The builtin method kind a name picks out when the receiver's type is
+/// unknown and no class claims the name as a method, but some class stores an
+/// *attribute* of that name (`self.lower = True` beside `text.lower()`): the
+/// attribute puts the name among the runtime method names, which made every
+/// such call go to instance dispatch and fail on a str. `None` unless the
+/// kind is one `emit_builtin_method` can emit.
+fn attribute_shadowed_builtin_kind(state: &CompilerState<'_>, name: &str) -> Option<BuiltinMethod> {
+    if !state.runtime_method_names.contains(name)
+        || state.classes.keys().any(|class| state.resolve_member(class, name, false).is_some())
+    {
+        return None;
+    }
+    builtin_method_kind_by_name(state, name).filter(|kind| matches!(kind,
+        BuiltinMethod::Shared | BuiltinMethod::List | BuiltinMethod::Str | BuiltinMethod::Dict
+            | BuiltinMethod::Set | BuiltinMethod::Bytes))
+}
+
+fn builtin_method_kind_by_name(state: &CompilerState<'_>, name: &str) -> Option<BuiltinMethod> {
     if name == "format" {
         return Some(BuiltinMethod::Format);
     }
@@ -1922,6 +1953,16 @@ ir::Inst::GetIter { iterable, .. } => {
                         && ambiguous_builtin_member(state, name).is_none()
                     {
                         continue;
+                    }
+                    // A function attribute (`wrapper.calls`): emission tests
+                    // the runtime tag and reads the function-attribute table.
+                    if matches!(receiver, ir::tags::Tag::Function | ir::tags::Tag::Closure) {
+                        continue;
+                    }
+                    if matches!(receiver, ir::tags::Tag::Top | ir::tags::Tag::Bottom)
+                        && (!is_read || state.runtime_method_names.contains(name.as_str()))
+                    {
+                        if !state.uses_objects() { continue; }
                     }
                     if !state.uses_objects() {
                         return Err(format!("'{name}' on a program with no classes"));
@@ -3467,7 +3508,13 @@ pub(crate) fn emit_func_from_ir<'ctx>(
             // The scalar side of a comparison that branched on an array
             // operand: store its answer beside the array side's and join.
             if let Some((join, payload, tag)) = state.pending_compare_join.take() {
-                if let ir::Inst::Cmp { dst, .. } = inst {
+                if let ir::Inst::SetAttr { .. } = inst {
+                    if !block_has_terminator(state) {
+                        state.builder.build_unconditional_branch(join).map_err(builder_error)?;
+                    }
+                    state.builder.position_at_end(join);
+                }
+                if let ir::Inst::Cmp { dst, .. } | ir::Inst::GetAttr { dst, .. } = inst {
                     let scalar = lookup(&values, *dst, &func.name)?;
                     state.builder.build_store(payload, scalar.payload()).map_err(builder_error)?;
                     state.builder.build_store(tag, scalar.tag()).map_err(builder_error)?;
@@ -4727,6 +4774,39 @@ fn emit_inst<'ctx>(
                 return Ok(());
             }
             let receiver = lookup(values, *obj, &func.name)?;
+            // An attribute set on a function somewhere (`wrapper.calls = 0`)
+            // read off a value of unknown type: a function or closure reads the
+            // function-attribute table, anything else the paths below.
+            let function_tagged = matches!(tags.tag(*obj), ir::tags::Tag::Function | ir::tags::Tag::Closure);
+            if (function_tagged || matches!(tags.tag(*obj), ir::tags::Tag::Top | ir::tags::Tag::Bottom)
+                && state.runtime_method_names.contains(name.as_str()))
+                && state.pending_compare_join.is_none()
+            {
+                let name_value = emit_static_str(state, name)?;
+                let read = |state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>| emit_protocol_tagged(state, unit,
+                    "pyib_function_attr_get", &[receiver.payload().into(), receiver.tag().into(), name_value.into()]);
+                if !state.uses_objects() || function_tagged {
+                    let result = read(state, scratch)?;
+                    values.insert(*dst, result);
+                    return Ok(());
+                }
+                let function = state.builder.get_insert_block().and_then(|b| b.get_parent())
+                    .ok_or("attribute load outside a function")?;
+                let function_bb = state.context.append_basic_block(function, "function_attr_read");
+                let rest_bb = state.context.append_basic_block(function, "instance_attr_read");
+                let is_function = emit_tag_in(state, receiver.tag(), &[TAG_FUNCTION, TAG_CLOSURE])?;
+                state.builder.build_conditional_branch(is_function, function_bb, rest_bb).map_err(builder_error)?;
+                state.builder.position_at_end(function_bb);
+                let result = read(state, scratch)?;
+                let payload = entry_alloca(state, state.f64_type, "function_attr_payload")?;
+                let tag = entry_alloca(state, state.i32_type, "function_attr_tag")?;
+                state.builder.build_store(payload, result.payload()).map_err(builder_error)?;
+                state.builder.build_store(tag, result.tag()).map_err(builder_error)?;
+                let join = state.context.append_basic_block(function, "attr_read_join");
+                state.builder.build_unconditional_branch(join).map_err(builder_error)?;
+                state.pending_compare_join = Some((join, payload, tag));
+                state.builder.position_at_end(rest_bb);
+            }
             if native_class_attribute(state, tags.tag(*obj), name) {
                 emit_ensure_local_receiver(state, scratch, receiver)?;
                 let payload = state.builder.build_call(state.rt.get("pyib_instance_class"),
@@ -4989,6 +5069,38 @@ fn emit_inst<'ctx>(
         ir::Inst::SetAttr { obj, name, val } => {
             let receiver = lookup(values, *obj, &func.name)?;
             let value = lookup(values, *val, &func.name)?;
+            // `wrapper.calls = 0`: a function or closure keeps the attribute in
+            // the function-attribute table; any other receiver stores as below.
+            let function_tagged = matches!(tags.tag(*obj), ir::tags::Tag::Function | ir::tags::Tag::Closure);
+            if (function_tagged || matches!(tags.tag(*obj), ir::tags::Tag::Top | ir::tags::Tag::Bottom))
+                && state.pending_compare_join.is_none()
+            {
+                let name_value = emit_static_str(state, name)?;
+                let store = |state: &mut CompilerState<'ctx>| -> Result<(), String> {
+                    state.builder.build_call(state.rt.get("pyib_function_attr_set"), &[
+                        receiver.payload().into(), receiver.tag().into(), name_value.into(),
+                        value.payload().into(), value.tag().into(),
+                    ], "").map_err(builder_error)?;
+                    Ok(())
+                };
+                if !state.uses_objects() || function_tagged {
+                    return store(state);
+                }
+                let function = state.builder.get_insert_block().and_then(|b| b.get_parent())
+                    .ok_or("attribute store outside a function")?;
+                let function_bb = state.context.append_basic_block(function, "function_attr_store");
+                let rest_bb = state.context.append_basic_block(function, "instance_attr_store");
+                let join = state.context.append_basic_block(function, "attr_store_join");
+                let is_function = emit_tag_in(state, receiver.tag(), &[TAG_FUNCTION, TAG_CLOSURE])?;
+                state.builder.build_conditional_branch(is_function, function_bb, rest_bb).map_err(builder_error)?;
+                state.builder.position_at_end(function_bb);
+                store(state)?;
+                state.builder.build_unconditional_branch(join).map_err(builder_error)?;
+                let payload = entry_alloca(state, state.f64_type, "attr_store_unused")?;
+                let tag = entry_alloca(state, state.i32_type, "attr_store_unused_tag")?;
+                state.pending_compare_join = Some((join, payload, tag));
+                state.builder.position_at_end(rest_bb);
+            }
             // `emit_store_attr` reads its operands off the stack and its name
             // off the instruction, so both go in the shape it expects rather
             // than being reimplemented here.
@@ -5197,10 +5309,21 @@ fn emit_inst<'ctx>(
             if tags.tag(lhs_id) == ir::tags::Tag::Array
                 || tags.tag(rhs_id) == ir::tags::Tag::Array
             {
-                if op.is_inplace() { return Err(format!("array {} is not supported", op.symbol())); }
+                if op.is_inplace() && tags.tag(lhs_id) == ir::tags::Tag::Array {
+                    match emit_array_inplace(state, op.symbol(), lhs, rhs)? {
+                        Some(result) => {
+                            values.insert(*dst, result);
+                            return Ok(());
+                        }
+                        None => return Err(format!("array {} is not supported", op.symbol())),
+                    }
+                }
+                // `x += a` with only the right side an array: no buffer to
+                // write into, so it rebinds `x` to `x + a`, as CPython does.
+                let plain = if op.is_inplace() { op.symbol().trim_end_matches('=') } else { op.symbol() };
                 if let Some(result) = emit_array_binary(
                     state,
-                    op.symbol(),
+                    plain,
                     (lhs, tags.tag(lhs_id)),
                     (rhs, tags.tag(rhs_id)),
                 )? {
@@ -6843,6 +6966,29 @@ fn emit_inst<'ctx>(
                 region.track(state, *dst, result)?;
                 values.insert(*dst, result);
                 return Ok(());
+            }
+            // An untyped receiver, and a name that is a builtin method but
+            // also an instance attribute somewhere: an instance takes the
+            // runtime method path (which calls a callable stored there), any
+            // other value its builtin method.
+            if matches!(tags.tag(*obj), ir::tags::Tag::Top | ir::tags::Tag::Bottom) && kwnames.is_empty() {
+                if let Some(kind) = attribute_shadowed_builtin_kind(state, name) {
+                    let instruction = placeholder_instruction("CALL", 0);
+                    let is_object = emit_tag_in(state, receiver.tag(), &[TAG_OBJECT])?;
+                    let builtin_args = bound.clone();
+                    let result = emit_branch_value(state, scratch, is_object,
+                        |state, unit| emit_runtime_method_call(state, unit, &instruction, name, receiver, &bound,
+                            None, None, None),
+                        |state, unit| {
+                            push_value(state, unit, receiver)?;
+                            emit_builtin_method(state, unit, &instruction, name, kind, builtin_args, &[])?;
+                            pop_value(state, unit)
+                        })?;
+                    emit_propagation_check(state, scratch, &instruction)?;
+                    region.track(state, *dst, result)?;
+                    values.insert(*dst, result);
+                    return Ok(());
+                }
             }
             // All four emitters pop the receiver off the stack and push their
             // result, so the shape is the same whichever one this is.

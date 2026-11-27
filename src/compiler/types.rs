@@ -424,6 +424,9 @@ pub(crate) struct ClassInfo {
     pub(crate) list_base: bool,
     /// A `dict_base` class whose base is `collections.OrderedDict`.
     pub(crate) ordered_base: bool,
+    /// The `collections` kind of a dict subclass's base row: 0 a plain dict,
+    /// 1 OrderedDict, 2 defaultdict, 3 Counter.
+    pub(crate) dict_kind: u8,
     /// Immutable field names in tuple element order; instances use TAG_TUPLE.
     pub(crate) native_tuple_fields: Option<Vec<String>>,
     /// Attributes live in the current OS thread's local-storage row.

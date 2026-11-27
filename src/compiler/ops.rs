@@ -760,6 +760,18 @@ fn emit_binary_op_operands<'ctx>(
             state.builder.build_store(payload, out).map_err(builder_error)?;
             state.builder.build_store(tag, tag_const(state, TAG_LIST)).map_err(builder_error)?;
             state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
+        } else if symbol == "*=" {
+            // The count must be an int; anything else is CPython's TypeError.
+            let int_count = emit_tag_in(state, rhs.runtime.tag(), &[TAG_INT, TAG_BOOL])?;
+            let bad_count = state.builder.build_not(int_count, "list_imul_bad_count").map_err(builder_error)?;
+            emit_condition_error_check(state, unit, instruction, bad_count, EXC_CODE_TYPE,
+                "can't multiply sequence by non-int")?;
+            let out = state.builder.build_call(state.rt.get("pyib_list_imul"),
+                &[lhs.runtime.payload().into(), rhs.runtime.payload().into()], "list_imul")
+                .map_err(builder_error)?.try_as_basic_value().basic().ok_or("list_imul returned void")?.into_float_value();
+            state.builder.build_store(payload, out).map_err(builder_error)?;
+            state.builder.build_store(tag, tag_const(state, TAG_LIST)).map_err(builder_error)?;
+            state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
         } else {
             emit_trap(state, &format!("pyib: list {symbol} is not supported"))?;
         }
@@ -786,7 +798,14 @@ fn emit_binary_op_operands<'ctx>(
         let fallback_scalar = state.context.append_basic_block(function, "inplace_nonarray");
         state.builder.build_conditional_branch(is_array, array_bb, fallback_scalar).map_err(builder_error)?;
         state.builder.position_at_end(array_bb);
-        emit_trap(state, &format!("pyib: array {symbol} is not supported"))?;
+        match emit_array_inplace(state, symbol, lhs.runtime, rhs.runtime)? {
+            Some(result) => {
+                state.builder.build_store(payload, result.payload()).map_err(builder_error)?;
+                state.builder.build_store(tag, result.tag()).map_err(builder_error)?;
+                state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
+            }
+            None => emit_trap(state, &format!("pyib: array {symbol} is not supported"))?,
+        }
         state.builder.position_at_end(fallback_scalar);
         // Prefer __iadd__ etc; ordinary forward/reflected dispatch is fallback.
         let inplace_name = match symbol {
@@ -823,7 +842,7 @@ fn emit_binary_op_operands<'ctx>(
         }
         // `x += y` on a list subclass instance extends its base in place and
         // stays the instance (`list.__iadd__`).
-        if symbol == "+=" && state.classes.values().any(|info| info.list_base)
+        if matches!(symbol, "+=" | "*=") && state.classes.values().any(|info| info.list_base)
             && known_tag_of(lhs).is_none_or(|t| t == TAG_OBJECT)
         {
             let base_tag = state.builder.build_call(state.rt.get("pyib_builtin_base_tag"), &[
@@ -836,7 +855,7 @@ fn emit_binary_op_operands<'ctx>(
             let rest_bb = state.context.append_basic_block(function, "inplace_not_list_base");
             state.builder.build_conditional_branch(is_list, base_bb, rest_bb).map_err(builder_error)?;
             state.builder.position_at_end(base_bb);
-            let value = emit_protocol_binary_fallback(state, unit, lhs.runtime, rhs.runtime, "+=")?;
+            let value = emit_protocol_binary_fallback(state, unit, lhs.runtime, rhs.runtime, symbol)?;
             state.builder.build_store(payload, value.payload()).map_err(builder_error)?;
             state.builder.build_store(tag, value.tag()).map_err(builder_error)?;
             state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;

@@ -523,6 +523,9 @@ runtime_api! {
     fn pyib_list_base_init(object: F64) -> Void;
     fn pyib_object_base_truth(object: F64) -> F64;
     fn pyib_builtin_base_tag(value: F64, tag: I32) -> I32;
+    fn pyib_math_isclose(a: F64, b: F64, rel_tol: F64, abs_tol: F64) -> F64;
+    fn pyib_function_attr_set(function: F64, tag: I32, name: F64, value: F64, value_tag: I32) -> Void;
+    fn pyib_function_attr_get(function: F64, tag: I32, name: F64, out_tag: Ptr, status: Ptr, message: Ptr) -> F64;
     fn pyib_exc_class_name_value(code: I32) -> F64;
     fn pyib_value_round_operand(value: F64, tag: I32, out_tag: Ptr, status: Ptr, message: Ptr) -> F64;
     fn pyib_value_delitem(container: F64, tag: I32, key: F64, key_tag: I32, status: Ptr, message: Ptr) -> F64;
@@ -693,6 +696,7 @@ runtime_api! {
     fn pyib_ordereddict_move_to_end(dict: F64, key: F64, key_tag: I32, last: F64, status: Ptr, message: Ptr) -> Void;
     fn pyib_dict_copy(dict: F64) -> F64;
     fn pyib_ordered_base_init(object: F64) -> Void;
+    fn pyib_kinded_base_init(object: F64, kind: I32) -> Void;
     fn pyib_dict_clear(dict: F64) -> Void;
     fn pyib_dict_fromkeys(items: F64, value: F64, tag: I32) -> F64;
     fn pyib_dict_popitem(dict: F64, last: F64, status: Ptr, message: Ptr) -> F64;
@@ -744,6 +748,7 @@ runtime_api! {
     fn pyib_tuple_repeat(value: F64, count: F64, tag: I32, status: Ptr) -> F64;
     // `xs + ys`: a fresh list, xs' members then ys'.
     fn pyib_list_concat(a: F64, b: F64) -> F64;
+    fn pyib_list_imul(list: F64, count: F64) -> F64;
     fn pyib_list_iadd(a: F64, b: F64, tag: I32) -> F64;
     fn pyib_set_inplace(lhs: F64, rhs: F64, rhs_tag: I32, op: I32) -> F64;
     fn pyib_list_extend(list: F64, source: F64) -> Void;

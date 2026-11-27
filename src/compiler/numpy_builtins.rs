@@ -448,6 +448,20 @@ pub(crate) fn emit_array_method<'ctx>(
         }
     };
 
+    // `a.argmax(axis=None, keepdims=False)`: `np.argmax(a, ...)`.
+    if matches!(name, "argmax" | "argmin") {
+        let mut call_args = vec![StackValueInfo {
+            runtime: receiver, known_tag: Some(TAG_ARRAY), known_string_id: None,
+            known_argparser_id: None, known_global_name: None,
+        }];
+        call_args.extend(args);
+        let result = if name == "argmax" {
+            emit_np_arg_reduce::<1>(state, unit, instruction, &call_args, names)?
+        } else {
+            emit_np_arg_reduce::<0>(state, unit, instruction, &call_args, names)?
+        };
+        return push_value(state, unit, result);
+    }
     if !names.is_empty() && !matches!(name, "sum" | "mean" | "min" | "max" | "any" | "all") {
         return Err(error_at(
             instruction,
@@ -2139,6 +2153,27 @@ pub(crate) fn emit_array_index_parts<'ctx>(
 
 /// `a + b` and friends, where at least one side is an array.
 /// Returns None for operators handled by the ordinary diagnostic path.
+/// `a op= b` with `a` an array: the ufunc writes into `a` (`np.subtract(a, b,
+/// out=a)`), so every alias of `a` sees it and NumPy's same-kind casting rule
+/// for the output applies. The result is `a` itself.
+pub(crate) fn emit_array_inplace<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    symbol: &str,
+    lhs: RuntimeValue<'ctx>,
+    rhs: RuntimeValue<'ctx>,
+) -> Result<Option<RuntimeValue<'ctx>>, String> {
+    let Some(code) = binary_op_code(symbol.trim_end_matches('=')) else {
+        return Ok(None);
+    };
+    let truth = RuntimeValue::new(state.f64_type.const_float(1.0), tag_const(state, TAG_BOOL));
+    call_array(state, "pyib_numpy_binary", &[
+        lhs.payload().into(), lhs.tag().into(), rhs.payload().into(), rhs.tag().into(),
+        state.i32_type.const_int(code, false).into(),
+        lhs.payload().into(), lhs.tag().into(), truth.payload().into(), truth.tag().into(),
+    ], "array_inplace")?;
+    Ok(Some(lhs))
+}
+
 pub(crate) fn emit_array_binary<'ctx>(
     state: &mut CompilerState<'ctx>,
     symbol: &str,
@@ -2153,8 +2188,16 @@ pub(crate) fn emit_array_binary<'ctx>(
     let Some(code) = binary_op_code(symbol) else {
         return Ok(None);
     };
-    let (left_value, left_tag) = lhs;
-    let (right_value, right_tag) = rhs;
+    let (left_value, mut left_tag) = lhs;
+    let (right_value, mut right_tag) = rhs;
+    // An int that might be a bigint (`step + 1`): an int to the array
+    // arithmetic, with a bigint refused at run time rather than read as one.
+    for (value, tag) in [(left_value, &mut left_tag), (right_value, &mut right_tag)] {
+        if *tag == Tag::Integer {
+            super::ir_codegen::refuse_bigint(state, value, "array arithmetic")?;
+            *tag = Tag::Int;
+        }
+    }
 
     if (left_tag == Tag::Array) != (right_tag == Tag::Array) {
         let (array, scalar, scalar_tag, scalar_left) = if left_tag == Tag::Array {

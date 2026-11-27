@@ -142,11 +142,11 @@ print(scalar(2), counts(2), mono())
     error_cases = [
         ("uncaught_eq", "class Bomb:\n    def __eq__(self, other):\n        raise ValueError('boom')\nx = Bomb()\ny = Bomb()\nprint(x == y)\nprint('after')\n", b"ValueError"),
 
-        ("unsupported_list", "a=[1]\na *= 2\nprint(a)\n", b"list *= is not supported"),
+        ("unsupported_list", "a=[1]\na -= [1]\nprint(a)\n", b"list -= is not supported"),
     ]
     import importlib.util
     if importlib.util.find_spec("numpy") is not None:
-        error_cases.append(("unsupported_array", "import numpy as np\ndef add(v):\n    v += 1\n    return v\nfunctions = [add]\nprint(functions[0](np.array([1,2])))\nprint('after')\n", b"array += is not supported"))
+        error_cases.append(("unsupported_array", "import numpy as np\ndef add(v):\n    v %= 2\n    return v\nfunctions = [add]\nprint(functions[0](np.array([1,2])))\nprint('after')\n", b"array %= is not supported"))
     else:
         print("note: 4 array-refusal checks skipped -- numpy unavailable")
     for name, text, message in error_cases:

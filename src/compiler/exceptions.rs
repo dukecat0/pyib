@@ -113,6 +113,7 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
         "load_file: not a well-formed safetensors file",
         "binary arithmetic on bytes is not supported",
         "tuple repetition requires an integer count",
+        "can't multiply sequence by non-int",
         "tuple repetition exceeds native sequence size",
         "tuple repetition with this index protocol is not supported",
         "'bytes' object does not support item assignment",

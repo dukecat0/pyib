@@ -537,6 +537,29 @@ fn build_registry() -> Vec<StdlibModule> {
                 function("floor", Arity::Exactly(1), TAG_INT, emit_math_floor),
                 function("ceil", Arity::Exactly(1), TAG_INT, emit_math_ceil),
                 function("factorial", Arity::Exactly(1), TAG_INT, emit_math_factorial),
+                function("tan", Arity::Exactly(1), TAG_FLOAT, emit_math_tan),
+                function("asin", Arity::Exactly(1), TAG_FLOAT, emit_math_asin),
+                function("acos", Arity::Exactly(1), TAG_FLOAT, emit_math_acos),
+                function("atan", Arity::Exactly(1), TAG_FLOAT, emit_math_atan),
+                function("sinh", Arity::Exactly(1), TAG_FLOAT, emit_math_sinh),
+                function("cosh", Arity::Exactly(1), TAG_FLOAT, emit_math_cosh),
+                function("tanh", Arity::Exactly(1), TAG_FLOAT, emit_math_tanh),
+                function("erf", Arity::Exactly(1), TAG_FLOAT, emit_math_erf),
+                function("erfc", Arity::Exactly(1), TAG_FLOAT, emit_math_erfc),
+                function("log1p", Arity::Exactly(1), TAG_FLOAT, emit_math_log1p),
+                function("expm1", Arity::Exactly(1), TAG_FLOAT, emit_math_expm1),
+                function("atan2", Arity::Exactly(2), TAG_FLOAT, emit_math_atan2),
+                function("hypot", Arity::Exactly(2), TAG_FLOAT, emit_math_hypot),
+                function("copysign", Arity::Exactly(2), TAG_FLOAT, emit_math_copysign),
+                function("fmod", Arity::Exactly(2), TAG_FLOAT, emit_math_fmod),
+                function("trunc", Arity::Exactly(1), TAG_INT, emit_math_trunc),
+                function("degrees", Arity::Exactly(1), TAG_FLOAT, emit_math_degrees),
+                function("radians", Arity::Exactly(1), TAG_FLOAT, emit_math_radians),
+                function("isnan", Arity::Exactly(1), TAG_BOOL, emit_math_isnan),
+                function("isinf", Arity::Exactly(1), TAG_BOOL, emit_math_isinf),
+                function("isfinite", Arity::Exactly(1), TAG_BOOL, emit_math_isfinite),
+                function("isclose", Arity::Exactly(2), TAG_BOOL, emit_math_isclose)
+                    .keywords(&["rel_tol", "abs_tol"]),
             ],
         ),
         module(
@@ -2380,6 +2403,172 @@ libm_unary! {
     emit_math_log2 => "llvm.log2.f64",
     emit_math_log10 => "llvm.log10.f64",
     emit_math_fabs => "llvm.fabs.f64",
+}
+
+// The C library's own functions, declared by name: libm is linked into every
+// program, and these have no LLVM intrinsic.
+libm_unary! {
+    emit_math_tan => "tan",
+    emit_math_asin => "asin",
+    emit_math_acos => "acos",
+    emit_math_atan => "atan",
+    emit_math_sinh => "sinh",
+    emit_math_cosh => "cosh",
+    emit_math_tanh => "tanh",
+    emit_math_erf => "erf",
+    emit_math_erfc => "erfc",
+    emit_math_log1p => "log1p",
+    emit_math_expm1 => "expm1",
+}
+
+/// A two-argument libm function (`atan2`, `hypot`, `copysign`, `fmod`).
+fn emit_libm_binary<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    args: &[StackValueInfo<'ctx>],
+    name: &str,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let function = match state.module.get_function(name) {
+        Some(function) => function,
+        None => state.module.add_function(name,
+            state.f64_type.fn_type(&[state.f64_type.into(), state.f64_type.into()], false), None),
+    };
+    let left = emit_numpy_numeric_operand(state, args[0])?;
+    let right = emit_numpy_numeric_operand(state, args[1])?;
+    let out = state.builder.build_call(function, &[left.into(), right.into()], "math_binary")
+        .map_err(builder_error)?.try_as_basic_value().basic()
+        .ok_or_else(|| format!("{name} returned void"))?.into_float_value();
+    Ok(RuntimeValue::new(out, tag_const(state, TAG_FLOAT)))
+}
+
+macro_rules! libm_binary {
+    ($($emitter:ident => $name:literal),* $(,)?) => {
+        $(
+            fn $emitter<'ctx>(
+                state: &mut CompilerState<'ctx>,
+                _unit: &mut UnitState<'ctx>,
+                _instruction: &PyInstruction,
+                args: &[StackValueInfo<'ctx>],
+                _names: &[String],
+            ) -> Result<RuntimeValue<'ctx>, String> {
+                emit_libm_binary(state, args, $name)
+            }
+        )*
+    };
+}
+
+libm_binary! {
+    emit_math_atan2 => "atan2",
+    emit_math_hypot => "hypot",
+    emit_math_copysign => "copysign",
+    emit_math_fmod => "fmod",
+}
+
+fn emit_math_trunc<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    emit_math_rounding(state, args, "llvm.trunc.f64")
+}
+
+/// `degrees(x)` / `radians(x)`: one multiplication by the constant CPython uses.
+fn emit_math_scale<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    args: &[StackValueInfo<'ctx>],
+    factor: f64,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let input = emit_numpy_numeric_operand(state, args[0])?;
+    let out = state.builder.build_float_mul(input, state.f64_type.const_float(factor), "math_scale")
+        .map_err(builder_error)?;
+    Ok(RuntimeValue::new(out, tag_const(state, TAG_FLOAT)))
+}
+
+fn emit_math_degrees<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    emit_math_scale(state, args, 180.0 / std::f64::consts::PI)
+}
+
+fn emit_math_radians<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    emit_math_scale(state, args, std::f64::consts::PI / 180.0)
+}
+
+/// `isnan` / `isinf` / `isfinite` as a bool: 0 NaN, 1 infinity, 2 finite.
+fn emit_math_classify<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    args: &[StackValueInfo<'ctx>],
+    which: u8,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let value = emit_numpy_numeric_operand(state, args[0])?;
+    let fabs = match state.module.get_function("llvm.fabs.f64") {
+        Some(function) => function,
+        None => state.module.add_function("llvm.fabs.f64", state.f64_type.fn_type(&[state.f64_type.into()], false), None),
+    };
+    let magnitude = state.builder.build_call(fabs, &[value.into()], "math_abs").map_err(builder_error)?
+        .try_as_basic_value().basic().ok_or("llvm.fabs.f64 returned void")?.into_float_value();
+    let bit = match which {
+        0 => state.builder.build_float_compare(FloatPredicate::UNO, value, value, "math_isnan"),
+        1 => state.builder.build_float_compare(FloatPredicate::OEQ, magnitude,
+            state.f64_type.const_float(f64::INFINITY), "math_isinf"),
+        _ => state.builder.build_float_compare(FloatPredicate::OLT, magnitude,
+            state.f64_type.const_float(f64::INFINITY), "math_isfinite"),
+    }.map_err(builder_error)?;
+    let out = state.builder.build_unsigned_int_to_float(bit, state.f64_type, "math_class")
+        .map_err(builder_error)?;
+    Ok(RuntimeValue::new(out, tag_const(state, TAG_BOOL)))
+}
+
+fn emit_math_isnan<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    emit_math_classify(state, args, 0)
+}
+
+fn emit_math_isinf<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    emit_math_classify(state, args, 1)
+}
+
+fn emit_math_isfinite<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    emit_math_classify(state, args, 2)
+}
+
+/// `isclose(a, b, *, rel_tol=1e-09, abs_tol=0.0)`, CPython's rule:
+/// `a == b` (infinities equal only to themselves), else both finite and
+/// `|a - b| <= max(rel_tol * max(|a|, |b|), abs_tol)`.
+fn emit_math_isclose<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let positional = args.len() - names.len();
+    let mut rel_tol = state.f64_type.const_float(1e-9);
+    let mut abs_tol = state.f64_type.const_float(0.0);
+    for (name, value) in names.iter().zip(&args[positional..]) {
+        let number = emit_numpy_numeric_operand(state, *value)?;
+        if name == "rel_tol" { rel_tol = number; } else { abs_tol = number; }
+    }
+    let a = emit_numpy_numeric_operand(state, args[0])?;
+    let b = emit_numpy_numeric_operand(state, args[1])?;
+    let out = state.builder.build_call(state.rt.get("pyib_math_isclose"),
+        &[a.into(), b.into(), rel_tol.into(), abs_tol.into()], "math_isclose")
+        .map_err(builder_error)?.try_as_basic_value().basic()
+        .ok_or("pyib_math_isclose returned void")?.into_float_value();
+    Ok(RuntimeValue::new(out, tag_const(state, TAG_BOOL)))
 }
 
 fn emit_math_pow<'ctx>(

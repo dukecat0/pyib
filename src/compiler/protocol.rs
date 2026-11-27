@@ -226,6 +226,8 @@ pub(crate) fn emit_protocol_binary_fallback<'ctx>(
     // itself (`list.__iadd__`), where `+` makes a plain list.
     let code = if symbol == "+=" && state.classes.values().any(|info| info.list_base) {
         INPLACE_ADD_OPERATOR
+    } else if symbol == "*=" && state.classes.values().any(|info| info.list_base) {
+        INPLACE_ADD_OPERATOR + 1
     } else {
         binary_fallback_operator(symbol)
     };

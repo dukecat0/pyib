@@ -946,3 +946,13 @@ double pyib_issubclass(double cls, int32_t tag, double base, int32_t base_tag,
     }
     return subclass_of(cls, base) ? 1 : 0;
 }
+
+/* `math.isclose(a, b, rel_tol=, abs_tol=)`, CPython's algorithm (including
+ * its ValueError for a negative tolerance, reported here as a trap). */
+double pyib_math_isclose(double a, double b, double rel_tol, double abs_tol) {
+    if (rel_tol < 0.0 || abs_tol < 0.0) pyib_trap_math("tolerances must be non-negative");
+    if (a == b) return 1.0;
+    if (isinf(a) || isinf(b)) return 0.0;
+    double diff = fabs(b - a);
+    return (diff <= fabs(rel_tol * b) || diff <= fabs(rel_tol * a) || diff <= abs_tol) ? 1.0 : 0.0;
+}
