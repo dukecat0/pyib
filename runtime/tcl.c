@@ -85,6 +85,10 @@ static void tcl_eval_cmd_or_die(Tcl_Obj *cmd) {
 }
 
 static bool pyib_tk_ready = false;
+/* `Tk()` ran, whether or not Tk came up: with no display it is the headless
+ * root the widget calls no-op against, and still the default root a
+ * `StringVar()` without a master attaches to (its variable lives in Tcl). */
+static bool pyib_tk_root_made = false;
 static bool pyib_tk_init_tried = false;
 static bool pyib_tcl_only = false;
 
@@ -220,7 +224,7 @@ static void variable_store(const char *name, Tcl_Obj *value) {
 }
 
 double pyib_var_new(double value, int32_t tag, bool has_master) {
-    if (!has_master && !pyib_tk_ready) {
+    if (!has_master && !pyib_tk_ready && !pyib_tk_root_made) {
         fprintf(stderr, "pyib: Tk Variable needs a master or a Tk default root\n"); exit(1);
     }
     ensure_interp();
@@ -642,6 +646,7 @@ double pyib_tk_new(void) {
         fprintf(stderr, "pyib: multiple Tcl/Tk interpreters are not supported\n"); exit(1);
     }
     ensure_tk();
+    pyib_tk_root_made = true;
     if (pyib_widget_count == 0) {
         return widget_new_path(".");
     }
