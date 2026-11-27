@@ -1005,3 +1005,34 @@ double pyib_numpy_fancy_index(double value, double index, int32_t index_tag, int
     }
     return result;
 }
+
+/* `a.tolist()`: nested lists of Python numbers in C order -- ints for integer
+ * dtypes, floats for float dtypes, bools for bool -- and the bare number for
+ * a 0-d array, as NumPy returns. `*out_tag` is the result's tag. */
+static double tolist_level(double id, int32_t axis, int32_t ndim, int64_t *flat, int32_t tag) {
+    int64_t extent = (int64_t)pyib_array_shape_at(id, axis);
+    double out = pyib_list_new();
+    for (int64_t i = 0; i < extent; i++) {
+        if (axis + 1 == ndim) {
+            pyib_list_append(out, pyib_array_get(id, (double)*flat), tag);
+            (*flat)++;
+        } else {
+            pyib_list_append(out, tolist_level(id, axis + 1, ndim, flat, tag), PYIB_TAG_LIST);
+        }
+    }
+    return out;
+}
+
+double pyib_array_tolist(double id, int32_t *out_tag) {
+    int32_t dtype = pyib_array_dtype(id);
+    int32_t tag = dtype == PYIB_DTYPE_BOOL ? PYIB_TAG_BOOL
+                : (dtype == PYIB_DTYPE_I64 || dtype == PYIB_DTYPE_I8) ? PYIB_TAG_INT : PYIB_TAG_FLOAT;
+    int32_t ndim = pyib_array_ndim(id);
+    if (ndim == 0) {
+        *out_tag = tag;
+        return pyib_array_get(id, 0);
+    }
+    int64_t flat = 0;
+    *out_tag = PYIB_TAG_LIST;
+    return tolist_level(id, 0, ndim, &flat, tag);
+}

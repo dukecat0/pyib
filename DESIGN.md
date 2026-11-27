@@ -408,6 +408,30 @@ slot. A literal name (`getattr(obj, "x")`) lowers to an ordinary attribute
 access, so properties, methods and class attributes resolve as `obj.x` does. An
 attribute miss raises AttributeError, where it used to exit silently.
 
+#### `dict` subclasses and `__getattr__`
+
+An instance of a `dict` subclass (`class BatchEncoding(dict)`) is an ordinary
+object, so its attributes, methods and `super()` work as for any class. Its
+hidden `$base` slot holds the dict, created empty at construction.
+
+What falls back to `$base` when the class defines no dunder for it:
+- `x[k]` and `x[k] = v`, `in`, `len` and iteration;
+- repr, `json.dumps`, `**x`, `dict(x)` and `{**x}`;
+- the dict methods (`keys`, `get`, `update`, ...);
+- `isinstance(x, dict)`.
+
+`super().__init__(source, **kw)`, and the constructor of a subclass without
+`__init__`, fill `$base`. When some class defines `__getattr__`, an attribute
+miss calls it (after `$dict`, in dynamic programs) instead of raising.
+
+Not yet: a dict subclass that also defines `__getitem__` alongside other
+classes' dict fallbacks, `OrderedDict` and the `collections` kinds as bases,
+and subclasses of `list` or `set`.
+
+Class-level containers (`SPECIAL_TOKENS = ["bos", "eos"]`) are lifted to rooted
+module globals by the bridge (`python_defaults.py`), like other non-constant
+class data.
+
 `collections.defaultdict`, `Counter` and `OrderedDict` are dict rows with a
 kind beside them (`runtime/collections.c`): table, hashing, iteration and
 every dict method stay the dict's own. In a program that imports

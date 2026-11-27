@@ -487,6 +487,17 @@ pub(crate) fn emit_array_method<'ctx>(
             let copied = call_array(state, "pyib_array_copy", &[id.into()], "array_copy")?;
             array_value(state, copied)
         }
+        // `a.tolist()`: nested lists of Python numbers.
+        "tolist" => {
+            arity(0)?;
+            let tag_slot = entry_alloca(state, state.i32_type, "tolist_tag")?;
+            let value = state.builder.build_call(state.rt.get("pyib_array_tolist"),
+                &[id.into(), tag_slot.into()], "array_tolist").map_err(builder_error)?
+                .try_as_basic_value().basic().ok_or("pyib_array_tolist returned void")?.into_float_value();
+            let tag = state.builder.build_load(state.i32_type, tag_slot, "tolist_tag_value")
+                .map_err(builder_error)?.into_int_value();
+            RuntimeValue::new(value, tag)
+        }
         // `a.round(decimals=0)`.
         "round" => {
             if args.len() > 1 {

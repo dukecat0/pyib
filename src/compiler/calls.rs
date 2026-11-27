@@ -1131,6 +1131,10 @@ pub(crate) fn emit_store_subscr<'ctx>(
         Some(TAG_ARRAY) => {
             emit_array_store(state, unit, instruction, container.runtime, index_info, value)
         }
+        // Not a sequence: a dict subclass instance's base dict, or TypeError.
+        Some(tag) if PROTOCOL_SUBSCRIPT_TAGS.contains(&tag) => {
+            emit_protocol_setitem(state, unit, container.runtime, index, value)
+        }
         Some(_) => {
             if !state.uses_list {
                 return Err(error_at(instruction, "list store on non-list value"));
@@ -1190,6 +1194,16 @@ pub(crate) fn emit_store_subscr<'ctx>(
             state.builder.build_unreachable().map_err(builder_error)?;
 
             state.builder.position_at_end(index_bb);
+
+            // Not a sequence or a dict at all: the protocol's store.
+            let protocol_bb = state.context.append_basic_block(function, "store_subscr_protocol");
+            let ordinary_bb = state.context.append_basic_block(function, "store_subscr_ordinary");
+            let non_sequence = emit_tag_in(state, container.runtime.tag(), &PROTOCOL_SUBSCRIPT_TAGS)?;
+            state.builder.build_conditional_branch(non_sequence, protocol_bb, ordinary_bb).map_err(builder_error)?;
+            state.builder.position_at_end(protocol_bb);
+            emit_protocol_setitem(state, unit, container.runtime, index, value)?;
+            state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+            state.builder.position_at_end(ordinary_bb);
 
             // `grid[1][0] = x` -- a store into a row, which is the read arm's
             // case seen from the other side. Without it the store lands in the

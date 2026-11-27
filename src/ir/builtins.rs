@@ -344,6 +344,7 @@ static ARRAY: BuiltinType = BuiltinType {
         method("max", Tag::Array),
         method("copy", Tag::Array),
         method("round", Tag::Array),
+        method("tolist", Tag::Top),
         method("astype", Tag::Array),
         method("item", Tag::Number),
         method("reshape", Tag::Array),

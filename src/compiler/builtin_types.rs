@@ -17,6 +17,7 @@ pub(crate) fn check_builtin_subclassing(
         }
     }
     let mut string_classes = HashSet::new();
+    let mut dict_classes: HashSet<String> = HashSet::new();
     let scalar_rebindings: HashSet<_> = units.iter().filter(|unit| unit.is_module_body)
         .flat_map(|unit| unit.instructions.iter().filter_map(|i| {
             if !matches!(i.opname.as_str(), "STORE_NAME" | "STORE_GLOBAL") { return None; }
@@ -90,6 +91,9 @@ pub(crate) fn check_builtin_subclassing(
             }
             if simple {
                 let base_count = bases.len();
+                if base_count == 1 && bases[0] == "dict" && !classes.contains_key(&qualify(&unit.module, "dict")) {
+                    dict_classes.insert(name.clone());
+                }
                 for (index, base) in bases.into_iter().enumerate() {
                     if scalar_aliases.contains(&qualify(&unit.module, &base))
                         && !classes.contains_key(&qualify(&unit.module, &base))
@@ -125,6 +129,19 @@ pub(crate) fn check_builtin_subclassing(
         }).map(|(name, _)| name.clone()).collect();
         if inherited.is_empty() { break; }
         string_classes.extend(inherited);
+    }
+    // A dict subclass's subclasses are dict-backed too.
+    loop {
+        let inherited: Vec<_> = classes.iter().filter(|(name, info)| {
+            !dict_classes.contains(*name) && info.bases.iter().any(|base| dict_classes.contains(base))
+        }).map(|(name, _)| name.clone()).collect();
+        if inherited.is_empty() { break; }
+        dict_classes.extend(inherited);
+    }
+    for name in &dict_classes {
+        if let Some(info) = classes.get_mut(name) {
+            info.dict_base = true;
+        }
     }
     for name in string_classes {
         let info = classes.get_mut(&name).unwrap();

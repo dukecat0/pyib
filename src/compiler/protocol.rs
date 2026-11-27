@@ -257,7 +257,7 @@ pub(crate) fn emit_sequence_or_protocol_contains<'ctx>(
     container: RuntimeValue<'ctx>,
     needle: RuntimeValue<'ctx>,
 ) -> Result<IntValue<'ctx>, String> {
-    let slow = emit_tag_in(state, container.tag(), &[TAG_RANGE, TAG_ARRAY])?;
+    let slow = emit_tag_in(state, container.tag(), &[TAG_RANGE, TAG_ARRAY, TAG_OBJECT])?;
     let fast = state.builder.build_not(slow, "contains_is_sequence").map_err(builder_error)?;
     let as_value = |state: &CompilerState<'ctx>, bit: IntValue<'ctx>| -> Result<RuntimeValue<'ctx>, String> {
         let payload = state
@@ -398,4 +398,20 @@ pub(crate) fn emit_subscript_fallback<'ctx>(
         },
         |state, unit| emit_protocol_getitem(state, unit, container, index),
     )
+}
+
+/// `container[key] = value` for a kind with no emitted store
+/// (`pyib_value_setitem`): a dict subclass's base dict, or TypeError.
+pub(crate) fn emit_protocol_setitem<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    container: RuntimeValue<'ctx>,
+    key: RuntimeValue<'ctx>,
+    value: RuntimeValue<'ctx>,
+) -> Result<(), String> {
+    emit_attribute_call(state, unit, "pyib_value_setitem", &[
+        container.payload().into(), container.tag().into(), key.payload().into(), key.tag().into(),
+        value.payload().into(), value.tag().into(),
+    ])?;
+    Ok(())
 }

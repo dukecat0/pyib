@@ -55,6 +55,9 @@ static int32_t object_class(double value) {
 }
 
 static const char *numpy_scalar_name(double value);
+/* A dict subclass instance's dict (`$base`), or NaN; defined with the
+ * attribute registry below. Every entry here that takes a dict takes one. */
+double pyib_dict_base(double value, int32_t tag);
 
 /* `type(v).__name__`, as CPython's messages spell it. */
 const char *pyib_type_name(double value, int32_t tag) {
@@ -91,6 +94,9 @@ const char *pyib_type_name(double value, int32_t tag) {
  * `__str__`: CPython's `<module.Name object at 0x...>`. The address is the
  * object's id, which is as unique as CPython's while it lives. */
 double pyib_object_default_repr(double value) {
+    /* A dict subclass without `__repr__` shows as its dict, as in CPython. */
+    double base = pyib_dict_base(value, PYIB_TAG_OBJECT);
+    if (!isnan(base)) return pyib_repr_of(base, PYIB_TAG_DICT);
     int32_t index = object_class(value);
     char text[256];
     unsigned long long address = 0x7f0000000000ULL + (unsigned long long)value * 16ULL;
@@ -121,6 +127,10 @@ static void fail_type(int32_t *status, double *message, const char *format, doub
 /* `len(v)`. */
 double pyib_value_len(double value, int32_t tag, int32_t *status, double *message) {
     *status = 0;
+    if (tag == PYIB_TAG_OBJECT) {
+        double base = pyib_dict_base(value, tag);
+        if (!isnan(base)) return (double)pyib_dict_lengths[pyib_dict_index(base)];
+    }
     switch (tag) {
     case PYIB_TAG_STRING: return (double)pyib_str_char_count(value);
     case PYIB_TAG_LIST: case PYIB_TAG_TUPLE: case PYIB_TAG_BYTES:
@@ -153,6 +163,10 @@ double pyib_value_len(double value, int32_t tag, int32_t *status, double *messag
  * CPython's TypeError. */
 double pyib_value_iter_list(double value, int32_t tag, int32_t *status, double *message) {
     *status = 0;
+    if (tag == PYIB_TAG_OBJECT) {
+        double base = pyib_dict_base(value, tag);
+        if (!isnan(base)) return pyib_iterable_to_list(base, PYIB_TAG_DICT);
+    }
     switch (tag) {
     /* A list is walked where it lies, as the counted loop always has. */
     case PYIB_TAG_LIST:
@@ -308,6 +322,22 @@ double pyib_value_max_check(double items, int32_t tag, int32_t *status, double *
 double pyib_value_getitem(double value, int32_t tag, double index, int32_t index_tag,
                           int32_t *out_tag, int32_t *status, double *message) {
     *status = 0;
+    if (tag == PYIB_TAG_OBJECT) {
+        double base = pyib_dict_base(value, tag);
+        if (!isnan(base)) {
+            int32_t found = pyib_dict_find(base, index, index_tag);
+            if (found < 0) {
+                /* KeyError(key): a str key travels as itself, which is what
+                 * the exception's repr then quotes once. */
+                *status = -4;
+                *message = index_tag == PYIB_TAG_STRING ? index : pyib_str_of(index, index_tag);
+                return 0;
+            }
+            int32_t id = pyib_dict_index(base);
+            *out_tag = pyib_dict_value_tags[id][found];
+            return pyib_dict_values[id][found];
+        }
+    }
     *out_tag = PYIB_TAG_NONE;
     if (tag == PYIB_TAG_RANGE) {
         if (index_tag != PYIB_TAG_INT && index_tag != PYIB_TAG_BOOL) {
@@ -403,8 +433,12 @@ double pyib_value_contains_check(double container, int32_t tag, double needle, i
         if (needle_tag != PYIB_TAG_BYTES && needle_tag != PYIB_TAG_INT && needle_tag != PYIB_TAG_BOOL)
             fail_type(status, message, "a bytes-like object is required, not '%s'", needle, needle_tag);
         return 0;
+    case PYIB_TAG_OBJECT:
+        if (!isnan(pyib_dict_base(container, tag))) return 0;
+        fail_type(status, message, "argument of type '%s' is not iterable", container, tag);
+        return 0;
     case PYIB_TAG_NONE: case PYIB_TAG_INT: case PYIB_TAG_FLOAT: case PYIB_TAG_BOOL:
-    case PYIB_TAG_BIGINT: case PYIB_TAG_COMPLEX: case PYIB_TAG_OBJECT:
+    case PYIB_TAG_BIGINT: case PYIB_TAG_COMPLEX:
         fail_type(status, message, "argument of type '%s' is not iterable", container, tag);
         return 0;
     default:
@@ -515,6 +549,10 @@ double pyib_value_contains(double container, int32_t tag, double needle, int32_t
         needle = pyib_array_scalar_value(needle);
         needle_tag = PYIB_TAG_FLOAT;
     }
+    if (tag == PYIB_TAG_OBJECT) {
+        double base = pyib_dict_base(container, tag);
+        if (!isnan(base)) return pyib_dict_find(base, needle, needle_tag) >= 0 ? 1 : 0;
+    }
     bool number = needle_tag == PYIB_TAG_INT || needle_tag == PYIB_TAG_FLOAT ||
                   needle_tag == PYIB_TAG_BOOL;
     if (tag == PYIB_TAG_RANGE) {
@@ -580,6 +618,10 @@ static const char *str_text(double id, char *out, size_t size) {
 
 double pyib_kwargs_copy(double mapping, int32_t tag, double function, int32_t *status, double *message) {
     *status = 0;
+    if (tag == PYIB_TAG_OBJECT && !isnan(pyib_dict_base(mapping, tag))) {
+        mapping = pyib_dict_base(mapping, tag);
+        tag = PYIB_TAG_DICT;
+    }
     if (tag != PYIB_TAG_DICT) {
         char text[512], fname[160];
         snprintf(text, sizeof text, "%s() argument after ** must be a mapping, not %s",
@@ -649,6 +691,10 @@ double pyib_kwargs_finish(double copy, int32_t tag, double function, int32_t *st
  * CPython's TypeError for anything that is not a mapping. */
 double pyib_dict_merge(double dict, double source, int32_t tag, int32_t *status, double *message) {
     *status = 0;
+    if (tag == PYIB_TAG_OBJECT && !isnan(pyib_dict_base(source, tag))) {
+        source = pyib_dict_base(source, tag);
+        tag = PYIB_TAG_DICT;
+    }
     if (tag != PYIB_TAG_DICT) {
         fail_type(status, message, "'%s' object is not a mapping", source, tag);
         return 0;
@@ -944,4 +990,79 @@ double pyib_bind_check(int32_t tuple_tag, int32_t dict_tag, int32_t has_default,
         fail(status, message, -2, text);
     }
     return 0;
+}
+
+double pyib_dict_base(double value, int32_t tag) {
+    int32_t class_index = -1;
+    int32_t slots = instance_slots(value, tag, &class_index);
+    if (slots < 0) return NAN;
+    int32_t at = slot_named(class_index, "$base", 5);
+    if (at < 0 || pyib_slot_tags[slots][at] != PYIB_TAG_DICT) return NAN;
+    return pyib_slot_values[slots][at];
+}
+
+/* A new instance of a dict subclass: its `$base` starts as an empty dict, so
+ * dict methods work before (and without) `dict.__init__`. */
+void pyib_dict_base_init(double object) {
+    int32_t class_index = -1;
+    int32_t slots = instance_slots(object, PYIB_TAG_OBJECT, &class_index);
+    if (slots < 0) return;
+    int32_t at = slot_named(class_index, "$base", 5);
+    if (at < 0) return;
+    pyib_slot_values[slots][at] = pyib_dict_new();
+    pyib_slot_tags[slots][at] = PYIB_TAG_DICT;
+}
+
+/* `dict.__init__(self, source=(), **kwargs)` for a dict subclass: the base
+ * takes `source`'s entries or pairs, then the keywords. */
+double pyib_dict_base_update(double object, double source, int32_t source_tag, double keywords,
+                             int32_t keywords_tag, int32_t *status, double *message) {
+    *status = 0;
+    double base = pyib_dict_base(object, PYIB_TAG_OBJECT);
+    if (isnan(base)) {
+        fail(status, message, -2, "dict.__init__ needs a dict subclass instance");
+        return 0;
+    }
+    if (source_tag == PYIB_TAG_OBJECT && !isnan(pyib_dict_base(source, source_tag))) {
+        source = pyib_dict_base(source, source_tag);
+        source_tag = PYIB_TAG_DICT;
+    }
+    if (source_tag != PYIB_TAG_NONE) {
+        if (source_tag == PYIB_TAG_DICT) {
+            pyib_dict_update(base, source);
+        } else {
+            double pairs = pyib_dict_from(source, source_tag, status, message);
+            if (*status != 0) return 0;
+            pyib_dict_update(base, pairs);
+        }
+    }
+    if (keywords_tag == PYIB_TAG_DICT) pyib_dict_update(base, keywords);
+    return 0;
+}
+
+/* `obj[key] = value` with no emitted store: a dict subclass's base dict, or
+ * CPython's TypeError. */
+double pyib_value_setitem(double container, int32_t tag, double key, int32_t key_tag, double value,
+                          int32_t value_tag, int32_t *status, double *message) {
+    *status = 0;
+    double base = tag == PYIB_TAG_OBJECT ? pyib_dict_base(container, tag) : NAN;
+    if (tag == PYIB_TAG_DICT) base = container;
+    if (isnan(base)) {
+        fail_type(status, message, "'%s' object does not support item assignment", container, tag);
+        return 0;
+    }
+    pyib_dict_store(base, key, key_tag, value, value_tag);
+    return 0;
+}
+
+/* The base dict for a dict method called on a dict subclass instance (a
+ * method its class does not define), or AttributeError naming `name`. */
+double pyib_dict_base_for(double value, int32_t tag, double name, int32_t *status, double *message) {
+    *status = 0;
+    double base = pyib_dict_base(value, tag);
+    if (isnan(base)) {
+        attribute_error(status, message, value, tag, name);
+        return 0;
+    }
+    return base;
 }

@@ -686,6 +686,9 @@ static void out_value(json_out *o, double value, int32_t tag) {
     case PYIB_TAG_STRING: out_str_value(o, value); return;
     case PYIB_TAG_LIST: case PYIB_TAG_TUPLE: out_list(o, value); return;
     case PYIB_TAG_DICT: out_dict(o, value); return;
+    case PYIB_TAG_OBJECT:
+        if (!isnan(pyib_dict_base(value, tag))) { out_dict(o, pyib_dict_base(value, tag)); return; }
+        /* fall through */
     default: {
         char text[160];
         snprintf(text, sizeof text, "Object of type %s is not JSON serializable", pyib_type_name(value, tag));
