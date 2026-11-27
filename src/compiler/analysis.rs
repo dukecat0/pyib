@@ -1148,6 +1148,8 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
                     enum_kind: None,
                     native_str: false,
                     dict_base: false,
+                    list_base: false,
+                    ordered_base: false,
                     native_tuple_fields: None,
                     native_local: false,
                     enum_members: Vec::new(),
@@ -1727,7 +1729,7 @@ pub(crate) fn assign_attribute_slots(
         .iter()
         .map(|class| {
             let mut names = floating.clone();
-            if classes.get(class).is_some_and(|info| info.dict_base) {
+            if classes.get(class).is_some_and(|info| info.dict_base || info.list_base) {
                 names.insert(DICT_BASE_SLOT.to_owned());
             }
             for ancestor in mro_over(classes, class) {

@@ -322,6 +322,12 @@ double pyib_iterable_to_list(double value, int32_t tag) {
         value = pyib_dict_base(value, tag);
         tag = PYIB_TAG_DICT;
     }
+    /* A list subclass instance iterates its base list. */
+    if (tag == PYIB_TAG_OBJECT) {
+        int32_t base_tag = 0;
+        double base = pyib_builtin_base(value, tag, &base_tag);
+        if (!isnan(base)) { value = base; tag = base_tag; }
+    }
     switch (tag) {
     case PYIB_TAG_LIST:
     case PYIB_TAG_TUPLE:
@@ -593,10 +599,17 @@ double pyib_class_is(double value, int32_t tag, double class_payload) {
                 pyib_array_dtype(value) == PYIB_DTYPE_F64);
     case PYIB_TYPE_BOOL: return tag == PYIB_TAG_BOOL;
     case PYIB_TYPE_TUPLE: return tag == PYIB_TAG_TUPLE;
-    case PYIB_TYPE_LIST: return tag == PYIB_TAG_LIST;
+    case PYIB_TYPE_LIST: {
+        int32_t base_tag = 0;
+        return tag == PYIB_TAG_LIST || (!isnan(pyib_builtin_base(value, tag, &base_tag)) && base_tag == PYIB_TAG_LIST);
+    }
     case PYIB_TYPE_DICT: return tag == PYIB_TAG_DICT || !isnan(pyib_dict_base(value, tag));
-    case PYIB_TYPE_DEFAULTDICT: case PYIB_TYPE_COUNTER: case PYIB_TYPE_ORDEREDDICT:
+    case PYIB_TYPE_DEFAULTDICT: case PYIB_TYPE_COUNTER: case PYIB_TYPE_ORDEREDDICT: {
+        /* An OrderedDict subclass instance's base row carries the kind. */
+        double base = tag == PYIB_TAG_OBJECT ? pyib_dict_base(value, tag) : NAN;
+        if (!isnan(base)) return pyib_dict_class(base) == class_payload;
         return tag == PYIB_TAG_DICT && pyib_dict_class(value) == class_payload;
+    }
     case PYIB_TYPE_SET: return tag == PYIB_TAG_SET && !pyib_set_is_frozen(value);
     case PYIB_TYPE_FROZENSET: return tag == PYIB_TAG_SET && pyib_set_is_frozen(value);
     case PYIB_TYPE_BYTES: return tag == PYIB_TAG_BYTES;

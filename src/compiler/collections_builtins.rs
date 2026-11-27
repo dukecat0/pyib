@@ -72,10 +72,11 @@ pub(crate) fn emit_defaultdict<'ctx>(
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
-    _names: &[String],
+    names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let factory = none_or(state, args, 0);
-    let src = source(state, unit, args, 1)?;
+    let (positional, keywords) = args.split_at(args.len() - names.len());
+    let factory = none_or(state, positional, 0);
+    let src = source(state, unit, positional, 1)?;
     let out = call_checked(
         state,
         unit,
@@ -83,6 +84,7 @@ pub(crate) fn emit_defaultdict<'ctx>(
         "pyib_defaultdict_new",
         &[factory.payload().into(), factory.tag().into(), src.payload().into(), src.tag().into()],
     )?;
+    store_keywords(state, out, names, keywords)?;
     dict_value(state, out)
 }
 
@@ -92,10 +94,12 @@ pub(crate) fn emit_counter<'ctx>(
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
-    _names: &[String],
+    names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let src = source(state, unit, args, 0)?;
+    let (positional, keywords) = args.split_at(args.len() - names.len());
+    let src = source(state, unit, positional, 0)?;
     let out = call_checked(state, unit, instruction, "pyib_counter_new", &[src.payload().into(), src.tag().into()])?;
+    store_keywords(state, out, names, keywords)?;
     dict_value(state, out)
 }
 
@@ -105,12 +109,33 @@ pub(crate) fn emit_ordereddict<'ctx>(
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
-    _names: &[String],
+    names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let src = source(state, unit, args, 0)?;
+    let (positional, keywords) = args.split_at(args.len() - names.len());
+    let src = source(state, unit, positional, 0)?;
     let out =
         call_checked(state, unit, instruction, "pyib_ordereddict_new", &[src.payload().into(), src.tag().into()])?;
+    store_keywords(state, out, names, keywords)?;
     dict_value(state, out)
+}
+
+/// `OrderedDict(a=1)`, `Counter(x=2)`: each keyword is an entry stored after
+/// the positional source, as `dict.update(**kw)` does.
+fn store_keywords<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    dict: Option<FloatValue<'ctx>>,
+    names: &[String],
+    values: &[StackValueInfo<'ctx>],
+) -> Result<(), String> {
+    let Some(dict) = dict else { return Ok(()) };
+    for (name, value) in names.iter().zip(values) {
+        let key = runtime_string_value(state, string_id(state, name)?)?;
+        state.builder.build_call(state.rt.get("pyib_dict_store"), &[
+            dict.into(), key.payload().into(), key.tag().into(),
+            value.runtime.payload().into(), value.runtime.tag().into(),
+        ], "").map_err(builder_error)?;
+    }
+    Ok(())
 }
 
 /// What a missing key reads in a program that imports `collections`, emitted

@@ -116,6 +116,7 @@ static LIST: BuiltinType = BuiltinType {
         method("remove", Tag::Top),
         method("clear", Tag::Top),
         method("extend", Tag::Top),
+        method("copy", Tag::List),
     ],
     attributes: &[],
 };
@@ -134,6 +135,8 @@ static DICT: BuiltinType = BuiltinType {
         method("values", Tag::List),
         method("items", Tag::List),
         method("popitem", Tag::Tuple),
+        method("copy", Tag::Dict),
+        method("clear", Tag::None),
         // `DICT_MERGE`'s update, which takes only a mapping.
         method("$merge", Tag::None),
         // Counter's and OrderedDict's (`collections_builtins.rs`).

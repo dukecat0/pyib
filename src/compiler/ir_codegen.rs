@@ -120,6 +120,40 @@ fn untyped_dict_base_method(state: &CompilerState<'_>, receiver: ir::tags::Tag, 
         && !state.is_method_name(name)
 }
 
+/// Which bases can answer `obj.name(...)` on an instance whose classes here
+/// do not define `name`: `(list, dict)`, from the list and dict subclasses the
+/// program has. `None` when neither can.
+pub(crate) fn builtin_base_method_kinds(state: &CompilerState<'_>, name: &str) -> Option<(bool, bool)> {
+    let list = state.classes.values().any(|info| info.list_base)
+        && ir::builtins::has_method(ir::tags::Tag::List, name);
+    let dict = state.classes.values().any(|info| info.dict_base)
+        && ir::builtins::has_method(ir::tags::Tag::Dict, name);
+    (list || dict).then_some((list, dict))
+}
+
+/// `builtin_base_method_kinds` for a receiver the lattice settled as an
+/// instance, when no class here defines `name`.
+fn list_base_method(state: &CompilerState<'_>, receiver: ir::tags::Tag, name: &str) -> bool {
+    receiver == ir::tags::Tag::Object
+        && !state.is_method_name(name)
+        && builtin_base_method_kinds(state, name).is_some_and(|(list, _)| list)
+}
+
+/// Which builtin `super().name(...)` reaches in a dict or list subclass whose
+/// own bases do not define `name`: the base's method, or one of the dunders
+/// the runtime protocol answers for the base (`__repr__`, `__getitem__`, ...).
+fn builtin_base_super(info: &ClassInfo, name: &str) -> Option<ir::tags::Tag> {
+    const DUNDERS: &[&str] = &["__repr__", "__str__", "__len__", "__getitem__", "__setitem__", "__contains__"];
+    let kind = if info.list_base {
+        ir::tags::Tag::List
+    } else if info.dict_base {
+        ir::tags::Tag::Dict
+    } else {
+        return None;
+    };
+    (ir::builtins::has_method(kind, name) || DUNDERS.contains(&name)).then_some(kind)
+}
+
 fn unknown_keyword<'a>(
     state: &CompilerState<'_>,
     qualname: &str,
@@ -735,6 +769,37 @@ fn emit_untyped_array_method<'ctx>(
         // The name chose `other` without seeing the value. Confirm the tag
         // before using that emitter: a list reaching the set's `copy` read the
         // set tables with a list id. Shared names already branch inside.
+        // `copy()`/`clear()` are a list's, a set's and a dict's alike, and the
+        // name alone picked one: test the tag and take whichever it is.
+        if !array && args.is_empty() && matches!(name, "copy" | "clear")
+            && matches!(other, Some(BuiltinMethod::Set | BuiltinMethod::List | BuiltinMethod::Dict))
+        {
+            let bad_bb = state.context.append_basic_block(function, "untyped_container_bad");
+            let mut cases = Vec::new();
+            let kinds = [(BuiltinMethod::List, TAG_LIST, ir::tags::Tag::List),
+                (BuiltinMethod::Set, TAG_SET, ir::tags::Tag::Set), (BuiltinMethod::Dict, TAG_DICT, ir::tags::Tag::Dict)];
+            for (kind, tag, lattice) in kinds {
+                if ir::builtins::has_method(lattice, name) {
+                    cases.push((kind, tag, state.context.append_basic_block(function, "untyped_container_kind")));
+                }
+            }
+            let switch_cases: Vec<_> = cases.iter().map(|(_, tag, block)| (tag_const(state, *tag), *block)).collect();
+            state.builder.build_switch(receiver.tag(), bad_bb, &switch_cases).map_err(builder_error)?;
+            state.builder.position_at_end(bad_bb);
+            emit_trap(state, &format!(
+                "pyib: '{name}' on a value whose type pyib could not determine is not supported"))?;
+            for (kind, tag, block) in cases {
+                state.builder.position_at_end(block);
+                push_value(state, scratch, RuntimeValue::new(receiver.payload(), tag_const(state, tag)))?;
+                emit_builtin_method(state, scratch, instruction, name, kind, Vec::new(), kwnames)?;
+                if block_has_terminator(state) { continue; }
+                let result = pop_value(state, scratch)?;
+                state.builder.build_store(payload_slot, result.payload()).map_err(builder_error)?;
+                state.builder.build_store(tag_slot, result.tag()).map_err(builder_error)?;
+                state.builder.build_unconditional_branch(merge_bb).map_err(builder_error)?;
+            }
+            continue;
+        }
         if !array {
             let expected: &[u64] = match other {
                 Some(BuiltinMethod::Set) => &[TAG_SET],
@@ -1516,7 +1581,10 @@ ir::Inst::GetIter { iterable, .. } => {
                         }
                         continue;
                     }
-                    if dict_base_method(state, tags.tag(*obj), name) {
+                    if dict_base_method(state, tags.tag(*obj), name)
+                        || list_base_method(state, tags.tag(*obj), name)
+                        || name == "__delitem__"
+                        || (name == "fromkeys" && class_ref_name(func, *obj).as_deref() == Some("$builtins:dict")) {
                         continue;
                     }
                     if !state.uses_objects() || !state.is_method_name(name) {
@@ -1643,7 +1711,12 @@ ir::Inst::GetIter { iterable, .. } => {
                     }
                     if state.runtime_method_names.contains(name) { continue; }
                     // `dict.__init__` of a dict subclass fills its base dict.
-                    if info.dict_base && name == "__init__" { continue; }
+                    if (info.dict_base || info.list_base) && name == "__init__" { continue; }
+                    if builtin_base_super(info, name).is_some()
+                        && !info.bases.iter().any(|base| state.resolve_member(base, name, false).is_some())
+                    {
+                        continue;
+                    }
                     if !info
                         .bases
                         .iter()
@@ -2164,6 +2237,10 @@ ir::Inst::GetIter { iterable, .. } => {
                             ir::tags::Tag::Int | ir::tags::Tag::Float | ir::tags::Tag::Number | ir::tags::Tag::Bool
                         )
                     };
+                    // An untyped `round()` operand is checked at run time
+                    // (`pyib_value_round_operand`).
+                    let number = |tag: ir::tags::Tag| number(tag)
+                        || (matches!(builtin, ir::Builtin::Round) && known_tag_of(tag).is_none());
                     if matches!(builtin, ir::Builtin::Round | ir::Builtin::Pow)
                         && (!number(tags.tag(args[0]))
                             || (args.len() == 2 && !number(tags.tag(args[1]))))
@@ -3387,6 +3464,22 @@ pub(crate) fn emit_func_from_ir<'ctx>(
                 tags,
                 degen,
             )?;
+            // The scalar side of a comparison that branched on an array
+            // operand: store its answer beside the array side's and join.
+            if let Some((join, payload, tag)) = state.pending_compare_join.take() {
+                if let ir::Inst::Cmp { dst, .. } = inst {
+                    let scalar = lookup(&values, *dst, &func.name)?;
+                    state.builder.build_store(payload, scalar.payload()).map_err(builder_error)?;
+                    state.builder.build_store(tag, scalar.tag()).map_err(builder_error)?;
+                    state.builder.build_unconditional_branch(join).map_err(builder_error)?;
+                    state.builder.position_at_end(join);
+                    let payload = state.builder.build_load(state.f64_type, payload, "untyped_cmp_merged")
+                        .map_err(builder_error)?.into_float_value();
+                    let tag = state.builder.build_load(state.i32_type, tag, "untyped_cmp_merged_tag")
+                        .map_err(builder_error)?.into_int_value();
+                    values.insert(*dst, RuntimeValue::new(payload, tag));
+                }
+            }
             if matches!(inst, ir::Inst::BuildMap { .. } | ir::Inst::BuildConstKeyMap { .. }
                 | ir::Inst::BuildSet { .. } | ir::Inst::SetAdd { .. } | ir::Inst::SetUpdate { .. }) {
                 emit_propagation_check(state, &scratch, &placeholder_instruction("CALL", 0))?;
@@ -5293,11 +5386,17 @@ fn emit_inst<'ctx>(
                     return Ok(());
                 }
             }
-            // The lattice types this comparison's result `Bool`, because
-            // neither operand is known to be an array. If one is at run time
-            // the answer would be an array of bools, which no later code here
-            // expects -- and the scalar path would compare two table ids. Stop
-            // with a message instead of answering either way.
+            // Neither operand is known to be an array, but the program uses
+            // NumPy and one of them is untyped. The lattice answers `Top` for
+            // such a comparison (see `tags.rs`), so the result may be either a
+            // bool or an array of bools: branch on the tags at run time. The
+            // array side calls the runtime and parks its answer; the scalar
+            // side is the rest of this arm, and the instruction loop joins the
+            // two once it returns (`pending_compare_join`).
+            //
+            // An operand the lattice never reached (`Bottom`) leaves the result
+            // typed `Bool`, and an array there would break whatever reads it as
+            // one -- so that shape still stops, naming the fix.
             if state.uses_arrays()
                 && matches!(op, ir::CmpOp::Eq | ir::CmpOp::Ne | ir::CmpOp::Lt
                     | ir::CmpOp::Le | ir::CmpOp::Gt | ir::CmpOp::Ge)
@@ -5306,7 +5405,7 @@ fn emit_inst<'ctx>(
             {
                 let function = state.builder.get_insert_block().and_then(|b| b.get_parent())
                     .ok_or("comparison outside a function")?;
-                let trap_bb = state.context.append_basic_block(function, "untyped_cmp_array");
+                let array_bb = state.context.append_basic_block(function, "untyped_cmp_array");
                 let ok_bb = state.context.append_basic_block(function, "untyped_cmp_scalar");
                 let array_tag = tag_const(state, TAG_ARRAY);
                 let left = state.builder.build_int_compare(inkwell::IntPredicate::EQ, lhs.tag(),
@@ -5315,11 +5414,60 @@ fn emit_inst<'ctx>(
                     array_tag, "untyped_cmp_rhs_array").map_err(builder_error)?;
                 let either = state.builder.build_or(left, right, "untyped_cmp_array_any")
                     .map_err(builder_error)?;
-                state.builder.build_conditional_branch(either, trap_bb, ok_bb).map_err(builder_error)?;
-                state.builder.position_at_end(trap_bb);
-                emit_trap(state, &format!(
-                    "pyib: '{}' on an array whose type is not known at compile time is not supported; \
-                     wrap it with np.array(...)", op.symbol()))?;
+                state.builder.build_conditional_branch(either, array_bb, ok_bb).map_err(builder_error)?;
+                state.builder.position_at_end(array_bb);
+                if tags.tag(*dst) == ir::tags::Tag::Top && state.pending_compare_join.is_none() {
+                    let code = match op {
+                        ir::CmpOp::Eq => 6,
+                        ir::CmpOp::Ne => 7,
+                        ir::CmpOp::Lt => 8,
+                        ir::CmpOp::Le => 9,
+                        ir::CmpOp::Gt => 10,
+                        _ => 11,
+                    };
+                    let status_slot = entry_alloca(state, state.i32_type, "untyped_cmp_status")?;
+                    let message_slot = entry_alloca(state, state.f64_type, "untyped_cmp_message")?;
+                    let id = state
+                        .builder
+                        .build_call(
+                            state.rt.get("pyib_value_array_compare"),
+                            &[
+                                lhs.payload().into(),
+                                lhs.tag().into(),
+                                rhs.payload().into(),
+                                rhs.tag().into(),
+                                state.i32_type.const_int(code, false).into(),
+                                status_slot.into(),
+                                message_slot.into(),
+                            ],
+                            "untyped_cmp_array_value",
+                        )
+                        .map_err(builder_error)?
+                        .try_as_basic_value()
+                        .basic()
+                        .ok_or_else(|| "pyib_value_array_compare returned void".to_owned())?
+                        .into_float_value();
+                    let status = state
+                        .builder
+                        .build_load(state.i32_type, status_slot, "untyped_cmp_status_value")
+                        .map_err(builder_error)?
+                        .into_int_value();
+                    let instruction = placeholder_instruction("COMPARE_OP", 0);
+                    emit_negative_status_raise(state, scratch, &instruction, status, message_slot, "TypeError")?;
+                    let result = RuntimeValue::new(id, tag_const(state, TAG_ARRAY));
+                    region.track(state, *dst, result)?;
+                    let payload = entry_alloca(state, state.f64_type, "untyped_cmp_payload")?;
+                    let tag = entry_alloca(state, state.i32_type, "untyped_cmp_tag")?;
+                    state.builder.build_store(payload, result.payload()).map_err(builder_error)?;
+                    state.builder.build_store(tag, result.tag()).map_err(builder_error)?;
+                    let join = state.context.append_basic_block(function, "untyped_cmp_join");
+                    state.builder.build_unconditional_branch(join).map_err(builder_error)?;
+                    state.pending_compare_join = Some((join, payload, tag));
+                } else {
+                    emit_trap(state, &format!(
+                        "pyib: '{}' on an array whose type is not known at compile time is not supported; \
+                         wrap it with np.array(...)", op.symbol()))?;
+                }
                 state.builder.position_at_end(ok_bb);
             }
             // Complex equality is both parts equal; `z == w` gives a bool like
@@ -6553,7 +6701,73 @@ fn emit_inst<'ctx>(
         // emitters below already build a generator when the callee is one, and
         // the tag comes back on the value.
         ir::Inst::CallMethod { dst, obj, name, args, kwnames, .. } => {
-            let receiver = lookup(values, *obj, &func.name)?;
+            let mut receiver = lookup(values, *obj, &func.name)?;
+            // `dict.fromkeys(iterable, value=None)` on the `dict` class itself.
+            if name == "fromkeys" && kwnames.is_empty() && (1..=2).contains(&args.len())
+                && class_ref_name(func, *obj).as_deref() == Some("$builtins:dict")
+            {
+                let source = lookup(values, args[0], &func.name)?;
+                let items = emit_protocol_call(state, scratch, "pyib_value_iter_list", source)?;
+                let value = match args.get(1) {
+                    Some(arg) => lookup(values, *arg, &func.name)?,
+                    None => none_value(state),
+                };
+                let out = state.builder.build_call(state.rt.get("pyib_dict_fromkeys"), &[
+                    items.into(), value.payload().into(), value.tag().into(),
+                ], "dict_fromkeys").map_err(builder_error)?.try_as_basic_value().basic()
+                    .ok_or("pyib_dict_fromkeys returned void")?.into_float_value();
+                let result = RuntimeValue::new(out, tag_const(state, TAG_DICT));
+                region.track(state, *dst, result)?;
+                values.insert(*dst, result);
+                return Ok(());
+            }
+            // `del c[k]` (lowered as `c.__delitem__(k)`): the runtime protocol
+            // for every builtin container and builtin-based instance, unless
+            // a class here defines `__delitem__` and the receiver may be one
+            // of its instances -- then an instance dispatches to it.
+            if name == "__delitem__" && args.len() == 1 {
+                let key = lookup(values, args[0], &func.name)?;
+                let user = state.uses_objects() && state.is_method_name(name)
+                    && matches!(tags.tag(*obj), ir::tags::Tag::Object | ir::tags::Tag::Top | ir::tags::Tag::Bottom);
+                let protocol = |state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>| -> Result<RuntimeValue<'ctx>, String> {
+                    emit_attribute_call(state, unit, "pyib_value_delitem", &[
+                        receiver.payload().into(), receiver.tag().into(), key.payload().into(), key.tag().into(),
+                    ])?;
+                    Ok(none_value(state))
+                };
+                let result = if user {
+                    let instruction = placeholder_instruction("CALL", 0);
+                    let key_info = tagged_by(key, tags, args[0]);
+                    let is_object = emit_tag_in(state, receiver.tag(), &[TAG_OBJECT])?;
+                    emit_branch_value(state, scratch, is_object, |state, unit| {
+                        push_value(state, unit, receiver)?;
+                        emit_method_call(state, unit, &instruction, name, &[key_info], None, None)?;
+                        pop_value(state, unit)
+                    }, protocol)?
+                } else {
+                    protocol(state, scratch)?
+                };
+                values.insert(*dst, result);
+                return Ok(());
+            }
+            // A list or dict method on a value whose type is not known, in a
+            // program with list or dict subclasses: an instance with such a
+            // base stands in for its base, which the tag dispatch below then
+            // takes like any list or dict.
+            if matches!(tags.tag(*obj), ir::tags::Tag::Top | ir::tags::Tag::Bottom)
+                && !state.is_method_name(name)
+                && builtin_base_method_kinds(state, name).is_some()
+                && !untyped_dict_base_method(state, tags.tag(*obj), name)
+            {
+                let out_tag = entry_alloca(state, state.i32_type, "unwrapped_base_tag")?;
+                let payload = state.builder.build_call(state.rt.get("pyib_builtin_base_or_self"), &[
+                    receiver.payload().into(), receiver.tag().into(), out_tag.into(),
+                ], "unwrapped_base").map_err(builder_error)?.try_as_basic_value().basic()
+                    .ok_or("pyib_builtin_base_or_self returned void")?.into_float_value();
+                let tag = state.builder.build_load(state.i32_type, out_tag, "unwrapped_base_tag_value")
+                    .map_err(builder_error)?.into_int_value();
+                receiver = RuntimeValue::new(payload, tag);
+            }
             // Tagged, like the stdlib call arm below: an emitter that has to
             // tell one argument *shape* from another has nothing else to read.
             // It is what routes `writer.writerow(mapping)` to the DictWriter
@@ -6599,21 +6813,13 @@ fn emit_inst<'ctx>(
                 values.insert(*dst, result);
                 return Ok(());
             }
-            // A dict method on a dict subclass instance whose class does not
-            // define it: the method of the instance's base dict.
-            if dict_base_method(state, tags.tag(*obj), name) {
+            // A dict or list method on a dict or list subclass instance whose
+            // class does not define it: the method of the instance's base.
+            if dict_base_method(state, tags.tag(*obj), name) || list_base_method(state, tags.tag(*obj), name) {
                 let instruction = placeholder_instruction("CALL", 0);
-                let text = state.builder.build_global_string_ptr(name, "dict_method_name").map_err(builder_error)?;
-                let name_value = state.builder.build_call(state.rt.get("pyib_str_new"), &[
-                    text.as_pointer_value().into(), state.i32_type.const_int(name.len() as u64, false).into(),
-                ], "dict_method_name_value").map_err(builder_error)?.try_as_basic_value().basic()
-                    .ok_or("pyib_str_new returned void")?.into_float_value();
-                let base = emit_attribute_call(state, scratch, "pyib_dict_base_for", &[
-                    receiver.payload().into(), receiver.tag().into(), name_value.into(),
-                ])?;
-                push_value(state, scratch, RuntimeValue::new(base, tag_const(state, TAG_DICT)))?;
-                emit_dict_method(state, scratch, &instruction, name, bound)?;
-                let result = pop_value(state, scratch)?;
+                let kinds = builtin_base_method_kinds(state, name).unwrap_or((false, true));
+                let result = emit_builtin_base_method(state, scratch, &instruction, receiver, name, bound, kinds)?;
+                region.track(state, *dst, result)?;
                 values.insert(*dst, result);
                 return Ok(());
             }
@@ -7031,6 +7237,103 @@ fn emit_inst<'ctx>(
                 .clone()
                 .iter()
                 .find_map(|base| state.resolve_member(base, name, false));
+            // `super().name(...)` reaching `list` or `dict` itself.
+            if resolved.is_none() && name != "__init__" {
+                if let Some(kind) = builtin_base_super(info, name) {
+                    let receiver = lookup(values, *obj, &func.name)?;
+                    let bound: Vec<_> = args.iter().map(|arg| lookup(values, *arg, &func.name).map(tagged))
+                        .collect::<Result<_, _>>()?;
+                    if !kwnames.is_empty() {
+                        return Err(format!("super().{name}() in '{class}' with keywords is not supported"));
+                    }
+                    let expect = |count: usize| -> Result<(), String> {
+                        if bound.len() == count { Ok(()) } else {
+                            Err(format!("super().{name}() in '{class}' expects {count} argument(s)"))
+                        }
+                    };
+                    let instruction = placeholder_instruction("CALL", 0);
+                    let result = match name.as_str() {
+                        "__getitem__" => {
+                            expect(1)?;
+                            emit_protocol_getitem(state, scratch, receiver, bound[0].runtime)?
+                        }
+                        "__setitem__" => {
+                            expect(2)?;
+                            emit_protocol_setitem(state, scratch, receiver, bound[0].runtime, bound[1].runtime)?;
+                            none_value(state)
+                        }
+                        "__contains__" => {
+                            expect(1)?;
+                            let found = emit_protocol_contains(state, scratch, receiver, bound[0].runtime)?;
+                            let bit = state.builder.build_unsigned_int_to_float(found, state.f64_type, "super_contains")
+                                .map_err(builder_error)?;
+                            RuntimeValue::new(bit, tag_const(state, TAG_BOOL))
+                        }
+                        "__len__" => {
+                            expect(0)?;
+                            let length = emit_protocol_call(state, scratch, "pyib_value_len", receiver)?;
+                            RuntimeValue::new(length, tag_const(state, TAG_INT))
+                        }
+                        _ => {
+                            let (helper, tag) = if kind == ir::tags::Tag::List {
+                                ("pyib_list_base_for", TAG_LIST)
+                            } else {
+                                ("pyib_dict_base_for", TAG_DICT)
+                            };
+                            let text = state.builder.build_global_string_ptr(name, "super_method_name").map_err(builder_error)?;
+                            let name_value = state.builder.build_call(state.rt.get("pyib_str_new"), &[
+                                text.as_pointer_value().into(), state.i32_type.const_int(name.len() as u64, false).into(),
+                            ], "super_method_name_value").map_err(builder_error)?.try_as_basic_value().basic()
+                                .ok_or("pyib_str_new returned void")?.into_float_value();
+                            let base = emit_attribute_call(state, scratch, helper, &[
+                                receiver.payload().into(), receiver.tag().into(), name_value.into(),
+                            ])?;
+                            let base = RuntimeValue::new(base, tag_const(state, tag));
+                            if matches!(name.as_str(), "__repr__" | "__str__") {
+                                expect(0)?;
+                                let text = state.builder.build_call(state.rt.get("pyib_repr_of"), &[
+                                    base.payload().into(), base.tag().into(),
+                                ], "super_repr").map_err(builder_error)?.try_as_basic_value().basic()
+                                    .ok_or("pyib_repr_of returned void")?.into_float_value();
+                                RuntimeValue::new(text, tag_const(state, TAG_STRING))
+                            } else {
+                                push_value_info(state, scratch, StackValueInfo {
+                                    runtime: base,
+                                    known_tag: Some(tag),
+                                    known_string_id: None,
+                                    known_argparser_id: None,
+                                    known_global_name: None,
+                                })?;
+                                if kind == ir::tags::Tag::List {
+                                    emit_list_method(state, scratch, &instruction, name, bound)?;
+                                } else {
+                                    emit_dict_method(state, scratch, &instruction, name, bound)?;
+                                }
+                                pop_value(state, scratch)?
+                            }
+                        }
+                    };
+                    region.track(state, *dst, result)?;
+                    values.insert(*dst, result);
+                    return Ok(());
+                }
+            }
+            // `super().__init__(iterable)` reaching `list` itself.
+            if resolved.is_none() && info.list_base && name == "__init__" {
+                let receiver = lookup(values, *obj, &func.name)?;
+                if args.len() > 1 || !kwnames.is_empty() {
+                    return Err(format!("list.__init__ in '{class}' takes at most one positional argument"));
+                }
+                let source = match args.first() {
+                    Some(arg) => lookup(values, *arg, &func.name)?,
+                    None => none_value(state),
+                };
+                emit_attribute_call(state, scratch, "pyib_list_base_update", &[
+                    receiver.payload().into(), source.payload().into(), source.tag().into(),
+                ])?;
+                values.insert(*dst, none_value(state));
+                return Ok(());
+            }
             // `super().__init__(source, **kw)` reaching `dict` itself: the
             // instance's base dict takes `source` and the keywords.
             if resolved.is_none() && info.dict_base && name == "__init__" {
@@ -8034,6 +8337,13 @@ fn emit_inst<'ctx>(
                 ir::Builtin::Round => {
                     let has_ndigits = bound.len() > 1;
                     let instruction = placeholder_instruction("CALL", 0);
+                    let mut bound = bound;
+                    if known_tag_of(tags.tag(args[0])).is_none() {
+                        let operand = emit_protocol_tagged(state, scratch, "pyib_value_round_operand", &[
+                            bound[0].runtime.payload().into(), bound[0].runtime.tag().into(),
+                        ])?;
+                        bound[0] = tagged(operand);
+                    }
                     let is_infinite = |state: &CompilerState<'ctx>, value: FloatValue<'ctx>| {
                         let positive = state.builder.build_float_compare(FloatPredicate::OGT,
                             value, state.f64_type.const_float(f64::MAX), "round_pos_inf")
@@ -8561,6 +8871,10 @@ fn emit_inst<'ctx>(
                 let value = lookup(values, *item, &func.name)?;
                 refuse_bigint(state, value, "an index")?;
                 parts.push(value);
+            }
+            if tags.tag(*container) == ir::tags::Tag::Array {
+                let instruction = placeholder_instruction("BINARY_SUBSCR", 0);
+                emit_numpy_scalar_index_guard(state, scratch, &instruction, source, false)?;
             }
             let result = emit_array_index_parts(state, source, &parts, slices)?;
             values.insert(*dst, result);

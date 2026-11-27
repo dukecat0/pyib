@@ -877,6 +877,22 @@ pub(crate) fn emit_dict_method<'ctx>(
             let result = emit_dict_items(state, unit, receiver)?;
             push_value(state, unit, result)
         }
+        // A shallow copy that keeps a defaultdict's, Counter's or
+        // OrderedDict's kind; `clear()` empties in place.
+        "copy" | "clear" => {
+            if !args.is_empty() {
+                return Err(error_at(instruction, format!("dict.{name}() takes no arguments, got {}", args.len())));
+            }
+            if name == "clear" {
+                state.builder.build_call(state.rt.get("pyib_dict_clear"), &[receiver.payload().into()], "")
+                    .map_err(builder_error)?;
+                return push_value(state, unit, none_value(state));
+            }
+            let copy = state.builder.build_call(state.rt.get("pyib_dict_copy"), &[receiver.payload().into()], "dict_copy")
+                .map_err(builder_error)?.try_as_basic_value().basic()
+                .ok_or("pyib_dict_copy returned void")?.into_float_value();
+            push_value(state, unit, RuntimeValue::new(copy, tag_const(state, TAG_DICT)))
+        }
         _ => Err(error_at(
             instruction,
             format!("dict.{name}() is not supported by native lowering"),

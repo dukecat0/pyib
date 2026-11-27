@@ -1375,6 +1375,7 @@ fn compile_units_inner<'ctx>(
         object_attrs_ptr,
         uses_exceptions,
         uses_dynamic_attributes: uses_dynamic_attributes(units),
+        pending_compare_join: None,
         uses_collections: units.iter().any(|unit| {
             unit.instructions.iter().any(|instr| {
                 instr.opname == "IMPORT_NAME" && instr.argval.as_str() == Some("collections")
@@ -1809,7 +1810,7 @@ fn compile_units_inner<'ctx>(
     }
     // Each class's attribute slot names and `__dict__` order, for attributes
     // named at run time (`getattr`/`setattr`/`hasattr`/`__dict__`).
-    if uses_dynamic_attributes(units) || state.classes.values().any(|info| info.dict_base) {
+    if uses_dynamic_attributes(units) || state.classes.values().any(|info| info.dict_base || info.list_base) {
         let mut rows: Vec<(u64, String)> =
             state.classes.iter().map(|(qual, info)| (info.index, qual.clone())).collect();
         rows.sort();

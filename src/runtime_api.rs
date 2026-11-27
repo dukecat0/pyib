@@ -518,6 +518,14 @@ runtime_api! {
     fn pyib_object_dict(value: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
     fn pyib_object_note_slot(object: F64, at: I32) -> Void;
     fn pyib_dict_base_init(object: F64) -> Void;
+    fn pyib_list_base_init(object: F64) -> Void;
+    fn pyib_object_base_truth(object: F64) -> F64;
+    fn pyib_builtin_base_tag(value: F64, tag: I32) -> I32;
+    fn pyib_value_round_operand(value: F64, tag: I32, out_tag: Ptr, status: Ptr, message: Ptr) -> F64;
+    fn pyib_value_delitem(container: F64, tag: I32, key: F64, key_tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_builtin_base_or_self(value: F64, tag: I32, out_tag: Ptr) -> F64;
+    fn pyib_list_base_update(object: F64, source: F64, source_tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_list_base_for(value: F64, tag: I32, name: F64, status: Ptr, message: Ptr) -> F64;
     fn pyib_dict_base_update(object: F64, source: F64, source_tag: I32, keywords: F64, keywords_tag: I32, status: Ptr, message: Ptr) -> F64;
     fn pyib_value_setitem(container: F64, tag: I32, key: F64, key_tag: I32, value: F64, value_tag: I32, status: Ptr, message: Ptr) -> F64;
     fn pyib_dict_base_for(value: F64, tag: I32, name: F64, status: Ptr, message: Ptr) -> F64;
@@ -533,6 +541,8 @@ runtime_api! {
     fn pyib_value_contains_check(container: F64, tag: I32, needle: F64, needle_tag: I32, out_tag: Ptr, status: Ptr, message: Ptr) -> F64;
     fn pyib_value_binary_fallback(lhs: F64, lhs_tag: I32, rhs: F64, rhs_tag: I32, op: I32, out_tag: Ptr, status: Ptr, message: Ptr) -> F64;
     fn pyib_bytes_from(value: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_numpy_scalar_index_check(id: F64, store: Bool, status: Ptr, message: Ptr) -> Void;
+    fn pyib_value_array_compare(left: F64, left_tag: I32, right: F64, right_tag: I32, op: I32, status: Ptr, message: Ptr) -> F64;
     fn pyib_bytes_decode_utf8(bytes: F64, mode: I32, status: Ptr, message: Ptr) -> F64;
     // Such a status in a program with no exception handling: print, exit 1.
     fn pyib_fail_status(kind: I32, value_error: Ptr, value_error_length: I32, message: F64) -> Void;
@@ -678,6 +688,10 @@ runtime_api! {
     fn pyib_counter_elements(counter: F64) -> F64;
     fn pyib_ordereddict_new(src: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
     fn pyib_ordereddict_move_to_end(dict: F64, key: F64, key_tag: I32, last: F64, status: Ptr, message: Ptr) -> Void;
+    fn pyib_dict_copy(dict: F64) -> F64;
+    fn pyib_ordered_base_init(object: F64) -> Void;
+    fn pyib_dict_clear(dict: F64) -> Void;
+    fn pyib_dict_fromkeys(items: F64, value: F64, tag: I32) -> F64;
     fn pyib_dict_popitem(dict: F64, last: F64, status: Ptr, message: Ptr) -> F64;
     fn pyib_collections_update(dict: F64, src: F64, tag: I32, sign: I32, status: Ptr, message: Ptr) -> Void;
     fn pyib_numpy_argsort(value: F64, tag: I32, axis: F64, axis_tag: I32) -> F64;

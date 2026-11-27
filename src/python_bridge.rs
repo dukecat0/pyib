@@ -404,6 +404,37 @@ class WrapBuiltinValues(ast.NodeTransformer):
         return ast.copy_location(ast.Lambda(args=arguments, body=body), node)
 
 
+class BoundMethodKeys(ast.NodeTransformer):
+    """`key=obj.method` -- `max(scores, key=scores.get)` -- as
+    `key=lambda v: obj.method(v)`. pyib has no bound-method values, and a
+    lambda is a function value it does have; the receiver is a plain name
+    read when the key is called, which is the same object here. Module
+    members (`key=operator.itemgetter`-style names) and builtin types
+    (`key=str.lower`) are left alone."""
+
+    TYPES = {"str", "int", "float", "bool", "list", "dict", "set", "tuple", "bytes", "object"}
+
+    def __init__(self, tree):
+        self.modules = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.modules.add((alias.asname or alias.name).split(".")[0])
+
+    def visit_keyword(self, node):
+        self.generic_visit(node)
+        value = node.value
+        if (node.arg == "key" and isinstance(value, ast.Attribute) and isinstance(value.ctx, ast.Load)
+                and isinstance(value.value, ast.Name) and value.value.id not in self.modules
+                and value.value.id not in self.TYPES):
+            parameter = "_pyib_key"
+            body = ast.Call(func=value, args=[ast.Name(id=parameter, ctx=ast.Load())], keywords=[])
+            arguments = ast.arguments(posonlyargs=[], args=[ast.arg(arg=parameter)], vararg=None,
+                                      kwonlyargs=[], kw_defaults=[], kwarg=None, defaults=[])
+            node.value = ast.copy_location(ast.Lambda(args=arguments, body=body), value)
+        return node
+
+
 class IterAsGenerator(ast.NodeTransformer):
     """`iter(x)` as `(v for v in x)`: a generator is pyib's iterator, so
     `next()`, loops and every consumer of an iterable work on it, lazily, and
@@ -532,6 +563,7 @@ def load(module, file_path, is_package):
     tree = EraseAnnotations().visit(tree)
     tree = WrapBuiltinValues(tree).visit(tree)
     tree = IterAsGenerator(tree).visit(tree)
+    tree = BoundMethodKeys(tree).visit(tree)
     ast.fix_missing_locations(tree)
     converted = convert_code(compile(tree, str(file_path), "exec"), module, is_package, {})
     for unit in converted:

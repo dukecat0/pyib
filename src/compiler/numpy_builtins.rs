@@ -884,6 +884,40 @@ fn refuse_non_scalar_index<'ctx>(
     Ok(())
 }
 
+/// Refuse indexing a NumPy scalar (`a[0][0]`, `a.sum()[1:]`) the way NumPy
+/// does, before the index is looked at: IndexError for a read, TypeError for
+/// a store. Without it the 0-d descriptor reached the array indexer, which
+/// stopped with an axis message instead of raising.
+pub(crate) fn emit_numpy_scalar_index_guard<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    array: RuntimeValue<'ctx>,
+    store: bool,
+) -> Result<(), String> {
+    let status = entry_alloca(state, state.i32_type, "scalar_index_status")?;
+    let message = entry_alloca(state, state.f64_type, "scalar_index_message")?;
+    state
+        .builder
+        .build_call(
+            state.rt.get("pyib_numpy_scalar_index_check"),
+            &[
+                array.payload().into(),
+                state.context.bool_type().const_int(store as u64, false).into(),
+                status.into(),
+                message.into(),
+            ],
+            "",
+        )
+        .map_err(builder_error)?;
+    let code = state
+        .builder
+        .build_load(state.i32_type, status, "scalar_index_status_value")
+        .map_err(builder_error)?
+        .into_int_value();
+    emit_negative_status_raise(state, unit, instruction, code, message, "IndexError")
+}
+
 /// `a[i]` -- an *element* of a 1-D array, a *row* of a 2-D one.
 ///
 /// One syntax, two result types, and which one it is depends on the array's
@@ -898,6 +932,7 @@ pub(crate) fn emit_array_subscript<'ctx>(
     array: RuntimeValue<'ctx>,
     index: StackValueInfo<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
+    emit_numpy_scalar_index_guard(state, unit, instruction, array, false)?;
     // An index array or list (`embed[ids]`, `a[a > 0]`): advanced indexing.
     let index = emit_index_operand(state, index)?;
     let fancy = |state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>| -> Result<RuntimeValue<'ctx>, String> {
@@ -1044,6 +1079,7 @@ pub(crate) fn emit_array_store<'ctx>(
     index: StackValueInfo<'ctx>,
     value: RuntimeValue<'ctx>,
 ) -> Result<(), String> {
+    emit_numpy_scalar_index_guard(state, unit, instruction, array, true)?;
     if index.known_tag == Some(TAG_TUPLE) {
         state
             .builder
@@ -1139,11 +1175,12 @@ fn emit_array_dimension_guard<'ctx>(
 /// an off-by-one nobody would see, and the fuzzer is where the fix starts.
 pub(crate) fn emit_array_slice<'ctx>(
     state: &mut CompilerState<'ctx>,
-    _unit: &mut UnitState<'ctx>,
+    unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
     array: RuntimeValue<'ctx>,
     operands: SliceOperands<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
+    emit_numpy_scalar_index_guard(state, unit, instruction, array, false)?;
     let id = array.payload();
     let length = call_number(
         state,

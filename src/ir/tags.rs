@@ -1459,7 +1459,24 @@ pub fn infer_tags_full_with_symbols(
                                 | super::CmpOp::Le | super::CmpOp::Gt | super::CmpOp::Ge
                         ) && (values.get(lhs).copied() == Some(Tag::Array)
                             || values.get(rhs).copied() == Some(Tag::Array));
-                        let tag = if elementwise { Tag::Array } else { Tag::Bool };
+                        // In a program with arrays, an untyped operand may
+                        // be one at run time, so the answer may be either;
+                        // the emitter branches on the operand tags.
+                        let untyped = symbols.uses_arrays()
+                            && matches!(
+                                op,
+                                super::CmpOp::Eq | super::CmpOp::Ne | super::CmpOp::Lt
+                                    | super::CmpOp::Le | super::CmpOp::Gt | super::CmpOp::Ge
+                            )
+                            && (values.get(lhs).copied() == Some(Tag::Top)
+                                || values.get(rhs).copied() == Some(Tag::Top));
+                        let tag = if elementwise {
+                            Tag::Array
+                        } else if untyped {
+                            Tag::Top
+                        } else {
+                            Tag::Bool
+                        };
                         changed |= widen(&mut values, *dst, tag)
                     }
                     Inst::Un { dst, op, val } => {

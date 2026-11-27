@@ -783,6 +783,18 @@ impl<'a> Emitter<'a> {
                 }
                 self.with_items(&s.items, 0, &s.body)?;
             }
+            // `del c[k]` and `del c[a:b]`, as CPython compiles them: the
+            // container, the key (a slice builds one), DELETE_SUBSCR.
+            ast::Stmt::Delete(s) => {
+                for target in &s.targets {
+                    let ast::Expr::Subscript(subscript) = target else {
+                        return self.error(target, "source `del` of a name or attribute is unsupported");
+                    };
+                    self.expr(&subscript.value)?;
+                    self.expr(&subscript.slice)?;
+                    self.op("DELETE_SUBSCR");
+                }
+            }
             _ => return self.error(stmt, "this statement is outside the native source subset"),
         }
         Ok(())

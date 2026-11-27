@@ -939,6 +939,7 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "DICT_MERGE"
             | "DICT_UPDATE"
             | "STORE_SUBSCR"
+            | "DELETE_SUBSCR"
             | "BUILD_CONST_KEY_MAP"
             | "LOAD_BUILD_CLASS"
             | "IS_OP"
@@ -2564,6 +2565,24 @@ fn lower_inst(
                         return Ok(());
                     }
                     Some(MemberShape::Callable(_)) => {
+                        // `isinstance(x, OrderedDict)`, `f = defaultdict`: a
+                        // collections class outside call position is its class
+                        // identity, the value `type(x)` gives for one.
+                        let in_call = lowering.pending_call_here()
+                            || (instruction.opname == "LOAD_GLOBAL"
+                                && instruction.arg.is_some_and(|arg| arg & 1 == 1));
+                        let identity = match dotted.as_str() {
+                            "collections.OrderedDict" => Some(super::builtin_types::BuiltinType::OrderedDict),
+                            "collections.defaultdict" => Some(super::builtin_types::BuiltinType::DefaultDict),
+                            "collections.Counter" => Some(super::builtin_types::BuiltinType::Counter),
+                            _ => None,
+                        };
+                        if let (false, Some(ty)) = (in_call, identity) {
+                            let dst = lowering.func.new_value();
+                            lowering.func.block_mut(block).insts.push(Inst::ClassRef { dst, name: ty.reference() });
+                            lowering.push(dst);
+                            return Ok(());
+                        }
                         if lowering.last_callee() == Some(&Callee::Unresolved) {
                             lowering.callees.pop();
                         }
@@ -3687,6 +3706,40 @@ fn lower_inst(
             lowering.push(dst);
         }
         // `[value, container, index]` on the stack, top last.
+        // `del c[k]`. A slice without a step is `c[a:b] = []`; anything else
+        // is a `__delitem__` call, which a class's own method answers through
+        // ordinary dispatch and a list or dict answers in its method emitter.
+        "DELETE_SUBSCR" => {
+            let index = lowering.pop(instruction)?;
+            let container = lowering.pop(instruction)?;
+            if lowering.pending_slice.as_ref().is_some_and(|(marker, _)| *marker == index) {
+                let (_, slice) = lowering.pending_slice.take().expect("checked above");
+                {
+                    if !slice.step_none {
+                        return Err(lowering.refuse(Some(instruction), "deleting a stepped slice is not supported"));
+                    }
+                    let (start, end, start_none, end_none) = (slice.start, slice.end, slice.start_none, slice.end_none);
+                    let value = lowering.func.new_value();
+                    lowering.func.block_mut(block).insts.push(Inst::BuildSeq { dst: value, items: Vec::new(), tuple: false });
+                    lowering.func.block_mut(block).insts.push(Inst::SetSlice {
+                        container, start, end, value, start_none, end_none,
+                    });
+                    return Ok(());
+                }
+            }
+            if lowering.index_tuples.contains_key(&index) {
+                return Err(lowering.refuse(Some(instruction), "deleting through a multi-axis index is not supported"));
+            }
+            let dst = lowering.func.new_value();
+            lowering.func.block_mut(block).insts.push(Inst::CallMethod {
+                dst,
+                obj: container,
+                name: "__delitem__".to_owned(),
+                args: vec![index],
+                kwnames: Vec::new(),
+                generator: false,
+            });
+        }
         "STORE_SUBSCR" => {
             let index = lowering.pop(instruction)?;
             let container = lowering.pop(instruction)?;
@@ -4430,6 +4483,36 @@ fn lower_inst(
                 Callee::Super(name) => {
                     let obj = lowering.pop(instruction)?;
                     Inst::CallSuper { dst, obj, name, args, kwnames }
+                }
+                // `xs.sort(key=f, reverse=r)` with no class's `sort` in sight:
+                // `xs[:] = sorted(xs, key=f, reverse=r)`, which is what the list
+                // method does -- a stable sort, in place, returning None.
+                Callee::Method(name)
+                    if name == "sort" && !kwnames.is_empty() && args.len() == kwnames.len()
+                        && !lowering.symbols.is_class_member("sort")
+                        && kwnames.iter().all(|k| k == "key" || k == "reverse") =>
+                {
+                    let obj = lowering.pop(instruction)?;
+                    let mut key = None;
+                    let mut reverse = None;
+                    for (keyword, value) in kwnames.iter().zip(args.iter()) {
+                        let slot = if keyword == "key" { &mut key } else { &mut reverse };
+                        if slot.replace(*value).is_some() {
+                            return Err(lowering.refuse(Some(instruction),
+                                format!("sort() got multiple values for '{keyword}'")));
+                        }
+                    }
+                    let sorted = lowering.func.new_value();
+                    let none = lowering.func.new_value();
+                    let insts = &mut lowering.func.block_mut(block).insts;
+                    insts.push(Inst::CallBuiltin {
+                        dst: sorted, builtin: Builtin::Sorted, args: vec![obj], key, reverse, sep: None, end: None,
+                    });
+                    insts.push(Inst::Const { dst: none, value: Const::None });
+                    insts.push(Inst::SetSlice {
+                        container: obj, start: none, end: none, value: sorted, start_none: true, end_none: true,
+                    });
+                    Inst::Const { dst, value: Const::None }
                 }
                 Callee::Method(name) => {
                     let obj = lowering.pop(instruction)?;

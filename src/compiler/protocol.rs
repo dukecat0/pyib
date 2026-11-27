@@ -61,7 +61,7 @@ fn emit_protocol_call_raw<'ctx>(
 
 /// `name(args..., &out_tag, &status, &message)`: a protocol entry whose result
 /// kind the runtime decides, raising on a negative status.
-fn emit_protocol_tagged<'ctx>(
+pub(crate) fn emit_protocol_tagged<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     name: &str,
@@ -211,6 +211,9 @@ pub(crate) fn binary_fallback_operator(symbol: &str) -> u64 {
     SYMBOLS.iter().position(|candidate| *candidate == symbol).unwrap_or(SYMBOLS.len()) as u64
 }
 
+/// `pyib_value_binary_fallback`'s code for `+=` (`PYIB_OP_INPLACE_ADD`).
+const INPLACE_ADD_OPERATOR: u64 = 64;
+
 /// `a <op> b` with bytes on either side (`pyib_value_binary_fallback`).
 pub(crate) fn emit_protocol_binary_fallback<'ctx>(
     state: &mut CompilerState<'ctx>,
@@ -219,7 +222,14 @@ pub(crate) fn emit_protocol_binary_fallback<'ctx>(
     rhs: RuntimeValue<'ctx>,
     symbol: &str,
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let op = state.i32_type.const_int(binary_fallback_operator(symbol), false);
+    // `+=` keeps its own code: a list subclass extends in place and stays
+    // itself (`list.__iadd__`), where `+` makes a plain list.
+    let code = if symbol == "+=" && state.classes.values().any(|info| info.list_base) {
+        INPLACE_ADD_OPERATOR
+    } else {
+        binary_fallback_operator(symbol)
+    };
+    let op = state.i32_type.const_int(code, false);
     emit_protocol_tagged(
         state,
         unit,
@@ -414,4 +424,67 @@ pub(crate) fn emit_protocol_setitem<'ctx>(
         value.payload().into(), value.tag().into(),
     ])?;
     Ok(())
+}
+
+/// `obj.name(args)` answered by a dict or list subclass instance's base: the
+/// base's method, as CPython finds it on `dict` or `list` when the class does
+/// not define `name`. `list` and `dict` say which bases can have it; when both
+/// can (`pop`, `copy`, `clear`), the base's tag picks at run time. A receiver
+/// with no such base raises AttributeError naming `name`.
+pub(crate) fn emit_builtin_base_method<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    receiver: RuntimeValue<'ctx>,
+    name: &str,
+    args: Vec<StackValueInfo<'ctx>>,
+    (list, dict): (bool, bool),
+) -> Result<RuntimeValue<'ctx>, String> {
+    let call = |state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>, as_list: bool,
+                args: Vec<StackValueInfo<'ctx>>| -> Result<RuntimeValue<'ctx>, String> {
+        let text = state.builder.build_global_string_ptr(name, "base_method_name").map_err(builder_error)?;
+        let name_value = state.builder.build_call(state.rt.get("pyib_str_new"), &[
+            text.as_pointer_value().into(), state.i32_type.const_int(name.len() as u64, false).into(),
+        ], "base_method_name_value").map_err(builder_error)?.try_as_basic_value().basic()
+            .ok_or("pyib_str_new returned void")?.into_float_value();
+        let (helper, tag) = if as_list { ("pyib_list_base_for", TAG_LIST) } else { ("pyib_dict_base_for", TAG_DICT) };
+        let base = emit_attribute_call(state, unit, helper, &[
+            receiver.payload().into(), receiver.tag().into(), name_value.into(),
+        ])?;
+        push_value_info(state, unit, StackValueInfo {
+            runtime: RuntimeValue::new(base, tag_const(state, tag)),
+            known_tag: Some(tag),
+            known_string_id: None,
+            known_argparser_id: None,
+            known_global_name: None,
+        })?;
+        if as_list {
+            emit_list_method(state, unit, instruction, name, args)?;
+        } else {
+            emit_dict_method(state, unit, instruction, name, args)?;
+        }
+        pop_value(state, unit)
+    };
+    // `pop()` with no index is only a list's, `pop(k, default)` only a dict's.
+    let (list, dict) = match (name, args.len()) {
+        ("pop", 0) if list => (true, false),
+        ("pop", 2) if dict => (false, true),
+        _ => (list, dict),
+    };
+    match (list, dict) {
+        (true, true) => {
+            let kind = state.builder.build_call(state.rt.get("pyib_builtin_base_tag"), &[
+                receiver.payload().into(), receiver.tag().into(),
+            ], "builtin_base_tag").map_err(builder_error)?.try_as_basic_value().basic()
+                .ok_or("pyib_builtin_base_tag returned void")?.into_int_value();
+            let is_list = state.builder.build_int_compare(inkwell::IntPredicate::EQ, kind,
+                tag_const(state, TAG_LIST), "base_is_list").map_err(builder_error)?;
+            let list_args = args.clone();
+            emit_branch_value(state, unit, is_list,
+                |state, unit| call(state, unit, true, list_args),
+                |state, unit| call(state, unit, false, args))
+        }
+        (true, false) => call(state, unit, true, args),
+        _ => call(state, unit, false, args),
+    }
 }
