@@ -1674,6 +1674,48 @@ impl<'a> Emitter<'a> {
                 self.number("BUILD_MAP", s.items.len());
             }
             ast::Expr::Call(s) => {
+                // `iter(x)` as `(v for v in x)`, the bytecode bridge's
+                // rewrite too: a generator is pyib's iterator.
+                if let ast::Expr::Name(callee) = &*s.func {
+                    let name = callee.id.as_str();
+                    let local = self.cells.contains(name)
+                        || self.unit.freevars.iter().any(|v| v == name)
+                        || (self.function && self.unit.varnames.iter().any(|v| v == name));
+                    if name == "iter"
+                        && !local
+                        && s.arguments.args.len() == 1
+                        && s.arguments.keywords.is_empty()
+                        && !matches!(s.arguments.args[0], ast::Expr::Starred(_))
+                    {
+                        let item = ast::Expr::Name(ast::ExprName {
+                            node_index: Default::default(),
+                            range: s.range(),
+                            id: ast::name::Name::new("__pyib_iter_item"),
+                            ctx: ast::ExprContext::Load,
+                        });
+                        let target = ast::Expr::Name(ast::ExprName {
+                            node_index: Default::default(),
+                            range: s.range(),
+                            id: ast::name::Name::new("__pyib_iter_item"),
+                            ctx: ast::ExprContext::Store,
+                        });
+                        let generator = ast::ExprGenerator {
+                            node_index: Default::default(),
+                            range: s.range(),
+                            elt: Box::new(item),
+                            generators: vec![ast::Comprehension {
+                                range: s.range(),
+                                node_index: Default::default(),
+                                target,
+                                iter: s.arguments.args[0].clone(),
+                                ifs: Vec::new(),
+                                is_async: false,
+                            }],
+                            parenthesized: true,
+                        };
+                        return self.generator_expression(&generator);
+                    }
+                }
                 match &*s.func {
                     ast::Expr::Attribute(a) => {
                         let super_call = matches!(&*a.value, ast::Expr::Call(call)
