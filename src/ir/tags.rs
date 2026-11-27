@@ -850,6 +850,7 @@ fn builtin_tag(builtin: Builtin) -> Tag {
             Builtin::HasAttr => Tag::Bool,
             Builtin::IsSubclass => Tag::Bool,
             Builtin::Iter => Tag::List,
+            Builtin::Hash => Tag::Int,
     }
 }
 
@@ -2473,6 +2474,29 @@ pub fn infer_tags_full_with_symbols(
             // A value returned is not passed anywhere, so `Return` needs nothing
             // here; `Unset` cannot reach a pass, because the verifier rejects it.
             debug_assert!(!matches!(block.term, Terminator::Unset));
+        }
+        // At the fixpoint, an elementwise comparison whose operand never
+        // settled (`Bottom`, which codegen reads as unknown, like `Top`) may
+        // meet an array at run time in a program with arrays, so its result
+        // is `Top` too -- widened only now, because during the passes `Bottom`
+        // is also "not reached yet", and a loop comparison widened then could
+        // never come back to `Bool`. Widening is a change, so the passes run
+        // again over whatever reads the result.
+        if !changed && symbols.uses_arrays() {
+            for block in &func.blocks {
+                for inst in &block.insts {
+                    if let Inst::Cmp { dst, op, lhs, rhs } = inst {
+                        let unsettled = |value: &ValueId| values.get(value).copied().unwrap_or(Tag::Bottom) == Tag::Bottom;
+                        if matches!(op, super::CmpOp::Eq | super::CmpOp::Ne | super::CmpOp::Lt
+                                | super::CmpOp::Le | super::CmpOp::Gt | super::CmpOp::Ge)
+                            && (unsettled(lhs) || unsettled(rhs))
+                            && values.get(dst).copied() != Some(Tag::Top)
+                        {
+                            changed |= widen(&mut values, *dst, Tag::Top);
+                        }
+                    }
+                }
+            }
         }
         if !changed {
             converged = true;

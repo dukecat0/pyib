@@ -30,6 +30,12 @@ pub enum BuiltinType {
 impl BuiltinType {
     /// Constructible and subclassable through a class value.
     pub const ALL: [Self; 5] = [Self::Str, Self::Int, Self::Float, Self::Bool, Self::Tuple];
+    /// Callable through a class value (`t = list; t(xs)`, `type(x)()`): the
+    /// five above, the containers and the `collections` kinds.
+    pub const CALLABLE: [Self; 11] = [
+        Self::Str, Self::Int, Self::Float, Self::Bool, Self::Tuple, Self::List, Self::Dict,
+        Self::Set, Self::DefaultDict, Self::Counter, Self::OrderedDict,
+    ];
     /// Every identity, the five above first.
     pub const IDENTITIES: [Self; 18] = [
         Self::Str, Self::Int, Self::Float, Self::Bool, Self::Tuple, Self::List, Self::Dict,

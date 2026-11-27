@@ -48,3 +48,14 @@ try:
         print("no")
 except ValueError as e:
     print("ValueError", e)
+
+def call(kind):
+    if kind:
+        return (1, [np.array([3.0, -4.0])], None)
+    return (0, [], None)
+
+
+result, values, keywords = call(1)
+array = values[0]
+scalar = array[0]
+print(scalar * 2, scalar >= 3, array[1] < 0, array[1] == -4)

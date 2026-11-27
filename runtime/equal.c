@@ -12,6 +12,8 @@
 #include "pyib_rt.h"
 
 #include <math.h>
+#include <stdbool.h>
+#include <stdio.h>
 #include <string.h>
 static const int32_t *exception_state;
 void pyib_register_exception_state(const int32_t *state) { exception_state = state; }
@@ -97,6 +99,14 @@ void pyib_register_object_eq(bool (*fn)(double, double, int32_t)) {
 
 void pyib_register_object_hash_check(void (*fn)(double)) {
     pyib_object_hash_check = fn;
+}
+
+/* A class's `__hash__`: the emitted dispatch answers the method's int, or
+ * NaN for a class without one (identity hashing). */
+static double (*pyib_object_hash_fn)(double) = NULL;
+
+void pyib_register_object_hash(double (*fn)(double)) {
+    pyib_object_hash_fn = fn;
 }
 
 bool pyib_deep_equal(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag) {
@@ -384,6 +394,12 @@ static uint32_t hash_at(double value, int32_t tag, int32_t depth) {
     switch (tag) {
     case PYIB_TAG_OBJECT:
         if (pyib_object_hash_check != NULL) pyib_object_hash_check(value);
+        if (pyib_object_hash_fn != NULL) {
+            double own = pyib_object_hash_fn(value);
+            /* Hashed like the int it is, so an instance equal to a number
+             * (by its `__eq__`) can share its bucket. */
+            if (!isnan(own)) return hash_double(own);
+        }
         return hash_double(value) ^ mix32((uint64_t)(uint32_t)tag);
     /* Content, not the id: ids are not canonical, so the same text can be both
      * interned and rebuilt at runtime. The tag is folded in because a Path
@@ -456,4 +472,30 @@ static uint32_t hash_at(double value, int32_t tag, int32_t depth) {
 
 int32_t pyib_hash_value(double value, int32_t tag) {
     return (int32_t)hash_at(value, tag, 0);
+}
+
+/* `hash(x)`. An int (or bool, or integral float) hashes to itself, as in
+ * CPython for the values pyib holds; an instance to its class's `__hash__`;
+ * anything else to the table hash, which CPython's own differs from (str
+ * hashes are randomized there anyway). Lists, dicts, sets and the
+ * subclasses built on them are unhashable. */
+double pyib_value_hash(double value, int32_t tag, int32_t *status, double *message) {
+    *status = 0;
+    if (tag == PYIB_TAG_INT || tag == PYIB_TAG_BOOL) return value;
+    if (tag == PYIB_TAG_FLOAT && value == floor(value) && fabs(value) < 9007199254740992.0) return value;
+    int32_t base_tag = 0;
+    bool based = tag == PYIB_TAG_OBJECT && !isnan(pyib_builtin_base(value, tag, &base_tag));
+    if (tag == PYIB_TAG_LIST || tag == PYIB_TAG_DICT || (tag == PYIB_TAG_SET && !pyib_set_is_frozen(value)) || based) {
+        char text[160];
+        snprintf(text, sizeof text, "unhashable type: '%s'", pyib_type_name(value, tag));
+        *status = -2;
+        *message = pyib_str_new(text, (int32_t)strlen(text));
+        return 0;
+    }
+    if (tag == PYIB_TAG_OBJECT && pyib_object_hash_fn != NULL) {
+        if (pyib_object_hash_check != NULL) pyib_object_hash_check(value);
+        double own = pyib_object_hash_fn(value);
+        if (!isnan(own)) return own;
+    }
+    return (double)hash_at(value, tag, 0);
 }

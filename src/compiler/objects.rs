@@ -1613,7 +1613,7 @@ pub(crate) fn emit_instantiate_dynamic<'ctx>(
         .iter()
         .map(|(index, _, bb)| (state.i32_type.const_int(*index, false), *bb))
         .collect();
-    let builtin_cases: Vec<_> = crate::ir::builtin_types::BuiltinType::ALL.into_iter()
+    let builtin_cases: Vec<_> = crate::ir::builtin_types::BuiltinType::CALLABLE.into_iter()
         .map(|ty| (ty, state.context.append_basic_block(function, "builtin_type_call")))
         .collect();
     switch_cases.extend(builtin_cases.iter().map(|(ty, bb)| (state.i32_type.const_int(ty.index(), false), *bb)));

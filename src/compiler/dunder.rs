@@ -308,6 +308,52 @@ pub(crate) fn emit_object_eq_function<'ctx>(
     Ok(Some(function))
 }
 
+/// A class's `__hash__` (its own or inherited), called when a dict or set
+/// hashes one of its instances or `hash()` asks: the method's int as a
+/// double, NaN for a class with none (identity). `None` when no class here
+/// defines one.
+pub(crate) fn emit_object_hash_function<'ctx>(
+    state: &mut CompilerState<'ctx>,
+) -> Result<Option<FunctionValue<'ctx>>, String> {
+    let mut implementations: Vec<(u64, String)> = state.classes.iter().filter_map(|(name, info)| {
+        state.mro(name).iter().find_map(|base| {
+            let own = &state.classes[base];
+            if own.class_consts.contains_key("__hash__") { Some(None) }
+            else if own.methods.contains_key("__hash__") { Some(state.resolve_member(base, "__hash__", false)) }
+            else { None }
+        }).flatten().map(|method| (info.index, method))
+    }).collect();
+    if implementations.is_empty() { return Ok(None); }
+    implementations.sort();
+    let function = state.module.add_function("pyib_object_hash_dispatch",
+        state.f64_type.fn_type(&[state.f64_type.into()], false), None);
+    function.set_linkage(Linkage::Internal);
+    let entry = state.context.append_basic_block(function, "entry");
+    let default = state.context.append_basic_block(function, "identity_hash");
+    state.builder.position_at_end(entry);
+    let object = function.get_nth_param(0).ok_or("hash dispatch missing object")?.into_float_value();
+    let receiver = RuntimeValue::new(object, tag_const(state, TAG_OBJECT));
+    let mut unit = helper_unit_state(state)?;
+    let instruction = placeholder_instruction("CALL", 0);
+    let class_id = emit_object_class(state, &unit, receiver)?;
+    let blocks: Vec<_> = implementations.iter()
+        .map(|_| state.context.append_basic_block(function, "own_hash")).collect();
+    let cases: Vec<_> = implementations.iter().zip(&blocks)
+        .map(|((index, _), block)| (state.i32_type.const_int(*index, false), *block)).collect();
+    state.builder.build_switch(class_id, default, &cases).map_err(builder_error)?;
+    for ((_, method), block) in implementations.iter().zip(blocks) {
+        state.builder.position_at_end(block);
+        let args = [StackValueInfo { runtime: receiver, known_string_id: None, known_tag: Some(TAG_OBJECT),
+            known_argparser_id: None, known_global_name: None }];
+        let result = emit_direct_call(state, &mut unit, &instruction, method, &args, None)?;
+        emit_propagation_check(state, &unit, &instruction)?;
+        state.builder.build_return(Some(&result.payload())).map_err(builder_error)?;
+    }
+    state.builder.position_at_end(default);
+    state.builder.build_return(Some(&state.f64_type.const_float(f64::NAN))).map_err(builder_error)?;
+    Ok(Some(function))
+}
+
 /// Hashability is a class property even when a dict/set hashes the object
 /// inside the C runtime. An explicit `__hash__ = None` must raise there too.
 pub(crate) fn emit_object_hash_check_function<'ctx>(

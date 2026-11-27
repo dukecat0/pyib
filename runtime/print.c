@@ -287,6 +287,13 @@ static void print_exception_name(pyib_render *r, int32_t code) {
     render_text(r, name);
 }
 
+/* `type(e).__name__` for an exception class code, as a str id. */
+double pyib_exc_class_name_value(int32_t code) {
+    const char *name = "BaseException";
+    if (code > 0 && code < pyib_exc_class_count) name = pyib_exc_class_names[code];
+    return pyib_str_new(name, (int32_t)strlen(name));
+}
+
 /* str() shows the message CPython would -- nothing for no arguments, the single
  * argument for one, the args tuple for several -- while repr(), which container
  * elements get, shows `ClassName(args...)`. */

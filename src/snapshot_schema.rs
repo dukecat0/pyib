@@ -1,7 +1,7 @@
 // The snapshot schema: instruction kinds and their field layout. `SCHEMA`
 // identifies this layout in each snapshot header; change it with the layout.
 use super::*;
-pub const SCHEMA: &str = "6cf77123742d5d2606899e4407e805442dee867f6c0b94da1f813c1ac1fbd02a";
+pub const SCHEMA: &str = "e1326fc5a40f78a8ae90073f8ea6fd8b6fa5652b7c9ae48930a1dff3830d3bf4";
 pub const INST_KINDS: usize = 57;
 #[cfg(feature = "compact-ir")]
 pub const INST_NAMES: [&str; INST_KINDS] = ["Const", "Bin", "Un", "Cmp", "LoadLocal", "StoreLocal", "LoadGlobal", "CheckBound", "StoreGlobal", "MakeFunction", "CallSuper", "MakeClosure", "BindClosure", "FunctionRef", "GetAttr", "SetAttr", "Construct", "ClassRef", "Subscript", "Slice", "IndexTuple", "SetSubscript", "SetSlice", "BuildSeq", "BuildConstKeyMap", "BuildMap", "BuildSet", "SetAdd", "SetUpdate", "ListExtend", "ListAppend", "MakeRange", "GetIter", "CallMethod", "CallStatic", "CallValue", "ContextExit", "CallStar", "MakeGenerator", "SetSent", "SentValue", "CallBuiltin", "FormatValue", "Import", "ModuleMember", "CallStdlib", "ImportFrom", "Catch", "ExcClass", "MakeExc", "SetCause", "Raise", "Reraise", "ExcPush", "ExcMatches", "ExcHandled", "BuildString"];
@@ -215,6 +215,7 @@ Self::SetAttr => { w.push(38);  },
 Self::HasAttr => { w.push(39);  },
 Self::IsSubclass => { w.push(40);  },
 Self::Iter => { w.push(41);  },
+Self::Hash => { w.push(42);  },
 } Ok(()) }
 fn get(r: &mut Reader) -> Result<Self, Error> { Ok(match r.byte()? {
 0 => Self::Print,
@@ -259,6 +260,7 @@ fn get(r: &mut Reader) -> Result<Self, Error> { Ok(match r.byte()? {
 39 => Self::HasAttr,
 40 => Self::IsSubclass,
 41 => Self::Iter,
+42 => Self::Hash,
 _ => return Err(Error::Tag), }) }
 fn skip(r: &mut Reader) -> Result<(), Error> { match r.byte()? {
 0 => {  },
@@ -303,6 +305,7 @@ fn skip(r: &mut Reader) -> Result<(), Error> { match r.byte()? {
 39 => {  },
 40 => {  },
 41 => {  },
+42 => {  },
 _ => return Err(Error::Tag), } Ok(()) }
 }
 impl Wire for Tag {
@@ -823,6 +826,7 @@ Builtin::SetAttr,
 Builtin::HasAttr,
 Builtin::IsSubclass,
 Builtin::Iter,
+Builtin::Hash,
 ] }
 #[cfg(test)]
 pub fn samples_tag()->Vec<Tag> { vec![

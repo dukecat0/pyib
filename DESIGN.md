@@ -440,6 +440,67 @@ unknown checks its operand at run time (`pyib_value_round_operand`): a number
 passes, a NumPy scalar becomes the Python number it holds, and anything else
 raises CPython's TypeError (`tests/cases/round_untyped.py`).
 
+`print(*xs)` and `zip(*rows)` with a sequence known only at run time are
+rewritten in the bytecode frontend (`StarredBuiltinCalls`):
+`print(*xs, sep=s, end=e)` is `print(s.join(map(str, xs)), end=e)` when `sep`
+is absent or a str constant, and `zip(*rows)` calls a transpose helper the
+transform adds to the module, which builds the tuples eagerly
+(`tests/cases/builtin_star_calls.py`).
+
+`enumerate(x, k)` and `enumerate(x, start=k)`, for a constant or a name `k`,
+are `((i + k, v) for i, v in enumerate(x))` (the same transform,
+`tests/cases/enumerate_start.py`).
+
+`hash(x)` is `pyib_value_hash`: an int, bool or integral float hashes to
+itself as in CPython, an instance to its class's `__hash__` (inherited
+through the MRO), lists, dicts, mutable sets and builtin-based instances
+raise "unhashable type", and anything else gets the table hash (CPython's
+own string hashes are randomized, so no program depends on those). A dict or
+set hashing an instance asks the same `__hash__` (`pyib_register_object_hash`,
+`emit_object_hash_function`), so objects with `__eq__`/`__hash__` deduplicate
+(`tests/cases/object_hash.py`). `type(e)` of an exception instance is its
+exception class, and `type(e).__name__` reads the exception table's name list.
+
+A loop over a value whose type is unknown that turns out to be a generator
+(`yield from child.walk()` where `child` came out of a dict) drains it into a
+list first and walks that, where it used to stop. A finite generator reads the
+same; an infinite one in that position no longer terminates
+(`tests/cases/hf_module_tree.py`).
+
+`functools` has no source pyib can compile, so the bridge handles the common
+uses before anything resolves the import (`FunctoolsLite`): `reduce` calls a
+helper added to the module (a builtin passed as the function is wrapped in a
+two-argument lambda), and the `lru_cache`/`cache`/`wraps` decorators are
+removed -- a cache changes how often a pure function runs, not what it
+returns, and `wraps` copies metadata pyib does not model. It applies only when
+every use of the module is one of those and no `cache_info`/`cache_clear` is
+read; `partial` and the rest leave the program alone, and its import refuses
+as before (`tests/cases/functools_lite.py`). A closure whose defaults are
+constants (`def inc(step=1)` inside a function) compiles: the defaults are the
+compile-time ones, so the closure needs no stored tuple
+(`tests/cases/closure_defaults.py`).
+
+`@dataclass(frozen=True)` generates `__hash__` over the compared fields (so
+instances key sets and dicts), and since pyib cannot intercept assignment
+the bridge refuses a module that assigns, anywhere outside the generated
+`__init__`, an attribute named like a frozen field
+(`python_dataclasses.py`). An ABC whose abstract methods (its own, or
+inherited and not overridden) are not all implemented refuses a direct
+`Cls(...)` with CPython's TypeError (`AbstractInstantiation`); construction
+through a class value is not checked (`tests/cases/frozen_and_abstract.py`).
+An instance whose class has `__len__` and `__getitem__` but no `__iter__`
+iterates as `obj[0] .. obj[len(obj) - 1]` (`emit_dunder_iter_list`).
+
+The lowering reads `PUSH_NULL; LOAD_NAME C` as a constructor call, so `C`
+becomes a pending callee. Two shapes that are not that are now told apart:
+`C.registry["x"](...)` (an attribute load with no method bit, so the class is
+a value and the marker goes back), and `Ex(D.norm(t))`, where the method load
+on `D` used to take the *enclosing* `Ex` callee for its receiver. The class
+callee is the receiver only when the instruction just before created it
+(`fresh_class_callee`) (`tests/cases/class_callee_values.py`). The bridge's
+Python is sent to the interpreter on stdin, since as a `-c` argument it had
+outgrown the kernel's 128 KiB single-argument limit.
+
 `xs.sort(key=f, reverse=r)`, when no class defines `sort`, lowers to
 `xs[:] = sorted(xs, key=f, reverse=r)`: the same stable sort `sorted` uses,
 written back into the same list (`tests/cases/list_sort_key.py`).
@@ -498,9 +559,17 @@ $builtins:...`), so `isinstance(x, OrderedDict)` works, alone or in a tuple,
 and an OrderedDict subclass instance answers from its base row's kind
 (`tests/cases/isinstance_collections.py`).
 
-Not yet: `defaultdict` and `Counter` as bases, calling such an identity held
-in a variable (`factory = defaultdict; factory(list)`), the attribute
-spelling `collections.OrderedDict` as a value,
+A class value holding `list`, `set`, `dict` or a `collections` type can be
+called (`for t in (list, set): t(xs)`, `type(x)(items)`,
+`factory = defaultdict; factory(list)`): the dynamic class call's switch has
+an arm per `BuiltinType::CALLABLE` identity, and the containers build a fresh
+list, set or dict from the iterable, draining a generator first
+(`tests/cases/type_values_called.py`). In a function, `type(x)(y)` is
+`PUSH_NULL; LOAD_GLOBAL (NULL + type)`, and the global's own NULL bit no
+longer swallows the outer call's marker.
+
+Not yet: `defaultdict` and `Counter` as bases, the attribute spelling
+`collections.OrderedDict` as a value,
 `*=` on a list subclass (CPython repeats in place and keeps the class; pyib
 rebinds to a plain list -- `+=` does extend in place), and subclasses of `set`
 or `tuple`.
@@ -1643,9 +1712,14 @@ operand tags: an array goes to `pyib_value_array_compare`, which broadcasts a
 number, list or tuple as `np.equal` would, answers all-False/all-True for `==`/`!=`
 against anything else, and raises NumPy's TypeError for an ordering against a
 string or `None`. The scalar side is the ordinary comparison, and the two join
-after the instruction (`pending_compare_join`). An operand the lattice never
-reached still leaves a `Bool` result, so an array there stops with a message
-asking for an `np.array(...)` wrap. `tests/cases/untyped_arrays.py` and
+after the instruction (`pending_compare_join`). An operand still `Bottom` at
+the fixpoint -- a subscript of an untyped container claims nothing, so
+`values[0][0] >= 3` stays there -- widens the result to `Top` the same way,
+but only once the passes have converged, since during them `Bottom` also
+means "not reached yet" and a loop comparison widened early could not narrow
+again; the passes then run once more. A comparison still typed `Bool` that
+meets an array at run time stops with a message asking for an
+`np.array(...)` wrap. `tests/cases/untyped_arrays.py` and
 `tests/cases/numpy_untyped_compare.py` cover each path. Iteration (`for v in x`, comprehensions, `list`, `sum`) and
 `len` test the tag too in every program with arrays: an array walks its leading
 axis, NumPy scalars or row views, and `sum` adds ndarray elements with `+`.

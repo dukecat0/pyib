@@ -1417,6 +1417,7 @@ fn compile_units_inner<'ctx>(
     let tuple_truth_dispatch = emit_tuple_protocol_function(&mut state, "__bool__")?;
     let object_eq_dispatch = emit_object_eq_function(&mut state)?;
     let object_hash_check = emit_object_hash_check_function(&mut state)?;
+    let object_hash = emit_object_hash_function(&mut state)?;
     emit_local_initializers(&mut state)?;
     // pyib_string_eq, pyib_string_cmp, pyib_print_value and pyib_deep_equal
     // used to be emitted here. They are C now (runtime/strings.c, print.c,
@@ -1769,6 +1770,7 @@ fn compile_units_inner<'ctx>(
         (tuple_truth_dispatch, "pyib_register_tuple_truth"),
         (object_eq_dispatch, "pyib_register_object_eq"),
         (object_hash_check, "pyib_register_object_hash_check"),
+        (object_hash, "pyib_register_object_hash"),
     ] {
         let Some(dispatch) = dispatch else {
             continue;

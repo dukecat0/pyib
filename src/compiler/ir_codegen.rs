@@ -6558,12 +6558,13 @@ fn emit_inst<'ctx>(
             // at runtime and the program stops instead. `emit_get_iter` emits
             // exactly this guard, and only for this one tag -- every other
             // unknown iterable still reaches the ordinary dispatch.
+            //
+            // A generator found this way -- `yield from child.walk()` where the
+            // child came out of a dict -- is drained into a list, which the
+            // counted loop then walks. That runs it to the end before the first
+            // element is used: right for every finite generator, and the reason
+            // an infinite one in this position does not stop.
             if !state.generators.is_empty() && known_tag_of(tags.tag(*iterable)).is_none() {
-                let function = state
-                    .builder
-                    .get_insert_block()
-                    .and_then(|block| block.get_parent())
-                    .ok_or_else(|| format!("{}: no function while starting a loop", func.name))?;
                 let is_generator = state
                     .builder
                     .build_int_compare(
@@ -6573,23 +6574,10 @@ fn emit_inst<'ctx>(
                         "ir_iter_is_generator",
                     )
                     .map_err(builder_error)?;
-                let trap_bb = state
-                    .context
-                    .append_basic_block(function, "ir_iter_gen_untyped");
-                let ok_bb = state
-                    .context
-                    .append_basic_block(function, "ir_iter_not_generator");
-                state
-                    .builder
-                    .build_conditional_branch(is_generator, trap_bb, ok_bb)
-                    .map_err(builder_error)?;
-                state.builder.position_at_end(trap_bb);
-                emit_trap(
-                    state,
-                    "pyib: this generator reached a loop without a compile-time tag; \
-                     iterate the call directly or hold it in a local",
-                )?;
-                state.builder.position_at_end(ok_bb);
+                let original = value;
+                value = emit_branch_value(state, scratch, is_generator,
+                    |state, unit| emit_drain_generator(state, unit, original),
+                    |_, _| Ok(original))?;
             }
             // An unsettled iterable that is an ndarray at run time -- a
             // parameter called with an array -- walks its leading axis. The
@@ -8811,6 +8799,16 @@ fn emit_inst<'ctx>(
                     let list = emit_dynamic_iterable(state, scratch, value, "pyib_value_iter_list", None)?;
                     RuntimeValue::new(list, tag_const(state, TAG_LIST))
                 }
+                ir::Builtin::Hash => {
+                    if bound.len() != 1 {
+                        return Err(format!("hash() takes exactly one argument ({} given)", bound.len()));
+                    }
+                    let value = bound[0].runtime;
+                    let hashed = emit_attribute_call(state, scratch, "pyib_value_hash", &[
+                        value.payload().into(), value.tag().into(),
+                    ])?;
+                    RuntimeValue::new(hashed, tag_const(state, TAG_INT))
+                }
                 ir::Builtin::IsSubclass => {
                     if bound.len() != 2 {
                         return Err(format!("issubclass takes two arguments, got {}", bound.len()));
@@ -8824,6 +8822,29 @@ fn emit_inst<'ctx>(
                 // `type(v)`: the same class identity `v.__class__` reads.
                 ir::Builtin::Type => {
                     let value = bound[0].runtime;
+                    // An exception instance's type is its exception class, a
+                    // TAG_EXC_CLASS value carrying the instance's class code.
+                    let known = bound[0].known_tag.or_else(|| value.tag().get_zero_extended_constant());
+                    let exception_class = |state: &mut CompilerState<'ctx>| -> Result<RuntimeValue<'ctx>, String> {
+                        let code = emit_exception_code(state, value.payload())?;
+                        let payload = state.builder.build_unsigned_int_to_float(code, state.f64_type, "type_of_exception")
+                            .map_err(builder_error)?;
+                        Ok(RuntimeValue::new(payload, tag_const(state, TAG_EXC_CLASS)))
+                    };
+                    if known == Some(TAG_EXCEPTION) {
+                        exception_class(state)?
+                    } else if known.is_none() && state.uses_exceptions {
+                        let is_exception = emit_tag_in(state, value.tag(), &[TAG_EXCEPTION])?;
+                        emit_branch_value(state, scratch, is_exception,
+                            |state, _| exception_class(state),
+                            |state, _| {
+                                let class = state.builder.build_call(state.rt.get("pyib_instance_class"),
+                                    &[value.payload().into(), value.tag().into()], "type_of")
+                                    .map_err(builder_error)?.try_as_basic_value().basic()
+                                    .ok_or("pyib_instance_class returned void")?.into_float_value();
+                                Ok(RuntimeValue::new(class, tag_const(state, TAG_CLASS)))
+                            })?
+                    } else {
                     let class = state
                         .builder
                         .build_call(
@@ -8837,6 +8858,7 @@ fn emit_inst<'ctx>(
                         .ok_or("pyib_instance_class returned void")?
                         .into_float_value();
                     RuntimeValue::new(class, tag_const(state, TAG_CLASS))
+                    }
                 }
                 ir::Builtin::Next => {
                     crate::compiler::generators::emit_next(

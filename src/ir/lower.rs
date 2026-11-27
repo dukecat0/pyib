@@ -372,6 +372,11 @@ struct Lowering<'a> {
     /// that goes anywhere *other* than straight into a subscript is refused
     /// rather than silently read as a number.
     pending_slice: Option<(ValueId, PendingSlice)>,
+    /// The instruction just lowered left a class *callee* (`C` in `C(...)`
+    /// or `C.m(...)`). Only then does an attribute load that follows read the
+    /// class as its receiver; a class callee further back belongs to an
+    /// enclosing call (`Ex(D.norm(t))`).
+    fresh_class_callee: bool,
     /// Every `BUILD_SLICE` placeholder in this block, so a `BUILD_TUPLE` of
     /// them -- the `w[:, a:b]` shape, where the slices are built one after
     /// another and only then joined -- can recover each one's parts.
@@ -486,6 +491,7 @@ impl<'a> Lowering<'a> {
 
     /// Record a pending callee, at its height above the current value stack.
     fn push_callee(&mut self, callee: Callee) {
+        self.fresh_class_callee = matches!(callee, Callee::Class(_));
         self.callees.push(PendingCallee {
             callee,
             value_height: self.stack.len(),
@@ -1321,6 +1327,7 @@ pub fn lower_unit(
         entry_callees,
         pending_kwnames: None,
         pending_slice: None,
+        fresh_class_callee: false,
         slice_parts: HashMap::new(),
         index_tuples: HashMap::new(),
         cells: HashSet::new(),
@@ -2283,6 +2290,7 @@ fn lower_inst(
     instruction: &PyInstruction,
     block: super::types::BlockId,
 ) -> Result<(), LowerError> {
+    let class_callee_fresh = std::mem::replace(&mut lowering.fresh_class_callee, false);
     match instruction.opname.as_str() {
         "LOAD_CONST" => {
             let value = lower_const(lowering, instruction, block)?;
@@ -2515,7 +2523,13 @@ fn lower_inst(
                 // class out of a global, so the marker still has to be there for
                 // the CALL when the attribute load pushes a value.
                 let is_module = matches!(callee, Callee::ModuleRef(_));
-                if !is_module && lowering.pending_call_here() {
+                // A `LOAD_GLOBAL` carrying its own NULL bit is its own marker:
+                // a `PUSH_NULL` before it belongs to an enclosing call --
+                // `type(x)(y)` in a function is `PUSH_NULL; LOAD_GLOBAL (NULL +
+                // type)` -- and has to stay for that call.
+                let own_marker = instruction.opname == "LOAD_GLOBAL"
+                    && instruction.arg.is_some_and(|arg| arg & 1 == 1);
+                if !is_module && !own_marker && lowering.pending_call_here() {
                     lowering.callees.pop();
                 }
                 // 3.12 folds the call's NULL into `LOAD_GLOBAL (NULL + np)`.
@@ -3867,7 +3881,7 @@ fn lower_inst(
             // ordinary class value under the arguments, exactly where an
             // instance receiver would be, and the two call forms `C.s()` and
             // `C().s()` meet in one place instead of two.
-            if is_method {
+            if is_method && class_callee_fresh {
                 if let Some(Callee::Class(qualname)) = lowering.last_callee().cloned() {
                     lowering.callees.pop();
                     let dst = lowering.func.new_value();
@@ -3892,6 +3906,23 @@ fn lower_inst(
             // no class has. The marker still resolves at `CALL`, where
             // `Callee::Unresolved` lowers to a call through a value -- which is
             // what a callee that is not an attribute load actually is.
+            // `C.attr` with no method bit while `C` is a pending callee:
+            // `PUSH_NULL; LOAD_NAME C` read as a constructor call, but the
+            // callee is an expression built from the class --
+            // `C.registry["x"](...)`. The class is a value after all, and the
+            // marker it consumed goes back for the call that follows.
+            if !is_method && class_callee_fresh {
+                if let Some(Callee::Class(qualname)) = lowering.last_callee().cloned() {
+                    lowering.callees.pop();
+                    lowering.push_callee(Callee::Unresolved);
+                    let class = lowering.func.new_value();
+                    lowering.func.block_mut(block).insts.push(Inst::ClassRef { dst: class, name: qualname });
+                    let dst = lowering.func.new_value();
+                    lowering.func.block_mut(block).insts.push(Inst::GetAttr { dst, obj: class, name });
+                    lowering.push(dst);
+                    return Ok(());
+                }
+            }
             if is_method {
                 // The receiver goes back on the stack under the arguments the
                 // following `CALL` will push, and the name becomes the pending
@@ -4059,7 +4090,14 @@ fn lower_inst(
                 // the cells as a parameter, so its value is a placeholder.
                 Some(_) if genexp_cells.is_some() => Inst::Const { dst, value: Const::None },
                 Some(cells) => {
-                    if defaults.is_some() || kwdefaults.is_some() {
+                    // Constant defaults (`def inc(step=1)`) are the ones the
+                    // compile-time collector records for the unit, so the
+                    // closure needs no stored tuple of its own.
+                    let constant_defaults = defaults.is_none_or(|value| {
+                        lowering.func.blocks.iter().flat_map(|block| &block.insts)
+                            .any(|inst| matches!(inst, Inst::Const { dst, .. } if *dst == value))
+                    });
+                    if !constant_defaults || kwdefaults.is_some() {
                         return Err(lowering.refuse(
                             Some(instruction),
                             "a closure with default arguments is not supported",
