@@ -444,7 +444,7 @@ class FunctoolsLite(ast.NodeTransformer):
     and no `cache_info`/`cache_clear` is read; otherwise the program is left
     alone and the import refuses as before. The import is dropped."""
 
-    SUPPORTED = {"reduce", "lru_cache", "cache", "wraps"}
+    SUPPORTED = {"reduce", "lru_cache", "cache", "wraps", "partial"}
     DECORATORS = {"lru_cache", "cache", "wraps"}
 
     def __init__(self, tree):
@@ -460,6 +460,7 @@ class FunctoolsLite(ast.NodeTransformer):
                     self.member_names[alias.asname or alias.name] = alias.name
         self.applies = bool(self.module_names or self.member_names) and self.check(tree)
         self.needs_helper = False
+        self.needs_partial = False
 
     def member(self, node):
         """Which functools member `node` names, if it names one."""
@@ -478,6 +479,12 @@ class FunctoolsLite(ast.NodeTransformer):
                 return False
             if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) \
                     and node.value.id in self.module_names and node.attr not in self.SUPPORTED:
+                return False
+        # `partial(len, ...)`: a builtin passed as the function would reach
+        # the helper as a one-argument wrapper, so such a program is left alone.
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and self.member(node.func) == "partial" and node.args \
+                    and isinstance(node.args[0], ast.Name) and node.args[0].id in BUILTIN_VALUES:
                 return False
         # A bare module name anywhere but as `functools.member` is a use this
         # cannot follow.
@@ -505,6 +512,21 @@ class FunctoolsLite(ast.NodeTransformer):
 
     def visit_Call(self, node):
         self.generic_visit(node)
+        if self.applies and self.member(node.func) == "partial":
+            self.needs_partial = True
+            node.func = ast.copy_location(ast.Name(id="_pyib_partial", ctx=ast.Load()), node.func)
+            # A bound method (`partial(tok.encode, ...)`) is not a value pyib
+            # has; a lambda forwarding to it is.
+            if node.args and isinstance(node.args[0], ast.Attribute) and isinstance(node.args[0].ctx, ast.Load):
+                target = node.args[0]
+                arguments = ast.arguments(posonlyargs=[], args=[], vararg=ast.arg(arg="_pyib_args"),
+                                          kwonlyargs=[], kw_defaults=[], kwarg=ast.arg(arg="_pyib_keywords"),
+                                          defaults=[])
+                body = ast.Call(func=target, args=[ast.Starred(value=ast.Name(id="_pyib_args", ctx=ast.Load()),
+                                                               ctx=ast.Load())],
+                                keywords=[ast.keyword(arg=None, value=ast.Name(id="_pyib_keywords", ctx=ast.Load()))])
+                node.args[0] = ast.copy_location(ast.Lambda(args=arguments, body=body), target)
+            return node
         if self.applies and self.member(node.func) == "reduce":
             self.needs_helper = True
             node.func = ast.copy_location(ast.Name(id="_pyib_reduce", ctx=ast.Load()), node.func)
@@ -533,6 +555,23 @@ class FunctoolsLite(ast.NodeTransformer):
         return node
 
     def finish(self, tree):
+        if self.needs_partial:
+            # `partial(f, *bound, **keywords)`: the bound values are taken
+            # once, at the call, and a later call's keywords override them.
+            helper = ast.parse(
+                "def _pyib_partial(function, *bound, **bound_keywords):\n"
+                "    def call(*args, **keywords):\n"
+                "        merged = dict(bound_keywords)\n"
+                "        merged.update(keywords)\n"
+                "        return function(*bound, *args, **merged)\n"
+                "    return call\n").body[0]
+            index = 0
+            if tree.body and isinstance(tree.body[0], ast.Expr) and isinstance(tree.body[0].value, ast.Constant):
+                index = 1
+            while index < len(tree.body) and isinstance(tree.body[index], ast.ImportFrom) \
+                    and tree.body[index].module == "__future__":
+                index += 1
+            tree.body.insert(index, helper)
         if self.needs_helper:
             helper = ast.parse(
                 "def _pyib_reduce(function, iterable, *initial):\n"

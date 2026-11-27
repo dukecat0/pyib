@@ -163,6 +163,7 @@ void pyib_dict_release(double packed);
 void pyib_str_release(double packed);
 void pyib_register_exception_state(const int32_t *state);
 bool pyib_exception_pending(void);
+double pyib_list_imul(double list, double count);
 double pyib_list_iadd(double a, double b, int32_t tag);
 double pyib_set_inplace(double lhs, double rhs, int32_t rhs_tag, int32_t op);
 /* Private regex table lifecycle. Trace callbacks visit retained tagged values. */
@@ -697,6 +698,9 @@ double pyib_builtin_base(double value, int32_t tag, int32_t *base_tag);
 void pyib_list_base_init(double object);
 double pyib_object_base_truth(double object);
 int32_t pyib_builtin_base_tag(double value, int32_t tag);
+double pyib_math_isclose(double a, double b, double rel_tol, double abs_tol);
+void pyib_function_attr_set(double function, int32_t tag, double name, double value, int32_t value_tag);
+double pyib_function_attr_get(double function, int32_t tag, double name, int32_t *out_tag, int32_t *status, double *message);
 double pyib_value_round_operand(double value, int32_t tag, int32_t *out_tag, int32_t *status, double *message);
 double pyib_value_delitem(double container, int32_t tag, double key, int32_t key_tag, int32_t *status, double *message);
 double pyib_builtin_base_or_self(double value, int32_t tag, int32_t *out_tag);
@@ -1222,6 +1226,9 @@ double pyib_dict_popitem(double dict, double last, int32_t *status, double *mess
 double pyib_dict_class(double dict);
 double pyib_dict_copy(double dict);
 void pyib_dict_mark_ordered(double dict);
+void pyib_dict_set_kind(double dict, int32_t kind);
+void pyib_defaultdict_set_factory(double dict, double factory, int32_t tag);
+void pyib_kinded_base_init(double object, int32_t kind);
 void pyib_ordered_base_init(double object);
 void pyib_dict_clear(double dict);
 double pyib_dict_fromkeys(double items, double value, int32_t tag);

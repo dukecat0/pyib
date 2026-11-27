@@ -60,6 +60,18 @@ static void set_kind(double dict, int32_t kind) {
 /* An OrderedDict subclass's base dict. */
 void pyib_dict_mark_ordered(double dict) { set_kind(dict, KIND_ORDERED); }
 
+/* A `collections` subclass's base row, by kind. */
+void pyib_dict_set_kind(double dict, int32_t kind) { set_kind(dict, kind); }
+
+/* `defaultdict.__init__(self, factory)` on a subclass's base row. */
+void pyib_defaultdict_set_factory(double dict, double factory, int32_t tag) {
+    int32_t id = pyib_dict_index(dict);
+    ensure(id);
+    kinds[id] = KIND_DEFAULT;
+    factories[id] = factory;
+    factory_tags[id] = tag;
+}
+
 static void fail(int32_t *status, double *message, int32_t kind, const char *text) {
     *status = kind;
     *message = pyib_str_new(text, (int32_t)strlen(text));

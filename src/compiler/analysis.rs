@@ -1150,6 +1150,7 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
                     dict_base: false,
                     list_base: false,
                     ordered_base: false,
+                    dict_kind: 0,
                     native_tuple_fields: None,
                     native_local: false,
                     enum_members: Vec::new(),

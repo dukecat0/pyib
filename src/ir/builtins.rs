@@ -354,6 +354,8 @@ static ARRAY: BuiltinType = BuiltinType {
         // Boolean reductions retain their NumPy scalar dtype and shape.
         method("any", Tag::Array),
         method("all", Tag::Array),
+        method("argmax", Tag::Array),
+        method("argmin", Tag::Array),
     ],
     attributes: &[
         ("shape", Tag::Tuple),

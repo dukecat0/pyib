@@ -474,8 +474,12 @@ two-argument lambda), and the `lru_cache`/`cache`/`wraps` decorators are
 removed -- a cache changes how often a pure function runs, not what it
 returns, and `wraps` copies metadata pyib does not model. It applies only when
 every use of the module is one of those and no `cache_info`/`cache_clear` is
-read; `partial` and the rest leave the program alone, and its import refuses
-as before (`tests/cases/functools_lite.py`). A closure whose defaults are
+read; the rest of the module leaves the program alone, and its import refuses
+as before (`tests/cases/functools_lite.py`). `partial(f, *bound, **kw)` calls
+a helper returning a closure that merges a call's keywords over the bound
+ones; a bound method as `f` (`partial(tok.encode, ...)`) is wrapped in a
+forwarding lambda, and a builtin as `f` leaves the program alone
+(`tests/cases/functools_partial.py`). A closure whose defaults are
 constants (`def inc(step=1)` inside a function) compiles: the defaults are the
 compile-time ones, so the closure needs no stored tuple
 (`tests/cases/closure_defaults.py`).
@@ -500,6 +504,12 @@ callee is the receiver only when the instruction just before created it
 (`fresh_class_callee`) (`tests/cases/class_callee_values.py`). The bridge's
 Python is sent to the interpreter on stdin, since as a `-c` argument it had
 outgrown the kernel's 128 KiB single-argument limit.
+
+`math` also has `tan`, `asin`/`acos`/`atan`, `sinh`/`cosh`/`tanh`, `erf`/`erfc`,
+`log1p`/`expm1` (libm by name), `atan2`/`hypot`/`copysign`/`fmod`, `trunc`,
+`degrees`/`radians`, `isnan`/`isinf`/`isfinite` and `isclose(rel_tol=,
+abs_tol=)`. `lgamma` is left out: CPython's own implementation differs from
+glibc's in the last place (`tests/cases/math_more.py`).
 
 `xs.sort(key=f, reverse=r)`, when no class defines `sort`, lowers to
 `xs[:] = sorted(xs, key=f, reverse=r)`: the same stable sort `sorted` uses,
@@ -568,11 +578,37 @@ list, set or dict from the iterable, draining a generator first
 `PUSH_NULL; LOAD_GLOBAL (NULL + type)`, and the global's own NULL bit no
 longer swallows the outer call's marker.
 
-Not yet: `defaultdict` and `Counter` as bases, the attribute spelling
-`collections.OrderedDict` as a value,
-`*=` on a list subclass (CPython repeats in place and keeps the class; pyib
-rebinds to a plain list -- `+=` does extend in place), and subclasses of `set`
-or `tuple`.
+`Counter` and `defaultdict` bases work the same way (`dict_kind` 3 and 2,
+`pyib_kinded_base_init`): the base row takes the kind, `super().__init__` and
+a constructor without `__init__` count their source (Counter) or set the
+factory (defaultdict), a missing key reads through `pyib_dict_missing` (0, or
+a stored default for a builtin factory; a function factory is refused at run
+time), and repr shows the class name in place of the kind
+(`tests/cases/counter_defaultdict_subclass.py`).
+
+Not yet: the attribute spelling `collections.OrderedDict` as a value,
+and subclasses of `set` or `tuple`. `+=` and `*=` on a list subclass extend or
+repeat its base in place and keep the instance, and `xs *= n` on a plain list
+repeats in place (`pyib_list_imul`, `tests/cases/list_inplace_multiply.py`).
+
+Attributes set on functions (`wrapper.calls = 0`, `fn.is_tagged = True`)
+live in one pinned runtime dict keyed by the function's tag, payload and the
+name (`pyib_function_attr_set`/`_get`). A load or store on a receiver typed
+`Function`/`Closure` goes there directly; on an untyped receiver, for a name
+some code stores as an attribute, the access branches on the tag, and a
+function or closure takes the table while an instance takes its slots. A
+closure's payload is its row, so a dead closure whose row is reused would see
+the old attributes. Reading a name nothing ever stores on an untyped function
+raises AttributeError with the generic instance message
+(`tests/cases/function_attributes.py`).
+
+Every name stored as an attribute (`self.lower = True`) is a runtime method
+name, so that a callable kept in an attribute can be called as a method. A
+call of that name on a value of unknown type (`text.lower()`) used to go to
+instance dispatch and fail on a str; when no class defines it as a method and
+a builtin type has it, the call branches on the tag: an instance takes the
+runtime method path, anything else the builtin method
+(`attribute_shadowed_builtin_kind`, `tests/cases/attribute_named_like_method.py`).
 
 Class-level containers (`SPECIAL_TOKENS = ["bos", "eos"]`) are lifted to rooted
 module globals by the bridge (`python_defaults.py`), like other non-constant
@@ -1768,6 +1804,17 @@ TypeError) before the index is read (`tests/cases/numpy_scalar_index.py`). Tuple
 integer indices may select a scalar or a partial view; element assignment accepts
 Python or NumPy scalars. Row, fancy, and boolean-index assignment remain unsupported. Passing an output keeps its ndarray
 identity, including a 0-D output.
+
+`a op= b` with `a` an array writes into `a` through the ufunc's `out`
+(`emit_array_inplace`, `pyib_numpy_binary` with `out=a`): aliases see the
+change and NumPy's same-kind output casting applies (a violation stops
+rather than raising UFuncTypeError). With only the right side an array,
+`x += a` rebinds `x` to `x + a`. `a[rows, cols]` with an integer array (or
+list, or int) for every axis gathers into a 1-D array (`advanced_tuple_index`).
+`a.argmax()`/`a.argmin()` are `np.argmax`/`np.argmin` on the receiver. An int
+operand that may be a bigint (`Tag::Integer`, `step + 1`) is an int to the
+array arithmetic, with a bigint refused at run time
+(`tests/cases/numpy_inplace_indexing.py`, `tests/cases/hf_training_loop.py`).
 
 #### Output buffers and masks
 

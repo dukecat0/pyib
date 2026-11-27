@@ -221,8 +221,11 @@ pub(crate) fn allocate_object<'ctx>(
         state.builder.build_call(state.rt.get("pyib_dict_base_init"), &[object.into()], "")
             .map_err(builder_error)?;
     }
-    if state.classes.values().any(|info| info.index == class_index && info.ordered_base) {
-        state.builder.build_call(state.rt.get("pyib_ordered_base_init"), &[object.into()], "")
+    if let Some(kind) = state.classes.values().find(|info| info.index == class_index && info.dict_kind != 0)
+        .map(|info| info.dict_kind)
+    {
+        state.builder.build_call(state.rt.get("pyib_kinded_base_init"),
+            &[object.into(), state.i32_type.const_int(u64::from(kind), false).into()], "")
             .map_err(builder_error)?;
     }
     if state.classes.values().any(|info| info.index == class_index && info.list_base) {

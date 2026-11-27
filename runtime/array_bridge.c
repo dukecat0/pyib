@@ -275,7 +275,65 @@ double pyib_numpy_index_parts(double id, int32_t id_tag, int32_t count, const ui
     return pyib_array_basic_index(id, count, slice, start, stop, step, omitted);
 }
 
+/* `a[rows, cols]` with integer arrays (or lists, or ints) for every axis:
+ * NumPy's advanced indexing, gathering `a[rows[i], cols[i]]` into a 1-D array
+ * of the source's dtype. The index arrays broadcast in the simple way: each is
+ * one-dimensional of a common length, or a single int. NaN when the tuple is
+ * not of that shape, so the basic path runs. */
+static double advanced_tuple_index(double id, double index) {
+    int32_t tuple = pyib_list_index(index);
+    int32_t count = pyib_list_lengths[tuple];
+    bool any_array = false;
+    for (int32_t axis = 0; axis < count; axis++) {
+        int32_t tag = pyib_list_tag_ptrs[tuple][axis];
+        if (tag == PYIB_TAG_ARRAY || tag == PYIB_TAG_LIST) any_array = true;
+        else if (tag != PYIB_TAG_INT) return NAN;
+    }
+    if (!any_array) return NAN;
+    if (count != pyib_array_ndim(id) || count > PYIB_ARRAY_MAX_NDIM)
+        pyib_array_trap("numpy: advanced indexing needs one integer array per axis");
+    double operands[PYIB_ARRAY_MAX_NDIM];
+    bool owned[PYIB_ARRAY_MAX_NDIM];
+    int64_t length = -1;
+    for (int32_t axis = 0; axis < count; axis++) {
+        int32_t tag = pyib_list_tag_ptrs[tuple][axis];
+        double value = pyib_list_value_ptrs[tuple][axis];
+        owned[axis] = false;
+        operands[axis] = value;
+        if (tag == PYIB_TAG_INT) continue;
+        if (tag == PYIB_TAG_LIST) { operands[axis] = pyib_numpy_array_operand(value, tag); owned[axis] = true; }
+        int32_t dtype = pyib_array_dtype(operands[axis]);
+        if (pyib_array_ndim(operands[axis]) != 1 || (dtype != PYIB_DTYPE_I64 && dtype != PYIB_DTYPE_I8))
+            pyib_array_trap("numpy: advanced indexing needs one-dimensional integer arrays");
+        int64_t size = (int64_t)pyib_array_size(operands[axis]);
+        if (length >= 0 && size != length)
+            pyib_array_trap("numpy: shape mismatch: indexing arrays could not be broadcast together");
+        length = size;
+    }
+    double result = pyib_array_new(pyib_array_dtype(id), 1, (double)length, 0);
+    for (int64_t i = 0; i < length; i++) {
+        int64_t at[PYIB_ARRAY_MAX_NDIM];
+        for (int32_t axis = 0; axis < count; axis++) {
+            int32_t tag = pyib_list_tag_ptrs[tuple][axis];
+            double raw = tag == PYIB_TAG_INT ? pyib_list_value_ptrs[tuple][axis] : pyib_array_get(operands[axis], (double)i);
+            int64_t extent = (int64_t)pyib_array_shape_at(id, axis);
+            int64_t position = (int64_t)raw < 0 ? (int64_t)raw + extent : (int64_t)raw;
+            if (position < 0 || position >= extent) pyib_array_trap("numpy: index out of bounds");
+            at[axis] = position;
+        }
+        double element = pyib_array_index_tuple(id, count, at);
+        pyib_array_set(result, (double)i, pyib_array_scalar_value(element));
+        pyib_array_release(element);
+    }
+    for (int32_t axis = 0; axis < count; axis++) if (owned[axis]) pyib_array_release(operands[axis]);
+    return result;
+}
+
 double pyib_numpy_scalar_index(double id, double index, int32_t tag) {
+    if (tag == PYIB_TAG_TUPLE) {
+        double gathered = advanced_tuple_index(id, index);
+        if (!isnan(gathered)) return gathered;
+    }
     double view = tuple_index(id, index, tag);
     if (pyib_array_ndim(view) != 0) return view;
     double scalar = pyib_array_scalar_copy(view);

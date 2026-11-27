@@ -1444,6 +1444,14 @@ void pyib_list_extend(double list, double source) {
  * tags the result -- list or tuple follows the left operand, which is what
  * makes `[1] + (2,)`-shaped mistakes the emitter's business rather than ours.
  * One reservation covers both inputs; neither input's buffer is touched. */
+/* `xs *= n`: the list repeated in place, empty for n <= 0. */
+double pyib_list_imul(double list, double count) {
+    double repeated = pyib_list_repeat(list, (int32_t)fmax(count, 0));
+    pyib_list_lengths[pyib_list_index(list)] = 0;
+    pyib_list_extend(list, repeated);
+    return list;
+}
+
 double pyib_list_iadd(double a, double b, int32_t tag) {
     /* A list subclass instance, a str, a set, a dict or a range: their
      * elements as a list (`pyib_iterable_to_list` traps on the rest). */

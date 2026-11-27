@@ -100,9 +100,10 @@ double pyib_object_default_repr(double value) {
     double base = pyib_builtin_base(value, PYIB_TAG_OBJECT, &base_tag);
     int32_t index = object_class(value);
     /* An OrderedDict subclass shows as `Name({...})`, or `Name()` when empty. */
-    if (!isnan(base) && base_tag == PYIB_TAG_DICT && pyib_dict_kind(base) == 1 && index >= 0 && class_names[index]) {
+    if (!isnan(base) && base_tag == PYIB_TAG_DICT && pyib_dict_kind(base) >= 1 && index >= 0 && class_names[index]) {
         char text[256];
-        if (pyib_dict_lengths[pyib_dict_index(base)] == 0) {
+        int32_t base_kind = pyib_dict_kind(base);
+        if (base_kind != 2 && pyib_dict_lengths[pyib_dict_index(base)] == 0) {
             snprintf(text, sizeof text, "%s()", class_names[index]);
             return pyib_str_new(text, (int32_t)strlen(text));
         }
@@ -111,9 +112,12 @@ double pyib_object_default_repr(double value) {
         double inner = pyib_repr_of(base, base_tag);
         const char *text_of = pyib_str_buffer(inner);
         int32_t inner_length = pyib_str_length(inner);
-        static const char prefix[] = "OrderedDict";
-        int32_t skip = inner_length > (int32_t)sizeof prefix - 1
-            && memcmp(text_of, prefix, sizeof prefix - 1) == 0 ? (int32_t)sizeof prefix - 1 : -1;
+        /* The row's own repr names its kind (`OrderedDict(...)`,
+         * `Counter(...)`, `defaultdict(...)`); the class name replaces it. */
+        const char *prefix = base_kind == 3 ? "Counter" : base_kind == 2 ? "defaultdict" : "OrderedDict";
+        int32_t prefix_length = (int32_t)strlen(prefix);
+        int32_t skip = inner_length > prefix_length
+            && memcmp(text_of, prefix, (size_t)prefix_length) == 0 ? prefix_length : -1;
         int32_t name_length = (int32_t)strlen(class_names[index]);
         int32_t body_length = skip >= 0 ? inner_length - skip : inner_length + 2;
         char *buffer = malloc((size_t)name_length + (size_t)body_length + 1);
@@ -365,6 +369,17 @@ double pyib_value_getitem(double value, int32_t tag, double index, int32_t index
         double base = pyib_dict_base(value, tag);
         if (!isnan(base)) {
             int32_t found = pyib_dict_find(base, index, index_tag);
+            if (found < 0 && pyib_dict_kind(base) >= 2) {
+                /* A Counter reads 0; a defaultdict with a builtin factory
+                 * stores and returns a fresh default. */
+                int32_t missing_tag = -2;
+                double missing = pyib_dict_missing(base, index, index_tag, &missing_tag);
+                if (missing_tag >= 0) { *out_tag = missing_tag; return missing; }
+                if (missing_tag == -1) {
+                    fail(status, message, -2, "a defaultdict subclass whose factory is a function is not supported");
+                    return 0;
+                }
+            }
             if (found < 0) {
                 /* KeyError(key): a str key travels as itself, which is what
                  * the exception's repr then quotes once. */
@@ -555,6 +570,26 @@ double pyib_value_binary_fallback(double lhs, int32_t lhs_tag, double rhs, int32
             int32_t count = pyib_list_lengths[row];
             for (int32_t i = 0; i < count; i++) {
                 row = pyib_list_index(items);
+                pyib_list_append(base, pyib_list_value_ptrs[row][i], pyib_list_tag_ptrs[row][i]);
+            }
+            *out_tag = PYIB_TAG_OBJECT;
+            return lhs;
+        }
+    }
+    /* `x *= n` on a list subclass instance: `list.__imul__` repeats the base
+     * in place and the result is the instance itself. */
+    if (op == 65) {
+        op = 2;
+        int32_t base_tag = 0;
+        double base = lhs_tag == PYIB_TAG_OBJECT ? pyib_builtin_base(lhs, lhs_tag, &base_tag) : NAN;
+        if (!isnan(base) && base_tag == PYIB_TAG_LIST && (rhs_tag == PYIB_TAG_INT || rhs_tag == PYIB_TAG_BOOL)) {
+            double repeated = pyib_list_repeat(base, (int32_t)fmax(rhs, 0));
+            int32_t target = pyib_list_index(base);
+            pyib_list_lengths[target] = 0;
+            int32_t row = pyib_list_index(repeated);
+            int32_t count = pyib_list_lengths[row];
+            for (int32_t i = 0; i < count; i++) {
+                row = pyib_list_index(repeated);
                 pyib_list_append(base, pyib_list_value_ptrs[row][i], pyib_list_tag_ptrs[row][i]);
             }
             *out_tag = PYIB_TAG_OBJECT;
@@ -1212,6 +1247,50 @@ double pyib_value_round_operand(double value, int32_t tag, int32_t *out_tag, int
     return 0;
 }
 
+/* Attributes set on functions (`wrapper.calls = 0`, `fn.is_tagged = True`):
+ * one dict, pinned as a root, keyed by "tag:payload:name". A function's
+ * payload is its index; a closure's is its row, so a closure that dies and
+ * whose row is reused would see the old attributes -- the cost of keeping
+ * them outside the closure. */
+static double function_attrs = -1;
+static int32_t function_attrs_pin = -1;
+
+static double function_attr_key(double function, int32_t tag, double name) {
+    char text[320];
+    int length = snprintf(text, sizeof text, "%d:%.17g:%.*s", tag, function,
+                          (int)pyib_str_length(name), pyib_str_buffer(name));
+    if (length < 0 || length >= (int)sizeof text) length = (int)sizeof text - 1;
+    return pyib_str_new(text, length);
+}
+
+void pyib_function_attr_set(double function, int32_t tag, double name, double value, int32_t value_tag) {
+    if (function_attrs < 0) {
+        function_attrs = pyib_dict_new();
+        function_attrs_pin = pyib_gc_pin(function_attrs, PYIB_TAG_DICT);
+    }
+    pyib_dict_store(function_attrs, function_attr_key(function, tag, name), PYIB_TAG_STRING, value, value_tag);
+}
+
+/* `f.name`, or CPython's AttributeError. */
+double pyib_function_attr_get(double function, int32_t tag, double name, int32_t *out_tag, int32_t *status,
+                              double *message) {
+    *status = 0;
+    *out_tag = PYIB_TAG_NONE;
+    if (function_attrs >= 0) {
+        int32_t found = pyib_dict_find(function_attrs, function_attr_key(function, tag, name), PYIB_TAG_STRING);
+        if (found >= 0) {
+            int32_t id = pyib_dict_index(function_attrs);
+            *out_tag = pyib_dict_value_tags[id][found];
+            return pyib_dict_values[id][found];
+        }
+    }
+    char text[256];
+    snprintf(text, sizeof text, "'function' object has no attribute '%.*s'",
+             (int)pyib_str_length(name), pyib_str_buffer(name));
+    fail(status, message, -5, text);
+    return 0;
+}
+
 /* The tag of an instance's `$base` (DICT or LIST), or NONE without one. */
 int32_t pyib_builtin_base_tag(double value, int32_t tag) {
     int32_t base_tag = PYIB_TAG_NONE;
@@ -1223,6 +1302,13 @@ int32_t pyib_builtin_base_tag(double value, int32_t tag) {
 void pyib_ordered_base_init(double object) {
     double base = pyib_dict_base(object, PYIB_TAG_OBJECT);
     if (!isnan(base)) pyib_dict_mark_ordered(base);
+}
+
+/* A `collections` subclass's instance: its base row takes the kind (1
+ * OrderedDict, 2 defaultdict with no factory yet, 3 Counter). */
+void pyib_kinded_base_init(double object, int32_t kind) {
+    double base = pyib_dict_base(object, PYIB_TAG_OBJECT);
+    if (!isnan(base)) pyib_dict_set_kind(base, kind);
 }
 
 /* A new instance of a list subclass: its `$base` starts as an empty list. */
@@ -1309,6 +1395,26 @@ double pyib_dict_base_update(double object, double source, int32_t source_tag, d
     if (source_tag == PYIB_TAG_OBJECT && !isnan(pyib_dict_base(source, source_tag))) {
         source = pyib_dict_base(source, source_tag);
         source_tag = PYIB_TAG_DICT;
+    }
+    /* `Counter.__init__` counts its source; `defaultdict.__init__` takes the
+     * factory first (a source after it is not modelled here). */
+    int32_t kind = pyib_dict_kind(base);
+    if (kind == 3) {
+        if (source_tag != PYIB_TAG_NONE) {
+            pyib_collections_update(base, source, source_tag, 1, status, message);
+            if (*status != 0) return 0;
+        }
+        if (keywords_tag == PYIB_TAG_DICT) pyib_collections_update(base, keywords, keywords_tag, 1, status, message);
+        return 0;
+    }
+    if (kind == 2) {
+        if (source_tag != PYIB_TAG_NONE && source_tag != PYIB_TAG_CLASS && source_tag != PYIB_TAG_FUNCTION) {
+            fail(status, message, -2, "first argument must be callable or None");
+            return 0;
+        }
+        pyib_defaultdict_set_factory(base, source, source_tag);
+        if (keywords_tag == PYIB_TAG_DICT) pyib_dict_update(base, keywords);
+        return 0;
     }
     if (source_tag != PYIB_TAG_NONE) {
         if (source_tag == PYIB_TAG_DICT) {
