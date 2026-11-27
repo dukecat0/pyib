@@ -404,6 +404,33 @@ class WrapBuiltinValues(ast.NodeTransformer):
         return ast.copy_location(ast.Lambda(args=arguments, body=body), node)
 
 
+class IterAsGenerator(ast.NodeTransformer):
+    """`iter(x)` as `(v for v in x)`: a generator is pyib's iterator, so
+    `next()`, loops and every consumer of an iterable work on it, lazily, and
+    `x`'s own iterator is still taken at the call (a TypeError there, as in
+    CPython). Only the one-argument form of the unshadowed builtin."""
+
+    def __init__(self, tree):
+        self.shadowed = any(
+            isinstance(node, ast.Name) and node.id == "iter" and isinstance(node.ctx, ast.Store)
+            or isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name == "iter"
+            or isinstance(node, ast.arg) and node.arg == "iter"
+            or isinstance(node, (ast.Import, ast.ImportFrom)) and any((a.asname or a.name) == "iter" for a in node.names)
+            for node in ast.walk(tree))
+
+    def visit_Call(self, node):
+        self.generic_visit(node)
+        if (not self.shadowed and isinstance(node.func, ast.Name) and node.func.id == "iter"
+                and len(node.args) == 1 and not node.keywords and not isinstance(node.args[0], ast.Starred)):
+            item = "__pyib_iter_item"
+            generator = ast.GeneratorExp(
+                elt=ast.Name(id=item, ctx=ast.Load()),
+                generators=[ast.comprehension(target=ast.Name(id=item, ctx=ast.Store()),
+                                              iter=node.args[0], ifs=[], is_async=0)])
+            return ast.copy_location(generator, node)
+        return node
+
+
 def package_prefix(module, is_package, level):
     """The dotted prefix a `level`-dot relative import resolves against.
 
@@ -504,6 +531,7 @@ def load(module, file_path, is_package):
 
     tree = EraseAnnotations().visit(tree)
     tree = WrapBuiltinValues(tree).visit(tree)
+    tree = IterAsGenerator(tree).visit(tree)
     ast.fix_missing_locations(tree)
     converted = convert_code(compile(tree, str(file_path), "exec"), module, is_package, {})
     for unit in converted:

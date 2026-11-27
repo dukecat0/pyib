@@ -394,6 +394,14 @@ already binds (functions, methods, `super()`, constructors, values) gets this
 for free. `DICT_MERGE` (`{**a}`, and the mapping a `**` call builds) is a dict
 update that raises "'X' object is not a mapping".
 
+#### `iter()`
+
+`iter(x)` is rewritten by both frontends into `(v for v in x)`. A generator
+is pyib's iterator: `next()`, `StopIteration`, loops and every consumer of an
+iterable already work on it, lazily. `x`'s own iterator is still taken at the
+call, so `iter(3)` raises TypeError there, as in CPython. Only the one-argument
+form of an unshadowed `iter` is rewritten.
+
 #### Attributes named at run time
 
 Instances keep their attributes in slots the compiler lays out from
