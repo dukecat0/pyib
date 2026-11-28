@@ -1622,8 +1622,21 @@ void pyib_numpy_set_fast_math(bool enabled) { numpy_fast_math = enabled; }
  * nothing, when the path does not apply. */
 static bool fast_exp_f64(double *out, const double *in, int64_t size) {
     if (!numpy_fast_math || size < 1) return false;
+    /* `in[i] <= 709.0` written as a float comparison is an ordered compare,
+     * which may raise FE_INVALID on a NaN: the vectorized loop the JIT's
+     * runtime build makes of it does (cmplepd), and the caller then refused a
+     * NaN that NumPy passes through. The same test on the bit pattern raises
+     * nothing: not NaN (magnitude bits at most +inf's), and either negative
+     * or no larger than 709.0's bits -- for non-negative doubles the integer
+     * order is the float order. */
+    const uint64_t limit = 0x4086280000000000ull; /* the bits of 709.0 */
     bool quiet = true;
-    for (int64_t i = 0; i < size; i++) quiet &= in[i] <= 709.0;
+    for (int64_t i = 0; i < size; i++) {
+        uint64_t bits;
+        memcpy(&bits, &in[i], sizeof bits);
+        uint64_t magnitude = bits & 0x7fffffffffffffffull;
+        quiet &= magnitude <= 0x7ff0000000000000ull && ((bits >> 63) != 0 || bits <= limit);
+    }
     if (!quiet) return false;
     if (!pyib_numpy_vector_exp(out, in, size)) return false;
     feclearexcept(FE_ALL_EXCEPT);
