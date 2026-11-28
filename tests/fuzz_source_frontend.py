@@ -667,8 +667,10 @@ def main():
                 run([compiler, str(source), str(binary)], current)
                 actual = run([str(binary)], current)
                 assert actual == expected, f"{name}: {frontend} AOT\nexpected {expected!r}\nactual {actual!r}"
-                actual = run([compiler, "--jit", str(source)], current)
-                assert actual == expected, f"{name}: {frontend} JIT\nexpected {expected!r}\nactual {actual!r}"
+                # A PYIB_SANITIZE=1 build has no JIT (its runtime is not bitcode).
+                if os.environ.get("PYIB_SANITIZE") != "1":
+                    actual = run([compiler, "--jit", str(source)], current)
+                    assert actual == expected, f"{name}: {frontend} JIT\nexpected {expected!r}\nactual {actual!r}"
             print(name + ": CPython, " + "/".join(frontends) + " AOT and JIT matched")
         for name, (text, reason) in REJECTIONS.items():
             source = Path(directory) / (name + ".py")
