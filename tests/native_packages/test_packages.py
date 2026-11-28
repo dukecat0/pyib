@@ -22,6 +22,32 @@ def temporary_directory():
     return tempfile.TemporaryDirectory(prefix="case-", dir=ARTIFACTS)
 
 
+# A PYIB_SANITIZE=1 build has no JIT: its runtime is an instrumented archive,
+# not bitcode ORC can load.
+JIT = os.environ.get("PYIB_SANITIZE") != "1"
+
+
+def run_jit(script, env, *, cwd=None, timeout=60, text=False, compiler=None):
+    """`pyib --jit script`; under PYIB_SANITIZE=1, the same program built as an
+    executable and run, so a JIT-only check still runs the instrumented
+    runtime. The compile's notes lead stderr either way, as the JIT prints
+    them before the program runs."""
+    compiler = str(compiler or PYIB)
+    if JIT:
+        return subprocess.run([compiler, "--jit", str(script)], cwd=cwd, env=env,
+                              capture_output=True, timeout=timeout, text=text)
+    with temporary_directory() as directory:
+        binary = Path(directory) / "jit-stand-in"
+        built = subprocess.run([compiler, str(script), str(binary)], cwd=cwd, env=env,
+                               capture_output=True, timeout=timeout, text=text)
+        if built.returncode:
+            return built
+        ran = subprocess.run([str(binary)], cwd=cwd, env=env, capture_output=True,
+                             timeout=timeout, text=text)
+        return subprocess.CompletedProcess(ran.args, ran.returncode, ran.stdout,
+                                           built.stderr + ran.stderr)
+
+
 class Discovery(unittest.TestCase):
     def setUp(self):
         self.tmp = temporary_directory()
@@ -211,11 +237,11 @@ class NativePackages(unittest.TestCase):
                                     built = subprocess.run([compiler, source, str(binary)], cwd=root,
                                                            env=env, capture_output=True, text=True, timeout=120)
                                     self.assertEqual(built.returncode, 0, built.stderr)
-                                    command = [str(binary)]
+                                    actual = subprocess.run([str(binary)], cwd=root, env=env,
+                                                            capture_output=True, text=True, timeout=120)
                                 else:
-                                    command = [compiler, "--jit", source]
-                                actual = subprocess.run(command, cwd=root, env=env, capture_output=True,
-                                                        text=True, timeout=120)
+                                    actual = run_jit(source, env, cwd=root, timeout=120, text=True,
+                                                     compiler=compiler)
                                 self.assertEqual((actual.returncode, actual.stdout, actual.stderr),
                                                  (0, reference.stdout, ""))
 
