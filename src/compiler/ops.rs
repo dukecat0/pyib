@@ -229,6 +229,54 @@ pub(crate) fn emit_checked_scalar_arithmetic<'ctx>(
     state.builder.build_conditional_branch(bigint, native, float).map_err(builder_error)?;
 
     state.builder.position_at_end(small);
+    // The fast path: both operands and the result within the small range
+    // (|x| <= 2^53 - 1), computed on the f64 payloads directly. Every small
+    // integer is an exact double, so when the true result is small too the
+    // f64 operation is exact; when it is not, the rounded result is at least
+    // 2^53 in magnitude (rounding is monotonic and 2^53 is representable), so
+    // the same test sends it to the exact path below. That keeps the
+    // loop-carried value a double with one fadd/fsub/fmul on its dependency
+    // chain, instead of fptosi, a checked i64 operation and sitofp.
+    let fabs = match state.module.get_function("llvm.fabs.f64") {
+        Some(function) => function,
+        None => state.module.add_function("llvm.fabs.f64",
+            state.f64_type.fn_type(&[state.f64_type.into()], false), None),
+    };
+    let small_limit = state.f64_type.const_float(crate::numeric::SMALL_INTEGER_MAX as f64);
+    let within = |value: FloatValue<'ctx>, label: &str| -> Result<IntValue<'ctx>, String> {
+        let magnitude = state.builder.build_call(fabs, &[value.into()], "arith_magnitude")
+            .map_err(builder_error)?.try_as_basic_value().basic()
+            .ok_or("llvm.fabs.f64 returned void")?.into_float_value();
+        state.builder.build_float_compare(FloatPredicate::OLE, magnitude, small_limit, label)
+            .map_err(builder_error)
+    };
+    let exact = match op {
+        BinOp::Add => state.builder.build_float_add(lhs.payload(), rhs.payload(), "arith_small_fadd"),
+        BinOp::Sub => state.builder.build_float_sub(lhs.payload(), rhs.payload(), "arith_small_fsub"),
+        BinOp::Mul => state.builder.build_float_mul(lhs.payload(), rhs.payload(), "arith_small_fmul"),
+        _ => unreachable!(),
+    }.map_err(builder_error)?;
+    // `0 * -5` is -0.0 as a double; an integer zero is +0.0.
+    let exact = if op == BinOp::Mul {
+        state.builder.build_float_add(exact, state.f64_type.const_zero(), "arith_small_unsigned_zero")
+            .map_err(builder_error)?
+    } else {
+        exact
+    };
+    let lhs_small = within(lhs.payload(), "arith_lhs_within")?;
+    let rhs_small = within(rhs.payload(), "arith_rhs_within")?;
+    let result_small = within(exact, "arith_result_within")?;
+    let operands_small = state.builder.build_and(lhs_small, rhs_small, "arith_operands_within")
+        .map_err(builder_error)?;
+    let fast = state.builder.build_and(operands_small, result_small, "arith_fast")
+        .map_err(builder_error)?;
+    let fast_block = state.context.append_basic_block(function, "arith_small_fast");
+    let exact_block = state.context.append_basic_block(function, "arith_small_exact");
+    state.builder.build_conditional_branch(fast, fast_block, exact_block).map_err(builder_error)?;
+    state.builder.position_at_end(fast_block);
+    state.builder.build_unconditional_branch(after).map_err(builder_error)?;
+
+    state.builder.position_at_end(exact_block);
     let i64_type = state.context.i64_type();
     // Preserve exact wide legacy inputs, but reject NaN/infinity and values
     // outside i64 before fptosi can produce poison. Results are normalized to
@@ -309,11 +357,11 @@ pub(crate) fn emit_checked_scalar_arithmetic<'ctx>(
 
     state.builder.position_at_end(after);
     let payload = state.builder.build_phi(state.f64_type, "arith_payload").map_err(builder_error)?;
-    payload.add_incoming(&[(&small_payload, boxed_small), (&native_payload, native),
-        (&float_payload, calculate)]);
+    payload.add_incoming(&[(&exact, fast_block), (&small_payload, boxed_small),
+        (&native_payload, native), (&float_payload, calculate)]);
     let tag = state.builder.build_phi(state.i32_type, "arith_result_tag").map_err(builder_error)?;
-    tag.add_incoming(&[(&tag_const(state, TAG_INT), boxed_small), (&native_tag, native),
-        (&tag_const(state, TAG_FLOAT), calculate)]);
+    tag.add_incoming(&[(&tag_const(state, TAG_INT), fast_block), (&tag_const(state, TAG_INT), boxed_small),
+        (&native_tag, native), (&tag_const(state, TAG_FLOAT), calculate)]);
     if let Some((value, end)) = fallback {
         payload.add_incoming(&[(&value.payload(), end)]);
         tag.add_incoming(&[(&value.tag(), end)]);
@@ -500,19 +548,8 @@ pub(crate) fn emit_checked_scalar_division<'ctx>(
     state.builder.build_unconditional_branch(after).map_err(builder_error)?;
 
     state.builder.position_at_end(float);
-    let quotient = state.builder.build_float_div(lhs.payload(), rhs.payload(), "division_float_quotient")
-        .map_err(builder_error)?;
-    let floor = state.builder.build_call(state.floor_fn, &[quotient.into()], "division_float_floor")
-        .map_err(builder_error)?.try_as_basic_value().basic()
-        .ok_or("llvm.floor.f64 returned void")?.into_float_value();
-    let float_payload = if code == 3 {
-        floor
-    } else {
-        let product = state.builder.build_float_mul(floor, rhs.payload(), "division_float_product")
-            .map_err(builder_error)?;
-        state.builder.build_float_sub(lhs.payload(), product, "division_float_remainder")
-            .map_err(builder_error)?
-    };
+    let float_payload = emit_float_divmod(state, lhs.payload(), rhs.payload(), code == 3)?;
+    let float = state.builder.get_insert_block().ok_or("no block after float division")?;
     state.builder.build_unconditional_branch(after).map_err(builder_error)?;
 
     state.builder.position_at_end(after);
@@ -524,6 +561,69 @@ pub(crate) fn emit_checked_scalar_division<'ctx>(
         (&tag_const(state, TAG_FLOAT), float)]);
     Ok(RuntimeValue::new(payload.as_basic_value().into_float_value(),
         tag.as_basic_value().into_int_value()))
+}
+
+/// `a // b` (`floor`) or `a % b` of two floats, by CPython's `float_divmod`:
+/// the remainder is `fmod` moved onto the divisor's side, the quotient is
+/// `(a - mod) / b` rounded to the nearest integer below, and zeros carry the
+/// signs CPython gives them. Flooring `a / b` instead is wrong whenever the
+/// quotient rounds up to an integer (`1.0 // 0.1` is 9.0, not 10.0). The
+/// divisor is nonzero here.
+fn emit_float_divmod<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    a: FloatValue<'ctx>,
+    b: FloatValue<'ctx>,
+    floor: bool,
+) -> Result<FloatValue<'ctx>, String> {
+    let copysign = match state.module.get_function("llvm.copysign.f64") {
+        Some(function) => function,
+        None => state.module.add_function("llvm.copysign.f64",
+            state.f64_type.fn_type(&[state.f64_type.into(), state.f64_type.into()], false), None),
+    };
+    let call2 = |state: &CompilerState<'ctx>, x: FloatValue<'ctx>, y: FloatValue<'ctx>, label: &str| {
+        state.builder.build_call(copysign, &[x.into(), y.into()], label).map_err(builder_error)?
+            .try_as_basic_value().basic().ok_or("llvm.copysign.f64 returned void".to_owned())
+            .map(|value| value.into_float_value())
+    };
+    let zero = state.f64_type.const_zero();
+    let one = state.f64_type.const_float(1.0);
+    let modulo = state.builder.build_float_rem(a, b, "float_fmod").map_err(builder_error)?;
+    let divided = state.builder.build_float_sub(a, modulo, "float_minus_mod").map_err(builder_error)?;
+    let divided = state.builder.build_float_div(divided, b, "float_div_raw").map_err(builder_error)?;
+    let mod_nonzero = state.builder.build_float_compare(FloatPredicate::UNE, modulo, zero, "float_mod_nonzero")
+        .map_err(builder_error)?;
+    let b_negative = state.builder.build_float_compare(FloatPredicate::OLT, b, zero, "float_b_negative")
+        .map_err(builder_error)?;
+    let mod_negative = state.builder.build_float_compare(FloatPredicate::OLT, modulo, zero, "float_mod_negative")
+        .map_err(builder_error)?;
+    let differ = state.builder.build_xor(b_negative, mod_negative, "float_signs_differ").map_err(builder_error)?;
+    let adjust = state.builder.build_and(mod_nonzero, differ, "float_adjust").map_err(builder_error)?;
+    if !floor {
+        let moved = state.builder.build_float_add(modulo, b, "float_mod_moved").map_err(builder_error)?;
+        let signed_zero = call2(state, zero, b, "float_mod_zero")?;
+        let nonzero_result = state.builder.build_select(adjust, moved, modulo, "float_mod_adjusted")
+            .map_err(builder_error)?.into_float_value();
+        return Ok(state.builder.build_select(mod_nonzero, nonzero_result, signed_zero, "float_mod")
+            .map_err(builder_error)?.into_float_value());
+    }
+    let lowered = state.builder.build_float_sub(divided, one, "float_div_lowered").map_err(builder_error)?;
+    let div = state.builder.build_select(adjust, lowered, divided, "float_div").map_err(builder_error)?
+        .into_float_value();
+    let floored = state.builder.build_call(state.floor_fn, &[div.into()], "float_floor")
+        .map_err(builder_error)?.try_as_basic_value().basic()
+        .ok_or("llvm.floor.f64 returned void")?.into_float_value();
+    let gap = state.builder.build_float_sub(div, floored, "float_floor_gap").map_err(builder_error)?;
+    let round_up = state.builder.build_float_compare(FloatPredicate::OGT, gap,
+        state.f64_type.const_float(0.5), "float_floor_round_up").map_err(builder_error)?;
+    let raised = state.builder.build_float_add(floored, one, "float_floor_raised").map_err(builder_error)?;
+    let floordiv = state.builder.build_select(round_up, raised, floored, "float_floordiv")
+        .map_err(builder_error)?.into_float_value();
+    let div_nonzero = state.builder.build_float_compare(FloatPredicate::UNE, div, zero, "float_div_nonzero")
+        .map_err(builder_error)?;
+    let quotient = state.builder.build_float_div(a, b, "float_true_quotient").map_err(builder_error)?;
+    let signed_zero = call2(state, zero, quotient, "float_div_zero")?;
+    Ok(state.builder.build_select(div_nonzero, floordiv, signed_zero, "float_floordiv_result")
+        .map_err(builder_error)?.into_float_value())
 }
 
 /// Shared builtin emitter for already-evaluated operands. The runtime returns
@@ -1439,42 +1539,8 @@ fn emit_binary_op_settled<'ctx>(
                 .builder
                 .build_float_div(lhs.runtime.payload(), rhs.runtime.payload(), "fdiv")
                 .map_err(builder_error)?,
-            "//" | "//=" => {
-                let div = state
-                    .builder
-                    .build_float_div(lhs.runtime.payload(), rhs.runtime.payload(), "floor_div")
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_call(state.floor_fn, &[div.into()], "floor")
-                    .map_err(builder_error)?
-                    .try_as_basic_value()
-                    .basic()
-                    .ok_or_else(|| "llvm.floor.f64 returned void".to_owned())?
-                    .into_float_value()
-            }
-            "%" | "%=" => {
-                let div = state
-                    .builder
-                    .build_float_div(lhs.runtime.payload(), rhs.runtime.payload(), "mod_div")
-                    .map_err(builder_error)?;
-                let floor = state
-                    .builder
-                    .build_call(state.floor_fn, &[div.into()], "mod_floor")
-                    .map_err(builder_error)?
-                    .try_as_basic_value()
-                    .basic()
-                    .ok_or_else(|| "llvm.floor.f64 returned void".to_owned())?
-                    .into_float_value();
-                let mul = state
-                    .builder
-                    .build_float_mul(floor, rhs.runtime.payload(), "mod_mul")
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_float_sub(lhs.runtime.payload(), mul, "mod")
-                    .map_err(builder_error)?
-            }
+            "//" | "//=" => emit_float_divmod(state, lhs.runtime.payload(), rhs.runtime.payload(), true)?,
+            "%" | "%=" => emit_float_divmod(state, lhs.runtime.payload(), rhs.runtime.payload(), false)?,
             "^" | "^=" | "|" | "|=" | "&" | "&=" => {
                 let i64t = state.context.i64_type();
                 let lhs_i = state
@@ -1881,42 +1947,8 @@ fn emit_binary_op_settled<'ctx>(
             .builder
             .build_float_div(lhs.runtime.payload(), rhs.runtime.payload(), "fdiv")
             .map_err(builder_error)?,
-        "//" | "//=" => {
-            let div = state
-                .builder
-                .build_float_div(lhs.runtime.payload(), rhs.runtime.payload(), "floor_div")
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_call(state.floor_fn, &[div.into()], "floor")
-                .map_err(builder_error)?
-                .try_as_basic_value()
-                .basic()
-                .ok_or_else(|| "llvm.floor.f64 returned void".to_owned())?
-                .into_float_value()
-        }
-        "%" | "%=" => {
-            let div = state
-                .builder
-                .build_float_div(lhs.runtime.payload(), rhs.runtime.payload(), "mod_div")
-                .map_err(builder_error)?;
-            let floor = state
-                .builder
-                .build_call(state.floor_fn, &[div.into()], "mod_floor")
-                .map_err(builder_error)?
-                .try_as_basic_value()
-                .basic()
-                .ok_or_else(|| "llvm.floor.f64 returned void".to_owned())?
-                .into_float_value();
-            let mul = state
-                .builder
-                .build_float_mul(floor, rhs.runtime.payload(), "mod_mul")
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_float_sub(lhs.runtime.payload(), mul, "mod")
-                .map_err(builder_error)?
-        }
+        "//" | "//=" => emit_float_divmod(state, lhs.runtime.payload(), rhs.runtime.payload(), true)?,
+        "%" | "%=" => emit_float_divmod(state, lhs.runtime.payload(), rhs.runtime.payload(), false)?,
         "^" | "^=" | "|" | "|=" | "&" | "&=" => {
             let i64t = state.context.i64_type();
             let lhs_i = state
