@@ -5340,6 +5340,30 @@ fn emit_inst<'ctx>(
             // and the two meet in a phi. The result is untyped either way, so
             // no later code assumes which arm ran.
             let untyped = |tag| matches!(tag, ir::tags::Tag::Top | ir::tags::Tag::Bottom);
+            // The common case first. An untyped `+`/`-`/`*` is far more often
+            // two numbers than an array, a string or a sequence, but the
+            // generic path asks about those first, which made a parameter the
+            // lattice could not type (a callback's argument, a tuple element)
+            // cost dozens of tag tests per operator. Two int/bool operands take
+            // the checked small-integer arithmetic, two floats the float
+            // operation; anything else goes on to the paths below, and the
+            // arms meet in a phi at the end.
+            let number_like = |tag| matches!(tag, ir::tags::Tag::Top | ir::tags::Tag::Bottom
+                | ir::tags::Tag::Int | ir::tags::Tag::Bool | ir::tags::Tag::Float
+                | ir::tags::Tag::Number | ir::tags::Tag::Integer);
+            let fast_symbol = match op.symbol().trim_end_matches('=') {
+                symbol @ ("+" | "-" | "*" | "/" | "//" | "%") => Some(symbol),
+                _ => None,
+            };
+            let mut number_arm: Option<(RuntimeValue<'ctx>, inkwell::basic_block::BasicBlock<'ctx>,
+                inkwell::basic_block::BasicBlock<'ctx>)> = None;
+            if let Some(symbol) = fast_symbol.filter(|_| {
+                (untyped(tags.tag(lhs_id)) || untyped(tags.tag(rhs_id)))
+                    && number_like(tags.tag(lhs_id)) && number_like(tags.tag(rhs_id))
+            }) {
+                let result = emit_untyped_number_arm(state, symbol, lhs, rhs)?;
+                number_arm = Some(result);
+            }
             let mut array_arm: Option<(RuntimeValue<'ctx>, inkwell::basic_block::BasicBlock<'ctx>,
                 inkwell::basic_block::BasicBlock<'ctx>)> = None;
             if state.uses_arrays() && !op.is_inplace() && has_array_operator(op.symbol())
@@ -5453,6 +5477,19 @@ fn emit_inst<'ctx>(
                 let tag = state.builder.build_phi(state.i32_type, "untyped_bin_tag")
                     .map_err(builder_error)?;
                 tag.add_incoming(&[(&array.tag(), array_end), (&result.tag(), scalar_end)]);
+                result = RuntimeValue::new(payload.as_basic_value().into_float_value(),
+                    tag.as_basic_value().into_int_value());
+            }
+            if let Some((number, number_end, merge_bb)) = number_arm {
+                let rest_end = state.builder.get_insert_block().ok_or("no block after operator")?;
+                state.builder.build_unconditional_branch(merge_bb).map_err(builder_error)?;
+                state.builder.position_at_end(merge_bb);
+                let payload = state.builder.build_phi(state.f64_type, "untyped_bin_joined_value")
+                    .map_err(builder_error)?;
+                payload.add_incoming(&[(&number.payload(), number_end), (&result.payload(), rest_end)]);
+                let tag = state.builder.build_phi(state.i32_type, "untyped_bin_joined_tag")
+                    .map_err(builder_error)?;
+                tag.add_incoming(&[(&number.tag(), number_end), (&result.tag(), rest_end)]);
                 result = RuntimeValue::new(payload.as_basic_value().into_float_value(),
                     tag.as_basic_value().into_int_value());
             }
@@ -10293,4 +10330,140 @@ fn emit_terminator<'ctx>(
         }
     }
     Ok(())
+}
+
+
+/// The number-first arm of an untyped binary operator (see its caller): two
+/// int/bool operands, or two numbers with a float among them, computed
+/// directly; every other combination -- and a zero divisor, whose
+/// ZeroDivisionError the general path raises -- branches to the block the
+/// builder is left in, where the general path is emitted. Returns the
+/// numbers' result, the block it is available in, and the merge block both
+/// arms branch to.
+fn emit_untyped_number_arm<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    symbol: &str,
+    lhs: RuntimeValue<'ctx>,
+    rhs: RuntimeValue<'ctx>,
+) -> Result<(RuntimeValue<'ctx>, inkwell::basic_block::BasicBlock<'ctx>,
+            inkwell::basic_block::BasicBlock<'ctx>), String> {
+    let function = state.builder.get_insert_block().and_then(|b| b.get_parent())
+        .ok_or("binary operator outside a function")?;
+    let rest_bb = state.context.append_basic_block(function, "untyped_bin_rest");
+    let number_bb = state.context.append_basic_block(function, "untyped_bin_number");
+    let merge_bb = state.context.append_basic_block(function, "untyped_bin_joined");
+    let is = |value: RuntimeValue<'ctx>, tag: u64, label: &str| {
+        state.builder.build_int_compare(inkwell::IntPredicate::EQ, value.tag(),
+            tag_const(state, tag), label).map_err(builder_error)
+    };
+    let or = |a, b, label: &str| state.builder.build_or(a, b, label).map_err(builder_error);
+    let and = |a, b, label: &str| state.builder.build_and(a, b, label).map_err(builder_error);
+    let left_int = or(is(lhs, TAG_INT, "fast_lhs_int")?, is(lhs, TAG_BOOL, "fast_lhs_bool")?, "fast_lhs_integral")?;
+    let right_int = or(is(rhs, TAG_INT, "fast_rhs_int")?, is(rhs, TAG_BOOL, "fast_rhs_bool")?, "fast_rhs_integral")?;
+    let left_number = or(left_int, is(lhs, TAG_FLOAT, "fast_lhs_float")?, "fast_lhs_number")?;
+    let right_number = or(right_int, is(rhs, TAG_FLOAT, "fast_rhs_float")?, "fast_rhs_number")?;
+    let ints = and(left_int, right_int, "fast_ints")?;
+    let numbers = and(left_number, right_number, "fast_numbers")?;
+    let nonzero = state.builder.build_float_compare(inkwell::FloatPredicate::ONE, rhs.payload(),
+        state.f64_type.const_zero(), "fast_divisor_nonzero").map_err(builder_error)?;
+    let mut incoming: Vec<(RuntimeValue<'ctx>, inkwell::basic_block::BasicBlock<'ctx>)> = Vec::new();
+    match symbol {
+        "+" | "-" | "*" => {
+            let integral_bb = state.context.append_basic_block(function, "untyped_bin_ints");
+            let float_test_bb = state.context.append_basic_block(function, "untyped_bin_float_test");
+            let float_bb = state.context.append_basic_block(function, "untyped_bin_floats");
+            state.builder.build_conditional_branch(ints, integral_bb, float_test_bb).map_err(builder_error)?;
+            state.builder.position_at_end(float_test_bb);
+            // An int's payload is the double float(int) is, so a mixed pair
+            // is the float operation on the payloads, as CPython computes it.
+            state.builder.build_conditional_branch(numbers, float_bb, rest_bb).map_err(builder_error)?;
+            state.builder.position_at_end(integral_bb);
+            let integral = super::ops::emit_checked_scalar_arithmetic(state, None, lhs, rhs, symbol)?;
+            let integral_end = state.builder.get_insert_block().ok_or("no block after int arm")?;
+            state.builder.build_unconditional_branch(number_bb).map_err(builder_error)?;
+            incoming.push((integral, integral_end));
+            state.builder.position_at_end(float_bb);
+            let float = match symbol {
+                "+" => state.builder.build_float_add(lhs.payload(), rhs.payload(), "fast_fadd"),
+                "-" => state.builder.build_float_sub(lhs.payload(), rhs.payload(), "fast_fsub"),
+                _ => state.builder.build_float_mul(lhs.payload(), rhs.payload(), "fast_fmul"),
+            }.map_err(builder_error)?;
+            state.builder.build_unconditional_branch(number_bb).map_err(builder_error)?;
+            incoming.push((RuntimeValue::new(float, tag_const(state, TAG_FLOAT)), float_bb));
+        }
+        // Small integers are exact doubles, so the correctly rounded f64
+        // quotient is CPython's int / int as well as its float division.
+        "/" => {
+            let divide_bb = state.context.append_basic_block(function, "untyped_bin_fdiv");
+            let take = and(numbers, nonzero, "fast_divide")?;
+            state.builder.build_conditional_branch(take, divide_bb, rest_bb).map_err(builder_error)?;
+            state.builder.position_at_end(divide_bb);
+            let quotient = state.builder.build_float_div(lhs.payload(), rhs.payload(), "fast_fdiv")
+                .map_err(builder_error)?;
+            state.builder.build_unconditional_branch(number_bb).map_err(builder_error)?;
+            incoming.push((RuntimeValue::new(quotient, tag_const(state, TAG_FLOAT)), divide_bb));
+        }
+        // Floor division and modulo of two small integers in i64: neither
+        // can overflow there, and both results stay small.
+        _ => {
+            let fabs = match state.module.get_function("llvm.fabs.f64") {
+                Some(function) => function,
+                None => state.module.add_function("llvm.fabs.f64",
+                    state.f64_type.fn_type(&[state.f64_type.into()], false), None),
+            };
+            let limit = state.f64_type.const_float(crate::numeric::SMALL_INTEGER_MAX as f64);
+            let mut small = ints;
+            for value in [lhs, rhs] {
+                let magnitude = state.builder.build_call(fabs, &[value.payload().into()], "fast_magnitude")
+                    .map_err(builder_error)?.try_as_basic_value().basic()
+                    .ok_or("llvm.fabs.f64 returned void")?.into_float_value();
+                let within = state.builder.build_float_compare(inkwell::FloatPredicate::OLE, magnitude,
+                    limit, "fast_within").map_err(builder_error)?;
+                small = and(small, within, "fast_small")?;
+            }
+            let take = and(small, nonzero, "fast_floor")?;
+            let floor_bb = state.context.append_basic_block(function, "untyped_bin_floor");
+            state.builder.build_conditional_branch(take, floor_bb, rest_bb).map_err(builder_error)?;
+            state.builder.position_at_end(floor_bb);
+            let i64_type = state.context.i64_type();
+            let a = state.builder.build_float_to_signed_int(lhs.payload(), i64_type, "fast_a").map_err(builder_error)?;
+            let b = state.builder.build_float_to_signed_int(rhs.payload(), i64_type, "fast_b").map_err(builder_error)?;
+            let quotient = state.builder.build_int_signed_div(a, b, "fast_quotient").map_err(builder_error)?;
+            let remainder = state.builder.build_int_signed_rem(a, b, "fast_remainder").map_err(builder_error)?;
+            let zero = i64_type.const_zero();
+            let inexact = state.builder.build_int_compare(inkwell::IntPredicate::NE, remainder, zero, "fast_inexact")
+                .map_err(builder_error)?;
+            let remainder_negative = state.builder.build_int_compare(inkwell::IntPredicate::SLT, remainder, zero, "fast_r_negative")
+                .map_err(builder_error)?;
+            let divisor_negative = state.builder.build_int_compare(inkwell::IntPredicate::SLT, b, zero, "fast_b_negative")
+                .map_err(builder_error)?;
+            let signs_differ = state.builder.build_xor(remainder_negative, divisor_negative, "fast_signs_differ")
+                .map_err(builder_error)?;
+            let adjust = and(inexact, signs_differ, "fast_adjust")?;
+            let result = if symbol == "//" {
+                let lowered = state.builder.build_int_sub(quotient, i64_type.const_int(1, false), "fast_floor_q")
+                    .map_err(builder_error)?;
+                state.builder.build_select(adjust, lowered, quotient, "fast_floor_div").map_err(builder_error)?
+            } else {
+                let raised = state.builder.build_int_add(remainder, b, "fast_mod_r").map_err(builder_error)?;
+                state.builder.build_select(adjust, raised, remainder, "fast_mod").map_err(builder_error)?
+            }.into_int_value();
+            let payload = state.builder.build_signed_int_to_float(result, state.f64_type, "fast_floor_payload")
+                .map_err(builder_error)?;
+            state.builder.build_unconditional_branch(number_bb).map_err(builder_error)?;
+            incoming.push((RuntimeValue::new(payload, tag_const(state, TAG_INT)), floor_bb));
+        }
+    }
+    state.builder.position_at_end(number_bb);
+    let payload = state.builder.build_phi(state.f64_type, "fast_number_value").map_err(builder_error)?;
+    let tag = state.builder.build_phi(state.i32_type, "fast_number_tag").map_err(builder_error)?;
+    for (value, block) in &incoming {
+        payload.add_incoming(&[(&value.payload(), *block)]);
+        tag.add_incoming(&[(&value.tag(), *block)]);
+    }
+    let number = RuntimeValue::new(payload.as_basic_value().into_float_value(),
+        tag.as_basic_value().into_int_value());
+    state.builder.build_unconditional_branch(merge_bb).map_err(builder_error)?;
+    state.builder.position_at_end(rest_bb);
+    Ok((number, number_bb, merge_bb))
 }

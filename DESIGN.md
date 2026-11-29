@@ -2355,6 +2355,8 @@ their proof obligations; the historical section holds dated timings.
 | 37 | Native `safetensors.numpy.load_file`: JSON header parsed in C, tensors read straight into arrays. |
 | 38 | Untyped values that are arrays at run time: operators, `@`, array attributes and methods branch on the runtime tag; name-chosen builtin methods confirm the tag first. |
 | 39 | float32 storage with dense single-precision kernels, `cblas_sgemm`, dense reductions and float32-aware printing. |
+| 40 | Small-integer `+`/`-`/`*` on the f64 payloads when operands and result are within `±(2**53-1)`: exact there, and any larger true result rounds to at least 2**53, so one magnitude test replaces fptosi/checked-i64/sitofp on the loop-carried chain. |
+| 41 | Untyped `+ - * / // %` test for two numbers before the array, bytes, string and sequence paths. |
 
 LLVM/codegen tests should prove work was removed in accepted cases and retained
 in invalidating controls. Timing alone can mistake noise, stale artifacts or a
@@ -3015,6 +3017,34 @@ take about 6% of the pass, and a 256x256 float64 matmul measures 0.135 ms
 against NumPy's 0.105 ms; neither is attributed further here.
 NumPy's SIMD `max`/`min` order -0.0 below 0.0 on ties while pyib keeps the later
 equal value; the fast path preserves pyib's existing result bit for bit.
+
+### Number-first arithmetic, 2026-11-29
+
+Linux x86-64 (AVX-512), LLVM 22, CPython 3.12. The adapted Codon benchmarks
+(`tests/.codon/*_adapted.py`, bytecode frontend, AOT), best of 5 runs, before
+and after findings 40 and 41. Every output is unchanged.
+
+| Workload | Before (ms) | After (ms) | Speedup |
+| --- | ---: | ---: | ---: |
+| sum | 235.5 | 123.6 | 1.9× |
+| spectral_norm | 176.1 | 56–62 | 2.8–3.1× |
+| binary_trees | 29.8 | 27.3 | 1.09× |
+| chaos | 21.4 | 18.8 | 1.14× |
+| primes, float, nbody, fannkuch, mandelbrot, set_partition, word_count, taq | — | — | within noise |
+
+Finding 40 keeps an int accumulator a double whose only per-iteration
+dependency is one `fadd`; before, each step converted it to i64 and back.
+In `spectral_norm`, `eval_A(i, j)` is reached through a function value, so its
+parameters are untyped. Every `+` tested for an array, then bytes, then
+strings and sequences, before the number path, which was about 388 instructions
+per call, now about 150 (callgrind). The remainder is a tag test and merge per
+operator, since an untyped result stays untyped; typing the parameters from
+the call sites would remove it.
+
+The same work found float `//` and `%` computed as `floor(a / b)` and
+`a - floor(a / b) * b`: `1.0 // 0.1` gave 10.0 and `0 % -1.5` gave 0.0 (CPython:
+9.0 and -0.0). Both now follow CPython's `float_divmod` (fmod-based remainder,
+then the quotient from it, with CPython's signed zeros).
 
 ### NumPy performance record
 
