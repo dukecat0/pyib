@@ -1590,6 +1590,9 @@ pub(crate) fn numpy_members() -> Vec<super::stdlib::StdlibMember> {
         ("minimum", emit_np_binary::<13>),
         ("remainder", emit_np_binary::<14>),
         ("mod", emit_np_binary::<14>),
+        ("bitwise_and", emit_np_binary::<15>),
+        ("bitwise_or", emit_np_binary::<16>),
+        ("bitwise_xor", emit_np_binary::<17>),
     ];
     members.extend(binary.into_iter().map(|(name, emit)| {
         function(name, Arity::Between(2, 3), TAG_ARRAY, emit)
@@ -1635,6 +1638,12 @@ pub(crate) fn numpy_members() -> Vec<super::stdlib::StdlibMember> {
             .keywords(&["axes"])
             .with_lists(),
         function("swapaxes", Arity::Exactly(3), TAG_ARRAY, emit_np_swapaxes).with_lists(),
+        function("invert", Arity::Exactly(1), TAG_ARRAY, emit_np_invert).with_lists(),
+        function("bitwise_not", Arity::Exactly(1), TAG_ARRAY, emit_np_invert).with_lists(),
+        function("logical_not", Arity::Exactly(1), TAG_ARRAY, emit_np_logical_not).with_lists(),
+        function("logical_and", Arity::Exactly(2), TAG_ARRAY, emit_np_logical::<15>).with_lists(),
+        function("logical_or", Arity::Exactly(2), TAG_ARRAY, emit_np_logical::<16>).with_lists(),
+        function("logical_xor", Arity::Exactly(2), TAG_ARRAY, emit_np_logical::<17>).with_lists(),
         function("split", Arity::Between(2, 3), TAG_LIST, emit_np_split)
             .keywords(&["axis"])
             .with_lists(),
@@ -2112,6 +2121,61 @@ fn emit_np_swapaxes<'ctx>(
     emit_swapaxes(state, args[0].runtime, args[1].runtime, args[2].runtime)
 }
 
+/// `~a`, `np.invert(a)`, `np.bitwise_not(a)`: see `pyib_numpy_invert`.
+pub(crate) fn emit_array_invert<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    operand: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let id = call_array(state, "pyib_numpy_invert", &[operand.payload().into(), operand.tag().into()],
+        "numpy_invert")?;
+    Ok(array_value(state, id))
+}
+
+fn emit_np_invert<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    emit_array_invert(state, args[0].runtime)
+}
+
+/// `np.logical_and/or/xor(a, b)` (OP is the bitwise operator code applied to
+/// both operands' truth).
+fn emit_np_logical<'ctx, const OP: u64>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let (a, b) = (args[0].runtime, args[1].runtime);
+    let id = call_array(state, "pyib_numpy_logical", &[
+        a.payload().into(), a.tag().into(), b.payload().into(), b.tag().into(),
+        state.i32_type.const_int(OP, false).into(),
+    ], "numpy_logical")?;
+    Ok(array_value(state, id))
+}
+
+/// `np.logical_not(a)`: the truth of each element, inverted -- `a == False`
+/// once a is bool, which is what `logical_xor(a, True)` computes.
+fn emit_np_logical_not<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let a = args[0].runtime;
+    let truth = RuntimeValue::new(state.f64_type.const_float(1.0), tag_const(state, TAG_BOOL));
+    let id = call_array(state, "pyib_numpy_logical", &[
+        a.payload().into(), a.tag().into(), truth.payload().into(), truth.tag().into(),
+        state.i32_type.const_int(17, false).into(),
+    ], "numpy_logical_not")?;
+    Ok(array_value(state, id))
+}
+
 /// `np.split(a, indices_or_sections, axis=0)`: a list of views.
 fn emit_np_split<'ctx>(
     state: &mut CompilerState<'ctx>,
@@ -2248,6 +2312,9 @@ fn binary_op_code(symbol: &str) -> Option<u64> {
         "//" => 4,
         "**" => 5,
         "%" => 14,
+        "&" => 15,
+        "|" => 16,
+        "^" => 17,
         "==" => 6,
         "!=" => 7,
         "<" => 8,

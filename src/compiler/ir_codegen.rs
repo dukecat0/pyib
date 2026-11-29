@@ -6151,7 +6151,10 @@ fn emit_inst<'ctx>(
             let operand = lookup(values, *val, &func.name)?;
             if tags.tag(*val) == ir::tags::Tag::Array {
                 if *op == ir::UnOp::Invert {
-                    return Err("'~' on arrays is not supported".to_owned());
+                    let result = super::numpy_builtins::emit_array_invert(state, operand)?;
+                    region.track(state, *dst, result)?;
+                    values.insert(*dst, result);
+                    return Ok(());
                 }
                 if *op == ir::UnOp::Neg {
                     let id = state.builder.build_call(state.rt.get("pyib_array_unary"),

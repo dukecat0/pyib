@@ -51,7 +51,10 @@ pub fn numpy_fresh(member: &str, positional: usize, kwnames: &[String]) -> bool 
         | "tanh" => 1,
         "add" | "subtract" | "multiply" | "divide" | "true_divide" | "floor_divide" | "power"
         | "equal" | "not_equal" | "less" | "less_equal" | "greater" | "greater_equal"
-        | "maximum" | "minimum" | "remainder" | "mod" | "matmul" => 2,
+        | "maximum" | "minimum" | "remainder" | "mod" | "matmul" | "bitwise_and"
+        | "bitwise_or" | "bitwise_xor" => 2,
+        "logical_and" | "logical_or" | "logical_xor" => 2,
+        "invert" | "bitwise_not" | "logical_not" => 1,
         "where" => 3,
         "tril" | "triu" | "argmax" | "argmin" => 2,
         "full" | "full_like" => 3,

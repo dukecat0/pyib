@@ -776,8 +776,11 @@ PYIB_MINMAX(float, fminf_numpy, order_bits_f32, <=)
 /* Bool arithmetic that stays bool: `+` and `maximum` are or, `*` and
  * `minimum` are and. */
 static bool bool_binop(int32_t op, bool x, bool y) {
-    return op == PYIB_OP_ADD || op == PYIB_OP_MAXIMUM ? (x || y) : (x && y);
+    if (op == PYIB_OP_XOR) return x != y;
+    return op == PYIB_OP_ADD || op == PYIB_OP_MAXIMUM || op == PYIB_OP_OR ? (x || y) : (x && y);
 }
+
+static bool op_is_bitwise(int32_t op) { return op >= PYIB_OP_AND && op <= PYIB_OP_XOR; }
 
 /* Python's floor division, which is numpy's: toward negative infinity, not
  * toward zero as C's `/` truncates. */
@@ -900,6 +903,12 @@ static int64_t apply_i64(int32_t op, int64_t a, int64_t b) {
         return floor_div_i64(a, b);
     case PYIB_OP_MOD:
         return mod_i64(a, b);
+    case PYIB_OP_AND:
+        return a & b;
+    case PYIB_OP_OR:
+        return a | b;
+    case PYIB_OP_XOR:
+        return a ^ b;
     case PYIB_OP_POW: {
         if (b < 0) {
             /* numpy raises here rather than returning a float, because the
@@ -1283,6 +1292,15 @@ static void binop_i64(int64_t *restrict out, const int64_t *a, const int64_t *b,
     case PYIB_OP_MOD:
         ARRAY_MAP(int64_t, apply_i64(PYIB_OP_MOD, x, y));
         break;
+    case PYIB_OP_AND:
+        ARRAY_MAP(int64_t, apply_i64(PYIB_OP_AND, x, y));
+        break;
+    case PYIB_OP_OR:
+        ARRAY_MAP(int64_t, apply_i64(PYIB_OP_OR, x, y));
+        break;
+    case PYIB_OP_XOR:
+        ARRAY_MAP(int64_t, apply_i64(PYIB_OP_XOR, x, y));
+        break;
     case PYIB_OP_POW:
         ARRAY_MAP(int64_t, apply_i64(PYIB_OP_POW, x, y));
         break;
@@ -1433,7 +1451,7 @@ static void binary_dense_f32(float *out, int32_t a, int32_t b, int32_t rank,
  * of what an operator means; they are now inlined with a constant operator
  * rather than called with a variable one. */
 static int32_t binary_dtype(int32_t left, int32_t right, int32_t op) {
-    if (op < PYIB_OP_ADD || op > PYIB_OP_MOD) array_fail("array: unknown binary operator");
+    if (op < PYIB_OP_ADD || op > PYIB_OP_XOR) array_fail("array: unknown binary operator");
     int32_t dtype;
     if (op_is_comparison(op)) {
         dtype = PYIB_DTYPE_BOOL;
@@ -1444,6 +1462,11 @@ static int32_t binary_dtype(int32_t left, int32_t right, int32_t op) {
         dtype = promote(left, right);
     }
 
+    if (op_is_bitwise(op) && dtype_float(dtype)) {
+        array_fail(op == PYIB_OP_AND ? "numpy: ufunc 'bitwise_and' not supported for the input types"
+                   : op == PYIB_OP_OR ? "numpy: ufunc 'bitwise_or' not supported for the input types"
+                   : "numpy: ufunc 'bitwise_xor' not supported for the input types");
+    }
     if (dtype == PYIB_DTYPE_BOOL && !op_is_comparison(op)) {
         if (op == PYIB_OP_SUB) array_fail("array: boolean subtraction is not supported");
         if (op == PYIB_OP_FLOORDIV || op == PYIB_OP_POW || op == PYIB_OP_MOD) dtype = PYIB_DTYPE_I8;
