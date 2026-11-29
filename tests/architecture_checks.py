@@ -129,6 +129,44 @@ print(scalar(2), counts(2), mono())
     assert "dispatch_hit" not in body(ir[False], "mono")
     assert "dispatch_hit" in body(ir[True], "mono")
     checks += 6
+    # An attribute set on a function somewhere makes every untyped attribute
+    # access branch on whether the receiver is a function. The attribute name
+    # is a runtime str only that arm needs; built before the branch, it was a
+    # string allocation per instance attribute read and store, which cost
+    # binary_trees and chaos more than half their time.
+    attrs = ARTIFACTS / "attr_names.py"
+    attrs.write_text("""class Node:
+    def __init__(self, left=None, right=None):
+        self.left = left
+        self.right = right
+def make(d):
+    return Node(make(d - 1), make(d - 1)) if d > 0 else Node()
+def count(node):
+    if node.left is None:
+        return 1
+    return 1 + count(node.left) + count(node.right)
+def tagged(fn):
+    fn.marked = True
+    return fn
+@tagged
+def helper():
+    return 1
+print(count(make(3)), helper.marked)
+""")
+    settings = {**env, "PYIB_FRONTEND": "bytecode", "PYIB_NO_OPT": "1", "PYIB_NO_BITCODE": "1"}
+    actual = run_aot(attrs, settings, "attr_names")
+    assert (actual.returncode, actual.stdout) == (0, b"15 True\n"), (actual.stderr, actual.stdout)
+    attr_ir = (ARTIFACTS / "attr_names").with_suffix(".ll").read_text()
+    for function in ("Node___init__", "count"):
+        label, callers = "entry", []
+        for line in body(attr_ir, function).splitlines():
+            found = re.match(r"^([A-Za-z0-9_.]+):", line)
+            if found:
+                label = found.group(1)
+            elif "@pyib_str_new(" in line:
+                callers.append(label)
+        assert callers and all(block.startswith("function_attr_") for block in callers), (function, callers)
+    checks += 1
     chain = ARTIFACTS / "long_chain.py"
     chain.write_text("def f0(n):\n    return n + 1\n" + "".join(
         f"def f{i}(n):\n    return f{i-1}(n)\n" for i in range(1, 100)) + "print(f99(2))\n")

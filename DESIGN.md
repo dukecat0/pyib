@@ -2357,6 +2357,8 @@ their proof obligations; the historical section holds dated timings.
 | 39 | float32 storage with dense single-precision kernels, `cblas_sgemm`, dense reductions and float32-aware printing. |
 | 40 | Small-integer `+`/`-`/`*` on the f64 payloads when operands and result are within `±(2**53-1)`: exact there, and any larger true result rounds to at least 2**53, so one magnitude test replaces fptosi/checked-i64/sitofp on the loop-carried chain. |
 | 41 | Untyped `+ - * / // %` test for two numbers before the array, bytes, string and sequence paths. |
+| 42 | `==` on two values whose tags are only known at run time compares two inline numbers as doubles before calling `pyib_deep_equal` (which inlines to a compare only for constant tags). |
+| 43 | Untyped attribute access in a program that sets function attributes builds the attribute-name str inside the function arm only; before, every instance attribute read and store allocated one. |
 
 LLVM/codegen tests should prove work was removed in accepted cases and retained
 in invalidating controls. Timing alone can mistake noise, stale artifacts or a
@@ -3022,15 +3024,17 @@ equal value; the fast path preserves pyib's existing result bit for bit.
 
 Linux x86-64 (AVX-512), LLVM 22, CPython 3.12. The adapted Codon benchmarks
 (`tests/.codon/*_adapted.py`, bytecode frontend, AOT), best of 5 runs, before
-and after findings 40 and 41. Every output is unchanged.
+and after findings 40-43. Every output is unchanged.
 
-| Workload | Before (ms) | After (ms) | Speedup |
-| --- | ---: | ---: | ---: |
-| sum | 235.5 | 123.6 | 1.9× |
-| spectral_norm | 176.1 | 56–62 | 2.8–3.1× |
-| binary_trees | 29.8 | 27.3 | 1.09× |
-| chaos | 21.4 | 18.8 | 1.14× |
-| primes, float, nbody, fannkuch, mandelbrot, set_partition, word_count, taq | — | — | within noise |
+| Workload | Before (ms) | 40–41 (ms) | 40–43 (ms) | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| sum | 233.3 | 123.6 | 121.0 | 1.9× |
+| spectral_norm | 175.9 | 56–62 | 58.6 | 3.0× |
+| binary_trees | 26.1 | 27.3 | 11.4 | 2.3× |
+| chaos | 20.0 | 18.8 | 7.9 | 2.5× |
+| float | 12.8 | 12.5 | 5.4 | 2.4× |
+| primes | 49.4 | 49.4 | 44.1 | 1.12× |
+| nbody, fannkuch, mandelbrot, set_partition, word_count, taq | — | — | — | within noise |
 
 Finding 40 keeps an int accumulator a double whose only per-iteration
 dependency is one `fadd`; before, each step converted it to i64 and back.
@@ -3040,6 +3044,14 @@ strings and sequences, before the number path, which was about 388 instructions
 per call, now about 150 (callgrind). The remainder is a tag test and merge per
 operator, since an untyped result stays untyped; typing the parameters from
 the call sites would remove it.
+
+Finding 42: in `primes`, `n % i` is an `Integer` (a BigInt is possible), so
+`== 0` called `pyib_deep_equal` 12.5 million times, a fifth of the program's
+instructions. Finding 43 was a regression from function attributes: the name
+of `self.left` was built as a str before the branch on the receiver's tag, so
+`binary_trees` spent 36% of its instructions in `pyib_str_new` (273M
+instructions before, 119M after). `architecture_checks.py` now checks that
+those calls sit only in the function-attribute blocks.
 
 The same work found float `//` and `%` computed as `floor(a / b)` and
 `a - floor(a / b) * b`: `1.0 // 0.1` gave 10.0 and `0 % -1.5` gave 0.0 (CPython:

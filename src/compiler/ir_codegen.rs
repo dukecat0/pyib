@@ -4782,9 +4782,13 @@ fn emit_inst<'ctx>(
                 && state.runtime_method_names.contains(name.as_str()))
                 && state.pending_compare_join.is_none()
             {
-                let name_value = emit_static_str(state, name)?;
-                let read = |state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>| emit_protocol_tagged(state, unit,
-                    "pyib_function_attr_get", &[receiver.payload().into(), receiver.tag().into(), name_value.into()]);
+                // The name is built inside the function arm only: built before
+                // the branch, every instance attribute read allocated a str.
+                let read = |state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>| {
+                    let name_value = emit_static_str(state, name)?;
+                    emit_protocol_tagged(state, unit, "pyib_function_attr_get",
+                        &[receiver.payload().into(), receiver.tag().into(), name_value.into()])
+                };
                 if !state.uses_objects() || function_tagged {
                     let result = read(state, scratch)?;
                     values.insert(*dst, result);
@@ -5075,8 +5079,10 @@ fn emit_inst<'ctx>(
             if (function_tagged || matches!(tags.tag(*obj), ir::tags::Tag::Top | ir::tags::Tag::Bottom))
                 && state.pending_compare_join.is_none()
             {
-                let name_value = emit_static_str(state, name)?;
+                // As for the read: the name is built in the function arm, not
+                // before the branch, where every instance store allocated it.
                 let store = |state: &mut CompilerState<'ctx>| -> Result<(), String> {
+                    let name_value = emit_static_str(state, name)?;
                     state.builder.build_call(state.rt.get("pyib_function_attr_set"), &[
                         receiver.payload().into(), receiver.tag().into(), name_value.into(),
                         value.payload().into(), value.tag().into(),
