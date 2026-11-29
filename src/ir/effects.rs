@@ -51,12 +51,14 @@ pub fn numpy_fresh(member: &str, positional: usize, kwnames: &[String]) -> bool 
         | "tanh" => 1,
         "add" | "subtract" | "multiply" | "divide" | "true_divide" | "floor_divide" | "power"
         | "equal" | "not_equal" | "less" | "less_equal" | "greater" | "greater_equal"
-        | "maximum" | "minimum" | "matmul" => 2,
+        | "maximum" | "minimum" | "remainder" | "mod" | "matmul" => 2,
         "where" => 3,
-        "tril" | "argmax" | "argmin" => 2,
+        "tril" | "triu" | "argmax" | "argmin" => 2,
+        "full" | "full_like" => 3,
+        "zeros_like" | "ones_like" => 2,
         "argsort" => 3,
         "round" | "around" => 2,
-        "var" => 1,
+        "var" | "std" => 1,
         // sum(a, axis, dtype, out) but max(a, axis, out).
         "sum" | "mean" => 3,
         "min" | "amin" | "max" | "amax" | "any" | "all" => 2,

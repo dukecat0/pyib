@@ -248,31 +248,63 @@ double pyib_numpy_index_parts(double id, int32_t id_tag, int32_t count, const ui
                               const double *values, const int32_t *tags) {
     if (id_tag != PYIB_TAG_ARRAY) pyib_array_trap("numpy: indexing with a slice and another axis needs an ndarray");
     if (count > PYIB_ARRAY_MAX_NDIM) pyib_array_trap("numpy: too many indices");
-    bool slice[PYIB_ARRAY_MAX_NDIM];
-    int64_t start[PYIB_ARRAY_MAX_NDIM], stop[PYIB_ARRAY_MAX_NDIM], step[PYIB_ARRAY_MAX_NDIM];
-    uint8_t omitted[PYIB_ARRAY_MAX_NDIM];
+    /* An Ellipsis stands for as many whole slices as the axes the other
+     * parts leave; a None (np.newaxis) in an integer position adds an axis of
+     * length one and consumes none. */
+    int32_t rank = pyib_array_ndim(id);
+    int32_t consumed = 0, ellipses = 0;
     for (int32_t axis = 0; axis < count; axis++) {
-        slice[axis] = slices[axis] != 0;
-        omitted[axis] = 0;
-        int64_t *bounds[3] = {&start[axis], &stop[axis], &step[axis]};
+        if (slices[axis] == PYIB_INDEX_ELLIPSIS) ellipses++;
+        else if (slices[axis] != PYIB_INDEX_SLICE && tags[axis * 3] == PYIB_TAG_NONE) continue;
+        else consumed++;
+    }
+    if (ellipses > 1) pyib_array_trap("numpy: an index can only have a single ellipsis ('...')");
+    if (consumed > rank) pyib_array_trap("numpy: too many indices for array");
+    int32_t fill = ellipses ? rank - consumed : 0;
+    enum { CAP = 2 * PYIB_ARRAY_MAX_NDIM };
+    uint8_t kind[CAP], omitted[CAP];
+    int64_t start[CAP], stop[CAP], step[CAP];
+    int32_t parts = 0;
+    for (int32_t axis = 0; axis < count; axis++) {
+        if (slices[axis] == PYIB_INDEX_ELLIPSIS) {
+            for (int32_t whole = 0; whole < fill; whole++, parts++) {
+                kind[parts] = PYIB_INDEX_SLICE;
+                omitted[parts] = 7;
+                start[parts] = stop[parts] = 0;
+                step[parts] = 1;
+            }
+            continue;
+        }
+        if (parts >= CAP) pyib_array_trap("numpy: too many indices");
+        bool slice = slices[axis] == PYIB_INDEX_SLICE;
+        omitted[parts] = 0;
+        if (!slice && tags[axis * 3] == PYIB_TAG_NONE) {
+            kind[parts] = PYIB_INDEX_NEWAXIS;
+            start[parts] = stop[parts] = step[parts] = 0;
+            parts++;
+            continue;
+        }
+        kind[parts] = slice ? PYIB_INDEX_SLICE : PYIB_INDEX_INTEGER;
+        int64_t *bounds[3] = {&start[parts], &stop[parts], &step[parts]};
         for (int32_t part = 0; part < 3; part++) {
             int32_t tag = tags[axis * 3 + part];
             *bounds[part] = 0;
-            if (!slice[axis]) {
+            if (!slice) {
                 /* NumPy reads a bool here as a mask, not as 0/1. */
                 if (tag == PYIB_TAG_BOOL) pyib_array_trap("numpy: a boolean index is not supported");
-                if (tag != PYIB_TAG_INT) pyib_array_trap("numpy: only integers and slices are valid indices");
+                if (tag != PYIB_TAG_INT) pyib_array_trap("numpy: only integers, slices (`:`), ellipsis (`...`), numpy.newaxis (`None`) and integer or boolean arrays are valid indices");
                 *bounds[part] = (int64_t)values[axis * 3 + part];
             } else if (tag == PYIB_TAG_NONE) {
-                omitted[axis] |= (uint8_t)(1 << part);
+                omitted[parts] |= (uint8_t)(1 << part);
             } else if (tag == PYIB_TAG_INT || tag == PYIB_TAG_BOOL) {
                 *bounds[part] = (int64_t)values[axis * 3 + part];
             } else {
                 pyib_array_trap("numpy: slice indices must be integers or None");
             }
         }
+        parts++;
     }
-    return pyib_array_basic_index(id, count, slice, start, stop, step, omitted);
+    return pyib_array_basic_index(id, parts, kind, start, stop, step, omitted);
 }
 
 /* `a[rows, cols]` with integer arrays (or lists, or ints) for every axis:
@@ -971,6 +1003,184 @@ double pyib_numpy_tril(double value, int32_t tag, double k, int32_t k_tag) {
     double result = pyib_array_tril(input, (int64_t)k);
     if (tag != PYIB_TAG_ARRAY) pyib_array_release(input);
     return result;
+}
+
+/* `np.std(...)`: NumPy's `_std`, the square root of `_var`'s result. */
+double pyib_numpy_std(double value, int32_t tag, double axis, int32_t axis_tag, double ddof,
+                      int32_t ddof_tag, double keepdims, int32_t keepdims_tag) {
+    double variance = pyib_numpy_var(value, tag, axis, axis_tag, ddof, ddof_tag, keepdims, keepdims_tag);
+    double result = pyib_array_unary(variance, 2 /* sqrt */);
+    pyib_array_release(variance);
+    return result;
+}
+
+/* `np.triu(m, k=0)`. */
+double pyib_numpy_triu(double value, int32_t tag, double k, int32_t k_tag) {
+    if (k_tag != PYIB_TAG_INT && k_tag != PYIB_TAG_BOOL) pyib_array_trap("numpy: triu's k needs an integer");
+    double input = pyib_numpy_array_operand(value, tag);
+    double result = pyib_array_triu(input, (int64_t)k);
+    if (tag != PYIB_TAG_ARRAY) pyib_array_release(input);
+    return result;
+}
+
+/* The dtype `np.full` infers from a Python fill value, as NumPy does for a
+ * scalar: bool, int64 or float64. */
+static int32_t fill_dtype(int32_t fill_tag) {
+    switch (fill_tag) {
+    case PYIB_TAG_BOOL: return PYIB_DTYPE_BOOL;
+    case PYIB_TAG_INT: return PYIB_DTYPE_I64;
+    case PYIB_TAG_FLOAT: return PYIB_DTYPE_F64;
+    default: pyib_array_trap("numpy: full's fill_value must be a bool, int or float");
+    }
+    return PYIB_DTYPE_F64;
+}
+
+static double fill_array(double result, double fill) {
+    int64_t size = (int64_t)pyib_array_size(result);
+    for (int64_t i = 0; i < size; i++) pyib_array_set(result, (double)i, fill);
+    return result;
+}
+
+/* `np.full(shape, fill_value, dtype=None)`. */
+double pyib_numpy_full_value(double shape, int32_t shape_tag, double fill, int32_t fill_tag,
+                             double dtype, int32_t dtype_tag) {
+    int64_t extents[PYIB_ARRAY_MAX_NDIM];
+    int32_t ndim = numpy_shape(shape, shape_tag, extents);
+    int32_t inferred = fill_dtype(fill_tag);
+    int32_t wanted = pyib_numpy_dtype_code(dtype, dtype_tag, inferred);
+    return fill_array(pyib_array_new_shape(wanted, ndim, extents), fill);
+}
+
+/* `np.full_like(a, fill_value, dtype=None)` (and zeros_like/ones_like): a's
+ * shape, and a's dtype unless one is given. */
+double pyib_numpy_full_like(double value, int32_t tag, double fill, int32_t fill_tag,
+                            double dtype, int32_t dtype_tag) {
+    (void)fill_dtype(fill_tag);
+    double input = pyib_numpy_array_operand(value, tag);
+    int32_t ndim = pyib_array_ndim(input);
+    int64_t extents[PYIB_ARRAY_MAX_NDIM];
+    for (int32_t axis = 0; axis < ndim; axis++) extents[axis] = (int64_t)pyib_array_shape_at(input, axis);
+    int32_t wanted = pyib_numpy_dtype_code(dtype, dtype_tag, pyib_array_dtype(input));
+    if (tag != PYIB_TAG_ARRAY) pyib_array_release(input);
+    return fill_array(pyib_array_new_shape(wanted, ndim, extents), fill);
+}
+
+/* An axis argument normalized against `ndim`, with NumPy's AxisError text. */
+static int64_t normalized_axis(double axis, int32_t axis_tag, int32_t ndim) {
+    if (axis_tag != PYIB_TAG_INT && axis_tag != PYIB_TAG_BOOL)
+        pyib_array_trap("numpy: an axis must be an integer");
+    int64_t which = (int64_t)axis;
+    if (which < -(int64_t)ndim || which >= ndim) {
+        char message[96];
+        snprintf(message, sizeof message, "numpy: axis %lld is out of bounds for array of dimension %d",
+                 (long long)which, ndim);
+        pyib_array_trap(message);
+    }
+    return which < 0 ? which + ndim : which;
+}
+
+/* A view of a list operand would outlive the temporary array it reads, so a
+ * non-array input's view is copied out and the temporary released. */
+static double view_result(double view, double input, int32_t tag) {
+    if (tag == PYIB_TAG_ARRAY) return view;
+    double copied = pyib_array_copy(view);
+    pyib_array_release(view);
+    pyib_array_release(input);
+    return copied;
+}
+
+/* `np.transpose(a, axes=None)` / `a.transpose(*axes)`: a view. */
+double pyib_numpy_transpose(double value, int32_t tag, double axes, int32_t axes_tag) {
+    double input = pyib_numpy_array_operand(value, tag);
+    int32_t ndim = pyib_array_ndim(input);
+    int64_t perm[PYIB_ARRAY_MAX_NDIM];
+    if (axes_tag == PYIB_TAG_NONE) {
+        for (int32_t axis = 0; axis < ndim; axis++) perm[axis] = ndim - 1 - axis;
+    } else {
+        if (axes_tag != PYIB_TAG_TUPLE && axes_tag != PYIB_TAG_LIST)
+            pyib_array_trap("numpy: transpose's axes must be a tuple of integers");
+        int32_t list = pyib_list_index(axes);
+        if (pyib_list_lengths[list] != ndim) pyib_array_trap("numpy: axes don't match array");
+        bool seen[PYIB_ARRAY_MAX_NDIM] = {false};
+        for (int32_t axis = 0; axis < ndim; axis++) {
+            int64_t source = normalized_axis(pyib_list_value_ptrs[list][axis], pyib_list_tag_ptrs[list][axis], ndim);
+            if (seen[source]) pyib_array_trap("numpy: repeated axis in transpose");
+            seen[source] = true;
+            perm[axis] = source;
+        }
+    }
+    return view_result(pyib_array_permute(input, perm), input, tag);
+}
+
+/* `np.swapaxes(a, axis1, axis2)` / `a.swapaxes(axis1, axis2)`: a view. */
+double pyib_numpy_swapaxes(double value, int32_t tag, double first, int32_t first_tag,
+                           double second, int32_t second_tag) {
+    double input = pyib_numpy_array_operand(value, tag);
+    int32_t ndim = pyib_array_ndim(input);
+    int64_t a = normalized_axis(first, first_tag, ndim);
+    int64_t b = normalized_axis(second, second_tag, ndim);
+    int64_t perm[PYIB_ARRAY_MAX_NDIM];
+    for (int32_t axis = 0; axis < ndim; axis++) perm[axis] = axis;
+    perm[a] = b;
+    perm[b] = a;
+    return view_result(pyib_array_permute(input, perm), input, tag);
+}
+
+/* `np.split(a, indices_or_sections, axis=0)`: a list of views. An integer
+ * must divide the axis evenly; a list or tuple of indices cuts at each,
+ * clipped to the axis like a slice. */
+double pyib_numpy_split(double value, int32_t tag, double sections, int32_t sections_tag,
+                        double axis, int32_t axis_tag) {
+    double input = pyib_numpy_array_operand(value, tag);
+    int32_t ndim = pyib_array_ndim(input);
+    if (ndim == 0) pyib_array_trap("numpy: split needs an array of at least one dimension");
+    int32_t which = (int32_t)normalized_axis(axis, axis_tag, ndim);
+    int64_t extent = (int64_t)pyib_array_shape_at(input, which);
+    double out = pyib_list_new();
+    if (sections_tag == PYIB_TAG_INT || sections_tag == PYIB_TAG_BOOL) {
+        int64_t count = (int64_t)sections;
+        if (count <= 0) pyib_array_trap("numpy: number sections must be larger than 0.");
+        if (extent % count) pyib_array_trap("numpy: array split does not result in an equal division");
+        int64_t step = extent / count;
+        for (int64_t i = 0; i < count; i++) {
+            double piece = pyib_array_axis_slice(input, which, i * step, (i + 1) * step);
+            pyib_list_append(out, piece, PYIB_TAG_ARRAY);
+        }
+    } else if (sections_tag == PYIB_TAG_LIST || sections_tag == PYIB_TAG_TUPLE) {
+        int32_t list = pyib_list_index(sections);
+        int32_t cuts = pyib_list_lengths[list];
+        int64_t start = 0;
+        for (int32_t i = 0; i <= cuts; i++) {
+            int64_t stop = extent;
+            if (i < cuts) {
+                if (pyib_list_tag_ptrs[list][i] != PYIB_TAG_INT)
+                    pyib_array_trap("numpy: split indices must be integers");
+                stop = (int64_t)pyib_list_value_ptrs[list][i];
+                if (stop < 0) stop += extent;
+                if (stop < 0) stop = 0;
+                if (stop > extent) stop = extent;
+            }
+            int64_t from = start < extent ? start : extent;
+            int64_t to = stop > from ? stop : from;
+            pyib_list_append(out, pyib_array_axis_slice(input, which, from, to), PYIB_TAG_ARRAY);
+            start = stop;
+        }
+    } else {
+        pyib_array_trap("numpy: split's indices_or_sections must be an integer or a list of indices");
+    }
+    if (tag != PYIB_TAG_ARRAY) {
+        /* Pieces of a temporary are copied out so the temporary can go. */
+        double copies = pyib_list_new();
+        int32_t list = pyib_list_index(out);
+        for (int32_t i = 0; i < pyib_list_lengths[list]; i++) {
+            double piece = pyib_list_value_ptrs[list][i];
+            pyib_list_append(copies, pyib_array_copy(piece), PYIB_TAG_ARRAY);
+            pyib_array_release(piece);
+        }
+        pyib_array_release(input);
+        return copies;
+    }
+    return out;
 }
 
 /* A 0-d array of `dtype` holding `number`, for the divisions below. */

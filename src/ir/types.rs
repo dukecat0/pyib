@@ -454,7 +454,9 @@ pub enum Inst {
     /// three times over. Kept as two flat vectors rather than a vector of an
     /// enum so the snapshot codec stays generated. An omitted bound is a
     /// `None` value and is recognised by its runtime tag, so a `None` that
-    /// arrives through a variable is omitted too.
+    /// arrives through a variable is omitted too. A `None` in an integer
+    /// position is `np.newaxis`. An Ellipsis axis is a slice whose three
+    /// parts are one and the same value (no `BUILD_SLICE` makes that shape).
     IndexTuple {
         dst: ValueId,
         container: ValueId,

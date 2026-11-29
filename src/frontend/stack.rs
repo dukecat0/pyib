@@ -2247,6 +2247,8 @@ fn literal(expr: &ast::Expr) -> Option<Value> {
         }
         ast::Expr::BooleanLiteral(s) => Some(json!(s.value)),
         ast::Expr::NoneLiteral(_) => Some(Value::Null),
+        // Tagged the way the bridge tags it (`normalize` in python_bridge.rs).
+        ast::Expr::EllipsisLiteral(_) => Some(json!({"__pyib_ellipsis__": true})),
         ast::Expr::BinOp(s) if s.op == ast::Operator::Mult => {
             let (tuple, count) = match (&*s.left, &*s.right) {
                 (ast::Expr::Tuple(tuple), count) | (count, ast::Expr::Tuple(tuple)) => {

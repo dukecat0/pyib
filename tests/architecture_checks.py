@@ -146,7 +146,7 @@ print(scalar(2), counts(2), mono())
     ]
     import importlib.util
     if importlib.util.find_spec("numpy") is not None:
-        error_cases.append(("unsupported_array", "import numpy as np\ndef add(v):\n    v %= 2\n    return v\nfunctions = [add]\nprint(functions[0](np.array([1,2])))\nprint('after')\n", b"array %= is not supported"))
+        error_cases.append(("unsupported_array", "import numpy as np\ndef add(v):\n    v <<= 2\n    return v\nfunctions = [add]\nprint(functions[0](np.array([1,2])))\nprint('after')\n", b"array <<= is not supported"))
     else:
         print("note: 4 array-refusal checks skipped -- numpy unavailable")
     for name, text, message in error_cases:

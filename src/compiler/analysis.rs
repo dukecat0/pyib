@@ -2007,6 +2007,11 @@ pub(crate) fn collect_string_constants(units: &[CodeUnit]) -> (HashMap<String, u
     (ids, values)
 }
 
+/// The bridge's tag for `...` (see `normalize` in python_bridge.rs).
+fn is_ellipsis_marker(value: &JsonValue) -> bool {
+    value.as_object().is_some_and(|map| map.len() == 1 && map.contains_key("__pyib_ellipsis__"))
+}
+
 pub(crate) fn collect_unit_string_constants(
     unit: &CodeUnit,
     ids: &mut HashMap<String, usize>,
@@ -2035,6 +2040,14 @@ pub(crate) fn collect_unit_string_constants(
                     // are enough of them -- so this walks rather than scans.
                     JsonValue::Array(elements) => {
                         intern_nested_strings(elements, ids, values);
+                        if elements.iter().any(is_ellipsis_marker) {
+                            intern_string(ids, values, "Ellipsis");
+                        }
+                        stack.push(None);
+                    }
+                    // `...` loads as the string CPython prints for it.
+                    marker if is_ellipsis_marker(marker) => {
+                        intern_string(ids, values, "Ellipsis");
                         stack.push(None);
                     }
                     _ => stack.push(None),

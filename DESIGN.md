@@ -1855,7 +1855,12 @@ NumPy 2.5's warning for `where` without explicit `out` is not emitted by pyib.
 
 Public binary names are `add`, `subtract`, `multiply`, `divide`, `true_divide`,
 `floor_divide`, `power`, `equal`, `not_equal`, `less`, `less_equal`, `greater`,
-`greater_equal`, `maximum` and `minimum`. `maximum`/`minimum` propagate NaN
+`greater_equal`, `maximum`, `minimum`, and `remainder`/`mod` (also the `%`
+operator and `%=`). `remainder` is NumPy's `npy_divmod` modulus, which is
+Python's: `fmod` moved onto the divisor's side when the signs differ, a zero
+result carrying the divisor's sign, NaN for a zero float divisor; an integer
+zero divisor is refused as integer floor division is, and bool operands give
+int8. `maximum`/`minimum` propagate NaN
 with NumPy's `(a >= b || isnan(a)) ? a : b` rule, using the quiet comparison so
 no floating-point flag is raised.
 
@@ -1871,6 +1876,17 @@ float16, so it rounds exactly as NumPy does. `where(cond)` (nonzero),
 Indexing with an integer array or list gathers along axis 0, and a boolean mask
 selects (`a[a > 0]`); both are copies, as in NumPy, with its IndexError
 messages. `np.ndarray` is a class value for `isinstance`.
+`triu` (`k`) is `tril`'s mirror. `full(shape, fill_value, dtype=None)` takes
+its dtype from the fill value (bool, int64, float64) as NumPy does for a
+scalar; `full_like`, `zeros_like` and `ones_like` keep the source's shape and,
+unless one is given, its dtype. `std` is `sqrt` of `var`'s result, which is
+NumPy's `_std`; `ndarray.var`/`.std` are the module functions. `transpose(a,
+axes=None)` / `a.transpose(*axes)` and `swapaxes(a, i, j)` / `a.swapaxes` are
+views with the axes permuted (negative axes, NumPy's repeated-axis and
+out-of-bounds messages). `split(a, sections_or_indices, axis=0)` returns a list
+of views along the axis: an integer must divide it evenly, a list of indices
+cuts at each, clipped like a slice. A list operand's view is copied out, since
+the temporary array it reads is released.
 `argsort` (`axis`, default -1, or `None` to flatten) is a stable merge sort
 with NaN last. Every `kind` sorts stably: NumPy leaves the order of equal
 elements unspecified for its default quicksort, so on ties the two can differ,
@@ -1892,6 +1908,16 @@ Float accumulation follows NumPy's contiguous inner chunks and pairwise order;
 float16 sum rounds between chunks, and default float16 mean accumulates in
 float32. Empty sums, any, and all use their identities. Empty min/max are
 refused; empty mean's warning machinery remains unsupported.
+
+A basic index may hold one Ellipsis (`x[..., :2]`, `x[1, ..., 2]`), which
+stands for as many whole slices as the other parts leave axes, and `None`
+(`np.newaxis`) in an integer position, which adds an axis of length one and
+stride zero (`mask[:, None, None, :]`). The bridge hands `...` over tagged; it
+loads as the string `"Ellipsis"`, which is what printing it shows, and the
+lowering remembers which values it is: in an `IndexTuple` an Ellipsis axis is a
+slice whose three parts are the same value, a shape no `BUILD_SLICE` produces.
+A folded constant tuple (`x[..., None]` is one `LOAD_CONST`) is expanded by the
+subscript. `x is Ellipsis` and `...` outside an index are not modelled.
 
 Shapes and element strides cover 64 axes. `.shape`, `.strides` (in bytes),
 `.ndim`, `.size` and `.itemsize` expose their metadata. `.T` reverses every axis

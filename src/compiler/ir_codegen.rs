@@ -9044,7 +9044,17 @@ fn emit_inst<'ctx>(
                 let instruction = placeholder_instruction("BINARY_SUBSCR", 0);
                 emit_numpy_scalar_index_guard(state, scratch, &instruction, source, false)?;
             }
-            let result = emit_array_index_parts(state, source, &parts, slices)?;
+            // 0 an integer, 1 a slice, 2 an Ellipsis (see `Inst::IndexTuple`).
+            let kinds = slices
+                .iter()
+                .enumerate()
+                .map(|(axis, slice)| match (slice, &items[axis * 3..axis * 3 + 3]) {
+                    (true, [a, b, c]) if a == b && b == c => 2u8,
+                    (true, _) => 1,
+                    (false, _) => 0,
+                })
+                .collect::<Vec<_>>();
+            let result = emit_array_index_parts(state, source, &parts, &kinds)?;
             values.insert(*dst, result);
         }
         ir::Inst::Slice {

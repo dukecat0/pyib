@@ -385,6 +385,13 @@ struct Lowering<'a> {
     /// in its place: the `items`/`slices` of the `IndexTuple` the subscript
     /// after it becomes. Any other consumer of the placeholder is refused.
     index_tuples: HashMap<ValueId, (Vec<ValueId>, Vec<bool>)>,
+    /// Values that are the `...` constant (the bridge tags it; it loads as the
+    /// string `"Ellipsis"`, which is what printing it shows). In an index
+    /// tuple each becomes an Ellipsis axis -- see `Inst::IndexTuple`.
+    ellipsis_values: std::collections::HashSet<ValueId>,
+    /// A folded tuple constant holding `...` (`x[..., None]` is one
+    /// `LOAD_CONST`), by its value: the elements, for the subscript to expand.
+    ellipsis_tuples: HashMap<ValueId, Vec<Const>>,
     /// Names this unit made a *cell* for, with `MAKE_CELL`.
     ///
     /// A cell is a one-element list living in the ordinary local slot of that
@@ -1330,6 +1337,8 @@ pub fn lower_unit(
         fresh_class_callee: false,
         slice_parts: HashMap::new(),
         index_tuples: HashMap::new(),
+        ellipsis_values: std::collections::HashSet::new(),
+        ellipsis_tuples: HashMap::new(),
         cells: HashSet::new(),
         pending_genexp: Vec::new(),
         iter_values: BTreeSet::new(),
@@ -2203,6 +2212,11 @@ fn const_from(instruction: &PyInstruction) -> Option<Const> {
         JsonValue::Object(_) if crate::numeric::bigint_decimal(&instruction.argval).is_some() => {
             crate::numeric::bigint_decimal(&instruction.argval).map(|decimal| Const::BigInt(decimal.to_owned()))
         }
+        // `...`, tagged by the bridge. It loads as the text CPython prints for
+        // it; the lowering also remembers which values it is, for indexing.
+        JsonValue::Object(map) if map.len() == 1 && map.contains_key("__pyib_ellipsis__") => {
+            Some(Const::Str("Ellipsis".to_owned()))
+        }
         JsonValue::Object(map) if map.len() == 1 => match map.get("__pyib_complex__") {
             Some(JsonValue::Array(parts)) if parts.len() == 2 => {
                 let (re, im) = match (parts[0].as_f64(), parts[1].as_f64()) {
@@ -2277,6 +2291,24 @@ fn lower_const(
         return Err(lowering.refuse(Some(instruction), what));
     };
     let dst = lowering.func.new_value();
+    let is_ellipsis = |value: &JsonValue| {
+        value.as_object().is_some_and(|map| map.len() == 1 && map.contains_key("__pyib_ellipsis__"))
+    };
+    if is_ellipsis(&instruction.argval) {
+        lowering.ellipsis_values.insert(dst);
+    } else if let (JsonValue::Array(items), Const::Tuple(elements)) = (&instruction.argval, &value) {
+        if items.iter().any(is_ellipsis) {
+            let marked = items
+                .iter()
+                .zip(elements)
+                .map(|(item, element)| match is_ellipsis(item) {
+                    true => Const::Str(ELLIPSIS_MARK.to_owned()),
+                    false => element.clone(),
+                })
+                .collect();
+            lowering.ellipsis_tuples.insert(dst, marked);
+        }
+    }
     lowering
         .func
         .block_mut(block)
@@ -2284,6 +2316,10 @@ fn lower_const(
         .push(Inst::Const { dst, value });
     Ok(dst)
 }
+
+/// Stands for `...` among `ellipsis_tuples`' elements; not spellable as a
+/// Python string constant the bridge would send.
+const ELLIPSIS_MARK: &str = "\u{0}pyib-ellipsis";
 
 fn lower_inst(
     lowering: &mut Lowering<'_>,
@@ -3278,7 +3314,9 @@ fn lower_inst(
             // not a value. Nothing is built; the subscript after it takes the
             // parts, three per axis.
             if instruction.opname == "BUILD_TUPLE"
-                && items.iter().any(|item| lowering.slice_parts.contains_key(item))
+                && items.iter().any(|item| {
+                    lowering.slice_parts.contains_key(item) || lowering.ellipsis_values.contains(item)
+                })
             {
                 let mut parts = Vec::with_capacity(items.len() * 3);
                 let mut slices = Vec::with_capacity(items.len());
@@ -3286,6 +3324,12 @@ fn lower_inst(
                     match lowering.slice_parts.get(item) {
                         Some(slice) => {
                             parts.extend([slice.start, slice.end, slice.step]);
+                            slices.push(true);
+                        }
+                        // An Ellipsis axis: a slice whose three parts are one
+                        // value, which no `BUILD_SLICE` produces.
+                        None if lowering.ellipsis_values.contains(item) => {
+                            parts.extend([*item, *item, *item]);
                             slices.push(true);
                         }
                         None => {
@@ -3679,6 +3723,29 @@ fn lower_inst(
             let container = lowering.pop(instruction)?;
             let dst = lowering.func.new_value();
             if let Some((items, slices)) = lowering.index_tuples.get(&index).cloned() {
+                lowering.func.block_mut(block).insts.push(Inst::IndexTuple {
+                    dst,
+                    container,
+                    items,
+                    slices,
+                });
+                lowering.push(dst);
+                return Ok(());
+            }
+            // `x[..., None]`, `x[None, ...]`: a folded tuple constant. Each
+            // element becomes its own constant, as a `BUILD_TUPLE` would have
+            // pushed it.
+            if let Some(elements) = lowering.ellipsis_tuples.get(&index).cloned() {
+                let mut items = Vec::with_capacity(elements.len() * 3);
+                let mut slices = Vec::with_capacity(elements.len());
+                for element in elements {
+                    let value = lowering.func.new_value();
+                    let ellipsis = matches!(&element, Const::Str(text) if text == ELLIPSIS_MARK);
+                    let constant = if ellipsis { Const::Str("Ellipsis".to_owned()) } else { element };
+                    lowering.func.block_mut(block).insts.push(Inst::Const { dst: value, value: constant });
+                    items.extend([value, value, value]);
+                    slices.push(ellipsis);
+                }
                 lowering.func.block_mut(block).insts.push(Inst::IndexTuple {
                     dst,
                     container,

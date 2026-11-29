@@ -810,6 +810,32 @@ DEFINE_REAL_FLOOR_DIV(floor_div_f64, double, fmod, floor, copysign)
 DEFINE_REAL_FLOOR_DIV(floor_div_f16, float, fmodf, floorf, copysignf)
 #undef DEFINE_REAL_FLOOR_DIV
 
+/* NumPy's remainder (`npy_divmod`'s modulus), which is Python's: fmod, moved
+ * onto the divisor's side when the signs differ, and a zero result carrying
+ * the divisor's sign. A zero divisor gives fmod's NaN. */
+#define DEFINE_REAL_MOD(NAME, TYPE, MOD, COPYSIGN) \
+static TYPE NAME(TYPE a, TYPE b) { \
+    TYPE remainder = MOD(a, b); \
+    if (b == 0) return remainder; \
+    if (remainder != 0) { \
+        if ((b < 0) != (remainder < 0)) remainder += b; \
+    } else { \
+        remainder = COPYSIGN((TYPE)0, b); \
+    } \
+    return remainder; \
+}
+DEFINE_REAL_MOD(mod_f64, double, fmod, copysign)
+DEFINE_REAL_MOD(mod_f16, float, fmodf, copysignf)
+#undef DEFINE_REAL_MOD
+
+static int64_t mod_i64(int64_t a, int64_t b) {
+    if (b == 0) array_fail("integer division or modulo by zero");
+    if (b == -1) return 0;
+    int64_t remainder = a % b;
+    if (remainder != 0 && ((remainder < 0) != (b < 0))) remainder += b;
+    return remainder;
+}
+
 static double apply_f64(int32_t op, double a, double b) {
     switch (op) {
     case PYIB_OP_ADD:
@@ -822,6 +848,8 @@ static double apply_f64(int32_t op, double a, double b) {
         return a / b;
     case PYIB_OP_FLOORDIV:
         return floor_div_f64(a, b);
+    case PYIB_OP_MOD:
+        return mod_f64(a, b);
     case PYIB_OP_POW:
         return pow(a, b);
     case PYIB_OP_MAXIMUM:
@@ -846,6 +874,8 @@ static float apply_f16(int32_t op, float a, float b) {
         return a / b;
     case PYIB_OP_FLOORDIV:
         return floor_div_f16(a, b);
+    case PYIB_OP_MOD:
+        return mod_f16(a, b);
     case PYIB_OP_POW:
         return powf(a, b);
     case PYIB_OP_MAXIMUM:
@@ -868,6 +898,8 @@ static int64_t apply_i64(int32_t op, int64_t a, int64_t b) {
         return (int64_t)((uint64_t)a * (uint64_t)b);
     case PYIB_OP_FLOORDIV:
         return floor_div_i64(a, b);
+    case PYIB_OP_MOD:
+        return mod_i64(a, b);
     case PYIB_OP_POW: {
         if (b < 0) {
             /* numpy raises here rather than returning a float, because the
@@ -1181,6 +1213,9 @@ static void binop_f64(double *restrict out, const double *a, const double *b, in
     case PYIB_OP_FLOORDIV:
         ARRAY_MAP(double, apply_f64(PYIB_OP_FLOORDIV, x, y));
         break;
+    case PYIB_OP_MOD:
+        ARRAY_MAP(double, apply_f64(PYIB_OP_MOD, x, y));
+        break;
     case PYIB_OP_POW:
         ARRAY_MAP(double, apply_f64(PYIB_OP_POW, x, y));
         break;
@@ -1210,6 +1245,7 @@ static void binop_strided_f64(double *restrict out, const double *a, const doubl
     case PYIB_OP_MUL: STRIDED_MAP(PYIB_OP_MUL); break;
     case PYIB_OP_TRUEDIV: STRIDED_MAP(PYIB_OP_TRUEDIV); break;
     case PYIB_OP_FLOORDIV: STRIDED_MAP(PYIB_OP_FLOORDIV); break;
+    case PYIB_OP_MOD: STRIDED_MAP(PYIB_OP_MOD); break;
     case PYIB_OP_POW: STRIDED_MAP(PYIB_OP_POW); break;
     case PYIB_OP_MAXIMUM: STRIDED_MAP(PYIB_OP_MAXIMUM); break;
     case PYIB_OP_MINIMUM: STRIDED_MAP(PYIB_OP_MINIMUM); break;
@@ -1243,6 +1279,9 @@ static void binop_i64(int64_t *restrict out, const int64_t *a, const int64_t *b,
         break;
     case PYIB_OP_FLOORDIV:
         ARRAY_MAP(int64_t, apply_i64(PYIB_OP_FLOORDIV, x, y));
+        break;
+    case PYIB_OP_MOD:
+        ARRAY_MAP(int64_t, apply_i64(PYIB_OP_MOD, x, y));
         break;
     case PYIB_OP_POW:
         ARRAY_MAP(int64_t, apply_i64(PYIB_OP_POW, x, y));
@@ -1336,6 +1375,7 @@ static void binop_f32(float *restrict out, const float *a, const float *b, int64
     case PYIB_OP_MUL: ARRAY_MAP(float, apply_f16(PYIB_OP_MUL, x, y)); break;
     case PYIB_OP_TRUEDIV: ARRAY_MAP(float, apply_f16(PYIB_OP_TRUEDIV, x, y)); break;
     case PYIB_OP_FLOORDIV: ARRAY_MAP(float, apply_f16(PYIB_OP_FLOORDIV, x, y)); break;
+    case PYIB_OP_MOD: ARRAY_MAP(float, apply_f16(PYIB_OP_MOD, x, y)); break;
     case PYIB_OP_POW: ARRAY_MAP(float, apply_f16(PYIB_OP_POW, x, y)); break;
     case PYIB_OP_MAXIMUM: ARRAY_MAP(float, apply_f16(PYIB_OP_MAXIMUM, x, y)); break;
     case PYIB_OP_MINIMUM: ARRAY_MAP(float, apply_f16(PYIB_OP_MINIMUM, x, y)); break;
@@ -1393,7 +1433,7 @@ static void binary_dense_f32(float *out, int32_t a, int32_t b, int32_t rank,
  * of what an operator means; they are now inlined with a constant operator
  * rather than called with a variable one. */
 static int32_t binary_dtype(int32_t left, int32_t right, int32_t op) {
-    if (op < PYIB_OP_ADD || op > PYIB_OP_MINIMUM) array_fail("array: unknown binary operator");
+    if (op < PYIB_OP_ADD || op > PYIB_OP_MOD) array_fail("array: unknown binary operator");
     int32_t dtype;
     if (op_is_comparison(op)) {
         dtype = PYIB_DTYPE_BOOL;
@@ -1406,7 +1446,7 @@ static int32_t binary_dtype(int32_t left, int32_t right, int32_t op) {
 
     if (dtype == PYIB_DTYPE_BOOL && !op_is_comparison(op)) {
         if (op == PYIB_OP_SUB) array_fail("array: boolean subtraction is not supported");
-        if (op == PYIB_OP_FLOORDIV || op == PYIB_OP_POW) dtype = PYIB_DTYPE_I8;
+        if (op == PYIB_OP_FLOORDIV || op == PYIB_OP_POW || op == PYIB_OP_MOD) dtype = PYIB_DTYPE_I8;
     }
 
     return dtype;
@@ -2761,36 +2801,48 @@ double pyib_array_index_tuple(double packed, int32_t count, const int64_t *indic
  * drops the axis. A slice keeps it, with `omitted[axis]` bits 1/2/4 marking an
  * absent start/stop/step, clamped the way Python clamps a slice of a
  * sequence. A negative step is refused, as the one-axis slice refuses it. */
-double pyib_array_basic_index(double packed, int32_t count, const bool *slice, const int64_t *start,
+double pyib_array_basic_index(double packed, int32_t count, const uint8_t *kind, const int64_t *start,
                               const int64_t *stop, const int64_t *step, const uint8_t *omitted) {
     int32_t id = array_index(packed);
     int32_t rank = array_ndims[id];
-    if (count > rank) array_fail("array: too many indices");
+    int32_t consumed = 0;
+    for (int32_t part = 0; part < count; part++) consumed += kind[part] != PYIB_INDEX_NEWAXIS;
+    if (consumed > rank) array_fail("array: too many indices");
     int64_t offset = array_offsets[id];
     int64_t shape[PYIB_ARRAY_MAX_NDIM], strides[PYIB_ARRAY_MAX_NDIM];
-    int32_t kept = 0;
-    for (int32_t axis = 0; axis < count; axis++) {
+    int32_t kept = 0, axis = 0;
+    for (int32_t part = 0; part < count; part++) {
+        if (kind[part] == PYIB_INDEX_NEWAXIS) {
+            if (kept >= PYIB_ARRAY_MAX_NDIM) array_fail("numpy: rank exceeds 64 dimensions");
+            shape[kept] = 1;
+            strides[kept] = 0;
+            kept++;
+            continue;
+        }
         int64_t length = array_shapes[id][axis], stride = array_strides[id][axis];
-        if (!slice[axis]) {
-            int64_t index = start[axis];
+        axis++;
+        if (kind[part] == PYIB_INDEX_INTEGER) {
+            int64_t index = start[part];
             if (index < 0) index += length;
             if (index < 0 || index >= length) array_fail("array: index out of bounds");
             offset += index * stride;
             continue;
         }
-        int64_t by = omitted[axis] & 4 ? 1 : step[axis];
+        int64_t by = omitted[part] & 4 ? 1 : step[part];
         if (by == 0) array_fail("slice step cannot be zero");
         if (by < 0) array_fail("array: a negative slice step is not supported");
-        int64_t lo = omitted[axis] & 1 ? 0 : start[axis];
-        int64_t hi = omitted[axis] & 2 ? length : stop[axis];
+        int64_t lo = omitted[part] & 1 ? 0 : start[part];
+        int64_t hi = omitted[part] & 2 ? length : stop[part];
         if (lo < 0) { lo += length; if (lo < 0) lo = 0; } else if (lo > length) lo = length;
         if (hi < 0) { hi += length; if (hi < 0) hi = 0; } else if (hi > length) hi = length;
+        if (kept >= PYIB_ARRAY_MAX_NDIM) array_fail("numpy: rank exceeds 64 dimensions");
         shape[kept] = hi > lo ? (hi - lo + by - 1) / by : 0;
         strides[kept] = stride * by;
         offset += lo * stride;
         kept++;
     }
-    for (int32_t axis = count; axis < rank; axis++) {
+    for (; axis < rank; axis++) {
+        if (kept >= PYIB_ARRAY_MAX_NDIM) array_fail("numpy: rank exceeds 64 dimensions");
         shape[kept] = array_shapes[id][axis];
         strides[kept] = array_strides[id][axis];
         kept++;
@@ -3697,10 +3749,14 @@ double pyib_array_where(double condition, double x, double y, int32_t dtype) {
 /* `np.tril(m, k)`: a copy with the elements above diagonal `k` of the last
  * two axes zeroed. A 1-D input is broadcast to (N, N) first, as NumPy's
  * `where(tri(N), m, 0)` does. */
-double pyib_array_tril(double packed, int64_t k) {
+/* `np.tril` / `np.triu`: the lower (on and below diagonal k) or upper (on and
+ * above it) triangle of the last two axes, zeros elsewhere; a 1-D input is
+ * the row of a square matrix, as NumPy broadcasts it. */
+static double array_triangle(double packed, int64_t k, bool upper) {
     int32_t id = array_index(packed);
     int32_t rank = array_ndims[id];
-    if (rank == 0) array_fail("numpy: tril needs an array of at least one dimension");
+    if (rank == 0) array_fail(upper ? "numpy: triu needs an array of at least one dimension"
+                                    : "numpy: tril needs an array of at least one dimension");
     int64_t shape[PYIB_ARRAY_MAX_NDIM];
     int32_t out_rank = rank < 2 ? 2 : rank;
     if (rank == 1) { shape[0] = array_shapes[id][0]; shape[1] = array_shapes[id][0]; }
@@ -3715,11 +3771,43 @@ double pyib_array_tril(double packed, int64_t k) {
         int64_t column = columns ? i % columns : 0;
         int64_t row = columns ? (i / columns) % (rows ? rows : 1) : 0;
         int64_t source = rank == 1 ? column : i;
-        bool keep = column - row <= k;
+        bool keep = upper ? column - row >= k : column - row <= k;
         if (integral) array_set_i64_at(out, i, keep ? array_get_i64_at(id, source) : 0);
         else array_set_at(out, i, keep ? array_get_at(id, source) : 0.0);
     }
     return array_id_of(out);
+}
+
+double pyib_array_tril(double packed, int64_t k) { return array_triangle(packed, k, false); }
+double pyib_array_triu(double packed, int64_t k) { return array_triangle(packed, k, true); }
+
+/* A view with its axes reordered: view axis i is source axis `perm[i]`. The
+ * caller has checked `perm` is a permutation of 0..ndim-1. */
+double pyib_array_permute(double packed, const int64_t *perm) {
+    int32_t id = array_index(packed);
+    int32_t ndim = array_ndims[id];
+    int32_t view = array_new_view(id, ndim);
+    array_offsets[view] = array_offsets[id];
+    for (int32_t axis = 0; axis < ndim; axis++) {
+        array_shapes[view][axis] = array_shapes[id][perm[axis]];
+        array_strides[view][axis] = array_strides[id][perm[axis]];
+    }
+    return array_id_of(view);
+}
+
+/* A view of elements start..stop (0 <= start <= stop <= extent) along one
+ * axis, everything else whole: one piece of `np.split`. */
+double pyib_array_axis_slice(double packed, int32_t axis, int64_t start, int64_t stop) {
+    int32_t id = array_index(packed);
+    int32_t ndim = array_ndims[id];
+    int32_t view = array_new_view(id, ndim);
+    array_offsets[view] = array_offsets[id] + start * array_strides[id][axis];
+    for (int32_t a = 0; a < ndim; a++) {
+        array_shapes[view][a] = array_shapes[id][a];
+        array_strides[view][a] = array_strides[id][a];
+    }
+    array_shapes[view][axis] = stop - start;
+    return array_id_of(view);
 }
 
 /* ------------------------------------------------------------- argsort */
