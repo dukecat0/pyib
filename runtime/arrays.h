@@ -54,6 +54,8 @@
 #define PYIB_OP_GE 11
 #define PYIB_OP_MAXIMUM 12
 #define PYIB_OP_MINIMUM 13
+/* `%` / np.remainder / np.mod: Python's modulo, the sign of the divisor. */
+#define PYIB_OP_MOD 14
 
 enum PyibArrayUnaryOp {
 #define NUMPY_UNARY_OP(symbol, code, name, policy, real, integral) PYIB_UNARY_##symbol = code,
@@ -125,7 +127,13 @@ double pyib_array_item_value(double id);
 double pyib_array_scalar_copy(double id);
 double pyib_array_scalar_element(double id, double index);
 double pyib_array_element_number(double id, double index);
-double pyib_array_basic_index(double id, int32_t count, const bool *slice, const int64_t *start,
+/* One part of a basic index, as `pyib_array_basic_index` reads it. The
+ * bridge has already expanded an Ellipsis into whole slices. */
+#define PYIB_INDEX_INTEGER 0
+#define PYIB_INDEX_SLICE 1
+#define PYIB_INDEX_ELLIPSIS 2
+#define PYIB_INDEX_NEWAXIS 3
+double pyib_array_basic_index(double id, int32_t count, const uint8_t *kind, const int64_t *start,
                               const int64_t *stop, const int64_t *step, const uint8_t *omitted);
 double pyib_numpy_scalar_number(double value, int32_t tag);
 double pyib_numpy_scalar_index(double id, double index, int32_t tag);
@@ -151,11 +159,25 @@ double pyib_numpy_reduce(double value, int32_t tag, int32_t op, double axis, int
 double pyib_numpy_arg_reduce(double value, int32_t tag, int32_t want_max, double axis, int32_t axis_tag, double keepdims, int32_t keepdims_tag);
 double pyib_numpy_where(double condition, int32_t condition_tag, double x, int32_t x_tag, double y, int32_t y_tag);
 double pyib_numpy_tril(double value, int32_t tag, double k, int32_t k_tag);
+double pyib_numpy_triu(double value, int32_t tag, double k, int32_t k_tag);
+double pyib_numpy_std(double value, int32_t tag, double axis, int32_t axis_tag, double ddof, int32_t ddof_tag, double keepdims, int32_t keepdims_tag);
+double pyib_numpy_full_value(double shape, int32_t shape_tag, double fill, int32_t fill_tag,
+                             double dtype, int32_t dtype_tag);
+double pyib_numpy_full_like(double value, int32_t tag, double fill, int32_t fill_tag,
+                            double dtype, int32_t dtype_tag);
+double pyib_numpy_transpose(double value, int32_t tag, double axes, int32_t axes_tag);
+double pyib_numpy_swapaxes(double value, int32_t tag, double first, int32_t first_tag,
+                           double second, int32_t second_tag);
+double pyib_numpy_split(double value, int32_t tag, double sections, int32_t sections_tag,
+                        double axis, int32_t axis_tag);
 double pyib_numpy_var(double value, int32_t tag, double axis, int32_t axis_tag, double ddof, int32_t ddof_tag, double keepdims, int32_t keepdims_tag);
 double pyib_array_binop(double left, double right, int32_t op);
 double pyib_array_arg_reduce(double packed, bool want_max, bool axis_given, int64_t axis, bool keepdims);
 double pyib_array_where(double condition, double x, double y, int32_t dtype);
 double pyib_array_tril(double packed, int64_t k);
+double pyib_array_triu(double packed, int64_t k);
+double pyib_array_permute(double packed, const int64_t *perm);
+double pyib_array_axis_slice(double packed, int32_t axis, int64_t start, int64_t stop);
 double pyib_array_argsort(double packed, bool axis_given, int64_t axis);
 double pyib_numpy_argsort(double value, int32_t tag, double axis, int32_t axis_tag);
 double pyib_numpy_index_operand(double value, int32_t tag, int32_t *out_tag);

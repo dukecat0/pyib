@@ -1582,7 +1582,8 @@ fn escaping_values_with_aliases(
                     views.push((*obj, *dst));
                 }
                 Inst::CallMethod { dst, obj, name, .. }
-                    if name == "reshape" && tags.tag(*obj) == Tag::Array =>
+                    if matches!(name.as_str(), "reshape" | "transpose" | "swapaxes")
+                        && tags.tag(*obj) == Tag::Array =>
                 {
                     views.push((*obj, *dst));
                 }

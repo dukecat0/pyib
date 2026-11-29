@@ -356,6 +356,10 @@ static ARRAY: BuiltinType = BuiltinType {
         method("all", Tag::Array),
         method("argmax", Tag::Array),
         method("argmin", Tag::Array),
+        method("transpose", Tag::Array),
+        method("swapaxes", Tag::Array),
+        method("var", Tag::Array),
+        method("std", Tag::Array),
     ],
     attributes: &[
         ("shape", Tag::Tuple),

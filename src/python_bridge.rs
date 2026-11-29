@@ -156,6 +156,10 @@ def normalize(value):
     # tag is what `const_from` in src/ir/lower.rs looks for.
     if isinstance(value, complex):
         return {"__pyib_complex__": [value.real, value.imag]}
+    # `...` is a value in its own right: as `repr` it would be the string
+    # "Ellipsis", which indexing could not tell from one. See `lower_const`.
+    if value is Ellipsis:
+        return {"__pyib_ellipsis__": True}
     return repr(value)
 
 
