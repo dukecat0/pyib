@@ -48,6 +48,13 @@ int32_t pyib_numpy_dtype_code(double value, int32_t tag, int32_t fallback) {
         if (code >= 0) return code;
         pyib_array_trap("numpy: unsupported dtype name or byte order");
     }
+    /* Python's own scalar types, as NumPy maps them: bool, int64, float64. */
+    if (tag == PYIB_TAG_CLASS) {
+        int32_t type = (int32_t)value;
+        if (type == PYIB_TYPE_BOOL) return PYIB_DTYPE_BOOL;
+        if (type == PYIB_TYPE_INT) return PYIB_DTYPE_I64;
+        if (type == PYIB_TYPE_FLOAT) return PYIB_DTYPE_F64;
+    }
     pyib_array_trap("numpy: dtype needs a dtype object, scalar class, or supported name");
     return -1;
 }

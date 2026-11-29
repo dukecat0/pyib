@@ -1391,3 +1391,32 @@ void pyib_numpy_scalar_index_check(double id, bool store, int32_t *status, doubl
     }
     *message = pyib_str_new(text, (int32_t)strlen(text));
 }
+
+/* `~a` / np.invert / np.bitwise_not: logical negation on bool, two's
+ * complement on integers (`a ^ -1` in a's own dtype), refused on floats as
+ * NumPy refuses them. */
+double pyib_numpy_invert(double value, int32_t tag) {
+    double input = pyib_numpy_array_operand(value, tag);
+    int32_t dtype = pyib_array_dtype(input);
+    if (dtype != PYIB_DTYPE_BOOL && dtype != PYIB_DTYPE_I64 && dtype != PYIB_DTYPE_I8)
+        pyib_array_trap("numpy: ufunc 'invert' not supported for the input types");
+    double mask = numpy_scalar_of(dtype, dtype == PYIB_DTYPE_BOOL ? 1 : -1);
+    double result = pyib_array_binop(input, mask, PYIB_OP_XOR);
+    pyib_array_release(mask);
+    if (tag != PYIB_TAG_ARRAY) pyib_array_release(input);
+    return result;
+}
+
+/* np.logical_and/or/xor(a, b): each operand's truth, combined; always bool. */
+double pyib_numpy_logical(double left, int32_t left_tag, double right, int32_t right_tag, int32_t op) {
+    double a = pyib_numpy_array_operand(left, left_tag);
+    double b = pyib_numpy_array_operand(right, right_tag);
+    double x = pyib_array_cast(a, PYIB_DTYPE_BOOL);
+    double y = pyib_array_cast(b, PYIB_DTYPE_BOOL);
+    if (left_tag != PYIB_TAG_ARRAY) pyib_array_release(a);
+    if (right_tag != PYIB_TAG_ARRAY) pyib_array_release(b);
+    double result = pyib_array_binop(x, y, op);
+    pyib_array_release(x);
+    pyib_array_release(y);
+    return result;
+}

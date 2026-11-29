@@ -56,6 +56,10 @@
 #define PYIB_OP_MINIMUM 13
 /* `%` / np.remainder / np.mod: Python's modulo, the sign of the divisor. */
 #define PYIB_OP_MOD 14
+/* `&`, `|`, `^` (np.bitwise_and/or/xor): bool and integer dtypes only. */
+#define PYIB_OP_AND 15
+#define PYIB_OP_OR 16
+#define PYIB_OP_XOR 17
 
 enum PyibArrayUnaryOp {
 #define NUMPY_UNARY_OP(symbol, code, name, policy, real, integral) PYIB_UNARY_##symbol = code,
@@ -160,6 +164,8 @@ double pyib_numpy_arg_reduce(double value, int32_t tag, int32_t want_max, double
 double pyib_numpy_where(double condition, int32_t condition_tag, double x, int32_t x_tag, double y, int32_t y_tag);
 double pyib_numpy_tril(double value, int32_t tag, double k, int32_t k_tag);
 double pyib_numpy_triu(double value, int32_t tag, double k, int32_t k_tag);
+double pyib_numpy_invert(double value, int32_t tag);
+double pyib_numpy_logical(double left, int32_t left_tag, double right, int32_t right_tag, int32_t op);
 double pyib_numpy_std(double value, int32_t tag, double axis, int32_t axis_tag, double ddof, int32_t ddof_tag, double keepdims, int32_t keepdims_tag);
 double pyib_numpy_full_value(double shape, int32_t shape_tag, double fill, int32_t fill_tag,
                              double dtype, int32_t dtype_tag);

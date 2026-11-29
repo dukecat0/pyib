@@ -1860,7 +1860,13 @@ operator and `%=`). `remainder` is NumPy's `npy_divmod` modulus, which is
 Python's: `fmod` moved onto the divisor's side when the signs differ, a zero
 result carrying the divisor's sign, NaN for a zero float divisor; an integer
 zero divisor is refused as integer floor division is, and bool operands give
-int8. `maximum`/`minimum` propagate NaN
+int8. `bitwise_and`/`bitwise_or`/`bitwise_xor` (`&`, `|`, `^` and their
+in-place forms) take bool and integer arrays (bool stays bool) and refuse
+floats with NumPy's message; `~`/`invert`/`bitwise_not` is logical negation on
+bool and two's complement on integers. `logical_and`/`logical_or`/
+`logical_xor`/`logical_not` combine each operand's truth and always give bool.
+Python's `bool`, `int` and `float` are accepted as dtypes (bool, int64,
+float64). `maximum`/`minimum` propagate NaN
 with NumPy's `(a >= b || isnan(a)) ? a : b` rule, using the quiet comparison so
 no floating-point flag is raised.
 

@@ -1489,7 +1489,7 @@ pub fn infer_tags_full_with_symbols(
                             // the lattice has no Enum-with-kind to claim.
                             UnOp::Neg | UnOp::Invert => {
                                 match values.get(val).copied().unwrap_or(Tag::Bottom) {
-                                    Tag::Array if *op == UnOp::Neg => Tag::Array,
+                                    Tag::Array => Tag::Array,
                                     Tag::Complex => Tag::Complex,
                                     // `-x` can promote the one inline value
                                     // whose negation leaves the small range.
