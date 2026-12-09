@@ -2783,11 +2783,13 @@ then library breadth and measured performance.
 
 ### Correctness and lifetime
 
-- Reprobe direct ndarray iteration before treating the old NumPy plan as fully
-  superseded. Its `for v in np.array([1.0, 2.0]): print(v)` reproduction silently
-  executed zero iterations, and the generic iterator still lacks an array tag
-  arm. Implement the iterator or refuse it by name; never let an unsupported
-  iterable look empty. Keep this distinct from the now-supported broadcasting.
+- Accumulate NumPy scalars from direct ndarray iteration with augmented
+  assignment. `t = 0.0` then `for v in np.array([0.5, 0.5]): t += v` raises
+  "unsupported operand type(s) for +: 'float' and 'numpy.float64'" where CPython
+  prints 1.0; the `int`/`numpy.int64` form fails the same way. `t = t + v` in the
+  loop, and `t += v` outside one, already match CPython. Direct iteration itself
+  walks the array (it once ran zero iterations); `tests/cases/numpy_direct_iteration.py`
+  keeps that, and `untyped_array_iteration.py` the untyped-parameter form.
 - Register roots for readline completer/startup/pre-input callables, including
   captured closures; test replacement and unregistration.
 - Extend callable retention and argument/result preservation from Tcl variable
@@ -2816,6 +2818,14 @@ then library breadth and measured performance.
   driving `list(Counting()(4))`.
 - Add `str.translate`/`str.maketrans` and accept `__index__` objects for search
   bounds, split/replacement limits and tab sizes.
+- Fix the bytecode frontend's dead-branch pruning around comprehensions on
+  Python 3.12 bytecode. With a module-level `FLAG = False`,
+  `if FLAG: xs = [f(x) for x in xs]` fails to compile with "an exception
+  handler target is not a block leader" (the inlined comprehension's
+  exception-table entry survives its pruned block). Dict comprehensions fail
+  the same way, and inside a function the unit is refused. Generator
+  expressions, live branches, the source frontend and 3.13 bytecode are
+  unaffected, so reproduce with `PYIB_PYTHON=python3.12`.
 - Expand source-only syntax and imports against the existing fallback control.
   Keep protocol/type/bytes/view/range support distinct from the f64 numeric ABI.
 - An upstream suite execution path needs the real unittest/test.support setup,
@@ -2823,17 +2833,14 @@ then library breadth and measured performance.
 
 ### NumPy breadth
 
-- Fix the bytecode frontend's dead-branch pruning around comprehensions:
-  `if FLAG: xs = [f(x) for x in xs]` with a module-level `FLAG = False` fails
-  with "an exception handler target is not a block leader" (the inlined
-  comprehension's exception-table entry survives its pruned block). The
-  source frontend and `FLAG = True` are unaffected.
-- Make `np.linspace` reproduce NumPy's values exactly. `np.linspace(-30.0,
-  30.0, 4001)` differs from NumPy in 2,126 of 4,001 elements (for example
-  -27.99 where NumPy gives -27.990000000000002, and values near zero), which
-  any comparison built on it inherits. Found while writing
-  `tests/fuzz_numpy_fast_math.py`, which therefore takes its inputs from
-  `.npy` files instead.
+- Make `np.linspace` reproduce NumPy's values exactly in executables. JIT output
+  now matches NumPy 2.5 bit for bit (all 4,001 elements of
+  `np.linspace(-30.0, 30.0, 4001)`), but an AOT executable still differs:
+  `repr(float(np.linspace(-1.0, 1.0, 10)[5]))` prints 0.11111111111111105 where
+  NumPy gives 0.11111111111111116, and `np.linspace(1e-3, 2.5, 13)` drifts in
+  its last digits. The executable contains no FMA instructions, so contraction
+  is not the cause. `tests/fuzz_numpy_fast_math.py` takes its inputs from
+  `.npy` files for this reason.
 - Extend indexing as a shared family: newaxis/ellipsis, negative steps,
   fancy/boolean selection and row/slice/fancy/boolean assignment as requested.
   Reading tuples of integers and slices is done (`Inst::IndexTuple`).
