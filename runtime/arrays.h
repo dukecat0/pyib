@@ -198,6 +198,7 @@ double pyib_array_join(int32_t count, const double *inputs, int32_t axis, bool s
 double pyib_numpy_join(double values, int32_t tag, bool stack, double axis, int32_t axis_tag, double out, int32_t out_tag, double dtype, int32_t dtype_tag, double casting, int32_t casting_tag);
 double pyib_array_binary_into(double left, double right, int32_t op, double out, double mask);
 double pyib_numpy_binary(double left, int32_t left_tag, double right, int32_t right_tag, int32_t op, double out, int32_t out_tag, double mask, int32_t mask_tag);
+double pyib_numpy_inplace(double left, int32_t left_tag, double right, int32_t right_tag, int32_t op);
 double pyib_array_unary(double id, int32_t op);
 double pyib_array_get(double id, double index);
 void pyib_array_set(double id, double index, double value);

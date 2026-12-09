@@ -5372,7 +5372,15 @@ fn emit_inst<'ctx>(
             }
             let mut array_arm: Option<(RuntimeValue<'ctx>, inkwell::basic_block::BasicBlock<'ctx>,
                 inkwell::basic_block::BasicBlock<'ctx>)> = None;
-            if state.uses_arrays() && !op.is_inplace() && has_array_operator(op.symbol())
+            // In place, only a right-hand array takes this arm: `t += v` with
+            // `t` a number and `v` a NumPy scalar out of an array loop rebinds
+            // `t` to `t + v`, as CPython does. A left-hand array is updated in
+            // its own buffer, which the generic path's `emit_array_inplace`
+            // does, so that case must not reach a fresh-result binary here.
+            let array_symbol = op.symbol().trim_end_matches('=');
+            let array_symbol = if op.is_inplace() { array_symbol } else { op.symbol() };
+            if state.uses_arrays() && has_array_operator(array_symbol)
+                && (!op.is_inplace() || tags.tag(lhs_id) != ir::tags::Tag::Array)
                 && (untyped(tags.tag(lhs_id)) || untyped(tags.tag(rhs_id)))
                 && !matches!(tags.tag(lhs_id), ir::tags::Tag::Complex | ir::tags::Tag::Set)
                 && !matches!(tags.tag(rhs_id), ir::tags::Tag::Complex | ir::tags::Tag::Set)
@@ -5387,12 +5395,17 @@ fn emit_inst<'ctx>(
                     array_tag, "untyped_bin_lhs_array").map_err(builder_error)?;
                 let right = state.builder.build_int_compare(inkwell::IntPredicate::EQ, rhs.tag(),
                     array_tag, "untyped_bin_rhs_array").map_err(builder_error)?;
-                let either = state.builder.build_or(left, right, "untyped_bin_array")
-                    .map_err(builder_error)?;
+                let either = if op.is_inplace() {
+                    let left_not = state.builder.build_not(left, "untyped_bin_lhs_not_array")
+                        .map_err(builder_error)?;
+                    state.builder.build_and(right, left_not, "untyped_bin_rebind_array")
+                } else {
+                    state.builder.build_or(left, right, "untyped_bin_array")
+                }.map_err(builder_error)?;
                 state.builder.build_conditional_branch(either, array_bb, scalar_bb)
                     .map_err(builder_error)?;
                 state.builder.position_at_end(array_bb);
-                let result = emit_runtime_array_binary(state, op.symbol(), lhs, rhs)?;
+                let result = emit_runtime_array_binary(state, array_symbol, lhs, rhs)?;
                 let array_end = state.builder.get_insert_block().ok_or("no block after array operator")?;
                 state.builder.build_unconditional_branch(merge_bb).map_err(builder_error)?;
                 state.builder.position_at_end(scalar_bb);

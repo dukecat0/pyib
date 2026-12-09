@@ -27,3 +27,47 @@ print(list(np.array([7.0, 8.0])), len(np.array([[1], [2], [3]])))
 for v in np.array([], dtype=np.float64):
     print("never")
 print("empty done")
+
+# Accumulating the elements with augmented assignment. `t` starts as a Python
+# number and becomes a NumPy scalar after the first `+=`; both steps rebind it,
+# because a NumPy scalar is immutable. This raised "unsupported operand
+# type(s) for +: 'float' and 'numpy.float64'".
+t = 0.0
+for v in np.array([0.5, 0.5]):
+    t += v
+print(t)
+n = 0
+for v in np.array([1, 2]):
+    n += v
+print(n)
+k = 10
+for v in np.array([1, 2]):
+    k -= v
+print(k)
+p = 1.5
+for v in np.array([2.0, 4.0]):
+    p *= v
+print(p)
+s = 0.0
+for row in np.array([[1.0, 2.0], [3.0, 4.0]]):
+    s += row
+print(s)
+
+# An ndarray on the left is still updated in place: every name for it sees it.
+a = np.array([1.0, 2.0])
+b = a
+a += np.array([1.0, 1.0])
+print(a, b, a is b)
+x = 1.0
+x += np.array([1.0, 2.0])
+print(x)
+
+
+def total(values):
+    acc = 0.0
+    for value in values:
+        acc += value
+    return acc
+
+
+print(total(np.array([0.25, 0.25, 0.5])), total([1.0, 2.0]))

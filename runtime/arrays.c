@@ -503,16 +503,30 @@ static int32_t array_ones_at(int64_t count) {
 }
 
 /* `np.arange`. Integral when every argument is, which is why the caller passes
- * the dtype rather than this deriving it from the doubles. */
+ * the dtype rather than this deriving it from the doubles.
+ *
+ * Filled the way NumPy fills it: the first two elements are `start` and
+ * `start + step`, and the rest are `start + i * delta` with `delta` re-derived
+ * as their difference -- not `step` itself, which differs once `start + step`
+ * rounds (`np.arange(0.1, 2.0, 0.3)[2]` is 0.7000000000000001). Two roundings
+ * per element, as for `linspace` below. */
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
 static int32_t array_arange_at(double start, double stop, double step, int32_t dtype) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
     if (step == 0.0) {
         array_fail("arange: step cannot be zero");
     }
     double span = (stop - start) / step;
     int64_t count = span <= 0 ? 0 : (int64_t)ceil(span);
     int32_t id = array_new_at(dtype, 1, count, 0);
+    double second = start + step;
+    double delta = second - start;
     for (int64_t i = 0; i < count; i++) {
-        array_set_at(id, i, start + (double)i * step);
+        array_set_at(id, i, i == 0 ? start : i == 1 ? second : start + (double)i * delta);
     }
     return id;
 }
@@ -520,8 +534,20 @@ static int32_t array_arange_at(double start, double stop, double step, int32_t d
 /* `np.linspace`, including the part that matters: the last element is assigned
  * `stop` rather than computed, so `linspace(0, 1, 5)[4]` is exactly 1.0 and not
  * whatever four additions of 0.25 produce. numpy does the same and a
- * differential test sees the difference. */
+ * differential test sees the difference.
+ *
+ * `start + i * step` is two roundings, as NumPy's multiply then add are. Left
+ * contractible, clang emits `llvm.fmuladd`, and once the runtime bitcode is
+ * merged into a program whose arguments are constants, LLVM folds the whole
+ * array with one rounding: `np.linspace(-1.0, 1.0, 10)[5]` came out
+ * 0.11111111111111105 in executables, against NumPy's 0.11111111111111116. */
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
 static int32_t array_linspace_at(double start, double stop, int64_t count) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
     int32_t id = array_new_at(PYIB_DTYPE_F64, 1, count, 0);
     double *data = array_data[id];
     if (count == 0) {
