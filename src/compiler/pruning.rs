@@ -369,6 +369,23 @@ pub(crate) fn prune_dead_code(
             }
         }
 
+        // An entry whose handler is unreachable covers only dead code: the
+        // walk above makes a handler reachable as soon as anything it covers
+        // is. Its handler is about to become `NOP`s, which no block starts at,
+        // so keeping the entry made lowering refuse the whole unit ("an
+        // exception handler target is not a block leader") -- 3.12's inlined
+        // comprehension in a pruned `if FLAG:` arm, whose cleanup handler sits
+        // after the function's return.
+        let target_index: HashMap<usize, usize> = unit
+            .instructions
+            .iter()
+            .enumerate()
+            .map(|(index, instruction)| (instruction.offset, index))
+            .collect();
+        unit.exception_table.retain(|entry| {
+            target_index.get(&entry.target).is_none_or(|index| reachable.contains(index))
+        });
+
         for (index, instruction) in unit.instructions.iter_mut().enumerate() {
             if reachable.contains(&index) {
                 continue;

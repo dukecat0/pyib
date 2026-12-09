@@ -2478,13 +2478,13 @@ pub(crate) fn emit_array_inplace<'ctx>(
     let Some(code) = binary_op_code(symbol.trim_end_matches('=')) else {
         return Ok(None);
     };
-    let truth = RuntimeValue::new(state.f64_type.const_float(1.0), tag_const(state, TAG_BOOL));
-    call_array(state, "pyib_numpy_binary", &[
+    // An ndarray comes back as itself, updated in place; a NumPy scalar is
+    // immutable and comes back as a fresh value (`pyib_numpy_inplace`).
+    let result = call_array(state, "pyib_numpy_inplace", &[
         lhs.payload().into(), lhs.tag().into(), rhs.payload().into(), rhs.tag().into(),
         state.i32_type.const_int(code, false).into(),
-        lhs.payload().into(), lhs.tag().into(), truth.payload().into(), truth.tag().into(),
     ], "array_inplace")?;
-    Ok(Some(lhs))
+    Ok(Some(array_value(state, result)))
 }
 
 pub(crate) fn emit_array_binary<'ctx>(

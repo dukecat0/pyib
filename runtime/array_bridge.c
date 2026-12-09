@@ -431,6 +431,18 @@ double pyib_numpy_binary(double left, int32_t left_tag, double right, int32_t ri
     return result;
 }
 
+/* `left op= right` with an array on the left. An ndarray is updated in its own
+ * buffer and stays the same object, which every other name for it sees. A
+ * NumPy scalar is immutable, so -- as in NumPy -- the name is rebound to a
+ * fresh `left op right`: `t = np.float64(0.5); t += v` must not try to write
+ * into `t`. Returns the value the name holds afterwards. */
+double pyib_numpy_inplace(double left, int32_t left_tag, double right, int32_t right_tag, int32_t op) {
+    if (left_tag != PYIB_TAG_ARRAY || pyib_array_is_scalar(left))
+        return pyib_numpy_binary(left, left_tag, right, right_tag, op, 0, PYIB_TAG_NONE, 1, PYIB_TAG_BOOL);
+    pyib_numpy_binary(left, left_tag, right, right_tag, op, left, PYIB_TAG_ARRAY, 1, PYIB_TAG_BOOL);
+    return left;
+}
+
 double pyib_numpy_reduce(double value, int32_t tag, int32_t op, double axis, int32_t axis_tag,
                          double keepdims, int32_t keepdims_tag, double dtype, int32_t dtype_tag,
                          double out, int32_t out_tag) {
