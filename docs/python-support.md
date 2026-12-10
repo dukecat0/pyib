@@ -70,6 +70,11 @@ and [backend setup](../DESIGN.md#numpy).
   in a variable indexes a list, a string or an ndarray as the same index
   written in place would; Ellipsis keys on instances and the `slice()` builtin
   remain unfinished ([design](../DESIGN.md#slice-objects-and-run-time-keys)).
+  A class wrapping an ndarray may reuse its names (`shape`, `sum`, `T`), and
+  `__eq__`/`__ne__` may return a non-bool such as an elementwise mask
+  ([design](../DESIGN.md#wrapper-classes-over-ndarrays));
+  [`examples/torch_subset`](../examples/torch_subset/README.md) is a PyTorch
+  subset built this way.
   Other special methods, class decorators,
   runtime metadata APIs, and named-tuple subclasses remain unfinished.
   Single-inheritance `threading.local` subclasses use per-thread native storage
