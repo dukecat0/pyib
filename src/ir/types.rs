@@ -620,12 +620,12 @@ pub enum Inst {
     },
     /// Leaving a `with` block: `__exit__(None, None, None)`.
     ///
-    /// pyib's only context manager is a file, and `Path.open()` has already read
-    /// it in full, so there is nothing to release and the call evaluates to
-    /// `False` -- an exception in the body is re-raised. It is an instruction
-    /// rather than the constant it lowers to so the requirement stays checkable:
-    /// codegen refuses a manager it cannot prove is a file, which is what the
-    /// emitter refuses at `BEFORE_WITH`.
+    /// For a file, `Path.open()` has already read it in full, so there is
+    /// nothing to release (a write handle is closed) and the call evaluates to
+    /// `False`. For an instance of a context-manager class codegen calls its
+    /// `__exit__` (DESIGN.md#context-managers-__enter__-and-__exit__). It is an
+    /// instruction rather than a call so the requirement stays checkable:
+    /// codegen refuses a manager that is neither.
     ContextExit {
         dst: ValueId,
         manager: ValueId,

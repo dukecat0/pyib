@@ -1505,9 +1505,24 @@ pub fn infer_tags_full_with_symbols(
                             )
                             && (values.get(lhs).copied() == Some(Tag::Top)
                                 || values.get(rhs).copied() == Some(Tag::Top));
+                        // An ordering with an instance on either side is the
+                        // instance's rich comparison, whose answer is whatever
+                        // `__lt__` returns (`ops::emit_instance_dunder`'s
+                        // neighbour in codegen's `Cmp` arm).
+                        let ordering = matches!(
+                            op,
+                            super::CmpOp::Lt | super::CmpOp::Le | super::CmpOp::Gt | super::CmpOp::Ge
+                        );
+                        let operand = |value| values.get(value).copied();
+                        let instance = ordering
+                            && ([lhs, rhs].iter().any(|side| operand(side) == Some(Tag::Object))
+                                || ([lhs, rhs].iter().any(|side| operand(side) == Some(Tag::Top))
+                                    && ["__lt__", "__le__", "__gt__", "__ge__"]
+                                        .iter()
+                                        .any(|name| symbols.is_class_member(name))));
                         let tag = if elementwise {
                             Tag::Array
-                        } else if untyped {
+                        } else if untyped || instance {
                             Tag::Top
                         } else {
                             Tag::Bool
@@ -2022,6 +2037,11 @@ pub fn infer_tags_full_with_symbols(
                                 // it here is reading a constant, not guessing.
                                 match (receiver, name.as_str()) {
                                     (Tag::Path, "open") => open_result_from(func, args.first()),
+                                    // `with f:` over a file: a file is its own
+                                    // `__enter__`, and its `__exit__` suppresses
+                                    // nothing (codegen's `emit_context_protocol`).
+                                    (Tag::File | Tag::WFile, "__enter__") if args.is_empty() => receiver,
+                                    (Tag::File | Tag::WFile, "__exit__") if args.len() == 3 => Tag::Bool,
                                     _ => {
                                         let builtin = method_result(receiver, name);
                                         // A user method's result, when every
@@ -2158,6 +2178,12 @@ pub fn infer_tags_full_with_symbols(
                         // and is refused at emission.
                         let tag = match builtin {
                             Builtin::Open => open_result_from(func, args.get(1)),
+                            // `abs(v)` on an instance is its `__abs__`, which
+                            // answers whatever it returns.
+                            Builtin::Abs if args.first().is_some_and(|arg| matches!(
+                                values.get(arg).copied(),
+                                Some(Tag::Object) | Some(Tag::Top)
+                            ) && (values.get(arg).copied() == Some(Tag::Object) || symbols.is_class_member("__abs__"))) => Tag::Top,
                             _ => builtin_tag(*builtin),
                         };
                         // A copy holds what it copied. `list(range(n))` is the

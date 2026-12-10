@@ -62,7 +62,11 @@ and [backend setup](../DESIGN.md#numpy).
   with named fields, constructor defaults, tuple equality/hashing, and class identity.
   Ordinary methods, generator methods, static/class methods, and read-only
   properties use native dispatch. `__repr__` and `__bool__` overrides also run
-  natively, including nested rendering and `any`/`all`. Other special methods, class decorators,
+  natively, including nested rendering and `any`/`all`. Operators dispatch to
+  `__neg__`, `__invert__`, `__abs__`, `__lt__`/`__le__`/`__gt__`/`__ge__` (any
+  return value), `__matmul__` and the bitwise dunders as well as the arithmetic
+  ones ([design](../DESIGN.md#operator-protocol-unary-orderings--bitwise-and-abs)).
+  Other special methods, class decorators,
   runtime metadata APIs, and named-tuple subclasses remain unfinished.
   Single-inheritance `threading.local` subclasses use per-thread native storage
   and retain constructor arguments. Native thread creation and locks remain
@@ -97,7 +101,10 @@ and [backend setup](../DESIGN.md#numpy).
   `bytes.decode` with UTF-8's `strict`, `replace` and `ignore` handling,
   matching CPython's error text. Bytes literals (`b"..."`) are bytes, with
   `+`, `*`, indexing, slicing and `in`.
-- **Context managers**: `with` over files opened via `Path.open()`.
+- **Context managers**: `with` over files opened via `Path.open()` and over
+  instances of classes defining `__enter__`/`__exit__`, which run on every exit
+  path; a true `__exit__` answer swallows the exception
+  ([design](../DESIGN.md#context-managers-__enter__-and-__exit__)).
 - **Terminal output**: `sys.stdout`/`sys.stderr` and their original-stream
   aliases, with `write`, `writelines`, `flush`, `fileno`, and `isatty` on POSIX.
   `time.monotonic()` and `time.perf_counter()` use the OS monotonic clock.

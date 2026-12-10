@@ -917,6 +917,7 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "RETURN_GENERATOR"
             | "BEFORE_WITH"
             | "WITH_EXCEPT_START"
+            | "WITH_EXCEPT_EXIT"
             | "PUSH_EXC_INFO"
             | "POP_EXCEPT"
             | "CHECK_EXC_MATCH"
@@ -1327,7 +1328,11 @@ pub fn lower_unit(
             Some(_) => {}
             slot @ None => *slot = Some(entry.depth),
         }
-        entry_callees[index] = Some(Vec::new());
+        // Left for the first edge in: a raise inside `with` hands its
+        // handler the pending `ContextExit` beneath the manager
+        // (`lower_raise`). A handler only ever entered by unwinding starts
+        // with none, which `lower_block`'s fallback supplies.
+        let _ = index;
     }
     let mut lowering = Lowering {
         unit,
@@ -1489,6 +1494,17 @@ fn set_handler(
         ));
     };
     let args = stack[..k].to_vec();
+    // The calls pending beneath the handler's depth go to the handler with
+    // the values (`lower_raise` does the same for an explicit raise).
+    let inherited: Vec<PendingCallee> =
+        lowering.callees.iter().filter(|callee| callee.value_height < k).cloned().collect();
+    match &lowering.entry_callees[target.0 as usize] {
+        Some(existing) if existing != &inherited => {
+            return Err(lowering.refuse(at, "a handler is entered with two different pending calls"));
+        }
+        Some(_) => {}
+        None => lowering.entry_callees[target.0 as usize] = Some(inherited),
+    }
     match &lowering.func.block(block).handler {
         Some(existing) if existing.args != args => {
             Err(lowering.refuse(at, "the values this block hands its handler change mid-block"))
@@ -1721,7 +1737,14 @@ fn lower_raise(
         ));
     };
     let args = lowering.stack[..k].to_vec();
-    lowering.edge(target, &args, Some(instruction))?;
+    // The handler inherits the calls pending beneath its depth -- a `with`
+    // block's `ContextExit` -- and none of those above it, which unwinding
+    // abandons along with their values.
+    let pending = lowering.callees.clone();
+    lowering.callees.retain(|callee| callee.value_height < k);
+    let result = lowering.edge(target, &args, Some(instruction));
+    lowering.callees = pending;
+    result?;
     lowering.func.block_mut(block).term = Terminator::Jump { target, args };
     Ok(())
 }
@@ -2939,6 +2962,16 @@ fn lower_inst(
         }
         "POP_TOP" => {
             lowering.pop(instruction)?;
+            // A `with` whose `__exit__` swallowed the exception pops the
+            // bound `__exit__` -- the manager, in this model -- instead of
+            // calling it, so the `ContextExit` waiting for that call goes too.
+            // Otherwise the path rejoins the normal exit with one pending call
+            // more than it has.
+            if lowering.callees.last().is_some_and(|pending| {
+                pending.callee == Callee::ContextExit && pending.value_height == lowering.stack.len()
+            }) {
+                lowering.callees.pop();
+            }
         }
         // `[.., exc]` becomes `[.., prev, exc]`, preserving outer handlers.
         "PUSH_EXC_INFO" => {
@@ -3025,20 +3058,63 @@ fn lower_inst(
         // `__exit__` followed by `__enter__()`'s result; pyib has no objects
         // with those methods -- only a file, which is its own `__enter__` -- so
         // both slots get the manager itself.
-        "BEFORE_WITH" => {
+        //
+        // In a program where some class defines `__enter__` or `__exit__`, the
+        // manager may be one of its instances, so the bound value is the call
+        // `manager.__enter__()`; codegen answers it for a file with the file
+        // itself (`emit_context_protocol`), so both kinds share one lowering.
+        // The source frontend keeps the manager in a temporary and asks for
+        // the two halves separately (`frontend::stack::WITH_EXIT_ONLY` and
+        // `WITH_ENTER_ONLY`): an exit-only one is the file-era shape, the
+        // manager standing in for its own `__exit__`; an enter-only one is
+        // just the bound value.
+        "BEFORE_WITH" if instruction.arg == Some(WITH_EXIT_ONLY) => {
             let manager = lowering.pop(instruction)?;
             lowering.push_callee(Callee::ContextExit);
             lowering.push(manager);
             lowering.push(manager);
         }
-        // The exception path's `__exit__`: same answer, and it pushes without
-        // consuming the exception triple below it.
+        "BEFORE_WITH" if instruction.arg == Some(WITH_ENTER_ONLY) => {
+            let manager = lowering.pop(instruction)?;
+            let entered = enter_context(lowering, block, manager);
+            lowering.push(entered);
+        }
+        // The source frontend's exception path (`with_items`): the manager on
+        // top of the caught exception, replaced by `__exit__`'s answer, as
+        // `WITH_EXCEPT_START` below leaves it.
+        "WITH_EXCEPT_EXIT" => {
+            let manager = lowering.pop(instruction)?;
+            let exc = *lowering.stack.last().ok_or_else(|| lowering.refuse(Some(instruction),
+                "a `with` exception path with no exception on the stack"))?;
+            let dst = exit_context(lowering, block, manager, exc);
+            lowering.push(dst);
+        }
+        "BEFORE_WITH" => {
+            let manager = lowering.pop(instruction)?;
+            lowering.push_callee(Callee::ContextExit);
+            lowering.push(manager);
+            let entered = enter_context(lowering, block, manager);
+            lowering.push(entered);
+        }
+        // The exception path's `__exit__`: it pushes without consuming the
+        // exception triple below it. For a file it suppresses nothing. For a
+        // class's instance it is `manager.__exit__(type(e), e, None)`, whose
+        // truth the following `POP_JUMP_IF_TRUE` reads to swallow the
+        // exception; the manager is the value `BEFORE_WITH` left, four slots
+        // down beneath the lasti slot, the previous exception and `e`.
         "WITH_EXCEPT_START" => {
-            let dst = lowering.func.new_value();
-            lowering.func.block_mut(block).insts.push(Inst::Const {
-                dst,
-                value: Const::Bool(false),
-            });
+            let depth = lowering.stack.len();
+            let dst = if lowering.symbols.has_context_managers() && depth >= 4 {
+                let (manager, exc) = (lowering.stack[depth - 4], lowering.stack[depth - 1]);
+                exit_context(lowering, block, manager, exc)
+            } else {
+                let dst = lowering.func.new_value();
+                lowering.func.block_mut(block).insts.push(Inst::Const {
+                    dst,
+                    value: Const::Bool(false),
+                });
+                dst
+            };
             lowering.push(dst);
         }
         "LOAD_ASSERTION_ERROR" => {
@@ -4817,6 +4893,64 @@ fn known_sequence_items(
         }
         _ => None,
     }
+}
+
+/// `BEFORE_WITH`'s arguments in the source frontend's `with` lowering
+/// (`frontend::stack::WITH_EXIT_ONLY` / `WITH_ENTER_ONLY`).
+const WITH_EXIT_ONLY: i64 = 1;
+const WITH_ENTER_ONLY: i64 = 2;
+
+/// What `with manager as x:` binds: `manager.__enter__()` in a program with
+/// a context-manager class (codegen answers it for a file with the file), the
+/// manager itself otherwise -- a file being its own `__enter__`.
+fn enter_context(lowering: &mut Lowering<'_>, block: BlockId, manager: ValueId) -> ValueId {
+    if !lowering.symbols.has_context_managers() {
+        return manager;
+    }
+    let entered = lowering.func.new_value();
+    lowering.func.block_mut(block).insts.push(Inst::CallMethod {
+        dst: entered,
+        obj: manager,
+        name: "__enter__".to_owned(),
+        args: Vec::new(),
+        kwnames: Vec::new(),
+        generator: false,
+    });
+    entered
+}
+
+/// `manager.__exit__(type(exc), exc, None)` on a `with` block's exception
+/// path, whose truth decides whether `exc` is swallowed. Without a
+/// context-manager class the manager is a file: its exit is `ContextExit`'s
+/// (closing a write handle), which suppresses nothing.
+fn exit_context(lowering: &mut Lowering<'_>, block: BlockId, manager: ValueId, exc: ValueId) -> ValueId {
+    let dst = lowering.func.new_value();
+    if !lowering.symbols.has_context_managers() {
+        lowering.func.block_mut(block).insts.push(Inst::ContextExit { dst, manager });
+        return dst;
+    }
+    let cls = lowering.func.new_value();
+    let none = lowering.func.new_value();
+    let insts = &mut lowering.func.block_mut(block).insts;
+    insts.push(Inst::CallBuiltin {
+        dst: cls,
+        builtin: Builtin::Type,
+        args: vec![exc],
+        key: None,
+        reverse: None,
+        sep: None,
+        end: None,
+    });
+    insts.push(Inst::Const { dst: none, value: Const::None });
+    insts.push(Inst::CallMethod {
+        dst,
+        obj: manager,
+        name: "__exit__".to_owned(),
+        args: vec![cls, exc, none],
+        kwnames: Vec::new(),
+        generator: false,
+    });
+    dst
 }
 
 /// The text of a value that is a str constant, if it is one.

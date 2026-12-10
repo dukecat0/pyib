@@ -467,6 +467,65 @@ function or closure (the store refuses anything else), so its arm has only
 those two dispatches (`emit_call_function_value`).
 `tests/cases/callable_attribute_dispatch.py`.
 
+#### Operator protocol: unary, orderings, `@`, bitwise and `abs`
+
+An operator whose operand may be an instance asks the instance, as Python
+does, and keeps its old code for every other operand. The question is asked
+of the run-time tag (`ops::emit_instance_dunder`): an operand the lattice
+settled as something else never pays for it, one settled as an instance takes
+only the instance arm, and an unsettled one branches. A program in which no
+class defines the dunder keeps its unsettled operators exactly as they were.
+
+- `-v`, `~v` and `abs(v)` call `__neg__`, `__invert__` and `__abs__`.
+  Before, an instance fell through to the number operation on its row id:
+  `-v` and `abs(v)` gave `v` back.
+- `<`, `<=`, `>`, `>=` call `__lt__` and friends, then the reflected method
+  on the right operand, and the answer is whatever the method returns -- an
+  elementwise array for a tensor wrapper. The lattice types such a result
+  `Top` (`tags.rs`, `Cmp`). Before, `v < 2.5` compared two payloads and
+  answered `True`. The instance arms park their result on the same compare
+  join the untyped-array arm uses (`pending_compare_join`), so the scalar
+  path after them is unchanged.
+- `@`, `&`, `|`, `^`, `<<`, `>>` join `+`'s table of forward and reflected
+  dunders (`operator_dunders`). An operand settled as an instance never
+  reaches the plain operator, which is now unreachable rather than compiled
+  (`'**' needs numbers` used to stop the compile for a branch that cannot
+  run).
+- The instance arm switches on the class id (`emit_instance_dunder_call`):
+  classes that resolve the dunder call it, the rest raise CPython's TypeError,
+  which `except TypeError` catches. The message is a fixed string (CPython
+  names the types).
+- An untyped operand of `-`/`~` in a program with arrays may be an array at
+  run time (`-self.data` inside `__neg__`); it branches to the array kernel
+  instead of negating the array's table id.
+
+`==`/`!=` keep their registered `__eq__` path, which answers a bool, and
+unary `+` is still unsupported. `tests/cases/operator_protocol.py`.
+
+#### Context managers: `__enter__` and `__exit__`
+
+In a program where some class defines `__enter__` or `__exit__`, `with m as
+x:` binds `m.__enter__()`, and `m.__exit__` runs on every way out: with three
+`None`s on a normal exit, `return`, `break` or `continue`, and with
+`(type(e), e, None)` when the body raises, in which case a true answer
+swallows the exception. Lowering emits these as ordinary `CallMethod`s
+(`enter_context`, `exit_context` in `lower.rs`), so analysis sees user code;
+codegen answers them for a file as before (`emit_context_protocol`: a file is
+its own `__enter__`, its exit closes a write handle and suppresses nothing).
+A program with no such class lowers `with` exactly as it did.
+
+The source frontend keeps the manager in a temporary rather than on the
+stack and asks for the halves separately: `BEFORE_WITH 2` enters,
+`BEFORE_WITH 1` is the normal exit, and its exception path is an `except`
+clause whose test is the pseudo-op `WITH_EXCEPT_EXIT` (`with_items` in
+`frontend/stack.rs`). CPython's own `BEFORE_WITH` takes no argument.
+
+Bytecode needed two lowering fixes once the swallowing path became
+reachable (it used to read the constant `False`): a raise hands its handler
+the pending calls beneath the handler's depth (the `with`'s `ContextExit`)
+and only those, and the `POP_TOP` that discards an unused `__exit__` drops
+its pending `ContextExit` too. `tests/cases/context_managers.py`.
+
 #### `del c[k]`, `__setitem__` and `list.sort(key=...)`
 
 `del c[k]` lowers to `c.__delitem__(k)` (`DELETE_SUBSCR` in `lower.rs`; the

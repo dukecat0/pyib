@@ -5,6 +5,129 @@ pub(crate) fn known_tag_of(info: StackValueInfo<'_>) -> Option<u64> {
         .or_else(|| info.runtime.tag().get_zero_extended_constant())
 }
 
+/// Whether an operator on `receiver` has to ask the instance: the operand
+/// could be an instance at all, and either it is settled as one or some class
+/// defines the dunder. An unsettled operand in a program where no class
+/// defines it keeps the operator exactly as it was.
+pub(crate) fn needs_instance_dunder(state: &CompilerState<'_>, receiver: StackValueInfo<'_>, name: &str) -> bool {
+    if !state.uses_objects() { return false; }
+    match known_tag_of(receiver) {
+        Some(TAG_OBJECT) => true,
+        Some(_) => false,
+        None => !state.member_implementations(name, false).is_empty(),
+    }
+}
+
+/// The instance arm of an operator: `receiver.name(*args)` for an instance
+/// whose class resolves `name`, CPython's TypeError (`missing`) for one whose
+/// class does not -- a switch on the class id, so a class without the dunder
+/// raises something `except TypeError` catches instead of reaching the method
+/// call's own "no such method" trap. `None` when every path raised.
+pub(crate) fn emit_instance_dunder_call<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    receiver: StackValueInfo<'ctx>,
+    name: &str,
+    args: &[StackValueInfo<'ctx>],
+    missing: &str,
+) -> Result<Option<RuntimeValue<'ctx>>, String> {
+    let raise = |state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>| -> Result<(), String> {
+        if state.uses_exceptions {
+            emit_raise_builtin(state, unit, instruction, EXC_CODE_TYPE, missing)?;
+        } else {
+            emit_trap(state, &format!("pyib: {missing}"))?;
+        }
+        if !block_has_terminator(state) { state.builder.build_unreachable().map_err(builder_error)?; }
+        Ok(())
+    };
+    let mut implementers: Vec<u64> = state.classes.iter()
+        .filter(|(class, _)| state.resolve_member(class, name, false).is_some())
+        .map(|(_, info)| info.index)
+        .collect();
+    implementers.sort_unstable();
+    implementers.dedup();
+    if implementers.is_empty() {
+        raise(state, unit)?;
+        return Ok(None);
+    }
+    let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
+        .ok_or("no function for an instance dunder")?;
+    let hit_bb = state.context.append_basic_block(function, "dunder_defined");
+    let miss_bb = state.context.append_basic_block(function, "dunder_undefined");
+    let class_id = emit_object_class(state, unit, receiver.runtime)?;
+    let cases: Vec<_> = implementers.iter().map(|index| (state.i32_type.const_int(*index, false), hit_bb)).collect();
+    state.builder.build_switch(class_id, miss_bb, &cases).map_err(builder_error)?;
+    state.builder.position_at_end(miss_bb);
+    raise(state, unit)?;
+    state.builder.position_at_end(hit_bb);
+    push_value_info(state, unit, receiver)?;
+    emit_method_call(state, unit, instruction, name, args, None, None)?;
+    if block_has_terminator(state) { return Ok(None); }
+    Ok(Some(pop_value(state, unit)?))
+}
+
+/// `receiver.name(*args)` when the receiver is an instance at run time,
+/// `otherwise` when it is not: the operator protocol for the one-receiver
+/// dunders (`-x`, `~x`, `abs(x)`, `x[i, j]`, `x[a:b]`, `x < y`).
+///
+/// The instance arm is the ordinary method call, so the class's own
+/// `__neg__` runs, inherited ones included. An instance whose program defines
+/// no such dunder raises CPython's TypeError (`missing`) rather than applying
+/// the number operation to its row id -- which is what `-v` used to do,
+/// silently giving `v` back. A receiver settled as an instance takes only the
+/// instance arm; one settled as anything else never reaches here
+/// (`needs_instance_dunder`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_instance_dunder<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    receiver: StackValueInfo<'ctx>,
+    name: &str,
+    args: &[StackValueInfo<'ctx>],
+    missing: &str,
+    otherwise: impl FnOnce(&mut CompilerState<'ctx>, &mut UnitState<'ctx>) -> Result<RuntimeValue<'ctx>, String>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
+        .ok_or("no function for an instance dunder")?;
+    let payload = entry_alloca(state, state.f64_type, "dunder_payload")?;
+    let tag = entry_alloca(state, state.i32_type, "dunder_tag")?;
+    let object_bb = state.context.append_basic_block(function, "dunder_instance");
+    let done_bb = state.context.append_basic_block(function, "dunder_done");
+    let settled = known_tag_of(receiver) == Some(TAG_OBJECT);
+    let other_bb = if settled {
+        state.builder.build_unconditional_branch(object_bb).map_err(builder_error)?;
+        None
+    } else {
+        let other_bb = state.context.append_basic_block(function, "dunder_other");
+        let is_object = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+            receiver.runtime.tag(), tag_const(state, TAG_OBJECT), "dunder_is_instance").map_err(builder_error)?;
+        state.builder.build_conditional_branch(is_object, object_bb, other_bb).map_err(builder_error)?;
+        Some(other_bb)
+    };
+    let store = |state: &mut CompilerState<'ctx>, value: RuntimeValue<'ctx>| -> Result<(), String> {
+        if block_has_terminator(state) { return Ok(()); }
+        state.builder.build_store(payload, value.payload()).map_err(builder_error)?;
+        state.builder.build_store(tag, value.tag()).map_err(builder_error)?;
+        state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
+        Ok(())
+    };
+    state.builder.position_at_end(object_bb);
+    if let Some(value) = emit_instance_dunder_call(state, unit, instruction, receiver, name, args, missing)? {
+        store(state, value)?;
+    }
+    if let Some(other_bb) = other_bb {
+        state.builder.position_at_end(other_bb);
+        let value = otherwise(state, unit)?;
+        store(state, value)?;
+    }
+    state.builder.position_at_end(done_bb);
+    let value = state.builder.build_load(state.f64_type, payload, "dunder_result").map_err(builder_error)?.into_float_value();
+    let kind = state.builder.build_load(state.i32_type, tag, "dunder_result_tag").map_err(builder_error)?.into_int_value();
+    Ok(RuntimeValue::new(value, kind))
+}
+
 /// `+` when neither operand's tag is known until runtime: concatenate if
 /// either side is a string, concatenate lists if either side is a list,
 /// otherwise add. Mirrors the compile-time split above.
@@ -726,7 +849,7 @@ fn emit_numeric_result_tag<'ctx>(
 /// The dunder pair an operator dispatches to on an instance: the forward name
 /// and the reflected one.
 ///
-/// Only the arithmetic operators. Comparison dunders are a different mechanism
+/// The arithmetic, matrix and bitwise operators. Comparison dunders are a different mechanism
 /// -- `__eq__` is reached from `pyib_deep_equal` as well as from a call site,
 /// so it is registered with the runtime rather than emitted here -- and the
 /// in-place forms (`__iadd__`) are deliberately absent: without one Python
@@ -741,6 +864,12 @@ fn operator_dunders(symbol: &str) -> Option<(&'static str, &'static str)> {
         "//" => ("__floordiv__", "__rfloordiv__"),
         "%" => ("__mod__", "__rmod__"),
         "**" => ("__pow__", "__rpow__"),
+        "@" => ("__matmul__", "__rmatmul__"),
+        "&" => ("__and__", "__rand__"),
+        "|" => ("__or__", "__ror__"),
+        "^" => ("__xor__", "__rxor__"),
+        "<<" => ("__lshift__", "__rlshift__"),
+        ">>" => ("__rshift__", "__rrshift__"),
         _ => return None,
     })
 }
@@ -1295,6 +1424,16 @@ fn emit_operator_dunder<'ctx>(
     // included: `-` between two sets is a difference whether or not the program
     // also has a class with a `__sub__`.
     state.builder.position_at_end(plain_bb);
+    // An operand settled as an instance never gets here -- one of the arms
+    // above took it -- and the plain operator would refuse it at compile time
+    // (`'**' needs numbers`) for a branch that cannot run.
+    if known_tag_of(lhs) == Some(TAG_OBJECT) || known_tag_of(rhs) == Some(TAG_OBJECT) {
+        state.builder.build_unreachable().map_err(builder_error)?;
+        state.builder.position_at_end(after_bb);
+        let value = state.builder.build_load(state.f64_type, value_ptr, "op_dunder_result").map_err(builder_error)?.into_float_value();
+        let tag = state.builder.build_load(state.i32_type, tag_ptr, "op_dunder_result_tag").map_err(builder_error)?.into_int_value();
+        return push_value(state, unit, RuntimeValue::new(value, tag));
+    }
     emit_binary_op_or_set(state, unit, instruction, symbol, lhs, rhs)?;
     let plain = pop_value(state, unit)?;
     state
@@ -3245,4 +3384,16 @@ pub(crate) fn push_numeric<'ctx>(
     tag: u64,
 ) -> Result<(), String> {
     push_value(state, unit, RuntimeValue::new(value, tag_const(state, tag)))
+}
+
+/// The TypeError an ordering raises when an instance's class defines no
+/// method for it. CPython names both types; the message is a fixed string here
+/// because it has to be interned at compile time.
+pub(crate) fn ordering_refusal(symbol: &str) -> &'static str {
+    match symbol {
+        "<" => "'<' not supported between these operands",
+        "<=" => "'<=' not supported between these operands",
+        ">" => "'>' not supported between these operands",
+        _ => "'>=' not supported between these operands",
+    }
 }

@@ -254,6 +254,14 @@ impl Symbols {
         self.class_members.contains("__setattr__")
     }
 
+    /// Whether some class is a context manager. Then `with m:` calls
+    /// `m.__enter__()` and `m.__exit__(...)` as Python does (see `BEFORE_WITH`
+    /// in lowering); without one the only manager is a file, which needs
+    /// neither call.
+    pub fn has_context_managers(&self) -> bool {
+        self.class_members.contains("__enter__") || self.class_members.contains("__exit__")
+    }
+
     pub fn with_properties(mut self, names: HashSet<String>) -> Self {
         self.property_names = names;
         self
