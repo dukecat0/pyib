@@ -187,6 +187,40 @@ fn keywords(kwnames: &[String]) -> Option<&[String]> {
     }
 }
 
+/// `manager.__enter__()` / `manager.__exit__(type, value, tb)` as `with`
+/// lowers them in a program with a context-manager class (`BEFORE_WITH`).
+fn is_context_call(name: &str, argc: usize, kwargc: usize) -> bool {
+    kwargc == 0 && ((name == "__enter__" && argc == 0) || (name == "__exit__" && argc == 3))
+}
+
+/// The context-manager protocol on a receiver that may be an instance or a
+/// file. An instance calls its class's method -- `__enter__`'s result is what
+/// `as` binds, `__exit__`'s truth says whether an exception is swallowed. A
+/// file is its own `__enter__`, and its exception-path `__exit__` suppresses
+/// nothing; its normal exit (closing a write handle) stays `ContextExit`'s.
+fn emit_context_protocol<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    scratch: &mut UnitState<'ctx>,
+    name: &str,
+    receiver: StackValueInfo<'ctx>,
+    args: &[StackValueInfo<'ctx>],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let file = |state: &mut CompilerState<'ctx>, _: &mut UnitState<'ctx>| -> Result<RuntimeValue<'ctx>, String> {
+        if name == "__enter__" { return Ok(receiver.runtime); }
+        // A write handle closes on the way out, as `ContextExit` closes it.
+        if receiver.known_tag == Some(TAG_WFILE) {
+            state.builder.build_call(state.rt.get("pyib_file_close"), &[receiver.runtime.payload().into()], "")
+                .map_err(builder_error)?;
+        }
+        Ok(RuntimeValue::new(state.f64_type.const_float(0.0), tag_const(state, TAG_BOOL)))
+    };
+    if !needs_instance_dunder(state, receiver, name) {
+        return file(state, scratch);
+    }
+    emit_instance_dunder(state, scratch, &placeholder_instruction("BEFORE_WITH", 0), receiver, name, args,
+        "object does not support the context manager protocol", file)
+}
+
 /// A synthetic instruction for the emitter helpers that take one only to build
 /// an error message. Nothing reads its operands.
 /// `obj.__setattr__(name, value)` -- an attribute store lowered through the
@@ -1793,7 +1827,10 @@ fn can_emit(
                     // Both file tags: a read file's `__exit__` has nothing to
                     // release, a write file's closes the handle, and `with` is
                     // the one place the two are treated alike.
-                    if !matches!(
+                    let instance = matches!(tags.tag(*manager),
+                        ir::tags::Tag::Object | ir::tags::Tag::Top | ir::tags::Tag::Bottom)
+                        && !state.member_implementations("__exit__", false).is_empty();
+                    if !instance && !matches!(
                         tags.tag(*manager),
                         ir::tags::Tag::File | ir::tags::Tag::WFile
                     ) {
@@ -1834,6 +1871,14 @@ ir::Inst::GetIter { iterable, .. } => {
 }
                 ir::Inst::CallMethod { name, args, kwnames, .. }
                     if is_attribute_store_call(name, args.len(), kwnames.len()) => {}
+                ir::Inst::CallMethod { obj, name, args, kwnames, .. }
+                    if is_context_call(name, args.len(), kwnames.len()) && tags.tag(*obj) != ir::tags::Tag::Object => {
+                    if !matches!(tags.tag(*obj), ir::tags::Tag::File | ir::tags::Tag::WFile
+                        | ir::tags::Tag::Top | ir::tags::Tag::Bottom)
+                    {
+                        return Err(format!("`with` on a {:?}, which has no {name}", tags.tag(*obj)));
+                    }
+                }
                 ir::Inst::CallMethod { obj, name, args, kwnames, .. } => {
                     if matches!(tags.tag(*obj), ir::tags::Tag::Tuple | ir::tags::Tag::Top | ir::tags::Tag::Bottom)
                         && ((matches!(name.as_str(), "count" | "index") && has_namedtuple_field(state, name))
@@ -5849,6 +5894,70 @@ fn emit_inst<'ctx>(
         ir::Inst::Cmp { dst, op, lhs: lhs_id, rhs: rhs_id } => {
             let lhs = lookup(values, *lhs_id, &func.name)?;
             let rhs = lookup(values, *rhs_id, &func.name)?;
+            // `a < b` with an instance on either side is `a.__lt__(b)`, then
+            // `b.__gt__(a)`: Python's rich comparison, whose answer is whatever
+            // the method returns (an elementwise tensor, say), not a bool. The
+            // instance arms park their result on the compare join the array
+            // arm below also uses; the rest of this arm is the non-instance
+            // path, unchanged. The lattice types such a result `Top`.
+            if let Some((name, reflected)) = match op {
+                ir::CmpOp::Lt => Some(("__lt__", "__gt__")),
+                ir::CmpOp::Le => Some(("__le__", "__ge__")),
+                ir::CmpOp::Gt => Some(("__gt__", "__lt__")),
+                ir::CmpOp::Ge => Some(("__ge__", "__le__")),
+                _ => None,
+            } {
+                let l = tagged_by(lhs, tags, *lhs_id);
+                let r = tagged_by(rhs, tags, *rhs_id);
+                let mut arms = Vec::new();
+                if needs_instance_dunder(state, l, name) { arms.push((l, name, r)); }
+                if needs_instance_dunder(state, r, reflected) { arms.push((r, reflected, l)); }
+                if !arms.is_empty() && tags.tag(*dst) == ir::tags::Tag::Top && state.pending_compare_join.is_none() {
+                    let instruction = placeholder_instruction("COMPARE_OP", 0);
+                    let function = state.builder.get_insert_block().and_then(|b| b.get_parent())
+                        .ok_or("comparison outside a function")?;
+                    let payload = entry_alloca(state, state.f64_type, "cmp_dunder_payload")?;
+                    let tag = entry_alloca(state, state.i32_type, "cmp_dunder_tag")?;
+                    let join = state.context.append_basic_block(function, "cmp_dunder_join");
+                    let missing = ordering_refusal(op.symbol());
+                    let mut settled = false;
+                    for (receiver, method, other) in arms {
+                        let hit = state.context.append_basic_block(function, "cmp_dunder_instance");
+                        let next = state.context.append_basic_block(function, "cmp_dunder_next");
+                        if receiver.known_tag == Some(TAG_OBJECT) {
+                            settled = true;
+                            state.builder.build_unconditional_branch(hit).map_err(builder_error)?;
+                        } else {
+                            let is_object = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+                                receiver.runtime.tag(), tag_const(state, TAG_OBJECT), "cmp_is_instance").map_err(builder_error)?;
+                            state.builder.build_conditional_branch(is_object, hit, next).map_err(builder_error)?;
+                        }
+                        state.builder.position_at_end(hit);
+                        if let Some(value) = emit_instance_dunder_call(state, scratch, &instruction, receiver,
+                            method, &[other], missing)?
+                        {
+                            state.builder.build_store(payload, value.payload()).map_err(builder_error)?;
+                            state.builder.build_store(tag, value.tag()).map_err(builder_error)?;
+                            state.builder.build_unconditional_branch(join).map_err(builder_error)?;
+                        }
+                        state.builder.position_at_end(next);
+                        if settled { break; }
+                    }
+                    if settled {
+                        // Every path took an instance arm: no plain comparison
+                        // to emit, and none that would compile on an instance.
+                        state.builder.build_unreachable().map_err(builder_error)?;
+                        state.builder.position_at_end(join);
+                        let value = state.builder.build_load(state.f64_type, payload, "cmp_dunder_result")
+                            .map_err(builder_error)?.into_float_value();
+                        let kind = state.builder.build_load(state.i32_type, tag, "cmp_dunder_result_tag")
+                            .map_err(builder_error)?.into_int_value();
+                        values.insert(*dst, RuntimeValue::new(value, kind));
+                        return Ok(());
+                    }
+                    state.pending_compare_join = Some((join, payload, tag));
+                }
+            }
             // An ordering or equality against an array is elementwise, and its
             // result is an *array of bools* rather than a bool. Taken before
             // anything is pushed, like the set arm in `Bin` above: the scalar
@@ -5910,7 +6019,7 @@ fn emit_inst<'ctx>(
                     .map_err(builder_error)?;
                 state.builder.build_conditional_branch(either, array_bb, ok_bb).map_err(builder_error)?;
                 state.builder.position_at_end(array_bb);
-                if tags.tag(*dst) == ir::tags::Tag::Top && state.pending_compare_join.is_none() {
+                if tags.tag(*dst) == ir::tags::Tag::Top {
                     let code = match op {
                         ir::CmpOp::Eq => 6,
                         ir::CmpOp::Ne => 7,
@@ -5950,11 +6059,18 @@ fn emit_inst<'ctx>(
                     emit_negative_status_raise(state, scratch, &instruction, status, message_slot, "TypeError")?;
                     let result = RuntimeValue::new(id, tag_const(state, TAG_ARRAY));
                     region.track(state, *dst, result)?;
-                    let payload = entry_alloca(state, state.f64_type, "untyped_cmp_payload")?;
-                    let tag = entry_alloca(state, state.i32_type, "untyped_cmp_tag")?;
+                    // An instance arm above may already have opened the join;
+                    // this arm parks its answer in the same slots.
+                    let (join, payload, tag) = match state.pending_compare_join {
+                        Some(pending) => pending,
+                        None => (
+                            state.context.append_basic_block(function, "untyped_cmp_join"),
+                            entry_alloca(state, state.f64_type, "untyped_cmp_payload")?,
+                            entry_alloca(state, state.i32_type, "untyped_cmp_tag")?,
+                        ),
+                    };
                     state.builder.build_store(payload, result.payload()).map_err(builder_error)?;
                     state.builder.build_store(tag, result.tag()).map_err(builder_error)?;
-                    let join = state.context.append_basic_block(function, "untyped_cmp_join");
                     state.builder.build_unconditional_branch(join).map_err(builder_error)?;
                     state.pending_compare_join = Some((join, payload, tag));
                 } else {
@@ -6520,6 +6636,50 @@ fn emit_inst<'ctx>(
                 return Ok(());
             }
             let operand = lookup(values, *val, &func.name)?;
+            // `-v` and `~v` on an instance are its `__neg__` / `__invert__`.
+            if let Some((name, opname)) = match op {
+                ir::UnOp::Neg => Some(("__neg__", "UNARY_NEGATIVE")),
+                ir::UnOp::Invert => Some(("__invert__", "UNARY_INVERT")),
+                ir::UnOp::Not => None,
+            } {
+                let info = tagged_by(operand, tags, *val);
+                let dunder = needs_instance_dunder(state, info, name);
+                let arrays = state.uses_arrays() && info.known_tag.is_none();
+                if dunder || arrays {
+                    let missing = if *op == ir::UnOp::Neg { "bad operand type for unary -" } else { "bad operand type for unary ~" };
+                    let negate = *op == ir::UnOp::Neg;
+                    if !negate { refuse_bigint(state, operand, "bitwise inversion")?; }
+                    let fallback = |state: &mut CompilerState<'ctx>, scratch: &mut UnitState<'ctx>| {
+                            let scalar = |state: &mut CompilerState<'ctx>, _: &mut UnitState<'ctx>| {
+                                if negate { return emit_scalar_neg(state, operand); }
+                                let negated = state.builder.build_float_neg(operand.payload(), "ir_invert_neg").map_err(builder_error)?;
+                                let result = state.builder.build_float_sub(negated, state.f64_type.const_float(1.0), "ir_invert")
+                                    .map_err(builder_error)?;
+                                Ok(RuntimeValue::new(result, tag_const(state, TAG_INT)))
+                            };
+                            if !arrays { return scalar(state, scratch); }
+                            // An untyped operand in a program with arrays may be
+                            // one: `-self.data` inside `__neg__`.
+                            let is_array = emit_tag_in(state, operand.tag(), &[TAG_ARRAY])?;
+                            emit_branch_value(state, scratch, is_array, |state, _| {
+                                if !negate { return super::numpy_builtins::emit_array_invert(state, operand); }
+                                let id = state.builder.build_call(state.rt.get("pyib_array_unary"),
+                                    &[operand.payload().into(), state.i32_type.const_zero().into()], "array_negative")
+                                    .map_err(builder_error)?.try_as_basic_value().basic()
+                                    .ok_or("array negative returned void")?.into_float_value();
+                                Ok(RuntimeValue::new(id, tag_const(state, TAG_ARRAY)))
+                            }, scalar)
+                        };
+                    let result = if dunder {
+                        emit_instance_dunder(state, scratch, &placeholder_instruction(opname, 0),
+                            info, name, &[], missing, fallback)?
+                    } else {
+                        fallback(state, scratch)?
+                    };
+                    values.insert(*dst, result);
+                    return Ok(());
+                }
+            }
             if tags.tag(*val) == ir::tags::Tag::Array {
                 if *op == ir::UnOp::Invert {
                     let result = super::numpy_builtins::emit_array_invert(state, operand)?;
@@ -7185,6 +7345,16 @@ fn emit_inst<'ctx>(
         // `generator` is the lattice's business rather than this one's: the
         // emitters below already build a generator when the callee is one, and
         // the tag comes back on the value.
+        ir::Inst::CallMethod { dst, obj, name, args, kwnames, .. }
+            if is_context_call(name, args.len(), kwnames.len()) && tags.tag(*obj) != ir::tags::Tag::Object =>
+        {
+            let receiver = tagged_by(lookup(values, *obj, &func.name)?, tags, *obj);
+            let bound = args.iter()
+                .map(|arg| lookup(values, *arg, &func.name).map(|value| tagged_by(value, tags, *arg)))
+                .collect::<Result<Vec<_>, _>>()?;
+            let result = emit_context_protocol(state, scratch, name, receiver, &bound)?;
+            values.insert(*dst, result);
+        }
         ir::Inst::CallMethod { dst, obj, name, args, kwnames, .. }
             if is_attribute_store_call(name, args.len(), kwnames.len()) =>
         {
@@ -8700,63 +8870,72 @@ fn emit_inst<'ctx>(
                     RuntimeValue::new(id, tag_const(state, TAG_COMPLEX))
                 }
                 ir::Builtin::Abs => {
-                    let operand = super::ops::emit_capi_scalar_operand(state, bound[0])?;
-                    refuse_bigint(state, operand.runtime, "abs()")?;
-                    // `abs(z)` is the magnitude -- a plain number, hypot of the
-                    // two parts.
-                    let scalar = if known_tag_of(tags.tag(args[0])) == Some(TAG_COMPLEX) {
-                        let id = state
-                            .builder
-                            .build_call(
-                                state.rt.get("pyib_complex_abs"),
-                                &[bound[0].runtime.payload().into()],
-                                "complex_abs",
+                    // `abs(v)` on an instance is its `__abs__`.
+                    let plain = |state: &mut CompilerState<'ctx>, _: &mut UnitState<'ctx>| -> Result<RuntimeValue<'ctx>, String> {
+                        let operand = super::ops::emit_capi_scalar_operand(state, bound[0])?;
+                        refuse_bigint(state, operand.runtime, "abs()")?;
+                        // `abs(z)` is the magnitude -- a plain number, hypot of the
+                        // two parts.
+                        let scalar = if known_tag_of(tags.tag(args[0])) == Some(TAG_COMPLEX) {
+                            let id = state
+                                .builder
+                                .build_call(
+                                    state.rt.get("pyib_complex_abs"),
+                                    &[bound[0].runtime.payload().into()],
+                                    "complex_abs",
+                                )
+                                .map_err(builder_error)?
+                                .try_as_basic_value()
+                                .basic()
+                                .ok_or_else(|| "pyib_complex_abs returned void".to_owned())?
+                                .into_float_value();
+                            RuntimeValue::new(id, tag_const(state, TAG_FLOAT))
+                        } else {
+                            let kind = match known_tag_of(tags.tag(args[0])) {
+                                Some(TAG_INT) | Some(TAG_BOOL) => tag_const(state, TAG_INT),
+                                Some(TAG_FLOAT) => tag_const(state, TAG_FLOAT),
+                                _ => operand.runtime.tag(),
+                            };
+                            let value = operand.runtime.payload();
+                            let neg = state
+                                .builder
+                                .build_float_neg(value, "ir_abs_neg")
+                                .map_err(builder_error)?;
+                            let is_negative = state
+                                .builder
+                                .build_float_compare(
+                                    FloatPredicate::OLT,
+                                    value,
+                                    state.f64_type.const_float(0.0),
+                                    "ir_abs_is_negative",
+                                )
+                                .map_err(builder_error)?;
+                            RuntimeValue::new(
+                                state
+                                .builder
+                                .build_select(is_negative, neg, value, "ir_abs")
+                                .map_err(builder_error)?
+                                .into_float_value(),
+                                kind,
                             )
-                            .map_err(builder_error)?
-                            .try_as_basic_value()
-                            .basic()
-                            .ok_or_else(|| "pyib_complex_abs returned void".to_owned())?
-                            .into_float_value();
-                        RuntimeValue::new(id, tag_const(state, TAG_FLOAT))
-                    } else {
-                        let kind = match known_tag_of(tags.tag(args[0])) {
-                            Some(TAG_INT) | Some(TAG_BOOL) => tag_const(state, TAG_INT),
-                            Some(TAG_FLOAT) => tag_const(state, TAG_FLOAT),
-                            _ => operand.runtime.tag(),
                         };
-                        let value = operand.runtime.payload();
-                        let neg = state
-                            .builder
-                            .build_float_neg(value, "ir_abs_neg")
-                            .map_err(builder_error)?;
-                        let is_negative = state
-                            .builder
-                            .build_float_compare(
-                                FloatPredicate::OLT,
-                                value,
-                                state.f64_type.const_float(0.0),
-                                "ir_abs_is_negative",
-                            )
-                            .map_err(builder_error)?;
-                        RuntimeValue::new(
-                            state
-                            .builder
-                            .build_select(is_negative, neg, value, "ir_abs")
-                            .map_err(builder_error)?
-                            .into_float_value(),
-                            kind,
-                        )
+                        // An array argument is elementwise `np.absolute`. Without
+                        // this the scalar select above read the array's table id
+                        // as a number and handed the array back unchanged.
+                        let arg_tag = tags.tag(args[0]);
+                        Ok(if state.uses_arrays() && matches!(arg_tag, ir::tags::Tag::Array
+                            | ir::tags::Tag::Top | ir::tags::Tag::Bottom)
+                        {
+                            emit_array_abs(state, bound[0].runtime, scalar, arg_tag == ir::tags::Tag::Array)?
+                        } else {
+                            scalar
+                        })
                     };
-                    // An array argument is elementwise `np.absolute`. Without
-                    // this the scalar select above read the array's table id
-                    // as a number and handed the array back unchanged.
-                    let arg_tag = tags.tag(args[0]);
-                    if state.uses_arrays() && matches!(arg_tag, ir::tags::Tag::Array
-                        | ir::tags::Tag::Top | ir::tags::Tag::Bottom)
-                    {
-                        emit_array_abs(state, bound[0].runtime, scalar, arg_tag == ir::tags::Tag::Array)?
+                    if needs_instance_dunder(state, bound[0], "__abs__") {
+                        emit_instance_dunder(state, scratch, &placeholder_instruction("CALL", 0), bound[0],
+                            "__abs__", &[], "bad operand type for abs()", plain)?
                     } else {
-                        scalar
+                        plain(state, scratch)?
                     }
                 }
                 // `sorted(xs)`: a fresh sorted copy. `pyib_sorted` in
@@ -9713,6 +9892,18 @@ fn emit_inst<'ctx>(
         }
         ir::Inst::ContextExit { dst, manager } => {
             let value = lookup(values, *manager, &func.name)?;
+            // Leaving the block normally: `manager.__exit__(None, None, None)`
+            // for a class's instance; a file's own exit below otherwise.
+            if matches!(tags.tag(*manager), ir::tags::Tag::Object | ir::tags::Tag::Top | ir::tags::Tag::Bottom)
+                && !state.member_implementations("__exit__", false).is_empty()
+            {
+                let none = StackValueInfo { runtime: none_value(state), known_tag: Some(TAG_NONE),
+                    known_string_id: None, known_argparser_id: None, known_global_name: None };
+                let result = emit_context_protocol(state, scratch, "__exit__",
+                    tagged_by(value, tags, *manager), &[none, none, none])?;
+                values.insert(*dst, result);
+                return Ok(());
+            }
             // A read file's `__exit__` has nothing to do -- the contents were
             // slurped at `open` and no descriptor survived the call. A write
             // file's holds a live handle, and closing it is the whole reason

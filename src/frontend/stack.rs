@@ -20,6 +20,13 @@ use std::path::Path;
 
 type Result<T> = std::result::Result<T, Diagnostic>;
 
+/// `BEFORE_WITH`'s argument in this frontend's own `with` lowering, which
+/// keeps the manager in a temporary instead of on the stack: one instruction
+/// for entering and one for each exit. CPython's `BEFORE_WITH` takes no
+/// argument, so neither value can be mistaken for it (`ir::lower`).
+pub const WITH_EXIT_ONLY: usize = 1;
+pub const WITH_ENTER_ONLY: usize = 2;
+
 pub fn load(path: &Path) -> Result<Loaded> {
     let mut units = Vec::new();
     let mut visited = HashSet::new();
@@ -1874,9 +1881,13 @@ impl<'a> Emitter<'a> {
         }
         Ok(())
     }
+    /// `manager.__exit__(None, None, None)` on the way out of a `with` block,
+    /// normally or through `return`/`break`. `BEFORE_WITH 1` is this
+    /// frontend's exit-only form: the manager stands in for the bound
+    /// `__exit__`, and the lowering never calls `__enter__` for it.
     fn context_exit(&mut self, manager: &str) {
         self.load_name(manager);
-        self.op("BEFORE_WITH");
+        self.number("BEFORE_WITH", WITH_EXIT_ONLY);
         self.op("POP_TOP");
         for _ in 0..3 {
             self.constant(Value::Null);
@@ -1906,25 +1917,56 @@ impl<'a> Emitter<'a> {
         let manager = self.temporary();
         self.store_name(&manager);
         let depth = self.operand_depth();
+        // `__enter__` runs whether or not anything is bound (`BEFORE_WITH 2`,
+        // the enter-only form; a file is its own).
+        self.load_name(&manager);
+        self.number("BEFORE_WITH", WITH_ENTER_ONLY);
+        match &item.optional_vars {
+            Some(target) => self.store(target)?,
+            None => self.op("POP_TOP"),
+        }
         self.cleanups.push(Cleanup::With(manager.clone()));
         let protected = self.region_start();
         self.op("NOP");
-        if let Some(target) = &item.optional_vars {
-            self.load_name(&manager);
-            self.store(target)?;
-        }
         self.with_loops.push(self.loops.len());
         self.with_items(items, index + 1, body)?;
         self.with_loops.pop();
         self.region_leave(protected);
         self.cleanups.pop();
         self.context_exit(&manager);
-        let done = self.jump("JUMP_FORWARD");
+        let mut exits = vec![self.jump("JUMP_FORWARD")];
+        // The exception path is an `except` clause whose test is
+        // `manager.__exit__(type(e), e, None)`: a true answer swallows the
+        // exception (`POP_EXCEPT` and on past the block), a false one
+        // re-raises it -- the shape `try_stmt` builds, so the handler state
+        // is restored the same way.
         let target = self.unit.instructions.len();
-        self.context_exit(&manager);
-        self.number("RERAISE", 0);
         self.region_finish(protected, target, depth, false);
-        self.patch(done);
+        self.op("PUSH_EXC_INFO");
+        self.handlers += 1;
+        self.cleanups.push(Cleanup::Handler);
+        let handler_region = self.region_start();
+        self.load_name(&manager);
+        self.op("WITH_EXCEPT_EXIT");
+        let reraise = self.jump("POP_JUMP_IF_FALSE");
+        self.op("POP_TOP");
+        self.region_close(handler_region);
+        self.op("POP_EXCEPT");
+        exits.push(self.jump("JUMP_FORWARD"));
+        self.patch(reraise);
+        self.regions[handler_region].start = Some(self.unit.instructions.len());
+        self.number("RERAISE", 0);
+        self.region_leave(handler_region);
+        self.cleanups.pop();
+        self.handlers -= 1;
+        let cleanup = self.unit.instructions.len();
+        self.number("COPY", 3);
+        self.op("POP_EXCEPT");
+        self.number("RERAISE", 1);
+        self.region_finish(handler_region, cleanup, depth + 1, true);
+        for exit in exits {
+            self.patch(exit);
+        }
         Ok(())
     }
 
