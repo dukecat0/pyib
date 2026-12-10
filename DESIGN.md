@@ -556,6 +556,45 @@ To make an omitted step reach `__getitem__` as None rather than 1, the
 lowerer now emits a None for it inside an index tuple. The array indexer reads
 None as "omitted" for every bound. `tests/cases/dynamic_subscript_keys.py`.
 
+#### Wrapper classes over ndarrays
+
+A class that wraps an ndarray in `self.data` and mirrors its API, as
+`examples/torch_subset` does for tensors, reuses ndarray names on purpose.
+Inside the class `self.data` is untyped, so these points decide at run time:
+
+- **Attributes.** `self.data.shape` where some class also defines `shape`
+  branches on the receiver's tag (`untyped_array_attribute`): an array arm
+  reads the ndarray attribute, the other arm the property or field.
+- **Methods.** `self.data.sum(axis=1)` where a class also defines `sum`
+  (`untyped_array_collision`) emits an array arm through `emit_array_method`
+  and the instance arm through the usual method dispatch, merged through
+  `pending_compare_join`. An arm whose arguments can't bind compiles to a
+  run-time TypeError rather than refusing the program, since only one arm
+  runs. The tag fold starts from the array method's result, so the join is
+  not narrowed to whatever the class method returns.
+- **Rich `==` and `!=`.** `Cmp` with Eq/Ne tries `__eq__`/`__ne__` on an
+  instance operand before the identity fallback. When some definition of
+  that name returns something other than a bool, the result tag is Top, so
+  `mask == 0` can be a bool ndarray that `np.where` then uses.
+- **`@`.** An untyped `@` with no class defining `__matmul__`/`__rmatmul__`
+  still traps; with one, a miss on both sides raises
+  `TypeError: unsupported operand type(s) for @`.
+- **`np.arange` bounds of unknown type** choose int64 or float64 at run time
+  from the argument tags, as NumPy does.
+- **`mod.Class()(x)`.** A method-form load of a module member no longer pops
+  the unresolved-callee marker, so calling the new instance resolves.
+
+Calling through a value whose type the compiler can't see (`self.fc(x)` when
+`__getattr__` or `__setattr__` hides attribute types) dispatches over field
+slots, `__getattr__` and methods installed at run time. Each of those arms
+used to emit its own unknown-callee call. They now store the callable in a
+slot and branch to one shared call block per site
+(`emit_runtime_method_call`), which cut a three-call `forward` from 570,000
+lines of IR to under 50,000 and the torch-subset MLP's JIT compile from 58 s
+to about 10 s. The remaining cost is that dispatch inlined at each site;
+outlining it per call shape is the next step.
+`tests/cases/wrapper_name_collisions.py`, `tests/torch_subset_compare.py`.
+
 #### `del c[k]`, `__setitem__` and `list.sort(key=...)`
 
 `del c[k]` lowers to `c.__delitem__(k)` (`DELETE_SUBSCR` in `lower.rs`; the

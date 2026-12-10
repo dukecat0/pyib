@@ -14,6 +14,10 @@ Run commands from the repository root. Build the compiler first with
   GPT-2, read straight from the Hub's safetensors file and run natively, matching
   transformers' `GPT2LMHeadModel`. `python3.12 tests/gpt2_compare.py` checks it
   on a synthetic checkpoint with no download.
+- [minitorch: a PyTorch subset](torch_subset/README.md): `torch`, `nn` and
+  `functional` in plain Python over NumPy, with an MLP and a small GPT written
+  against it, compiled natively and checked against CPython by
+  `tests/torch_subset_compare.py`.
 - `tk_hello.py`: small Tk example, requiring a working desktop display and
   native Tcl/Tk support in the compiler build.
 - `tk_widgets_window.py`: interactive widget window with the same prerequisites.
