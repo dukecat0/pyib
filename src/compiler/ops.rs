@@ -32,7 +32,45 @@ pub(crate) fn emit_instance_dunder_call<'ctx>(
     args: &[StackValueInfo<'ctx>],
     missing: &str,
 ) -> Result<Option<RuntimeValue<'ctx>>, String> {
+    emit_instance_dunder_dispatch(state, unit, instruction, receiver, name, args, DunderMiss::Raise(missing))
+}
+
+/// The same, where a class without the dunder is not an error but has a
+/// default of its own -- `==` falls back to identity -- which `miss` emits.
+pub(crate) fn emit_instance_dunder_call_or<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    receiver: StackValueInfo<'ctx>,
+    name: &str,
+    args: &[StackValueInfo<'ctx>],
+    miss: inkwell::basic_block::BasicBlock<'ctx>,
+) -> Result<Option<RuntimeValue<'ctx>>, String> {
+    emit_instance_dunder_dispatch(state, unit, instruction, receiver, name, args, DunderMiss::Branch(miss))
+}
+
+enum DunderMiss<'a, 'ctx> {
+    Raise(&'a str),
+    Branch(inkwell::basic_block::BasicBlock<'ctx>),
+}
+
+fn emit_instance_dunder_dispatch<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    receiver: StackValueInfo<'ctx>,
+    name: &str,
+    args: &[StackValueInfo<'ctx>],
+    missing: DunderMiss<'_, 'ctx>,
+) -> Result<Option<RuntimeValue<'ctx>>, String> {
     let raise = |state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>| -> Result<(), String> {
+        let missing = match missing {
+            DunderMiss::Branch(block) => {
+                state.builder.build_unconditional_branch(block).map_err(builder_error)?;
+                return Ok(());
+            }
+            DunderMiss::Raise(message) => message,
+        };
         if state.uses_exceptions {
             emit_raise_builtin(state, unit, instruction, EXC_CODE_TYPE, missing)?;
         } else {
@@ -89,6 +127,37 @@ pub(crate) fn emit_instance_dunder<'ctx>(
     missing: &str,
     otherwise: impl FnOnce(&mut CompilerState<'ctx>, &mut UnitState<'ctx>) -> Result<RuntimeValue<'ctx>, String>,
 ) -> Result<RuntimeValue<'ctx>, String> {
+    emit_instance_dunder_with(state, unit, instruction, receiver, name, args, missing, false, otherwise)
+}
+
+/// The same, where an instance whose class does not define the dunder takes
+/// `otherwise` too instead of raising: `b[1:3]` on a `list` subclass with no
+/// `__getitem__` of its own is its base's slice.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_instance_dunder_or_base<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    receiver: StackValueInfo<'ctx>,
+    name: &str,
+    args: &[StackValueInfo<'ctx>],
+    otherwise: impl FnOnce(&mut CompilerState<'ctx>, &mut UnitState<'ctx>) -> Result<RuntimeValue<'ctx>, String>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    emit_instance_dunder_with(state, unit, instruction, receiver, name, args, "", true, otherwise)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_instance_dunder_with<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    receiver: StackValueInfo<'ctx>,
+    name: &str,
+    args: &[StackValueInfo<'ctx>],
+    missing: &str,
+    fall_through: bool,
+    otherwise: impl FnOnce(&mut CompilerState<'ctx>, &mut UnitState<'ctx>) -> Result<RuntimeValue<'ctx>, String>,
+) -> Result<RuntimeValue<'ctx>, String> {
     let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
         .ok_or("no function for an instance dunder")?;
     let payload = entry_alloca(state, state.f64_type, "dunder_payload")?;
@@ -96,7 +165,10 @@ pub(crate) fn emit_instance_dunder<'ctx>(
     let object_bb = state.context.append_basic_block(function, "dunder_instance");
     let done_bb = state.context.append_basic_block(function, "dunder_done");
     let settled = known_tag_of(receiver) == Some(TAG_OBJECT);
-    let other_bb = if settled {
+    let other_bb = if settled && fall_through {
+        state.builder.build_unconditional_branch(object_bb).map_err(builder_error)?;
+        Some(state.context.append_basic_block(function, "dunder_other"))
+    } else if settled {
         state.builder.build_unconditional_branch(object_bb).map_err(builder_error)?;
         None
     } else {
@@ -114,7 +186,11 @@ pub(crate) fn emit_instance_dunder<'ctx>(
         Ok(())
     };
     state.builder.position_at_end(object_bb);
-    if let Some(value) = emit_instance_dunder_call(state, unit, instruction, receiver, name, args, missing)? {
+    let value = match (fall_through, other_bb) {
+        (true, Some(other_bb)) => emit_instance_dunder_call_or(state, unit, instruction, receiver, name, args, other_bb)?,
+        _ => emit_instance_dunder_call(state, unit, instruction, receiver, name, args, missing)?,
+    };
+    if let Some(value) = value {
         store(state, value)?;
     }
     if let Some(other_bb) = other_bb {
@@ -1542,6 +1618,28 @@ fn emit_tuple_repeat<'ctx>(
     Ok(RuntimeValue::new(value, tag_const(state, TAG_TUPLE)))
 }
 
+/// CPython's TypeError for `@` on two numbers, then a fresh block for the
+/// emitter to finish its (unreachable) result in.
+fn emit_matmul_refusal<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+) -> Result<inkwell::values::FloatValue<'ctx>, String> {
+    if state.uses_exceptions {
+        emit_raise_builtin(state, unit, instruction, EXC_CODE_TYPE, "unsupported operand type(s) for @")?;
+    } else {
+        emit_trap(state, "pyib: unsupported operand type(s) for @")?;
+    }
+    if !block_has_terminator(state) {
+        state.builder.build_unreachable().map_err(builder_error)?;
+    }
+    let function = state.builder.get_insert_block().and_then(|b| b.get_parent())
+        .ok_or("'@' outside a function")?;
+    let after = state.context.append_basic_block(function, "matmul_refused");
+    state.builder.position_at_end(after);
+    Ok(state.f64_type.const_zero())
+}
+
 fn emit_binary_op_settled<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
@@ -1712,6 +1810,9 @@ fn emit_binary_op_settled<'ctx>(
             }
             "<<" | "<<=" | ">>" | ">>=" =>
                 emit_shift_value(state, unit, instruction, symbol, lhs.runtime, rhs.runtime)?,
+            // `@` reaches the number path only for an operand that turned out
+            // to be neither an array nor an instance answering it.
+            "@" | "@=" => emit_matmul_refusal(state, unit, instruction)?,
             _ => return Err(format!("binary operator '{symbol}' is not supported")),
         };
         return push_numeric(state, unit, out, tag);
@@ -2120,6 +2221,9 @@ fn emit_binary_op_settled<'ctx>(
         }
         "<<" | "<<=" | ">>" | ">>=" =>
             emit_shift_value(state, unit, instruction, symbol, lhs.runtime, rhs.runtime)?,
+        // `@` reaches the number path only for an operand that turned out
+        // to be neither an array nor an instance answering it.
+        "@" | "@=" => emit_matmul_refusal(state, unit, instruction)?,
         _ => return Err(format!("binary operator '{symbol}' is not supported")),
     };
     // The operands' tags never settled, so neither does the result's: `a + b`

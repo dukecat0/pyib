@@ -570,6 +570,28 @@ fn ambiguous_builtin_member(state: &CompilerState<'_>, name: &str) -> Option<ir:
     .map(|(tag, _)| tag)
 }
 
+/// Whether an attribute read on an unsettled receiver has to ask the runtime
+/// tag whether it is an ndarray: arrays are in use, the name is one of an
+/// array's attributes, and no other builtin kind claims it.
+fn untyped_array_attribute(state: &CompilerState<'_>, tag: ir::tags::Tag, name: &str) -> bool {
+    matches!(tag, ir::tags::Tag::Top | ir::tags::Tag::Bottom)
+        && state.uses_arrays()
+        && ir::builtins::attribute_of(ir::tags::Tag::Array, name).is_some()
+        && ambiguous_builtin_member(state, name).is_none()
+}
+
+/// Whether a method call on an unsettled receiver names both an ndarray
+/// method and a user class's method -- the shape of a wrapper class, whose
+/// `sum` calls `self.data.sum`. `untyped_array_method` leaves these to the
+/// instance dispatch, which on its own would send the ndarray there too.
+fn untyped_array_collision(state: &CompilerState<'_>, tag: ir::tags::Tag, name: &str) -> bool {
+    matches!(tag, ir::tags::Tag::Top | ir::tags::Tag::Bottom)
+        && state.uses_arrays()
+        && state.uses_objects()
+        && state.is_method_name(name)
+        && ir::builtins::has_method(ir::tags::Tag::Array, name)
+}
+
 /// Whether `emit_dynamic_load_attr` has an arm for this receiver type.
 ///
 /// It branches Path against instance and traps on anything else, so an
@@ -3874,11 +3896,13 @@ pub(crate) fn emit_func_from_ir<'ctx>(
                     }
                     state.builder.position_at_end(join);
                 }
-                if let ir::Inst::Cmp { dst, .. } | ir::Inst::GetAttr { dst, .. } = inst {
-                    let scalar = lookup(&values, *dst, &func.name)?;
-                    state.builder.build_store(payload, scalar.payload()).map_err(builder_error)?;
-                    state.builder.build_store(tag, scalar.tag()).map_err(builder_error)?;
-                    state.builder.build_unconditional_branch(join).map_err(builder_error)?;
+                if let ir::Inst::Cmp { dst, .. } | ir::Inst::GetAttr { dst, .. } | ir::Inst::CallMethod { dst, .. } = inst {
+                    if !block_has_terminator(state) {
+                        let scalar = lookup(&values, *dst, &func.name)?;
+                        state.builder.build_store(payload, scalar.payload()).map_err(builder_error)?;
+                        state.builder.build_store(tag, scalar.tag()).map_err(builder_error)?;
+                        state.builder.build_unconditional_branch(join).map_err(builder_error)?;
+                    }
                     state.builder.position_at_end(join);
                     let payload = state.builder.build_load(state.f64_type, payload, "untyped_cmp_merged")
                         .map_err(builder_error)?.into_float_value();
@@ -5257,8 +5281,18 @@ fn emit_inst<'ctx>(
             }
             if state.is_property_name(name) {
                 let instruction = placeholder_instruction("LOAD_ATTR", 0);
-                emit_property_load(state, scratch, &instruction, name, receiver)?;
-                let result = pop_value(state, scratch)?;
+                let property = |state: &mut CompilerState<'ctx>, scratch: &mut UnitState<'ctx>| {
+                    emit_property_load(state, scratch, &instruction, name, receiver)?;
+                    pop_value(state, scratch)
+                };
+                // `self.data.shape` in a class that defines its own `shape`
+                // property: the untyped receiver may be the ndarray it wraps,
+                // which answers from its own metadata.
+                let result = if untyped_array_attribute(state, tags.tag(*obj), name) {
+                    emit_untyped_array_attribute(state, scratch, name, receiver, property)?
+                } else {
+                    property(state, scratch)?
+                };
                 values.insert(*dst, result);
                 return Ok(());
             }
@@ -5411,12 +5445,10 @@ fn emit_inst<'ctx>(
             // with a runtime tag test, so use that -- it pushes, like
             // `emit_property_load` above. `can_emit` has already refused the
             // receivers it has no arm for.
-            if matches!(tags.tag(*obj), ir::tags::Tag::Top | ir::tags::Tag::Bottom)
-                && state.uses_arrays()
-                && ir::builtins::attribute_of(ir::tags::Tag::Array, name).is_some()
-                && ambiguous_builtin_member(state, name).is_none()
-            {
-                let result = emit_untyped_array_attribute(state, scratch, name, receiver)?;
+            if untyped_array_attribute(state, tags.tag(*obj), name) {
+                let result = emit_untyped_array_attribute(state, scratch, name, receiver, |state, scratch| {
+                    emit_object_load_attr(state, scratch, name, receiver)
+                })?;
                 values.insert(*dst, result);
                 return Ok(());
             }
@@ -5771,7 +5803,12 @@ fn emit_inst<'ctx>(
                 state.builder.position_at_end(scalar_bb);
                 // `@` has no scalar form at all, so the other arm is an error
                 // in Python too; there is no generic path to join.
-                if op.symbol() == "@" {
+                // Unless an instance may answer it: `Tensor.__matmul__`
+                // takes the instance arm of the generic path below.
+                let instance_matmul = state.uses_objects()
+                    && (!state.member_implementations("__matmul__", false).is_empty()
+                        || !state.member_implementations("__rmatmul__", false).is_empty());
+                if op.symbol() == "@" && !instance_matmul {
                     emit_trap(state, "pyib: '@' needs array operands")?;
                     state.builder.position_at_end(merge_bb);
                     region.track(state, *dst, result)?;
@@ -5900,11 +5937,19 @@ fn emit_inst<'ctx>(
             // instance arms park their result on the compare join the array
             // arm below also uses; the rest of this arm is the non-instance
             // path, unchanged. The lattice types such a result `Top`.
+            // `==` and `!=` likewise, where some class's `__eq__`/`__ne__`
+            // answers something other than a bool (the lattice says so by
+            // typing the result `Top`); a class without one keeps identity,
+            // so a miss falls through to the plain comparison instead of
+            // raising.
+            let equality = matches!(op, ir::CmpOp::Eq | ir::CmpOp::Ne);
             if let Some((name, reflected)) = match op {
                 ir::CmpOp::Lt => Some(("__lt__", "__gt__")),
                 ir::CmpOp::Le => Some(("__le__", "__ge__")),
                 ir::CmpOp::Gt => Some(("__gt__", "__lt__")),
                 ir::CmpOp::Ge => Some(("__ge__", "__le__")),
+                ir::CmpOp::Eq => Some(("__eq__", "__eq__")),
+                ir::CmpOp::Ne => Some(("__ne__", "__ne__")),
                 _ => None,
             } {
                 let l = tagged_by(lhs, tags, *lhs_id);
@@ -5933,9 +5978,17 @@ fn emit_inst<'ctx>(
                             state.builder.build_conditional_branch(is_object, hit, next).map_err(builder_error)?;
                         }
                         state.builder.position_at_end(hit);
-                        if let Some(value) = emit_instance_dunder_call(state, scratch, &instruction, receiver,
-                            method, &[other], missing)?
-                        {
+                        let value = if equality {
+                            // Settled or not, a class without the dunder
+                            // continues to the next arm.
+                            settled = false;
+                            emit_instance_dunder_call_or(state, scratch, &instruction, receiver,
+                                method, &[other], next)?
+                        } else {
+                            emit_instance_dunder_call(state, scratch, &instruction, receiver,
+                                method, &[other], missing)?
+                        };
+                        if let Some(value) = value {
                             state.builder.build_store(payload, value.payload()).map_err(builder_error)?;
                             state.builder.build_store(tag, value.tag()).map_err(builder_error)?;
                             state.builder.build_unconditional_branch(join).map_err(builder_error)?;
@@ -7368,6 +7421,61 @@ fn emit_inst<'ctx>(
         }
         ir::Inst::CallMethod { dst, obj, name, args, kwnames, .. } => {
             let mut receiver = lookup(values, *obj, &func.name)?;
+            // `self.data.sum(axis=1)` in a class that defines its own `sum`:
+            // the untyped receiver may be the ndarray it wraps. An array takes
+            // the array method on a side arm that joins after this
+            // instruction; everything else continues to the instance dispatch
+            // below, which raises a TypeError where no class's method can take
+            // these arguments instead of refusing the compile.
+            if untyped_array_collision(state, tags.tag(*obj), name) && state.pending_compare_join.is_none() {
+                let instruction = placeholder_instruction("CALL", 0);
+                let bound = args.iter()
+                    .map(|arg| lookup(values, *arg, &func.name).map(|value| tagged_by(value, tags, *arg)))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let function = state.builder.get_insert_block().and_then(|b| b.get_parent())
+                    .ok_or("method call outside a function")?;
+                let payload = entry_alloca(state, state.f64_type, "collision_payload")?;
+                let tag = entry_alloca(state, state.i32_type, "collision_tag")?;
+                let array_bb = state.context.append_basic_block(function, "collision_array");
+                let rest_bb = state.context.append_basic_block(function, "collision_instance");
+                let join = state.context.append_basic_block(function, "collision_join");
+                let is_array = emit_tag_in(state, receiver.tag(), &[TAG_ARRAY])?;
+                state.builder.build_conditional_branch(is_array, array_bb, rest_bb).map_err(builder_error)?;
+                state.builder.position_at_end(array_bb);
+                push_value(state, scratch, RuntimeValue::new(receiver.payload(), tag_const(state, TAG_ARRAY)))?;
+                // An array method that cannot take this call's arguments --
+                // `self.var(dim, keepdim, unbiased)` on the wrapper -- is
+                // refused by its emitter before it builds anything; on this
+                // side arm that is CPython's TypeError at run time, not a
+                // refused program.
+                if emit_array_method(state, scratch, &instruction, name, bound, kwnames).is_err() {
+                    if !block_has_terminator(state) {
+                        if state.uses_exceptions {
+                            emit_raise_builtin(state, scratch, &instruction, EXC_CODE_TYPE,
+                                "method cannot bind these arguments")?;
+                        } else {
+                            emit_trap(state, "pyib: method cannot bind these arguments")?;
+                        }
+                    }
+                } else if !block_has_terminator(state) {
+                    let result = pop_value(state, scratch)?;
+                    state.builder.build_store(payload, result.payload()).map_err(builder_error)?;
+                    state.builder.build_store(tag, result.tag()).map_err(builder_error)?;
+                    state.builder.build_unconditional_branch(join).map_err(builder_error)?;
+                }
+                state.pending_compare_join = Some((join, payload, tag));
+                state.builder.position_at_end(rest_bb);
+                if !crate::compiler::objects::any_class_binds(state, name, args.len(), kwnames) {
+                    if state.uses_exceptions {
+                        emit_raise_builtin(state, scratch, &instruction, EXC_CODE_TYPE,
+                            "method cannot bind these arguments")?;
+                    } else {
+                        emit_trap(state, "pyib: method cannot bind these arguments")?;
+                    }
+                    values.insert(*dst, none_value(state));
+                    return Ok(());
+                }
+            }
             // `dict.fromkeys(iterable, value=None)` on the `dict` class itself.
             if name == "fromkeys" && kwnames.is_empty() && (1..=2).contains(&args.len())
                 && class_ref_name(func, *obj).as_deref() == Some("$builtins:dict")
@@ -9752,14 +9860,11 @@ fn emit_inst<'ctx>(
                     (step_value, *step_none),
                 ])?;
                 let key = tagged(key);
-                crate::compiler::ops::emit_instance_dunder(state, scratch, &instruction, receiver,
-                    "__getitem__", &[key], "object is not subscriptable", |state, scratch| {
-                        if lattice == ir::tags::Tag::Object {
-                            state.builder.build_unreachable().map_err(builder_error)?;
-                            return Ok(source);
-                        }
-                        sequence_slice(state, scratch)
-                    })?
+                // A class without `__getitem__` -- a `list` subclass -- is
+                // sliced as its base, which the sequence path's protocol arm
+                // does for an instance.
+                crate::compiler::ops::emit_instance_dunder_or_base(state, scratch, &instruction, receiver,
+                    "__getitem__", &[key], sequence_slice)?
             } else {
                 sequence_slice(state, scratch)?
             };

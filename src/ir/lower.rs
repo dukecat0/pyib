@@ -695,8 +695,16 @@ fn lower_module_member(
     // `print(os.getenv("HOME"))` refused for an indirect call it does not have.
     // A member that is only a *value* leaves the marker alone -- the call it
     // heads is genuinely indirect, and that is what the refusal is for.
+    //
+    // Only for a plain attribute load. A method-form load (`LOAD_METHOD`, or
+    // `LOAD_ATTR` with bit 0 set) supplies its own NULL slot, so a marker
+    // under it belongs to an enclosing call: `nn.ReLU()(x)` is
+    // `PUSH_NULL; LOAD nn; LOAD_METHOD ReLU; CALL 0; LOAD x; CALL 1`, and
+    // taking the marker there left the outer call without its callee.
+    let method_form = instruction.opname == "LOAD_METHOD"
+        || instruction.arg.is_some_and(|arg| arg & 1 == 1);
     let take_marker = |lowering: &mut Lowering<'_>| {
-        if lowering.last_callee() == Some(&Callee::Unresolved) {
+        if !method_form && lowering.last_callee() == Some(&Callee::Unresolved) {
             lowering.callees.pop();
         }
     };

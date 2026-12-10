@@ -3054,6 +3054,18 @@ pub(crate) fn emit_property_modify<'ctx>(
 /// `obj.m(args...)`. The receiver's class is only known at runtime, so this
 /// emits a chain of class-id comparisons over exactly those classes that define
 /// `m`. A receiver whose class defines no such method falls through to a trap.
+/// Whether some class's `name` can bind a call with `argc` positional
+/// arguments and these keyword names -- the filter `emit_method_call` applies
+/// before it dispatches, asked ahead of time.
+pub(crate) fn any_class_binds(state: &CompilerState<'_>, name: &str, argc: usize, kw_names: &[String]) -> bool {
+    let Ok(binding) = state.member_binding(name) else { return true };
+    let argc = argc + usize::from(binding != MemberBinding::Static);
+    let kw_names = (!kw_names.is_empty()).then_some(kw_names);
+    state.member_implementations(name, false).iter().any(|(_, qualname)| {
+        state.function_method_decorators.contains_key(qualname) || call_binds(state, qualname, argc, kw_names)
+    })
+}
+
 pub(crate) fn emit_method_call<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
