@@ -669,8 +669,42 @@ pub fn attr_seed(units: &[(String, Func)], symbols: &Symbols) -> AttrTags {
     let mut refused: HashSet<String> = HashSet::new();
     let mut stored: HashSet<String> = HashSet::new();
     for (_, func) in units {
+        let literal = |value: &ValueId| func.blocks.iter().flat_map(|block| &block.insts).find_map(|inst| match inst {
+            Inst::Const { dst, value: Const::Str(text) } if dst == value => Some(text.clone()),
+            _ => None,
+        });
         for block in &func.blocks {
             for inst in &block.insts {
+                // A store whose attribute name is only known at run time can
+                // write any attribute with any value, so no store-site join
+                // is an answer for any name: the whole map is given up.
+                // `setattr(obj, name, v)` with a variable name, `object.
+                // __setattr__` with one, and `super().__setattr__`, which
+                // reaches either a raw by-name store or some override.
+                let runtime_named = match inst {
+                    Inst::CallBuiltin { builtin: Builtin::SetAttr, .. } => true,
+                    Inst::CallSuper { name, .. } => name == "__setattr__",
+                    Inst::CallMethod { name, args, .. } if name == super::lower::OBJECT_SETATTR => {
+                        args.first().and_then(literal).is_none()
+                    }
+                    // `obj.x = v` through the `__setattr__` protocol (see
+                    // `lower_attribute_store`). A receiver whose class does not
+                    // override it gets the raw write of `x`, which no `SetAttr`
+                    // records, so the join cannot claim `x`.
+                    Inst::CallMethod { name, args, .. } if name == "__setattr__" => {
+                        match args.first().and_then(literal) {
+                            Some(attribute) => {
+                                refused.insert(attribute);
+                                false
+                            }
+                            None => true,
+                        }
+                    }
+                    _ => false,
+                };
+                if runtime_named {
+                    return AttrTags::default();
+                }
                 let Inst::SetAttr { name, .. } = inst else {
                     continue;
                 };

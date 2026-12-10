@@ -416,6 +416,57 @@ slot. A literal name (`getattr(obj, "x")`) lowers to an ordinary attribute
 access, so properties, methods and class attributes resolve as `obj.x` does. An
 attribute miss raises AttributeError, where it used to exit silently.
 
+#### Attribute protocol: `__setattr__` and `__getattr__`
+
+`obj.x = v` is `type(obj).__setattr__(obj, "x", v)`. pyib keeps that
+definition and makes it cheap with what it knows at compile time, the whole
+class table:
+
+- In a program where no class overrides `__setattr__`, every store is
+  `object.__setattr__`'s raw slot write, the `SetAttr` IR instruction, with
+  the fast path and the store-site type facts it always had.
+- Once some class overrides it, lowering turns each store (and `setattr` with
+  a literal name) into the call `obj.__setattr__("x", v)`
+  (`lower_attribute_store`). Being an ordinary `CallMethod` is the point:
+  escape, effect and tag analysis see user code that may run, as for any
+  method call, without each learning that a store might. Codegen
+  (`emit_attribute_store_protocol`) switches once on the receiver's class id:
+  classes whose MRO resolves an override call it, every other class gets the
+  raw write, and a function receiver still writes its attribute table.
+- `object.__setattr__(obj, name, v)`, and `super().__setattr__(name, v)` in a
+  class none of whose bases overrides it, are the raw store: `SetAttr` for a
+  literal name, `obj.$pyib$object_setattr(name, v)` (the runtime's by-name
+  store) otherwise. `object` is accepted only in that spelling; `object()` and
+  other uses are still refused.
+- A store by a name known only at run time (`setattr(o, name, v)`,
+  `object.__setattr__` or `super().__setattr__` with a variable) can write
+  any attribute with any value, so `attr_seed` drops every store-site attribute
+  fact in such a program. Stores through the protocol drop the facts of the
+  names they write.
+- A method call that finds neither a slot value nor a method (`self.fc(x)`
+  where `__setattr__` filed `fc` in a registry dict) looks the attribute up
+  through `$dict` and `__getattr__` and calls the result, as Python's
+  `getattr(obj, "fc")(x)` does.
+- `getattr`/`hasattr` with a run-time name call `__getattr__` when the
+  runtime's lookup misses on an instance of a class defining it. An
+  AttributeError from the override means "absent" for `hasattr` and for
+  `getattr` with a default; any other exception propagates.
+- `__getattribute__` and `__delattr__` are refused by name.
+
+`tests/cases/setattr_override.py`, `module_attribute_protocol.py` (a
+torch.nn.Module-shaped program) and `runtime_named_attribute_types.py`.
+
+#### Speculative dispatch arms raise, they do not refuse
+
+A call through a value of unknown type emits one arm per kind of callable the
+value could be. An arm the run time may never take must not fail the
+compile: when no class's `__call__` can bind the call's arguments, the
+instance arm raises TypeError, as CPython would if the value turned out to be
+such an instance. A method installed on a class at run time can only be a
+function or closure (the store refuses anything else), so its arm has only
+those two dispatches (`emit_call_function_value`).
+`tests/cases/callable_attribute_dispatch.py`.
+
 #### `del c[k]`, `__setitem__` and `list.sort(key=...)`
 
 `del c[k]` lowers to `c.__delitem__(k)` (`DELETE_SUBSCR` in `lower.rs`; the
@@ -2797,6 +2848,15 @@ then library breadth and measured performance.
   event-loop collection only with all suspended callback state rooted.
 - Investigate real-display Tk growth against matching CPython/Tcl/Tk versions.
   The recorded WSLg 75.6 B/widget is not explained by a passing headless ratchet.
+- `hasattr`/`getattr` with a run-time name answer `False`/miss for the
+  attributes and methods of builtin values: `hasattr(3, "real")` and
+  `getattr("s", "upper", None)` disagree with CPython. `runtime/protocol.c`
+  looks only at instances.
+- Narrow what the `__setattr__` protocol costs: a program with one override
+  routes every attribute store through the class-id switch and gives up the
+  store-site type facts of every name it stores, and one run-time-named store
+  gives up all of them. Receiver class sets (`self` in a method of a class no
+  subclass of which overrides it) would keep both for the plain classes.
 - Resolve attribute/method dispatch when attribute types disagree between
   classes. Builtin/class name collisions must use receiver facts or runtime tags;
   see `tests/cases/attribute_types.py`.

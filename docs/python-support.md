@@ -52,6 +52,12 @@ and [backend setup](../DESIGN.md#numpy).
   exact-tuple constructor identity, and shared empty constructor/literal results.
   Module-level class decorators receive native class values and bind their
   returned values at runtime. Dynamic bases and runtime class mutation remain unfinished.
+  `__setattr__` overrides run for every attribute store and `setattr()`, with
+  `object.__setattr__` and `super().__setattr__` as the raw store; `__getattr__`
+  answers misses, including method calls and run-time-named `getattr`/`hasattr`.
+  Instances whose class defines `__call__` are callable from attributes
+  (`self.fc(x)`). `__getattribute__` and `__delattr__` are refused
+  ([design](../DESIGN.md#attribute-protocol-__setattr__-and-__getattr__)).
   Plain `typing.NamedTuple` declarations use immutable native tuple storage,
   with named fields, constructor defaults, tuple equality/hashing, and class identity.
   Ordinary methods, generator methods, static/class methods, and read-only

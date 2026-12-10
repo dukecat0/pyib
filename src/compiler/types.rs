@@ -775,6 +775,10 @@ pub(crate) struct CompilerState<'ctx> {
     /// Attribute storage id per object id -- a row in `pyib_slot_values`.
     pub(crate) object_attrs_ptr: PointerValue<'ctx>,
     pub(crate) uses_exceptions: bool,
+    /// While set, `emit_propagation_check` emits nothing: the caller inspects
+    /// the exception state itself right after the call it wraps
+    /// (`emit_lookup_with_getattr`, which catches AttributeError).
+    pub(crate) defer_propagation: bool,
     /// The program imports `collections`: a dict miss asks the row's kind
     /// (`runtime/collections.c`) before raising KeyError.
     pub(crate) uses_collections: bool,

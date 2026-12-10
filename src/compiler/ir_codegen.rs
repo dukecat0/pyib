@@ -189,6 +189,317 @@ fn keywords(kwnames: &[String]) -> Option<&[String]> {
 
 /// A synthetic instruction for the emitter helpers that take one only to build
 /// an error message. Nothing reads its operands.
+/// `obj.__setattr__(name, value)` -- an attribute store lowered through the
+/// protocol (`lower_attribute_store`) or written out -- or the raw by-name
+/// store `object.__setattr__` lowers to.
+fn is_attribute_store_call(name: &str, argc: usize, kwargc: usize) -> bool {
+    kwargc == 0 && argc == 2 && (name == "__setattr__" || name == ir::lower::OBJECT_SETATTR)
+}
+
+/// `super().__setattr__(name, value)` in a class none of whose bases
+/// overrides it: `object.__setattr__`, the raw store.
+fn raw_super_setattr(state: &CompilerState<'_>, func: &ir::Func, name: &str, argc: usize, kwargc: usize) -> bool {
+    if name != "__setattr__" || argc != 2 || kwargc != 0 {
+        return false;
+    }
+    let Some(class) = func.name.rsplit_once('.').map(|(class, _)| class) else { return false };
+    let Some(info) = state.classes.get(class) else { return false };
+    !info.bases.iter().any(|base| state.resolve_member(base, "__setattr__", false).is_some())
+}
+
+/// The string constant `value` was defined as, if it was one.
+fn const_str_of(func: &ir::Func, value: ir::ValueId) -> Option<String> {
+    func.blocks.iter().flat_map(|block| &block.insts).find_map(|inst| match inst {
+        ir::Inst::Const { dst, value: ir::Const::Str(text) } if *dst == value => Some(text.clone()),
+        _ => None,
+    })
+}
+
+/// `type(receiver).__setattr__(receiver, key, value)`.
+///
+/// A receiver whose class overrides `__setattr__` -- in its own body or by
+/// inheritance -- calls the override; anything else gets
+/// `object.__setattr__`'s raw write. Which classes override it is fixed at
+/// compile time, so the run-time question is one class-id switch, and a
+/// program in which none does never reaches here: `lower_attribute_store`
+/// keeps its stores plain `SetAttr`s. `hook` is false for the raw store itself
+/// (`object.__setattr__`, or `super().__setattr__` reaching it).
+#[allow(clippy::too_many_arguments)]
+fn emit_attribute_store_protocol<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    receiver_tag: ir::tags::Tag,
+    receiver: RuntimeValue<'ctx>,
+    literal: Option<&str>,
+    key: RuntimeValue<'ctx>,
+    value: RuntimeValue<'ctx>,
+    hook: bool,
+) -> Result<(), String> {
+    let mut hooked: Vec<u64> = match hook {
+        true => state.classes.iter()
+            .filter(|(class, _)| state.resolve_member(class, "__setattr__", false).is_some())
+            .map(|(_, info)| info.index)
+            .collect(),
+        false => Vec::new(),
+    };
+    hooked.sort_unstable();
+    let may_be_instance = matches!(receiver_tag, ir::tags::Tag::Object | ir::tags::Tag::Top | ir::tags::Tag::Bottom);
+    if hooked.is_empty() || !may_be_instance {
+        return emit_raw_attribute_store(state, unit, receiver_tag, receiver, literal, key, value);
+    }
+    let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
+        .ok_or("attribute store outside a function")?;
+    let check_bb = state.context.append_basic_block(function, "setattr_class");
+    let hook_bb = state.context.append_basic_block(function, "setattr_override");
+    let raw_bb = state.context.append_basic_block(function, "setattr_raw");
+    let after_bb = state.context.append_basic_block(function, "setattr_done");
+    let is_object = state.builder.build_int_compare(inkwell::IntPredicate::EQ, receiver.tag(),
+        tag_const(state, TAG_OBJECT), "setattr_is_instance").map_err(builder_error)?;
+    state.builder.build_conditional_branch(is_object, check_bb, raw_bb).map_err(builder_error)?;
+    state.builder.position_at_end(check_bb);
+    let class_id = emit_object_class(state, unit, receiver)?;
+    let cases: Vec<_> = hooked.iter().map(|index| (state.i32_type.const_int(*index, false), hook_bb)).collect();
+    state.builder.build_switch(class_id, raw_bb, &cases).map_err(builder_error)?;
+
+    state.builder.position_at_end(hook_bb);
+    let instruction = placeholder_instruction("CALL", 0);
+    let key_info = StackValueInfo { runtime: key, known_tag: None, known_string_id: None,
+        known_argparser_id: None, known_global_name: None };
+    let value_info = StackValueInfo { runtime: value, known_tag: None, known_string_id: None,
+        known_argparser_id: None, known_global_name: None };
+    push_value(state, unit, receiver)?;
+    emit_method_call(state, unit, &instruction, "__setattr__", &[key_info, value_info], None, None)?;
+    let _result = pop_value(state, unit)?;
+    emit_propagation_check(state, unit, &instruction)?;
+    if !block_has_terminator(state) {
+        state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+    }
+
+    state.builder.position_at_end(raw_bb);
+    emit_raw_attribute_store(state, unit, ir::tags::Tag::Top, receiver, literal, key, value)?;
+    if !block_has_terminator(state) {
+        state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+    }
+    state.builder.position_at_end(after_bb);
+    Ok(())
+}
+
+/// `object.__setattr__(receiver, key, value)`: a literal name writes the slot
+/// (or the function-attribute table) the way a plain `SetAttr` does; a name
+/// known only at run time goes to the runtime's by-name store.
+fn emit_raw_attribute_store<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    receiver_tag: ir::tags::Tag,
+    receiver: RuntimeValue<'ctx>,
+    literal: Option<&str>,
+    key: RuntimeValue<'ctx>,
+    value: RuntimeValue<'ctx>,
+) -> Result<(), String> {
+    let Some(name) = literal else {
+        emit_attribute_call(state, unit, "pyib_object_setattr", &[
+            receiver.payload().into(), receiver.tag().into(), key.payload().into(), key.tag().into(),
+            value.payload().into(), value.tag().into(),
+        ])?;
+        return Ok(());
+    };
+    let function_store = |state: &mut CompilerState<'ctx>| -> Result<(), String> {
+        let name_value = emit_static_str(state, name)?;
+        state.builder.build_call(state.rt.get("pyib_function_attr_set"), &[
+            receiver.payload().into(), receiver.tag().into(), name_value.into(),
+            value.payload().into(), value.tag().into(),
+        ], "").map_err(builder_error)?;
+        Ok(())
+    };
+    let instance_store = |state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>| -> Result<(), String> {
+        push_value(state, unit, value)?;
+        push_value(state, unit, receiver)?;
+        let mut instruction = placeholder_instruction("STORE_ATTR", 0);
+        instruction.argval = JsonValue::String(name.to_owned());
+        emit_store_attr(state, unit, &instruction)
+    };
+    match receiver_tag {
+        ir::tags::Tag::Function | ir::tags::Tag::Closure => function_store(state),
+        ir::tags::Tag::Top | ir::tags::Tag::Bottom if !state.function_indices.is_empty() => {
+            let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
+                .ok_or("attribute store outside a function")?;
+            let function_bb = state.context.append_basic_block(function, "raw_store_function");
+            let instance_bb = state.context.append_basic_block(function, "raw_store_instance");
+            let after_bb = state.context.append_basic_block(function, "raw_store_done");
+            let is_function = emit_tag_in(state, receiver.tag(), &[TAG_FUNCTION, TAG_CLOSURE])?;
+            state.builder.build_conditional_branch(is_function, function_bb, instance_bb).map_err(builder_error)?;
+            state.builder.position_at_end(function_bb);
+            function_store(state)?;
+            state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+            state.builder.position_at_end(instance_bb);
+            instance_store(state, unit)?;
+            if !block_has_terminator(state) {
+                state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+            }
+            state.builder.position_at_end(after_bb);
+            Ok(())
+        }
+        _ => instance_store(state, unit),
+    }
+}
+
+fn has_getattr_override(state: &CompilerState<'_>) -> bool {
+    !state.member_implementations("__getattr__", false).is_empty()
+}
+
+/// What `getattr`/`hasattr` with a run-time name answer when neither the
+/// instance nor its class has the attribute and `__getattr__` did not supply it.
+#[derive(Clone, Copy)]
+enum AttributeMiss<'ctx> {
+    /// `getattr(obj, name)`: the AttributeError stands.
+    Raise,
+    /// `getattr(obj, name, default)`.
+    Default(RuntimeValue<'ctx>),
+    /// `hasattr(obj, name)`, which answers with a bool throughout.
+    False,
+}
+
+/// `getattr`/`hasattr` with a run-time name, in a program where some class
+/// defines `__getattr__`. The runtime's lookup (`runtime/protocol.c`) knows
+/// slots, `$dict` and class members but not compiled methods, so a miss on an
+/// instance of such a class calls the override, as CPython does. Only
+/// AttributeError from it means "missing"; any other exception propagates.
+fn emit_lookup_with_getattr<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    receiver: RuntimeValue<'ctx>,
+    name: RuntimeValue<'ctx>,
+    miss: AttributeMiss<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let instruction = placeholder_instruction("CALL", 0);
+    let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
+        .ok_or("attribute lookup outside a function")?;
+    let payload_ptr = entry_alloca(state, state.f64_type, "getattr_override_value")?;
+    let tag_ptr = entry_alloca(state, state.i32_type, "getattr_override_tag")?;
+    let store = |state: &CompilerState<'ctx>, value: RuntimeValue<'ctx>| -> Result<(), String> {
+        state.builder.build_store(payload_ptr, value.payload()).map_err(builder_error)?;
+        state.builder.build_store(tag_ptr, value.tag()).map_err(builder_error)?;
+        Ok(())
+    };
+    let bool_value = |state: &CompilerState<'ctx>, value: bool| RuntimeValue::new(
+        state.f64_type.const_float(f64::from(u8::from(value))), tag_const(state, TAG_BOOL));
+    let found_bb = state.context.append_basic_block(function, "getattr_found");
+    let missed_bb = state.context.append_basic_block(function, "getattr_missed");
+    let class_bb = state.context.append_basic_block(function, "getattr_override_class");
+    let hook_bb = state.context.append_basic_block(function, "getattr_override");
+    let absent_bb = state.context.append_basic_block(function, "getattr_absent");
+    let after_bb = state.context.append_basic_block(function, "getattr_done");
+
+    let found = state.builder.build_call(state.rt.get("pyib_object_hasattr"), &[
+        receiver.payload().into(), receiver.tag().into(), name.payload().into(), name.tag().into(),
+    ], "getattr_present").map_err(builder_error)?.try_as_basic_value().basic()
+        .ok_or("pyib_object_hasattr returned void")?.into_float_value();
+    let found = state.builder.build_float_compare(inkwell::FloatPredicate::ONE, found,
+        state.f64_type.const_zero(), "getattr_is_present").map_err(builder_error)?;
+    state.builder.build_conditional_branch(found, found_bb, missed_bb).map_err(builder_error)?;
+
+    // The ordinary lookup, which can no longer miss.
+    let runtime_getattr = |state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>| -> Result<RuntimeValue<'ctx>, String> {
+        let none = none_value(state);
+        let out_tag = entry_alloca(state, state.i32_type, "getattr_runtime_tag")?;
+        let payload = emit_attribute_call(state, unit, "pyib_object_getattr", &[
+            receiver.payload().into(), receiver.tag().into(), name.payload().into(), name.tag().into(),
+            state.i32_type.const_zero().into(), none.payload().into(), none.tag().into(), out_tag.into(),
+        ])?;
+        let tag = state.builder.build_load(state.i32_type, out_tag, "getattr_runtime_tag_value")
+            .map_err(builder_error)?.into_int_value();
+        Ok(RuntimeValue::new(payload, tag))
+    };
+    state.builder.position_at_end(found_bb);
+    let value = match miss {
+        AttributeMiss::False => bool_value(state, true),
+        _ => runtime_getattr(state, unit)?,
+    };
+    store(state, value)?;
+    state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+
+    state.builder.position_at_end(missed_bb);
+    let is_object = state.builder.build_int_compare(inkwell::IntPredicate::EQ, receiver.tag(),
+        tag_const(state, TAG_OBJECT), "getattr_on_instance").map_err(builder_error)?;
+    state.builder.build_conditional_branch(is_object, class_bb, absent_bb).map_err(builder_error)?;
+    state.builder.position_at_end(class_bb);
+    let class_id = emit_object_class(state, unit, receiver)?;
+    let mut overriding: Vec<u64> = state.classes.iter()
+        .filter(|(class, _)| state.resolve_member(class, "__getattr__", false).is_some())
+        .map(|(_, info)| info.index)
+        .collect();
+    overriding.sort_unstable();
+    let cases: Vec<_> = overriding.iter().map(|index| (state.i32_type.const_int(*index, false), hook_bb)).collect();
+    state.builder.build_switch(class_id, absent_bb, &cases).map_err(builder_error)?;
+
+    state.builder.position_at_end(hook_bb);
+    let name_info = StackValueInfo { runtime: name, known_tag: Some(TAG_STRING), known_string_id: None,
+        known_argparser_id: None, known_global_name: None };
+    push_value(state, unit, receiver)?;
+    // An AttributeError from the override is caught below, so the call's own
+    // propagation checks must not carry it out of the frame first.
+    let catches = !matches!(miss, AttributeMiss::Raise) && state.uses_exceptions;
+    let deferred = std::mem::replace(&mut state.defer_propagation, catches);
+    let called = emit_method_call(state, unit, &instruction, "__getattr__", &[name_info], None, None);
+    state.defer_propagation = deferred;
+    called?;
+    let supplied = pop_value(state, unit)?;
+    let supplied = match miss {
+        AttributeMiss::False => bool_value(state, true),
+        _ => supplied,
+    };
+    if matches!(miss, AttributeMiss::Raise) || !state.uses_exceptions {
+        emit_propagation_check(state, unit, &instruction)?;
+        store(state, supplied)?;
+        state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+    } else {
+        let pending = state.builder.build_load(state.i32_type, state.exc_type_ptr, "getattr_raised")
+            .map_err(builder_error)?.into_int_value();
+        let pending = state.builder.build_int_compare(inkwell::IntPredicate::NE, pending,
+            state.i32_type.const_zero(), "getattr_did_raise").map_err(builder_error)?;
+        let supplied_bb = state.context.append_basic_block(function, "getattr_supplied");
+        let raised_bb = state.context.append_basic_block(function, "getattr_raised");
+        let other_bb = state.context.append_basic_block(function, "getattr_other_error");
+        state.builder.build_conditional_branch(pending, raised_bb, supplied_bb).map_err(builder_error)?;
+        state.builder.position_at_end(supplied_bb);
+        store(state, supplied)?;
+        state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+        // AttributeError is "not there"; anything else goes back in flight.
+        state.builder.position_at_end(raised_bb);
+        let exception = emit_catch_current(state)?;
+        let exception = StackValueInfo { runtime: exception, known_tag: Some(TAG_EXCEPTION), known_string_id: None,
+            known_argparser_id: None, known_global_name: None };
+        let attribute_error = StackValueInfo {
+            runtime: RuntimeValue::new(state.f64_type.const_float(EXC_CODE_ATTRIBUTE as f64), tag_const(state, TAG_EXC_CLASS)),
+            known_tag: Some(TAG_EXC_CLASS), known_string_id: None, known_argparser_id: None, known_global_name: None,
+        };
+        let matched = emit_exc_match_info(state, unit, exception, attribute_error)?;
+        state.builder.build_conditional_branch(matched, absent_bb, other_bb).map_err(builder_error)?;
+        state.builder.position_at_end(other_bb);
+        emit_raise_value(state, unit, exception)?;
+        emit_propagation_check(state, unit, &instruction)?;
+        store(state, none_value(state))?;
+        state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+    }
+
+    state.builder.position_at_end(absent_bb);
+    let absent = match miss {
+        AttributeMiss::False => bool_value(state, false),
+        AttributeMiss::Default(default) => default,
+        AttributeMiss::Raise => runtime_getattr(state, unit)?,
+    };
+    store(state, absent)?;
+    if !block_has_terminator(state) {
+        state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+    }
+    state.builder.position_at_end(after_bb);
+    let payload = state.builder.build_load(state.f64_type, payload_ptr, "getattr_override_result")
+        .map_err(builder_error)?.into_float_value();
+    let tag = state.builder.build_load(state.i32_type, tag_ptr, "getattr_override_result_tag")
+        .map_err(builder_error)?.into_int_value();
+    Ok(RuntimeValue::new(payload, tag))
+}
+
 pub(crate) fn placeholder_instruction(name: &str, offset: usize) -> PyInstruction {
     PyInstruction {
         opname: name.to_owned(),
@@ -1521,6 +1832,8 @@ ir::Inst::GetIter { iterable, .. } => {
         return Err("a range whose bounds were built elsewhere".to_owned());
     }
 }
+                ir::Inst::CallMethod { name, args, kwnames, .. }
+                    if is_attribute_store_call(name, args.len(), kwnames.len()) => {}
                 ir::Inst::CallMethod { obj, name, args, kwnames, .. } => {
                     if matches!(tags.tag(*obj), ir::tags::Tag::Tuple | ir::tags::Tag::Top | ir::tags::Tag::Bottom)
                         && ((matches!(name.as_str(), "count" | "index") && has_namedtuple_field(state, name))
@@ -1730,6 +2043,8 @@ ir::Inst::GetIter { iterable, .. } => {
                 // The same three questions codegen asks, asked where refusing
                 // is still an option: is this a method of a class, does that
                 // class have a base, and does any base define the member.
+                ir::Inst::CallSuper { name, args, kwnames, .. }
+                    if raw_super_setattr(state, func, name, args.len(), kwnames.len()) => {}
                 ir::Inst::CallSuper { name, .. } => {
                     let Some(class) = func.name.rsplit_once('.').map(|(class, _)| class) else {
                         return Err(format!("super().{name}() outside a method"));
@@ -6870,6 +7185,17 @@ fn emit_inst<'ctx>(
         // `generator` is the lattice's business rather than this one's: the
         // emitters below already build a generator when the callee is one, and
         // the tag comes back on the value.
+        ir::Inst::CallMethod { dst, obj, name, args, kwnames, .. }
+            if is_attribute_store_call(name, args.len(), kwnames.len()) =>
+        {
+            let receiver = lookup(values, *obj, &func.name)?;
+            let key = lookup(values, args[0], &func.name)?;
+            let value = lookup(values, args[1], &func.name)?;
+            let literal = const_str_of(func, args[0]);
+            emit_attribute_store_protocol(state, scratch, tags.tag(*obj), receiver, literal.as_deref(), key, value,
+                name == "__setattr__")?;
+            values.insert(*dst, none_value(state));
+        }
         ir::Inst::CallMethod { dst, obj, name, args, kwnames, .. } => {
             let mut receiver = lookup(values, *obj, &func.name)?;
             // `dict.fromkeys(iterable, value=None)` on the `dict` class itself.
@@ -7405,6 +7731,16 @@ fn emit_inst<'ctx>(
         // which is the whole difference between this and an ordinary method
         // call -- starting at the class would find this very method and recurse
         // until the stack ran out.
+        ir::Inst::CallSuper { dst, obj, name, args, kwnames }
+            if raw_super_setattr(state, func, name, args.len(), kwnames.len()) =>
+        {
+            let receiver = lookup(values, *obj, &func.name)?;
+            let key = lookup(values, args[0], &func.name)?;
+            let value = lookup(values, args[1], &func.name)?;
+            let literal = const_str_of(func, args[0]);
+            emit_attribute_store_protocol(state, scratch, tags.tag(*obj), receiver, literal.as_deref(), key, value, false)?;
+            values.insert(*dst, none_value(state));
+        }
         ir::Inst::CallSuper { dst, obj, name, args, kwnames } => {
             let Some(class) = func.name.rsplit_once('.').map(|(class, _)| class.to_owned()) else {
                 return Err(format!("{}: super() outside a method", func.name));
@@ -8963,6 +9299,13 @@ fn emit_inst<'ctx>(
                         return Err(format!("getattr takes two or three arguments, got {}", bound.len()));
                     }
                     let (object, name) = (bound[0].runtime, bound[1].runtime);
+                    if has_getattr_override(state) {
+                        let miss = match bound.get(2) {
+                            Some(default) => AttributeMiss::Default(default.runtime),
+                            None => AttributeMiss::Raise,
+                        };
+                        emit_lookup_with_getattr(state, scratch, object, name, miss)?
+                    } else {
                     let fallback = bound.get(2).map(|arg| arg.runtime).unwrap_or_else(|| none_value(state));
                     let has_default = state.i32_type.const_int(u64::from(bound.len() == 3), false);
                     let tag_slot = entry_alloca(state, state.i32_type, "getattr_tag")?;
@@ -8973,16 +9316,16 @@ fn emit_inst<'ctx>(
                     let tag = state.builder.build_load(state.i32_type, tag_slot, "getattr_tag_value")
                         .map_err(builder_error)?.into_int_value();
                     RuntimeValue::new(payload, tag)
+                    }
                 }
                 ir::Builtin::SetAttr => {
                     if bound.len() != 3 {
                         return Err(format!("setattr takes three arguments, got {}", bound.len()));
                     }
+                    // `setattr` is `type(obj).__setattr__(obj, name, value)`,
+                    // so an override runs here too.
                     let (object, name, value) = (bound[0].runtime, bound[1].runtime, bound[2].runtime);
-                    emit_attribute_call(state, scratch, "pyib_object_setattr", &[
-                        object.payload().into(), object.tag().into(), name.payload().into(), name.tag().into(),
-                        value.payload().into(), value.tag().into(),
-                    ])?;
+                    emit_attribute_store_protocol(state, scratch, tags.tag(args[0]), object, None, name, value, true)?;
                     none_value(state)
                 }
                 ir::Builtin::HasAttr => {
@@ -8990,11 +9333,15 @@ fn emit_inst<'ctx>(
                         return Err(format!("hasattr takes two arguments, got {}", bound.len()));
                     }
                     let (object, name) = (bound[0].runtime, bound[1].runtime);
+                    if has_getattr_override(state) {
+                        emit_lookup_with_getattr(state, scratch, object, name, AttributeMiss::False)?
+                    } else {
                     let found = state.builder.build_call(state.rt.get("pyib_object_hasattr"), &[
                         object.payload().into(), object.tag().into(), name.payload().into(), name.tag().into(),
                     ], "hasattr").map_err(builder_error)?.try_as_basic_value().basic()
                         .ok_or("pyib_object_hasattr returned void")?.into_float_value();
                     RuntimeValue::new(found, tag_const(state, TAG_BOOL))
+                    }
                 }
                 ir::Builtin::Iter => {
                     let mut value = bound[0].runtime;

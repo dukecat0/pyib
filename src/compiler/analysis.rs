@@ -1653,16 +1653,24 @@ pub(crate) const DYNAMIC_ATTRIBUTE_SLOT: &str = "$dict";
 pub(crate) const ATTRIBUTE_ORDER_SLOT: &str = "$order";
 
 /// Whether the program names attributes at run time or reads `__dict__`.
+///
+/// A `__setattr__` override, or a call of it, counts: it receives the name as a
+/// value and usually ends in `object.__setattr__(self, name, value)`, a store by
+/// a name the slot layout may not have.
 pub(crate) fn uses_dynamic_attributes(units: &[CodeUnit]) -> bool {
     units.iter().any(|unit| {
-        unit.instructions.iter().any(|instr| match instr.opname.as_str() {
-            "LOAD_GLOBAL" | "LOAD_NAME" => matches!(
-                instr.argrepr.rsplit(' ').next().unwrap_or("").trim(),
-                "setattr" | "getattr" | "hasattr" | "delattr" | "vars"
-            ),
-            "LOAD_ATTR" | "LOAD_METHOD" => instr.argrepr.rsplit(' ').next().unwrap_or("").trim() == "__dict__",
-            _ => false,
-        })
+        unit.name.ends_with(".__setattr__")
+            || unit.instructions.iter().any(|instr| match instr.opname.as_str() {
+                "LOAD_GLOBAL" | "LOAD_NAME" => matches!(
+                    instr.argrepr.rsplit(' ').next().unwrap_or("").trim(),
+                    "setattr" | "getattr" | "hasattr" | "delattr" | "vars"
+                ),
+                "LOAD_ATTR" | "LOAD_METHOD" | "LOAD_SUPER_ATTR" => matches!(
+                    instr.argrepr.rsplit(' ').next().unwrap_or("").trim(),
+                    "__dict__" | "__setattr__"
+                ),
+                _ => false,
+            })
     })
 }
 

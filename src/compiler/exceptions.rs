@@ -1510,7 +1510,7 @@ pub(crate) fn emit_propagation_check<'ctx>(
     unit: &UnitState<'ctx>,
     instruction: &PyInstruction,
 ) -> Result<(), String> {
-    if !state.uses_exceptions {
+    if !state.uses_exceptions || state.defer_propagation {
         return Ok(());
     }
     let function = state
