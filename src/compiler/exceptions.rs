@@ -110,6 +110,7 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
         "bad operand type for unary ~",
         "bad operand type for abs()",
         "object is not subscriptable",
+        "unsupported operand type(s) for @",
         "object does not support the context manager protocol",
         "'<' not supported between these operands",
         "'<=' not supported between these operands",

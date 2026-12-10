@@ -255,10 +255,23 @@ pub(crate) fn emit_np_arange<'ctx>(
     } else {
         one
     };
-    let dtype = if all_integers(args) {
-        DTYPE_I64
+    // Integer bounds give an int64 range. Where a bound's tag is only known
+    // at run time (`np.arange(start, end)` inside a helper), the choice is
+    // made there: settling it as float64 made `torch.arange(n)` a float
+    // index array.
+    let dtype: BasicMetadataValueEnum<'ctx> = if all_integers(args) {
+        dtype_const(state, DTYPE_I64)
+    } else if args.iter().any(|arg| arg.known_tag.is_some_and(|tag| tag != TAG_INT)) {
+        dtype_const(state, DTYPE_F64)
     } else {
-        DTYPE_F64
+        let mut integral = state.context.bool_type().const_int(1, false);
+        for arg in args {
+            let is_int = state.builder.build_int_compare(inkwell::IntPredicate::EQ, arg.runtime.tag(),
+                tag_const(state, TAG_INT), "arange_bound_is_int").map_err(builder_error)?;
+            integral = state.builder.build_and(integral, is_int, "arange_integral").map_err(builder_error)?;
+        }
+        state.builder.build_select(integral, state.i32_type.const_int(DTYPE_I64, false),
+            state.i32_type.const_int(DTYPE_F64, false), "arange_dtype").map_err(builder_error)?.into()
     };
     let id = call_array(
         state,
@@ -267,7 +280,7 @@ pub(crate) fn emit_np_arange<'ctx>(
             start.into(),
             stop.into(),
             step.into(),
-            dtype_const(state, dtype),
+            dtype,
         ],
         "np_arange",
     )?;
@@ -2676,6 +2689,7 @@ pub(crate) fn emit_untyped_array_attribute<'ctx>(
     unit: &mut UnitState<'ctx>,
     name: &str,
     receiver: RuntimeValue<'ctx>,
+    other: impl FnOnce(&mut CompilerState<'ctx>, &mut UnitState<'ctx>) -> Result<RuntimeValue<'ctx>, String>,
 ) -> Result<RuntimeValue<'ctx>, String> {
     let function = state.builder.get_insert_block().and_then(|b| b.get_parent())
         .ok_or("array attribute outside a function")?;
@@ -2695,7 +2709,7 @@ pub(crate) fn emit_untyped_array_attribute<'ctx>(
         state.builder.position_at_end(after_bb);
         return Ok(array);
     }
-    let other = super::objects::emit_object_load_attr(state, unit, name, receiver)?;
+    let other = other(state, unit)?;
     let other_end = state.builder.get_insert_block().ok_or("no block after attribute")?;
     state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
     state.builder.position_at_end(after_bb);

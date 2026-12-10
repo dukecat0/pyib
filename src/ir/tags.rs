@@ -1520,6 +1520,24 @@ pub fn infer_tags_full_with_symbols(
                                     && ["__lt__", "__le__", "__gt__", "__ge__"]
                                         .iter()
                                         .any(|name| symbols.is_class_member(name))));
+                        // `==`/`!=` with a possible instance on either side,
+                        // where some class's `__eq__`/`__ne__` answers
+                        // something other than a bool -- an elementwise
+                        // tensor. A `__eq__` returning a bool keeps `Bool`.
+                        let equality_name = match op {
+                            super::CmpOp::Eq => Some("__eq__"),
+                            super::CmpOp::Ne => Some("__ne__"),
+                            _ => None,
+                        };
+                        let rich_equality = equality_name.is_some_and(|name| {
+                            [lhs, rhs].iter().any(|side| matches!(operand(side), Some(Tag::Object) | Some(Tag::Top)))
+                                && symbols.is_class_member(name)
+                                && returns.iter().any(|(target, tag)| {
+                                    target.rsplit('.').next() == Some(name)
+                                        && !matches!(tag, Tag::Bool | Tag::Bottom)
+                                })
+                        });
+                        let instance = instance || rich_equality;
                         let tag = if elementwise {
                             Tag::Array
                         } else if untyped || instance {
@@ -2091,7 +2109,20 @@ pub fn infer_tags_full_with_symbols(
                                                 if let Some(element) = element {
                                                     list_elems.insert(*dst, element);
                                                 }
-                                                targets.iter().fold(Tag::Bottom, |seen, target| {
+                                                // An untyped receiver may also
+                                                // be the ndarray a wrapper class
+                                                // holds (`self.data.mean()`),
+                                                // whose method of the same name
+                                                // answers its own type.
+                                                let array = if receiver == Tag::Top
+                                                    && symbols.uses_arrays()
+                                                    && super::builtins::has_method(Tag::Array, name)
+                                                {
+                                                    method_result(Tag::Array, name)
+                                                } else {
+                                                    Tag::Bottom
+                                                };
+                                                targets.iter().fold(array, |seen, target| {
                                                     seen.join(
                                                         returns
                                                             .get(target)
