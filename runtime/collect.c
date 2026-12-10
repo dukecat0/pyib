@@ -485,6 +485,7 @@ static void mark_value(PyibMarks *marks, double value, int32_t tag) {
         return;
     case PYIB_TAG_LIST:
     case PYIB_TAG_TUPLE:
+    case PYIB_TAG_SLICE:
     case PYIB_TAG_BYTES:
     /* A closure's payload is a list id -- `[function index, cell, ...]` -- so
      * marking it is marking that list, and marking the list is what keeps its

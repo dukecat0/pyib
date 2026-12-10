@@ -526,6 +526,36 @@ the pending calls beneath the handler's depth (the `with`'s `ContextExit`)
 and only those, and the `POP_TOP` that discards an unused `__exit__` drops
 its pending `ContextExit` too. `tests/cases/context_managers.py`.
 
+#### Slice objects and run-time keys
+
+`t[1:3]` and `t[0, 1:]` on an instance call `__getitem__` with a slice object
+and a tuple holding them, as CPython does. A slice object is a three-element
+list row (start, stop, step, each None when omitted) wearing `TAG_SLICE`,
+built by `pyib_slice_new`; it prints as `slice(1, 3, None)` and the collector
+marks it like a tuple. Codegen builds one only where the receiver may be an
+instance with `__getitem__` (`needs_instance_dunder`), so the `Slice` and
+`IndexTuple` instructions keep their direct paths for everything else, and
+`uses_slice_objects` is false in any program where no class defines
+`__getitem__`.
+
+The other half is a key that arrives in a variable, as in `self.data[key]`
+inside that `__getitem__`. A subscript whose key tag is unknown branches on
+it at run time:
+
+- A slice object on a list, tuple or string reads its three bounds back
+  (`emit_slice_object_operands`) and takes the ordinary slice path.
+- On an untyped container it goes through `emit_untyped_slice`, which also
+  covers arrays.
+- On an ndarray, a slice object, or a tuple holding slice objects or None,
+  goes to `pyib_numpy_scalar_index`. That function hands them to
+  `pyib_array_index_key`, which turns each element into the same index parts
+  `a[1:, 0]` written in place produces.
+- An instance or a dict never takes the slice branch.
+
+To make an omitted step reach `__getitem__` as None rather than 1, the
+lowerer now emits a None for it inside an index tuple. The array indexer reads
+None as "omitted" for every bound. `tests/cases/dynamic_subscript_keys.py`.
+
 #### `del c[k]`, `__setitem__` and `list.sort(key=...)`
 
 `del c[k]` lowers to `c.__delitem__(k)` (`DELETE_SUBSCR` in `lower.rs`; the

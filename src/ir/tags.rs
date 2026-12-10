@@ -1861,8 +1861,16 @@ pub fn infer_tags_full_with_symbols(
                     // `w[:, a:b]` is an array view, or a trap: the emitter
                     // checks the container's runtime tag, so nothing else
                     // can come out of it.
-                    Inst::IndexTuple { dst, .. } => {
-                        changed |= widen(&mut values, *dst, Tag::Array);
+                    //
+                    // Unless the container is an instance: `t[0, 1:]` is its
+                    // `__getitem__`, which answers whatever it returns.
+                    Inst::IndexTuple { dst, container, .. } => {
+                        let tag = match values.get(container).copied() {
+                            Some(Tag::Object) => Tag::Top,
+                            Some(Tag::Top) | None if symbols.is_class_member("__getitem__") => Tag::Top,
+                            _ => Tag::Array,
+                        };
+                        changed |= widen(&mut values, *dst, tag);
                     }
                     // A slice of a list is a list and of a tuple a tuple --
                     // `BINARY_SLICE` selects the result tag from the source at

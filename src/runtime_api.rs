@@ -556,6 +556,7 @@ runtime_api! {
     // reads back through the externs. It is the one row that owns no memory, so
     // there is no release -- see containers.c.
     fn pyib_range_new(start: F64, end: F64, step: F64) -> F64;
+    fn pyib_slice_new(start: F64, start_tag: I32, stop: F64, stop_tag: I32, step: F64, step_tag: I32) -> F64;
     // `len(r)` of a range: the count of numbers its row would yield.
     fn pyib_range_length(id: F64) -> F64;
     fn pyib_list_reserve(id: F64, index: I32) -> Void;

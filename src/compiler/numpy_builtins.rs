@@ -1006,7 +1006,7 @@ fn emit_array_subscript_scalar<'ctx>(
     array: RuntimeValue<'ctx>,
     index: StackValueInfo<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
-    if index.known_tag == Some(TAG_TUPLE) {
+    let keyed = |state: &mut CompilerState<'ctx>, _: &mut UnitState<'ctx>| -> Result<RuntimeValue<'ctx>, String> {
         let id = call_array(
             state,
             "pyib_numpy_scalar_index",
@@ -1017,8 +1017,32 @@ fn emit_array_subscript_scalar<'ctx>(
             ],
             "numpy_scalar_index",
         )?;
-        return Ok(array_value(state, id));
+        Ok(array_value(state, id))
+    };
+    match index.known_tag {
+        Some(TAG_TUPLE | TAG_SLICE) => return keyed(state, unit),
+        // A key built at run time -- `self.data[key]` inside a `__getitem__`
+        // handed a tuple or a slice object -- goes to the runtime indexer,
+        // which reads its elements the way an index written in place is read.
+        None => {
+            let is_key = emit_tag_in(state, index.runtime.tag(), &[TAG_TUPLE, TAG_SLICE])?;
+            return emit_branch_value(state, unit, is_key, keyed, |state, unit| {
+                emit_array_subscript_number(state, unit, instruction, array, index)
+            });
+        }
+        Some(_) => {}
     }
+    emit_array_subscript_number(state, unit, instruction, array, index)
+}
+
+/// `a[i]` for an index already known not to be a tuple or a slice object.
+fn emit_array_subscript_number<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    array: RuntimeValue<'ctx>,
+    index: StackValueInfo<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
     let index = emit_index_operand(state, index)?;
     refuse_non_scalar_index(state, instruction, &index)?;
     let id = array.payload();

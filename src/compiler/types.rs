@@ -906,6 +906,14 @@ impl<'ctx> CompilerState<'ctx> {
         !self.classes.is_empty()
     }
 
+    /// Whether a slice *object* (`TAG_SLICE`, a three-element row) can exist
+    /// at run time: only an instance's `__getitem__` is ever handed one, so
+    /// a program where no class defines it never builds one, and every
+    /// subscript keeps its plain shape.
+    pub(crate) fn uses_slice_objects(&self) -> bool {
+        self.uses_objects() && !self.member_implementations("__getitem__", false).is_empty()
+    }
+
     /// Native NumPy and C extension buffers can both produce array values.
     ///
     /// Read where a *runtime* tag test would otherwise be emitted for arrays --

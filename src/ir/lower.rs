@@ -3420,7 +3420,21 @@ fn lower_inst(
                 for item in &items {
                     match lowering.slice_parts.get(item) {
                         Some(slice) => {
-                            parts.extend([slice.start, slice.end, slice.step]);
+                            // An omitted step is None here, as in CPython's
+                            // slice object -- what an instance's
+                            // `__getitem__` sees; the array indexer reads
+                            // None as "omitted" for any bound.
+                            let step = if slice.step_none {
+                                let none = lowering.func.new_value();
+                                lowering.func.block_mut(block).insts.push(Inst::Const {
+                                    dst: none,
+                                    value: Const::None,
+                                });
+                                none
+                            } else {
+                                slice.step
+                            };
+                            parts.extend([slice.start, slice.end, step]);
                             slices.push(true);
                         }
                         // An Ellipsis axis: a slice whose three parts are one

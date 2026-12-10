@@ -9613,7 +9613,10 @@ fn emit_inst<'ctx>(
         // the lowerer does not accept.
         ir::Inst::IndexTuple { dst, container, items, slices } => {
             let source = lookup(values, *container, &func.name)?;
-            if !matches!(tags.tag(*container), ir::tags::Tag::Array | ir::tags::Tag::Top | ir::tags::Tag::Bottom) {
+            let lattice = tags.tag(*container);
+            let receiver = tagged_by(source, tags, *container);
+            let instance = crate::compiler::ops::needs_instance_dunder(state, receiver, "__getitem__");
+            if !instance && !matches!(lattice, ir::tags::Tag::Array | ir::tags::Tag::Top | ir::tags::Tag::Bottom) {
                 return Err(format!(
                     "{}: indexing with a slice and another axis needs an ndarray",
                     func.name
@@ -9625,10 +9628,6 @@ fn emit_inst<'ctx>(
                 refuse_bigint(state, value, "an index")?;
                 parts.push(value);
             }
-            if tags.tag(*container) == ir::tags::Tag::Array {
-                let instruction = placeholder_instruction("BINARY_SUBSCR", 0);
-                emit_numpy_scalar_index_guard(state, scratch, &instruction, source, false)?;
-            }
             // 0 an integer, 1 a slice, 2 an Ellipsis (see `Inst::IndexTuple`).
             let kinds = slices
                 .iter()
@@ -9639,7 +9638,45 @@ fn emit_inst<'ctx>(
                     (false, _) => 0,
                 })
                 .collect::<Vec<_>>();
-            let result = emit_array_index_parts(state, source, &parts, &kinds)?;
+            let instruction = placeholder_instruction("BINARY_SUBSCR", 0);
+            let array_index = |state: &mut CompilerState<'ctx>, scratch: &mut UnitState<'ctx>| {
+                if lattice == ir::tags::Tag::Array {
+                    emit_numpy_scalar_index_guard(state, scratch, &instruction, source, false)?;
+                }
+                emit_array_index_parts(state, source, &parts, &kinds)
+            };
+            let result = if instance {
+                // `t[0, 1:]` on an instance: `__getitem__` receives the tuple
+                // CPython builds, a slice object at each sliced axis.
+                if kinds.contains(&2) {
+                    return Err(format!("{}: an Ellipsis index on an instance is not supported", func.name));
+                }
+                let key = allocate_list(state, scratch)?;
+                for (axis, kind) in kinds.iter().enumerate() {
+                    // An omitted bound is already a None value here.
+                    let item = if *kind == 1 {
+                        crate::compiler::lists::emit_slice_object(state, [
+                            (parts[axis * 3], false),
+                            (parts[axis * 3 + 1], false),
+                            (parts[axis * 3 + 2], false),
+                        ])?
+                    } else {
+                        parts[axis * 3]
+                    };
+                    emit_list_append_value(state, scratch, RuntimeValue::new(key, tag_const(state, TAG_TUPLE)), item)?;
+                }
+                let key = tagged(RuntimeValue::new(key, tag_const(state, TAG_TUPLE)));
+                crate::compiler::ops::emit_instance_dunder(state, scratch, &instruction, receiver,
+                    "__getitem__", &[key], "object is not subscriptable", |state, scratch| {
+                        if lattice == ir::tags::Tag::Object {
+                            state.builder.build_unreachable().map_err(builder_error)?;
+                            return Ok(source);
+                        }
+                        array_index(state, scratch)
+                    })?
+            } else {
+                array_index(state, scratch)?
+            };
             values.insert(*dst, result);
         }
         ir::Inst::Slice {
@@ -9683,15 +9720,16 @@ fn emit_inst<'ctx>(
             // that. `pyib_str_slice` answers in characters, CPython's unit for
             // a string slice. An unsettled container (`Top`) reaches the same
             // helper through the runtime tag branch in `emit_list_slice_operands`.
-            let result = match tags.tag(*container) {
+            let lattice = tags.tag(*container);
+            let sequence_slice = |state: &mut CompilerState<'ctx>, scratch: &mut UnitState<'ctx>| match lattice {
                 ir::tags::Tag::Array => {
-                    emit_array_slice(state, scratch, &instruction, source, operands)?
+                    emit_array_slice(state, scratch, &instruction, source, operands)
                 }
                 ir::tags::Tag::Str => {
-                    crate::compiler::lists::emit_str_slice_operands(state, source, operands)?
+                    crate::compiler::lists::emit_str_slice_operands(state, source, operands)
                 }
                 ir::tags::Tag::Top | ir::tags::Tag::Bottom if state.uses_arrays() => {
-                    emit_untyped_slice(state, scratch, &instruction, source, operands)?
+                    emit_untyped_slice(state, scratch, &instruction, source, operands)
                 }
                 lattice => {
                     // A settled kind the loaded tag hides: retag it so the
@@ -9700,8 +9738,30 @@ fn emit_inst<'ctx>(
                         Some(tag) => RuntimeValue::new(source.payload(), tag_const(state, tag)),
                         None => source,
                     };
-                    emit_list_slice_operands(state, scratch, &instruction, source, operands)?
+                    emit_list_slice_operands(state, scratch, &instruction, source, operands)
                 }
+            };
+            // `t[1:3]` on an instance: CPython hands `__getitem__` a slice
+            // object, which here is a row of the three bounds wearing
+            // `TAG_SLICE` (DESIGN.md#slice-objects-and-run-time-keys).
+            let receiver = tagged_by(source, tags, *container);
+            let result = if crate::compiler::ops::needs_instance_dunder(state, receiver, "__getitem__") {
+                let key = crate::compiler::lists::emit_slice_object(state, [
+                    (start_value, *start_none),
+                    (end_value, *end_none),
+                    (step_value, *step_none),
+                ])?;
+                let key = tagged(key);
+                crate::compiler::ops::emit_instance_dunder(state, scratch, &instruction, receiver,
+                    "__getitem__", &[key], "object is not subscriptable", |state, scratch| {
+                        if lattice == ir::tags::Tag::Object {
+                            state.builder.build_unreachable().map_err(builder_error)?;
+                            return Ok(source);
+                        }
+                        sequence_slice(state, scratch)
+                    })?
+            } else {
+                sequence_slice(state, scratch)?
             };
             // A slice builds a fresh container, and `escape.rs` has always
             // called this site an allocation (`Inst::Slice => Some("slice")`),

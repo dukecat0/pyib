@@ -307,6 +307,60 @@ double pyib_numpy_index_parts(double id, int32_t id_tag, int32_t count, const ui
     return pyib_array_basic_index(id, parts, kind, start, stop, step, omitted);
 }
 
+/* `array[key]` where the key was built at run time -- a tuple handed through a
+ * call, `self.data[key]` inside a `__getitem__`. Each element is an integer, a
+ * slice object (`TAG_SLICE`, a row of start, stop and step) or None, and goes
+ * to the same parts an index written in place does. A bare slice object is a
+ * one-element key. */
+double pyib_array_index_key(double id, double key, int32_t key_tag) {
+    int32_t count = 1;
+    const double *items = &key;
+    const int32_t *item_tags = &key_tag;
+    if (key_tag == PYIB_TAG_TUPLE) {
+        int32_t row = pyib_list_index(key);
+        count = pyib_list_lengths[row];
+        items = pyib_list_value_ptrs[row];
+        item_tags = pyib_list_tag_ptrs[row];
+    }
+    enum { CAP = 2 * PYIB_ARRAY_MAX_NDIM };
+    if (count > CAP) pyib_array_trap("numpy: too many indices");
+    uint8_t slices[CAP];
+    double values[3 * CAP];
+    int32_t tags[3 * CAP];
+    for (int32_t axis = 0; axis < count; axis++) {
+        double value = items[axis];
+        int32_t tag = item_tags[axis];
+        if (tag == PYIB_TAG_SLICE) {
+            int32_t parts = pyib_list_index(value);
+            slices[axis] = PYIB_INDEX_SLICE;
+            for (int32_t part = 0; part < 3; part++) {
+                values[axis * 3 + part] = pyib_list_value_ptrs[parts][part];
+                tags[axis * 3 + part] = pyib_list_tag_ptrs[parts][part];
+            }
+        } else {
+            if (tag != PYIB_TAG_INT && tag != PYIB_TAG_BOOL && tag != PYIB_TAG_NONE)
+                pyib_array_trap("numpy: only integers, slices and None are valid indices");
+            slices[axis] = PYIB_INDEX_INTEGER;
+            for (int32_t part = 0; part < 3; part++) {
+                values[axis * 3 + part] = value;
+                tags[axis * 3 + part] = tag;
+            }
+        }
+    }
+    return pyib_numpy_index_parts(id, PYIB_TAG_ARRAY, count, slices, values, tags);
+}
+
+/* Whether a run-time tuple key holds a slice or a None, the elements the
+ * integer-only `tuple_index` cannot take. */
+static bool key_needs_parts(double index) {
+    int32_t tuple = pyib_list_index(index);
+    for (int32_t axis = 0; axis < pyib_list_lengths[tuple]; axis++) {
+        int32_t tag = pyib_list_tag_ptrs[tuple][axis];
+        if (tag == PYIB_TAG_SLICE || tag == PYIB_TAG_NONE) return true;
+    }
+    return false;
+}
+
 /* `a[rows, cols]` with integer arrays (or lists, or ints) for every axis:
  * NumPy's advanced indexing, gathering `a[rows[i], cols[i]]` into a 1-D array
  * of the source's dtype. The index arrays broadcast in the simple way: each is
@@ -362,11 +416,13 @@ static double advanced_tuple_index(double id, double index) {
 }
 
 double pyib_numpy_scalar_index(double id, double index, int32_t tag) {
+    if (tag == PYIB_TAG_SLICE) return pyib_array_index_key(id, index, tag);
     if (tag == PYIB_TAG_TUPLE) {
         double gathered = advanced_tuple_index(id, index);
         if (!isnan(gathered)) return gathered;
     }
-    double view = tuple_index(id, index, tag);
+    double view = tag == PYIB_TAG_TUPLE && key_needs_parts(index)
+        ? pyib_array_index_key(id, index, tag) : tuple_index(id, index, tag);
     if (pyib_array_ndim(view) != 0) return view;
     double scalar = pyib_array_scalar_copy(view);
     pyib_array_release(view);
