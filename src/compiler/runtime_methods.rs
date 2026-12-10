@@ -257,6 +257,30 @@ pub(crate) fn emit_runtime_method_call<'ctx>(
         if !found { state.builder.build_unconditional_branch(missing).map_err(builder_error)?; }
     }
     state.builder.position_at_end(missing);
+    // No slot value and no method: `obj.m(...)` is still `getattr(obj, "m")(...)`,
+    // and the attribute may live in `$dict` or come from `__getattr__` --
+    // `self.fc(x)` on a torch-style module, whose `__setattr__` put `fc` in a
+    // registry dict and whose `__getattr__` reads it back.
+    let has_getattr = !state.member_implementations("__getattr__", false).is_empty();
+    if super_owner.is_none() && (state.uses_dynamic_attributes || has_getattr) {
+        let instance = state.context.append_basic_block(function, "runtime_method_attribute");
+        let refused = state.context.append_basic_block(function, "runtime_method_refused");
+        let is_object = state.builder.build_int_compare(inkwell::IntPredicate::EQ, receiver.tag(),
+            tag_const(state, TAG_OBJECT), "runtime_method_on_instance").map_err(builder_error)?;
+        state.builder.build_conditional_branch(is_object, instance, refused).map_err(builder_error)?;
+        state.builder.position_at_end(instance);
+        let callee = emit_object_load_attr(state, unit, name, receiver)?;
+        emit_propagation_check(state, unit, instruction)?;
+        let callee = StackValueInfo { runtime: callee, known_tag: None, known_string_id: None,
+            known_argparser_id: None, known_global_name: None };
+        let result = emit_call_unknown(state, unit, instruction, callee, args, keywords)?;
+        if !block_has_terminator(state) {
+            state.builder.build_store(result_ptr, result.payload()).map_err(builder_error)?;
+            state.builder.build_store(tag_ptr, result.tag()).map_err(builder_error)?;
+            state.builder.build_unconditional_branch(after).map_err(builder_error)?;
+        }
+        state.builder.position_at_end(refused);
+    }
     method_error(state, unit, instruction, EXC_CODE_ATTRIBUTE, "object has no such attribute")?;
     state.builder.position_at_end(after);
     let payload = state.builder.build_load(state.f64_type, result_ptr, "runtime_method_value").map_err(builder_error)?.into_float_value();

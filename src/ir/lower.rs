@@ -233,6 +233,13 @@ enum Callee {
     /// value stack beneath the arguments, which is where the emitter leaves it
     /// too. `ValueError("x")` reaches its `CALL` this way.
     ExcClassValue,
+    /// The builtin `object`, loaded only as the receiver of the
+    /// `__setattr__` named next; a placeholder value sits on the stack for
+    /// it. Any other use of `object` is still refused at its load.
+    ObjectType,
+    /// `object.__setattr__(obj, name, value)`: the raw store, which runs no
+    /// class's `__setattr__`. The three arguments are ordinary values.
+    ObjectSetattr,
     /// `assert x, "why"`. `LOAD_ASSERTION_ERROR` pushes the class with no
     /// `PUSH_NULL`, and CPython passes the message in the self slot, so the
     /// `CALL` that follows has an argument count of 0 with the message still on
@@ -2378,6 +2385,20 @@ fn lower_inst(
             // is then a call on a `None` value, which refuses, and the second
             // prints the wrong thing for code nobody writes. Gated on the name
             // being unbound, so a variable called `super` still shadows it.
+            // `object.__setattr__(...)`, the raw store a `__setattr__` override
+            // ends in. Only that spelling: `object` as a value, `object()`
+            // and its other attributes stay refused at the load below.
+            if name == "object" && instruction.opname != "LOAD_FAST"
+                && !lowering.is_bound_name(&name)
+                && !lowering.symbols.is_module_global(&lowering.symbols.resolve(&lowering.unit.module, &name))
+                && next_attribute_is(lowering, instruction, "__setattr__")
+            {
+                let dst = lowering.func.new_value();
+                lowering.func.block_mut(block).insts.push(Inst::Const { dst, value: Const::None });
+                lowering.push(dst);
+                lowering.push_callee(Callee::ObjectType);
+                return Ok(());
+            }
             if name == "super" && !lowering.is_bound_name(&name) {
                 let dst = lowering.func.new_value();
                 lowering.func.block_mut(block).insts.push(Inst::Const {
@@ -3923,6 +3944,16 @@ fn lower_inst(
                 lowering.callees.pop();
                 return lower_module_member(lowering, instruction, block, &source, &name);
             }
+            if lowering.last_callee() == Some(&Callee::ObjectType) {
+                lowering.callees.pop();
+                let _placeholder = lowering.pop(instruction)?;
+                if !is_method || name != "__setattr__" {
+                    return Err(lowering.refuse(Some(instruction),
+                        "object.__setattr__ is supported only as a direct call"));
+                }
+                lowering.push_callee(Callee::ObjectSetattr);
+                return Ok(());
+            }
             // __class__ is a value even in CPython's method-call spelling.
             // Calling it invokes the class constructor, not an instance method.
             if name == "__class__" && !lowering.symbols.is_class_member(&name) {
@@ -4013,18 +4044,7 @@ fn lower_inst(
             };
             let obj = lowering.pop(instruction)?;
             let val = lowering.pop(instruction)?;
-            if lowering.symbols.is_property_name(&name) {
-                let dst = lowering.func.new_value();
-                lowering.func.block_mut(block).insts.push(Inst::CallMethod {
-                    dst, obj, name: format!("$pyib$set${name}"), args: vec![val], kwnames: Vec::new(), generator: false,
-                });
-                return Ok(());
-            }
-            lowering
-                .func
-                .block_mut(block)
-                .insts
-                .push(Inst::SetAttr { obj, name, val });
+            lower_attribute_store(lowering, instruction, block, obj, name, val)?;
         }
         "DELETE_ATTR" => {
             let Some(name) = name_of(instruction) else {
@@ -4589,6 +4609,28 @@ fn lower_inst(
                     let obj = lowering.pop(instruction)?;
                     Inst::CallSuper { dst, obj, name, args, kwnames }
                 }
+                Callee::ObjectType => {
+                    return Err(lowering.refuse(Some(instruction), "calling 'object' is not supported"));
+                }
+                // A literal name is the raw `SetAttr` -- slot, `$dict` or
+                // function attribute, with the name's tag facts -- and a name
+                // known only at run time goes to the runtime's by-name store.
+                Callee::ObjectSetattr => {
+                    if args.len() != 3 || !kwnames.is_empty() {
+                        return Err(lowering.refuse(Some(instruction),
+                            "object.__setattr__ takes exactly three positional arguments"));
+                    }
+                    match const_str_value(lowering, args[1]) {
+                        Some(name) => {
+                            lowering.func.block_mut(block).insts.push(Inst::SetAttr { obj: args[0], name, val: args[2] });
+                            Inst::Const { dst, value: Const::None }
+                        }
+                        None => Inst::CallMethod {
+                            dst, obj: args[0], name: OBJECT_SETATTR.to_owned(), args: vec![args[1], args[2]],
+                            kwnames: Vec::new(), generator: false,
+                        },
+                    }
+                }
                 // `xs.sort(key=f, reverse=r)` with no class's `sort` in sight:
                 // `xs[:] = sorted(xs, key=f, reverse=r)`, which is what the list
                 // method does -- a stable sort, in place, returning None.
@@ -4641,7 +4683,7 @@ fn lower_inst(
                         (Builtin::GetAttr, 2) => Inst::GetAttr { dst, obj: args[0], name },
                         (Builtin::GetAttr, 3) if member => Inst::GetAttr { dst, obj: args[0], name },
                         (Builtin::SetAttr, 3) => {
-                            lowering.func.block_mut(block).insts.push(Inst::SetAttr { obj: args[0], name, val: args[2] });
+                            lower_attribute_store(lowering, instruction, block, args[0], name, args[2])?;
                             Inst::Const { dst, value: Const::None }
                         }
                         (Builtin::HasAttr, 2) if member => Inst::Const { dst, value: Const::Bool(true) },
@@ -4778,6 +4820,63 @@ fn known_sequence_items(
 }
 
 /// The text of a value that is a str constant, if it is one.
+/// The internal method name of `object.__setattr__` with a name known only
+/// at run time: `obj.$pyib$object_setattr(name, value)`. Like `$pyib$set$`,
+/// unspellable in Python, so no class can define it.
+pub const OBJECT_SETATTR: &str = "$pyib$object_setattr";
+
+/// `obj.name = val`, as Python defines it.
+///
+/// With no `__setattr__` override anywhere, every store is
+/// `object.__setattr__`'s raw write and stays the `SetAttr` it always was. With
+/// one, a store is the call `obj.__setattr__("name", val)`, and lowering it as
+/// that call is the point: escape, effect and tag analysis then see the user
+/// code it may run, as they see any method call, instead of each having to be
+/// taught that a `SetAttr` might. Codegen dispatches the call over the
+/// receiver's class and writes the slot directly for a class that does not
+/// override it.
+fn lower_attribute_store(
+    lowering: &mut Lowering<'_>,
+    instruction: &PyInstruction,
+    block: super::types::BlockId,
+    obj: ValueId,
+    name: String,
+    val: ValueId,
+) -> Result<(), LowerError> {
+    if lowering.symbols.has_setattr_hook() {
+        if lowering.symbols.is_property_name(&name) {
+            return Err(lowering.refuse(Some(instruction),
+                format!("assigning the property '{name}' in a program that overrides __setattr__ is not supported")));
+        }
+        let key = lowering.func.new_value();
+        let dst = lowering.func.new_value();
+        let insts = &mut lowering.func.block_mut(block).insts;
+        insts.push(Inst::Const { dst: key, value: Const::Str(name) });
+        insts.push(Inst::CallMethod {
+            dst, obj, name: "__setattr__".to_owned(), args: vec![key, val], kwnames: Vec::new(), generator: false,
+        });
+        return Ok(());
+    }
+    if lowering.symbols.is_property_name(&name) {
+        let dst = lowering.func.new_value();
+        lowering.func.block_mut(block).insts.push(Inst::CallMethod {
+            dst, obj, name: format!("$pyib$set${name}"), args: vec![val], kwnames: Vec::new(), generator: false,
+        });
+        return Ok(());
+    }
+    lowering.func.block_mut(block).insts.push(Inst::SetAttr { obj, name, val });
+    Ok(())
+}
+
+/// Whether the instruction after `instruction` loads the attribute `name`.
+fn next_attribute_is(lowering: &Lowering<'_>, instruction: &PyInstruction, name: &str) -> bool {
+    let instructions = &lowering.unit.instructions;
+    instructions.iter().position(|candidate| candidate.offset == instruction.offset)
+        .and_then(|index| instructions.get(index + 1))
+        .is_some_and(|next| matches!(next.opname.as_str(), "LOAD_ATTR" | "LOAD_METHOD")
+            && name_of(next).as_deref() == Some(name))
+}
+
 fn const_str_value(lowering: &Lowering<'_>, value: ValueId) -> Option<String> {
     lowering.func.blocks.iter().flat_map(|block| &block.insts).find_map(|inst| match inst {
         Inst::Const { dst, value: Const::Str(text) } if *dst == value => Some(text.clone()),

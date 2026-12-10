@@ -328,6 +328,15 @@ fn compile_units_inner<'ctx>(
     assign_attribute_slots(units, &mut classes);
     check_enum_subclassing(&classes)?;
     check_thread_local_classes(&mut classes)?;
+    // The other two attribute hooks are not modelled: a class defining one
+    // would compile with Python's default behaviour in its place.
+    for (name, info) in &classes {
+        for hook in ["__getattribute__", "__delattr__"] {
+            if info.methods.contains_key(hook) {
+                return Err(format!("class '{name}' defines {hook}, which is not supported"));
+            }
+        }
+    }
     check_enum_dynamic_hooks(&classes)?;
     for name in &runtime_class_bindings {
         let info = &classes[name];
@@ -840,6 +849,20 @@ fn compile_units_inner<'ctx>(
     for name in &runtime_class_bindings {
         let bare = name.rsplit(':').next().unwrap_or(name);
         intern_string(&mut string_ids, &mut string_values, &format!("name '{bare}' is not defined"));
+    }
+    // With a `__setattr__` override, `obj.x = v` lowers to the call
+    // `obj.__setattr__("x", v)`, whose name is a string constant the bytecode
+    // never held (`lower_attribute_store`).
+    if classes.values().any(|info| info.methods.contains_key("__setattr__")) {
+        for unit in units {
+            for instruction in &unit.instructions {
+                if instruction.opname == "STORE_ATTR" {
+                    if let Some(name) = extract_name(instruction) {
+                        intern_string(&mut string_ids, &mut string_values, &name);
+                    }
+                }
+            }
+        }
     }
     if !runtime_method_names.is_empty() {
         for message in ["method cannot bind these arguments", "object has no such attribute"] {
@@ -1374,6 +1397,7 @@ fn compile_units_inner<'ctx>(
         object_class_ptr,
         object_attrs_ptr,
         uses_exceptions,
+        defer_propagation: false,
         uses_dynamic_attributes: uses_dynamic_attributes(units),
         pending_compare_join: None,
         uses_collections: units.iter().any(|unit| {

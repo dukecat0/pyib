@@ -246,6 +246,14 @@ impl Symbols {
         self.class_members.contains(name)
     }
 
+    /// Whether some class overrides `__setattr__`. Then `obj.x = v` is the
+    /// call `type(obj).__setattr__(obj, "x", v)` it is in Python, and lowers
+    /// to one (see `lower_attribute_store`); without one every store is the
+    /// raw slot write `object.__setattr__` makes, and keeps its fast path.
+    pub fn has_setattr_hook(&self) -> bool {
+        self.class_members.contains("__setattr__")
+    }
+
     pub fn with_properties(mut self, names: HashSet<String>) -> Self {
         self.property_names = names;
         self
