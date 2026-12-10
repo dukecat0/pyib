@@ -102,6 +102,9 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
         "BigInt/float operator %= is not supported",
         "BigInt/float operator divmod is not supported",
         "ord() expected a character",
+        // A call through a value of unknown type whose `__call__` arm no
+        // class could bind (`emit_call_value`).
+        "__call__() cannot take these arguments",
         "chr() argument must be an integer",
         "chr() arg not in range(0x110000)",
         "cannot read file",

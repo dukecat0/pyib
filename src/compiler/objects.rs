@@ -1857,13 +1857,46 @@ pub(crate) fn emit_call_unknown<'ctx>(
     args: &[StackValueInfo<'ctx>],
     kw_names: Option<&[String]>,
 ) -> Result<RuntimeValue<'ctx>, String> {
+    emit_call_value(state, unit, instruction, callee, args, kw_names, false)
+}
+
+/// A call through a value the run time can only have made a function or a
+/// closure: a method installed on a class (`C.m = f`), which the store
+/// refuses for any other value. The class, instance and dtype arms of
+/// `emit_call_unknown` are left out, because they cannot be taken -- and an
+/// instance's `__call__` handed this call's receiver-bound arguments would
+/// otherwise be refused at compile time for a call that never happens.
+pub(crate) fn emit_call_function_value<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    callee: StackValueInfo<'ctx>,
+    args: &[StackValueInfo<'ctx>],
+    kw_names: Option<&[String]>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    emit_call_value(state, unit, instruction, callee, args, kw_names, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_call_value<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    callee: StackValueInfo<'ctx>,
+    args: &[StackValueInfo<'ctx>],
+    kw_names: Option<&[String]>,
+    functions_only: bool,
+) -> Result<RuntimeValue<'ctx>, String> {
     let function = state
         .builder
         .get_insert_block()
         .and_then(|block| block.get_parent())
         .ok_or_else(|| error_at(instruction, "missing function for a call through a value"))?;
 
-    let (constructible, class_errors) = constructible_classes(state, args, kw_names);
+    let (constructible, class_errors) = match functions_only {
+        true => (Vec::new(), Vec::new()),
+        false => constructible_classes(state, args, kw_names),
+    };
     // Class and function values use the same signature binder, including
     // keyword-only parameters, defaults, *args and **kwargs.
     let callable_functions = !state.function_indices.is_empty();
@@ -1871,9 +1904,17 @@ pub(crate) fn emit_call_unknown<'ctx>(
     // an ordinary method call: `spl(t)` is `spl.__call__(t)`. It reaches here
     // rather than having its own path because the callee is a value like any
     // other, and the tag it carries is what says which of the four it is.
-    let callable_objects = !state.member_implementations("__call__", false).is_empty();
-    let callable_numpy = kw_names.is_none() && args.len() <= 1;
-    let callable_builtin_types = kw_names.is_none();
+    let callable_objects = !functions_only && !state.member_implementations("__call__", false).is_empty();
+    let callable_numpy = !functions_only && kw_names.is_none() && args.len() <= 1;
+    let callable_builtin_types = !functions_only && kw_names.is_none();
+    // Nothing a function value could name: the arm is dead, and stays a trap
+    // rather than a compile error for a call that cannot happen.
+    if functions_only && !callable_functions {
+        emit_trap(state, "pyib: value is not callable")?;
+        let dead = state.context.append_basic_block(function, "value_call_dead");
+        state.builder.position_at_end(dead);
+        return Ok(none_value(state));
+    }
     if constructible.is_empty() && !callable_builtin_types && !callable_functions && !callable_objects && !callable_numpy {
         return Err(error_at(
             instruction,
@@ -2026,10 +2067,23 @@ pub(crate) fn emit_call_unknown<'ctx>(
         // leaves its result there, the same way an ordinary `obj.m()` does --
         // so the callee goes on and the result comes off. Which class's
         // `__call__` runs is its own dispatch, over the object's class id.
-        push_value(state, unit, callee.runtime)?;
-        emit_method_call(state, unit, instruction, "__call__", args, kw_names, None)?;
-        let result = pop_value(state, unit)?;
-        store_call_result(state, value_ptr, tag_ptr, result)?;
+        // The arm is a guess about a value of unknown type, so a `__call__`
+        // no class could bind with these arguments is CPython's TypeError if
+        // the guess comes true, not a reason to refuse the whole program.
+        let binding = state.member_binding("__call__").map_err(|msg| error_at(instruction, msg))?;
+        let argc = args.len() + usize::from(binding != MemberBinding::Static);
+        let binds = state.member_implementations("__call__", false).iter().any(|(_, qualname)|
+            state.function_method_decorators.contains_key(qualname) || call_binds(state, qualname, argc, kw_names));
+        if binds {
+            push_value(state, unit, callee.runtime)?;
+            emit_method_call(state, unit, instruction, "__call__", args, kw_names, None)?;
+            let result = pop_value(state, unit)?;
+            store_call_result(state, value_ptr, tag_ptr, result)?;
+        } else if state.uses_exceptions {
+            emit_raise_builtin(state, unit, instruction, EXC_CODE_TYPE, "__call__() cannot take these arguments")?;
+        } else {
+            emit_trap(state, "pyib: __call__() cannot take these arguments")?;
+        }
         if !block_has_terminator(state) {
             state
                 .builder

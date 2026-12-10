@@ -289,7 +289,7 @@ fn emit_method_call_branches<'ctx>(
         }
         bound.extend_from_slice(args);
         let result = if let Some(callable) = installed {
-            emit_call_unknown(state, unit, instruction, StackValueInfo { runtime: callable, known_tag: None,
+            emit_call_function_value(state, unit, instruction, StackValueInfo { runtime: callable, known_tag: None,
                 known_string_id: None, known_argparser_id: None, known_global_name: None }, &bound, keywords)?
         } else {
             let original = original.ok_or("method has no implementation")?;
