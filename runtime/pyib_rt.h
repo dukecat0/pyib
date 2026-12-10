@@ -776,6 +776,9 @@ void pyib_set_release(double packed);
  * the program, and `pyib_range_new` is the only place a `TAG_RANGE` payload
  * comes from. */
 double pyib_range_new(double start, double end, double step);
+/* A slice object: a three-element list row worn with TAG_SLICE. */
+double pyib_slice_new(double start, int32_t start_tag, double stop, int32_t stop_tag,
+                      double step, int32_t step_tag);
 
 /* `len(r)`: the count of numbers the range would yield, from its row. */
 double pyib_range_length(double id_value);

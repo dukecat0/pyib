@@ -683,6 +683,19 @@ static void render_value_inner(pyib_render *r, double value, int32_t tag, int32_
         print_sequence(r, value, true);
         return;
 
+    /* `slice(1, 3, None)`: start, stop and step, each as its repr. */
+    case PYIB_TAG_SLICE: {
+        render_text(r, "slice(");
+        for (int32_t part = 0; part < 3; part++) {
+            int32_t row = pyib_list_index(value);
+            if (part > 0) render_text(r, ", ");
+            print_element(r, pyib_list_value_ptrs[row][part], pyib_list_tag_ptrs[row][part]);
+            if (pyib_exception_pending()) return;
+        }
+        render_text(r, ")");
+        return;
+    }
+
     case PYIB_TAG_DICT:
         print_dict(r, value);
         return;

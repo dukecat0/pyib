@@ -66,6 +66,10 @@ and [backend setup](../DESIGN.md#numpy).
   `__neg__`, `__invert__`, `__abs__`, `__lt__`/`__le__`/`__gt__`/`__ge__` (any
   return value), `__matmul__` and the bitwise dunders as well as the arithmetic
   ones ([design](../DESIGN.md#operator-protocol-unary-orderings--bitwise-and-abs)).
+  `__getitem__` receives slice objects and tuples (`t[1:, 0]`), and a key held
+  in a variable indexes a list, a string or an ndarray as the same index
+  written in place would; Ellipsis keys on instances and the `slice()` builtin
+  remain unfinished ([design](../DESIGN.md#slice-objects-and-run-time-keys)).
   Other special methods, class decorators,
   runtime metadata APIs, and named-tuple subclasses remain unfinished.
   Single-inheritance `threading.local` subclasses use per-thread native storage

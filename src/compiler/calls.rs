@@ -780,6 +780,34 @@ pub(crate) fn emit_binary_subscr<'ctx>(
     let index = index_info.runtime;
     let container = pop_value_info(state, unit)?;
 
+    // `self.items[key]` inside a `__getitem__`: a settled sequence whose key
+    // may turn out to be a slice object. Branched on the key's tag; the
+    // other arm is the subscript exactly as it was.
+    let container_tag = container.known_tag.or_else(|| container.runtime.tag().get_zero_extended_constant());
+    if state.uses_slice_objects()
+        && matches!(container_tag, Some(TAG_STRING | TAG_LIST | TAG_TUPLE))
+        && index_info.known_tag.is_none()
+        && index.tag().get_zero_extended_constant().is_none()
+    {
+        let is_slice = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+            index.tag(), tag_const(state, TAG_SLICE), "subscr_key_is_slice").map_err(builder_error)?;
+        let sequence = RuntimeValue::new(container.runtime.payload(),
+            tag_const(state, container_tag.unwrap_or(TAG_LIST)));
+        let value = emit_branch_value(state, unit, is_slice,
+            |state, unit| {
+                let operands = emit_slice_object_operands(state, unit, index)?;
+                emit_list_slice_operands(state, unit, instruction, sequence, operands)
+            },
+            |state, unit| {
+                push_value_info(state, unit, container)?;
+                // Settled, so the branch above is not taken again.
+                push_value_info(state, unit, StackValueInfo { known_tag: Some(TAG_INT), ..index_info })?;
+                emit_binary_subscr(state, unit, instruction)?;
+                pop_value(state, unit)
+            })?;
+        return push_value(state, unit, value);
+    }
+
     if known_or_const_tag(index_info, TAG_SLICE) {
         let slice_value = emit_list_slice(
             state,
@@ -863,6 +891,15 @@ pub(crate) fn emit_binary_subscr<'ctx>(
                     "subscr_is_slice",
                 )
                 .map_err(builder_error)?;
+            // An instance takes its slice object through `__getitem__`, and
+            // a dict looks it up as a key; neither is sliced here.
+            let is_slice_index = if state.uses_slice_objects() {
+                let protocol = emit_tag_in(state, container.runtime.tag(), &[TAG_OBJECT, TAG_DICT])?;
+                let sliceable = state.builder.build_not(protocol, "subscr_sliceable").map_err(builder_error)?;
+                state.builder.build_and(is_slice_index, sliceable, "subscr_slices").map_err(builder_error)?
+            } else {
+                is_slice_index
+            };
             let slice_bb = state.context.append_basic_block(function, "subscr_slice");
             let index_bb = state.context.append_basic_block(function, "subscr_index");
             state
@@ -887,6 +924,18 @@ pub(crate) fn emit_binary_subscr<'ctx>(
                     .builder
                     .build_unconditional_branch(after_bb)
                     .map_err(builder_error)?;
+            } else if state.uses_slice_objects() {
+                // A slice object handed in at run time: `self.data[key]`
+                // inside a `__getitem__`. Its row holds the three bounds.
+                let operands = emit_slice_object_operands(state, unit, index)?;
+                let slice_value = if state.uses_arrays() {
+                    emit_untyped_slice(state, unit, instruction, container.runtime, operands)?
+                } else {
+                    emit_list_slice_operands(state, unit, instruction, container.runtime, operands)?
+                };
+                state.builder.build_store(value_ptr, slice_value.payload()).map_err(builder_error)?;
+                state.builder.build_store(tag_ptr, slice_value.tag()).map_err(builder_error)?;
+                state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
             } else {
                 // No compile-time slice state exists for this value, so a slice
                 // tag can never reach this branch at runtime.

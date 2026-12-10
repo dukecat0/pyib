@@ -1979,6 +1979,22 @@ void pyib_dict_free_all(void) {
     pyib_dict_table_capacity = 0;
 }
 
+/* --------------------------------------------------------------- slices */
+
+/* A slice object, `TAG_SLICE`: a list row holding start, stop and step, so it
+ * is stored, collected and walked as a tuple is. Slices written in a
+ * subscript never become one -- their parts go straight to the indexer -- so a
+ * value exists only where Python hands one over: `obj[a:b]` reaching a class's
+ * `__getitem__`. */
+double pyib_slice_new(double start, int32_t start_tag, double stop, int32_t stop_tag,
+                      double step, int32_t step_tag) {
+    double id = pyib_list_new_reserved(3);
+    pyib_list_append(id, start, start_tag);
+    pyib_list_append(id, stop, stop_tag);
+    pyib_list_append(id, step, step_tag);
+    return id;
+}
+
 /* --------------------------------------------------------------- ranges */
 
 /* The range table: three columns, grow-only, and deliberately not a container

@@ -1187,6 +1187,54 @@ pub(crate) fn resolve_slice_slots<'ctx>(
         .and_then(|id| unit.slice_slots.get(&id).copied())
 }
 
+/// The six slice operands read out of a slice *object*: its row holds start,
+/// stop and step, each None when it was omitted.
+pub(crate) fn emit_slice_object_operands<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    key: RuntimeValue<'ctx>,
+) -> Result<SliceOperands<'ctx>, String> {
+    let mut parts = Vec::with_capacity(3);
+    for position in 0..3u64 {
+        let part = emit_list_load_index(state, unit, key, state.i32_type.const_int(position, false))?;
+        let none = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+            part.tag(), tag_const(state, TAG_NONE), "slice_part_none").map_err(builder_error)?;
+        let none = state.builder.build_int_z_extend(none, state.i32_type, "slice_part_none_i32")
+            .map_err(builder_error)?;
+        parts.push((part.payload(), none));
+    }
+    Ok(SliceOperands {
+        start_val: parts[0].0,
+        start_none: parts[0].1,
+        end_val: parts[1].0,
+        end_none: parts[1].1,
+        step_val: parts[2].0,
+        step_none: parts[2].1,
+    })
+}
+
+/// A slice object for `start:stop:step`, the key `__getitem__` receives.
+/// An omitted bound is None, as CPython's `slice` stores it.
+pub(crate) fn emit_slice_object<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    bounds: [(RuntimeValue<'ctx>, bool); 3],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let mut args = Vec::with_capacity(6);
+    for (value, omitted) in bounds {
+        if omitted {
+            args.push(state.f64_type.const_zero().into());
+            args.push(tag_const(state, TAG_NONE).into());
+        } else {
+            args.push(value.payload().into());
+            args.push(value.tag().into());
+        }
+    }
+    let id = state.builder.build_call(state.rt.get("pyib_slice_new"), &args, "slice_new")
+        .map_err(builder_error)?.try_as_basic_value().basic()
+        .ok_or("pyib_slice_new returned void")?.into_float_value();
+    Ok(RuntimeValue::new(id, tag_const(state, TAG_SLICE)))
+}
+
 pub(crate) fn emit_load_slice_operands<'ctx>(
     state: &CompilerState<'ctx>,
     slots: SliceSlots<'ctx>,
