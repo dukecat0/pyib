@@ -621,6 +621,22 @@ print(result_from_capture())
 """,
 })
 
+CASES.update({
+    "keyword_only_parameters": """
+def zeros(*size, dtype=None, fill=0):
+    return (size, dtype, fill)
+def required(a, *, b):
+    return a + b
+args = (2, 3)
+options = {"fill": 1}
+print(zeros(2, 3), zeros(*args, dtype="f", **options), required(1, b=2))
+try:
+    required(*[1])
+except TypeError:
+    print("missing b")
+""",
+})
+
 REJECTIONS = {
     "generator_named": ('print(list((x := n) for n in range(3)))\n', "assignment expressions inside comprehensions"),
     "generator_function_capture": ('def f(n):\n    def g():\n        yield n\n    return g\n', "generator functions with captured variables"),
@@ -632,7 +648,9 @@ REJECTIONS = {
     "computed_format": ('width = 3\nprint(f"{1:{width}}")\n', "computed f-string format spec"),
     "ascii_conversion": ('print(f"{1!a}")\n', "!a conversion"),
     "grouped_zero_padding": ('print(f"{1:08,}")\n', "zero padding"),
-    "keyword_only": ('def f(*, flag=True):\n    return flag\n', "keyword-only"),
+    "nested_keyword_only_default": (
+        'def outer():\n    def f(*, flag=True):\n        return flag\n    return f()\nprint(outer())\n',
+        "keyword-only defaults on nested source functions"),
     "with_yield": ('def f(p):\n    with open(p) as stream:\n        yield stream.read()\n', "yield inside with"),
 }
 

@@ -23,7 +23,21 @@ def body(ir, name):
         # sanitize_ident replaces the ':' with '_', without adding a separator.
         found = re.search(r"^define[^\n]*@py_fn___main___?" + name + r"\([^\n]*\{\n(.*?)^}", ir, re.M | re.S)
     assert found, f"missing emitted function {name}"
-    return found.group(1)
+    # A call the compiler cannot settle goes through a shared per-shape helper
+    # (compiler/outline.rs), so the helpers a function calls are part of it.
+    text = found.group(1)
+    seen = set()
+    pending = re.findall(r"@(pyib_call_shape_\d+)\(", text)
+    while pending:
+        helper = pending.pop()
+        if helper in seen:
+            continue
+        seen.add(helper)
+        shared = re.search(r"^define[^\n]*@" + re.escape(helper) + r"\([^\n]*\{\n(.*?)^}", ir, re.M | re.S)
+        assert shared, f"missing call-shape helper {helper}"
+        text += shared.group(1)
+        pending.extend(re.findall(r"@(pyib_call_shape_\d+)\(", shared.group(1)))
+    return text
 
 def jit_supported(env):
     # Probe the binary rather than the environment: PYIB_SANITIZE controls the
