@@ -6,7 +6,7 @@ import math
 import numpy as np
 
 from minitorch import functional as F
-from minitorch.core import Tensor, rand_shape, randn_shape
+from minitorch.core import Tensor, rand, randn
 
 
 class Parameter(Tensor):
@@ -20,7 +20,7 @@ class Parameter(Tensor):
 
 
 def uniform_parameter(shape, bound):
-    values = rand_shape(shape).data
+    values = rand(*shape).data
     return Parameter((values * 2.0 - 1.0) * bound)
 
 
@@ -271,7 +271,7 @@ class Embedding(Module):
         super().__init__()
         self.num_embeddings = num_embeddings
         self.embedding_dim = embedding_dim
-        self.weight = Parameter(randn_shape((num_embeddings, embedding_dim)))
+        self.weight = Parameter(randn(num_embeddings, embedding_dim))
 
     def forward(self, input):
         return F.embedding(input, self.weight)

@@ -281,6 +281,25 @@ pub(crate) fn bind_call_arguments<'ctx>(
             Some(value) => bound.push(value),
             None => match emit_parameter_default(state, unit, instruction, &defaults, index)? {
                 Some(value) => bound.push(value),
+                // A call bound at run time (`f(*xs)`, `f(**kw)`) that still
+                // leaves a parameter without a value -- a keyword-only one
+                // with no `**` mapping to name it -- is CPython's TypeError
+                // when the call runs, after the count checks above.
+                None if star_mapping.is_some() || star_tuple.is_some() => {
+                    let display = emit_text_value(state, name.rsplit(':').next().unwrap_or(name))?;
+                    let key = emit_text_value(state, &params[index])?;
+                    let absent = state.i32_type.const_int(u32::MAX as u64, false);
+                    let kind = if index < positional_limit { 1 } else { 3 };
+                    emit_kwargs_call(state, unit, instruction, "pyib_bind_check", &[
+                        absent.into(),
+                        absent.into(),
+                        state.i32_type.const_zero().into(),
+                        state.i32_type.const_int(kind, false).into(),
+                        display.payload().into(),
+                        key.payload().into(),
+                    ])?;
+                    bound.push(none_value(state));
+                }
                 None => {
                     return Err(error_at(
                         instruction,

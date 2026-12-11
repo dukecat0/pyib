@@ -19,7 +19,16 @@ def bytecode_offset(offset):
 def normalized_instructions(code, convert):
     raw = list(dis.get_instructions(code))
     if sys.version_info < (3, 13):
-        return [convert(i) for i in raw]
+        # 3.12 checks a load that may follow a `del` or an unassigned path
+        # with LOAD_FAST_CHECK; lowering reads it as LOAD_FAST, as it does
+        # the same instruction on later versions below.
+        result = []
+        for instruction in raw:
+            item = convert(instruction)
+            if item["opname"] == "LOAD_FAST_CHECK":
+                item["opname"] = "LOAD_FAST"
+            result.append(item)
+        return result
 
     result = []
     suppressed = set()

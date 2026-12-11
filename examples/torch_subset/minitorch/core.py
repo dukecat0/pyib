@@ -646,19 +646,13 @@ def shape_count(shape):
 
 
 def rand(*size, dtype=None):
-    return rand_shape(normalize_shape(size), dtype)
-
-
-def rand_shape(shape, dtype=None):
+    shape = normalize_shape(size)
     values = rand_values(shape_count(shape)).reshape(shape)
     return Tensor(values.astype(numpy_dtype(dtype, DEFAULT_DTYPE.numpy_name)))
 
 
 def randn(*size, dtype=None):
-    return randn_shape(normalize_shape(size), dtype)
-
-
-def randn_shape(shape, dtype=None):
+    shape = normalize_shape(size)
     count = shape_count(shape)
     values = np.zeros(count)
     for i in range(count):

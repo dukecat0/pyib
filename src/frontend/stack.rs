@@ -218,6 +218,9 @@ struct Emitter<'a> {
     cleanups: Vec<Cleanup>,
     regions: Vec<ProtectedRegion>,
     breaks: HashMap<usize, Vec<usize>>,
+    /// In a class body: the module globals holding each method's hoisted
+    /// defaults, by method name and then parameter (see `class_def`).
+    method_defaults: HashMap<String, HashMap<String, String>>,
 }
 impl<'a> Emitter<'a> {
     fn new(
@@ -263,6 +266,7 @@ impl<'a> Emitter<'a> {
             capture_params: HashMap::new(),
             comprehension_scope: false,
             with_loops: Vec::new(),
+            method_defaults: HashMap::new(),
             cleanups: Vec::new(),
             regions: Vec::new(),
             breaks: HashMap::new(),
@@ -876,9 +880,6 @@ impl<'a> Emitter<'a> {
         if s.is_async {
             return self.error(s, "source async functions are unsupported");
         }
-        if !s.parameters.kwonlyargs.is_empty() {
-            return self.error(s, "source keyword-only parameters are unsupported");
-        }
         let mut params = Vec::new();
         let mut defaults = Vec::new();
         for p in s
@@ -891,6 +892,22 @@ impl<'a> Emitter<'a> {
             if let Some(d) = &p.default {
                 defaults.push(d.as_ref());
             }
+        }
+        // Keyword-only parameters follow the positional ones in `varnames`,
+        // before `*args` and `**kwargs`, and count in `arg_count` but not in
+        // `positional_count` -- CPython's code-object layout, which is what
+        // the call binder reads. Their defaults travel as MAKE_FUNCTION's
+        // 0x02 operand, a name -> value map.
+        let positional = params.len();
+        let mut keyword_defaults = Vec::new();
+        for p in &s.parameters.kwonlyargs {
+            params.push(p.parameter.name.to_string());
+            if let Some(d) = &p.default {
+                keyword_defaults.push((p.parameter.name.to_string(), d.as_ref()));
+            }
+        }
+        if self.function && !keyword_defaults.is_empty() {
+            return self.error(s, "keyword-only defaults on nested source functions are unsupported");
         }
         if self.function
             && defaults
@@ -946,6 +963,13 @@ impl<'a> Emitter<'a> {
             true,
             params,
         );
+        if let Some(mapping) = self.method_defaults.get(s.name.as_str()) {
+            child.unit.method_default_globals = mapping.clone();
+            defaults.clear();
+            keyword_defaults.clear();
+        }
+        child.unit.positional_count = positional;
+        child.unit.posonly_count = s.parameters.posonlyargs.len();
         child.unit.vararg_name = s.parameters.vararg.as_ref().map(|p| p.name.to_string());
         child.unit.kwarg_name = s.parameters.kwarg.as_ref().map(|p| p.name.to_string());
         for name in [
@@ -1053,6 +1077,18 @@ impl<'a> Emitter<'a> {
             }
             1
         };
+        if !keyword_defaults.is_empty() {
+            for (_, value) in &keyword_defaults {
+                match literal(value) {
+                    Some(constant) => self.constant(constant),
+                    None => self.expr(value)?,
+                }
+            }
+            let names = keyword_defaults.iter().map(|(name, _)| json!(name)).collect();
+            self.constant(Value::Array(names));
+            self.number("BUILD_CONST_KEY_MAP", keyword_defaults.len());
+            flags |= 2;
+        }
         if !captures.is_empty() {
             for name in &captures {
                 self.load_cell(name);
@@ -1101,6 +1137,47 @@ impl<'a> Emitter<'a> {
                     )
                 }
             }
+        }
+        // A method with keyword-only defaults has its defaults -- all of
+        // them, so they still evaluate in source order -- evaluated in the
+        // module body before the class and kept in module globals, which the
+        // call binder reads (`method_default_globals`). The bytecode
+        // frontend's `lower_method_defaults` does the same: a class body is
+        // never lowered, so a default map built there would go unread.
+        let class_names: HashSet<String> = s.body.iter().flat_map(|stmt| match stmt {
+            ast::Stmt::FunctionDef(f) => vec![f.name.to_string()],
+            ast::Stmt::Assign(a) => a.targets.iter().filter_map(|t| match t {
+                ast::Expr::Name(n) => Some(n.id.to_string()),
+                _ => None,
+            }).collect(),
+            _ => Vec::new(),
+        }).collect();
+        for stmt in &s.body {
+            let ast::Stmt::FunctionDef(method) = stmt else { continue };
+            if method.parameters.kwonlyargs.iter().all(|p| p.default.is_none()) {
+                continue;
+            }
+            let mut mapping = HashMap::new();
+            for p in method.parameters.posonlyargs.iter()
+                .chain(&method.parameters.args)
+                .chain(&method.parameters.kwonlyargs)
+            {
+                let Some(default) = &p.default else { continue };
+                let mut reads = NameReads::default();
+                reads.visit_expr(default);
+                if reads.names.iter().any(|name| class_names.contains(name)) {
+                    return self.error(
+                        &**default,
+                        "a method default reading the class namespace is unsupported",
+                    );
+                }
+                let global = format!("$pyib$method_default${}", self.temp);
+                self.temp += 1;
+                self.expr(default)?;
+                self.store_name(&global);
+                mapping.insert(p.parameter.name.to_string(), global);
+            }
+            child.method_defaults.insert(method.name.to_string(), mapping);
         }
         child.constant(json!(s.name.as_str()));
         child.store_name("__qualname__");
@@ -1775,16 +1852,39 @@ impl<'a> Emitter<'a> {
                         self.expr(&s.func)?;
                     }
                 }
-                if s.arguments
-                    .args
-                    .iter()
-                    .any(|a| matches!(a, ast::Expr::Starred(_)))
-                {
-                    if !s.arguments.keywords.is_empty() {
-                        return self.error(s, "source starred calls with keywords are unsupported");
-                    }
+                let starred = s.arguments.args.iter().any(|a| matches!(a, ast::Expr::Starred(_)));
+                let mapping = s.arguments.keywords.iter().any(|k| k.arg.is_none());
+                if starred || mapping {
+                    // CPython's shape: the positionals as one tuple, then the
+                    // keywords as one dict -- a map of the named ones, merged
+                    // with each `**` mapping in source order -- and
+                    // CALL_FUNCTION_EX 1. The lowerer binds both against the
+                    // callee's signature at run time.
                     self.sequence(&s.arguments.args, true)?;
-                    self.number("CALL_FUNCTION_EX", 0);
+                    if s.arguments.keywords.is_empty() {
+                        self.number("CALL_FUNCTION_EX", 0);
+                        return Ok(());
+                    }
+                    let mut keywords = s.arguments.keywords.iter().peekable();
+                    let mut leading = 0;
+                    while let Some(k) = keywords.next_if(|k| k.arg.is_some()) {
+                        self.constant(json!(k.arg.as_ref().map(|name| name.to_string())));
+                        self.expr(&k.value)?;
+                        leading += 1;
+                    }
+                    self.number("BUILD_MAP", leading);
+                    for k in keywords {
+                        match &k.arg {
+                            Some(name) => {
+                                self.constant(json!(name.to_string()));
+                                self.expr(&k.value)?;
+                                self.number("BUILD_MAP", 1);
+                            }
+                            None => self.expr(&k.value)?,
+                        }
+                        self.number("DICT_MERGE", 1);
+                    }
+                    self.number("CALL_FUNCTION_EX", 1);
                     return Ok(());
                 }
                 for a in &s.arguments.args {
@@ -1793,7 +1893,7 @@ impl<'a> Emitter<'a> {
                 let mut names = Vec::new();
                 for k in &s.arguments.keywords {
                     let Some(n) = &k.arg else {
-                        return self.error(s, "source **keyword expansion is unsupported");
+                        unreachable!("a `**` mapping takes the CALL_FUNCTION_EX path above");
                     };
                     names.push(n.to_string());
                     self.expr(&k.value)?;
@@ -2467,3 +2567,18 @@ const BUILTIN_VALUES: &[&str] = &[
     "len", "abs", "repr", "ord", "chr", "hex", "sorted", "reversed", "sum", "any", "all", "min",
     "max", "round",
 ];
+
+/// The names an expression reads.
+#[derive(Default)]
+struct NameReads {
+    names: HashSet<String>,
+}
+
+impl<'a> Visitor<'a> for NameReads {
+    fn visit_expr(&mut self, expr: &'a ast::Expr) {
+        if let ast::Expr::Name(name) = expr {
+            self.names.insert(name.id.to_string());
+        }
+        ast::visitor::walk_expr(self, expr);
+    }
+}

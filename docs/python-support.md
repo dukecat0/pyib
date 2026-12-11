@@ -300,8 +300,11 @@ compatibility.
   expressions, namespace introspection, computed special members/bases, and defaults on nested or loop-defined
   functions remain explicitly unsupported. Captured closures can take
   required keyword-only parameters; closure defaults need per-function storage.
-  Known invalid bindings produce compiler diagnostics. Fully catchable dynamic
-  call-binding errors remain unfinished.
+  The source frontend lowers the same keyword-only signatures and starred or
+  `**mapping` calls, so torch-style `def zeros(*size, dtype=None)` APIs need
+  no CPython for compilation. A call bound through `*sequence` or `**mapping`
+  raises CPython's TypeError at run time for a missing or doubly supplied
+  argument; other known invalid bindings produce compiler diagnostics.
 
 - Native application of class decorators on single, straight-line module-level
   declarations with static native layouts, including supported named tuples.

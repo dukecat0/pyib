@@ -4,7 +4,7 @@ import math
 
 import numpy as np
 
-from minitorch.core import Tensor, rand_shape, unwrap
+from minitorch.core import Tensor, rand, unwrap
 
 
 def relu(input):
@@ -79,7 +79,7 @@ def embedding(input, weight):
 def dropout(input, p=0.5, training=True):
     if not training or p == 0.0:
         return input
-    keep = rand_shape(input.data.shape).data >= p
+    keep = rand(*input.data.shape).data >= p
     return Tensor((np.where(keep, input.data, 0) / (1.0 - p)).astype(input.data.dtype))
 
 

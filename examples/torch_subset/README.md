@@ -34,7 +34,9 @@ python3.12 tests/torch_subset_compare.py                # CPython vs JIT vs exec
 ```
 
 Run from the repository root or from this directory. The programs import
-`minitorch` and `weights` from beside themselves.
+`minitorch` and `weights` from beside themselves. Both compile with the Rust
+source frontend alone (`PYIB_FRONTEND=source-only`), so building them needs no
+CPython.
 
 - `mlp.py`: a classifier. It uses `nn.Sequential`, `Linear`, `ReLU`, `GELU`,
   `LayerNorm`, softmax, cross-entropy, `max(dim=...)`, and a `state_dict()` /
@@ -136,11 +138,6 @@ the ones listed under the next heading:
 
 Each item is a gap that remains, and how the code avoids it:
 
-- **Keyword-only parameters** (`def zeros(*size, dtype=None)`) are not
-  lowered by the source frontend, so the bytecode frontend compiles the
-  package and needs `PYIB_PYTHON` or a `python3.12` on the path. Internal
-  callers use `rand_shape(shape)` rather than `rand(*shape)`, because a star
-  call into such a function is refused.
 - **NumPy breadth**: `np.expand_dims`, `np.squeeze`, `np.broadcast_to`,
   `np.allclose` and `np.array2string` don't exist in pyib, so they are written
   with `reshape`, `+ zeros` and `abs`/`all`.

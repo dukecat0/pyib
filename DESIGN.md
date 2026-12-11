@@ -209,8 +209,21 @@ in the heap frame rather than relying on the current-closure call global.
 The normalized `SOURCE_MAKE_GENERATOR` operation builds the existing generator
 IR with these explicit frame arguments. Shared fixes retain an escaping
 iterator's source and captured values returned by closure calls, and materialize
-generators whose types are known only at runtime. Starred calls with keywords,
-`**mapping` calls, and keyword-only parameters remain explicit refusals.
+generators whose types are known only at runtime.
+
+Keyword-only parameters (`def zeros(*size, dtype=None)`) lower the way CPython
+compiles them: the names follow the positional parameters in `varnames`, and
+their defaults become the `MAKE_FUNCTION` keyword-defaults map, so the binder
+sees the same signature from either frontend. A method's keyword-only defaults
+are evaluated in the module body before its class, into
+`$pyib$method_default$N` globals, as the bytecode bridge does; a default that
+reads a name bound in the class body, and keyword-only defaults on nested
+functions, are refused. Starred calls with keywords and `**mapping` calls emit
+`CALL_FUNCTION_EX` over a merged dict (`BUILD_MAP` and `DICT_MERGE`). A star
+call into a static callee whose signature is not a bare `*args` binds through
+the `"*"` and `"**"` markers at run time, so a missing keyword-only argument or
+a value given twice is CPython's TypeError when the call runs. The same
+mistake in a plain call is still a compile-time diagnostic.
 
 Constant tuple repetition expands at most 1,024 scalar elements; empty tuples
 are handled without iterating the repeat count. Runtime tuple repetition keeps
