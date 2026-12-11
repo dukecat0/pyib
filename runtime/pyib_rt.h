@@ -901,6 +901,8 @@ double pyib_tuple_truth_of(double tuple);
 void pyib_register_object_hash_check(void (*fn)(double));
 void pyib_register_object_hash(double (*fn)(double));
 double pyib_value_hash(double value, int32_t tag, int32_t *status, double *message);
+/* id(v): equal for two values exactly when `is` holds between them. */
+double pyib_value_id(double value, int32_t tag);
 /* Instance equality receives the other operand with its original tag. */
 void pyib_register_object_eq(bool (*fn)(double, double, int32_t));
 /* The rendered text of an instance, as a string id. Shared by the printer and
@@ -1207,6 +1209,7 @@ double pyib_class_is(double value, int32_t tag, double class_payload);
 #define PYIB_TYPE_DEFAULTDICT (PYIB_BUILTIN_TYPE_BASE + 15)
 #define PYIB_TYPE_COUNTER (PYIB_BUILTIN_TYPE_BASE + 16)
 #define PYIB_TYPE_ORDEREDDICT (PYIB_BUILTIN_TYPE_BASE + 17)
+#define PYIB_TYPE_SLICE (PYIB_BUILTIN_TYPE_BASE + 18)
 
 /* runtime/collections.c: defaultdict, Counter and OrderedDict as dict rows
  * with a kind beside them. */

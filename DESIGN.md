@@ -569,6 +569,36 @@ To make an omitted step reach `__getitem__` as None rather than 1, the
 lowerer now emits a None for it inside an index tuple. The array indexer reads
 None as "omitted" for every bound. `tests/cases/dynamic_subscript_keys.py`.
 
+The `slice(...)` builtin builds the same row, so a program that calls it uses
+slice objects even with no `__getitem__` (`state.slice_builtin`). The lattice
+has no slice tag; a slice value is `Top`, and `s.start`, `s.stop` and `s.step`
+on a `Top` receiver test for `TAG_SLICE` at run time and read the row
+(`emit_untyped_slice_attribute`), as `untyped_array_attribute` does for
+arrays. `slice` is also a builtin type identity, for `isinstance` and `type`.
+
+`id(v)` is derived from what `is` compares, the tag and the payload
+(`pyib_value_id`). A handle or a small non-negative int gives
+`payload * 64 + tag`, which is exact. A float or other int gives a 52-bit mix
+above that range, which can collide only with another such value.
+`tests/cases/slice_and_id_builtins.py`.
+
+#### Base calls through the class
+
+`Base.method(obj, ...)` is `super()`'s call with a different start. It lowers
+to `CallSuper` with `class: Some(Base)`, and the first argument becomes the
+receiver. Codegen resolves `method` along `Base`'s own MRO, starting at
+`Base`, where `super()` starts at the bases. It then calls that
+implementation directly, so `Base.__init__(self, x)`, `Base.__repr__(self)`
+and a grandparent's method all work. The analyses already treat `CallSuper`
+conservatively: every argument escapes and the result is `Top`.
+
+The rewrite applies when the receiver is a `ClassRef` to a class this program
+defines and at least one positional argument is present. It is skipped for a
+name that something binds differently: a static or class method, a property,
+a decorated, runtime or generator method, or `__setattr__`. Those keep their
+earlier handling. Reading the method as a value (`f = Base.method`) is still
+refused. `tests/cases/explicit_base_calls.py`.
+
 #### Wrapper classes over ndarrays
 
 A class that wraps an ndarray in `self.data` and mirrors its API, as

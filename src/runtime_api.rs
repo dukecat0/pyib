@@ -392,6 +392,7 @@ runtime_api! {
     fn pyib_register_object_hash_check(dispatch: Ptr) -> Void;
     fn pyib_register_object_hash(dispatch: Ptr) -> Void;
     fn pyib_value_hash(value: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_value_id(value: F64, tag: I32) -> F64;
     // An enum class's member tables, registered from `main` before any module
     // body runs. `class_index` is the `ClassInfo.index` an enum member packs in
     // its payload's high half; `names` are string ids, `values`/`tags` the
