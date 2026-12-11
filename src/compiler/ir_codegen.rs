@@ -573,6 +573,60 @@ fn ambiguous_builtin_member(state: &CompilerState<'_>, name: &str) -> Option<ir:
 /// Whether an attribute read on an unsettled receiver has to ask the runtime
 /// tag whether it is an ndarray: arrays are in use, the name is one of an
 /// array's attributes, and no other builtin kind claims it.
+/// Whether a read of `start`, `stop` or `step` on an unsettled receiver may
+/// be a slice object's: the lattice has no slice tag, so the bound is read
+/// from the row under a run-time tag test (`emit_untyped_slice_attribute`).
+fn untyped_slice_attribute(state: &CompilerState<'_>, tag: ir::tags::Tag, name: &str) -> bool {
+    matches!(tag, ir::tags::Tag::Top | ir::tags::Tag::Bottom)
+        && matches!(name, "start" | "stop" | "step")
+        && state.uses_slice_objects()
+}
+
+/// `s.start`, `s.stop`, `s.step` where `s` may be a slice object: a slice
+/// reads its row's element, anything else takes `other`. In a program
+/// without classes there is nothing else such a read can be, so the other
+/// arm traps with CPython's complaint.
+fn emit_untyped_slice_attribute<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    name: &str,
+    receiver: RuntimeValue<'ctx>,
+    other: impl FnOnce(&mut CompilerState<'ctx>, &mut UnitState<'ctx>) -> Result<RuntimeValue<'ctx>, String>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let position = match name {
+        "start" => 0,
+        "stop" => 1,
+        _ => 2,
+    };
+    let function = state.builder.get_insert_block().and_then(|b| b.get_parent())
+        .ok_or("slice attribute outside a function")?;
+    let slice_bb = state.context.append_basic_block(function, "untyped_attr_slice");
+    let other_bb = state.context.append_basic_block(function, "untyped_attr_not_slice");
+    let after_bb = state.context.append_basic_block(function, "untyped_attr_slice_after");
+    let is_slice = state.builder.build_int_compare(inkwell::IntPredicate::EQ, receiver.tag(),
+        tag_const(state, TAG_SLICE), "untyped_attr_is_slice").map_err(builder_error)?;
+    state.builder.build_conditional_branch(is_slice, slice_bb, other_bb).map_err(builder_error)?;
+    state.builder.position_at_end(slice_bb);
+    let bound = emit_list_load_index(state, unit, receiver, state.i32_type.const_int(position, false))?;
+    let slice_end = state.builder.get_insert_block().ok_or("no block after slice attribute")?;
+    state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+    state.builder.position_at_end(other_bb);
+    if !state.uses_objects() {
+        emit_trap(state, &format!("pyib: '{name}' read on a value that is not a slice"))?;
+        state.builder.position_at_end(after_bb);
+        return Ok(bound);
+    }
+    let other = other(state, unit)?;
+    let other_end = state.builder.get_insert_block().ok_or("no block after attribute")?;
+    state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+    state.builder.position_at_end(after_bb);
+    let payload = state.builder.build_phi(state.f64_type, "slice_attr_value").map_err(builder_error)?;
+    payload.add_incoming(&[(&bound.payload(), slice_end), (&other.payload(), other_end)]);
+    let tag = state.builder.build_phi(state.i32_type, "slice_attr_tag").map_err(builder_error)?;
+    tag.add_incoming(&[(&bound.tag(), slice_end), (&other.tag(), other_end)]);
+    Ok(RuntimeValue::new(payload.as_basic_value().into_float_value(), tag.as_basic_value().into_int_value()))
+}
+
 fn untyped_array_attribute(state: &CompilerState<'_>, tag: ir::tags::Tag, name: &str) -> bool {
     matches!(tag, ir::tags::Tag::Top | ir::tags::Tag::Bottom)
         && state.uses_arrays()
@@ -2102,6 +2156,18 @@ ir::Inst::GetIter { iterable, .. } => {
                 // The same three questions codegen asks, asked where refusing
                 // is still an option: is this a method of a class, does that
                 // class have a base, and does any base define the member.
+                // `C.name(obj, ...)`: `C`'s own implementation, or the one it
+                // inherits, has to be a compiled method.
+                ir::Inst::CallSuper { name, class: Some(class), .. } => {
+                    let qualname = resolve_ir_name(state, module, class);
+                    match state.resolve_member(&qualname, name, false) {
+                        Some(target) if state.functions.contains_key(&target) => {}
+                        Some(target) => {
+                            return Err(format!("'{class}.{name}' resolves to '{target}', which is not compiled"));
+                        }
+                        None => return Err(format!("'{class}.{name}(...)': '{class}' has no method '{name}'")),
+                    }
+                }
                 ir::Inst::CallSuper { name, args, kwnames, .. }
                     if raw_super_setattr(state, func, name, args.len(), kwnames.len()) => {}
                 ir::Inst::CallSuper { name, .. } => {
@@ -2338,6 +2404,9 @@ ir::Inst::GetIter { iterable, .. } => {
                     {
                         if !state.uses_objects() { continue; }
                     }
+                    if is_read && untyped_slice_attribute(state, receiver, name) {
+                        continue;
+                    }
                     if !state.uses_objects() {
                         return Err(format!("'{name}' on a program with no classes"));
                     }
@@ -2527,6 +2596,7 @@ ir::Inst::GetIter { iterable, .. } => {
                             | ir::Builtin::HasAttr
                             | ir::Builtin::IsSubclass
                             | ir::Builtin::Tuple
+                            | ir::Builtin::Slice
                             // `complex(re, im)`: the two-argument form only.
                             | ir::Builtin::Complex
                     ) && args.len() != 1
@@ -5442,6 +5512,13 @@ fn emit_inst<'ctx>(
             // with a runtime tag test, so use that -- it pushes, like
             // `emit_property_load` above. `can_emit` has already refused the
             // receivers it has no arm for.
+            if untyped_slice_attribute(state, tags.tag(*obj), name) {
+                let result = emit_untyped_slice_attribute(state, scratch, name, receiver, |state, scratch| {
+                    emit_object_load_attr(state, scratch, name, receiver)
+                })?;
+                values.insert(*dst, result);
+                return Ok(());
+            }
             if untyped_array_attribute(state, tags.tag(*obj), name) {
                 let result = emit_untyped_array_attribute(state, scratch, name, receiver, |state, scratch| {
                     emit_object_load_attr(state, scratch, name, receiver)
@@ -8006,7 +8083,24 @@ fn emit_inst<'ctx>(
         // which is the whole difference between this and an ordinary method
         // call -- starting at the class would find this very method and recurse
         // until the stack ran out.
-        ir::Inst::CallSuper { dst, obj, name, args, kwnames }
+        // `C.name(obj, ...)`: the implementation `C` has or inherits, called
+        // directly with `obj` as its `self` -- the walk starts at `C` itself,
+        // where `super()`'s starts at the bases.
+        ir::Inst::CallSuper { dst, obj, name, args, kwnames, class: Some(class) } => {
+            let qualname = resolve_ir_name(state, &scratch.module, class);
+            let target = state
+                .resolve_member(&qualname, name, false)
+                .ok_or_else(|| format!("'{class}.{name}(...)': '{class}' has no method '{name}'"))?;
+            let mut bound: Vec<StackValueInfo<'ctx>> = vec![tagged(lookup(values, *obj, &func.name)?)];
+            for arg in args {
+                bound.push(tagged(lookup(values, *arg, &func.name)?));
+            }
+            let instruction = placeholder_instruction("CALL", 0);
+            let result = emit_method_implementation(state, scratch, &instruction, &target, &bound, keywords(kwnames))?;
+            emit_propagation_check(state, scratch, &instruction)?;
+            values.insert(*dst, result);
+        }
+        ir::Inst::CallSuper { dst, obj, name, args, kwnames, .. }
             if raw_super_setattr(state, func, name, args.len(), kwnames.len()) =>
         {
             let receiver = lookup(values, *obj, &func.name)?;
@@ -8016,7 +8110,7 @@ fn emit_inst<'ctx>(
             emit_attribute_store_protocol(state, scratch, tags.tag(*obj), receiver, literal.as_deref(), key, value, false)?;
             values.insert(*dst, none_value(state));
         }
-        ir::Inst::CallSuper { dst, obj, name, args, kwnames } => {
+        ir::Inst::CallSuper { dst, obj, name, args, kwnames, class: None } => {
             let Some(class) = func.name.rsplit_once('.').map(|(class, _)| class.to_owned()) else {
                 return Err(format!("{}: super() outside a method", func.name));
             };
@@ -9644,6 +9738,30 @@ fn emit_inst<'ctx>(
                         value.payload().into(), value.tag().into(),
                     ])?;
                     RuntimeValue::new(hashed, tag_const(state, TAG_INT))
+                }
+                ir::Builtin::Id => {
+                    if bound.len() != 1 {
+                        return Err(format!("id() takes exactly one argument ({} given)", bound.len()));
+                    }
+                    let value = bound[0].runtime;
+                    let id = state.builder.build_call(state.rt.get("pyib_value_id"), &[
+                        value.payload().into(), value.tag().into(),
+                    ], "value_id").map_err(builder_error)?.try_as_basic_value().basic()
+                        .ok_or("pyib_value_id returned void")?.into_float_value();
+                    RuntimeValue::new(id, tag_const(state, TAG_INT))
+                }
+                // `slice(stop)`, `slice(start, stop)`, `slice(start, stop,
+                // step)`: the slice object a subscript with that key would
+                // hand `__getitem__` (DESIGN.md#slice-objects-and-run-time-keys).
+                ir::Builtin::Slice => {
+                    let none = none_value(state);
+                    let bounds = match bound.as_slice() {
+                        [stop] => [none, stop.runtime, none],
+                        [start, stop] => [start.runtime, stop.runtime, none],
+                        [start, stop, step] => [start.runtime, stop.runtime, step.runtime],
+                        _ => return Err(format!("slice expected 1 to 3 arguments, got {}", bound.len())),
+                    };
+                    emit_slice_object(state, bounds.map(|value| (value, false)))?
                 }
                 ir::Builtin::IsSubclass => {
                     if bound.len() != 2 {

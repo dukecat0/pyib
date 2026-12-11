@@ -4705,7 +4705,7 @@ fn lower_inst(
                 }
                 Callee::Super(name) => {
                     let obj = lowering.pop(instruction)?;
-                    Inst::CallSuper { dst, obj, name, args, kwnames }
+                    Inst::CallSuper { dst, obj, name, args, kwnames, class: None }
                 }
                 Callee::ObjectType => {
                     return Err(lowering.refuse(Some(instruction), "calling 'object' is not supported"));
@@ -4761,6 +4761,20 @@ fn lower_inst(
                 }
                 Callee::Method(name) => {
                     let obj = lowering.pop(instruction)?;
+                    // `C.name(obj, ...)`: an instance method called through
+                    // its class, which is how a subclass calls a base's
+                    // implementation by name (`Base.__init__(self, x)`). It is
+                    // `super()`'s call with the lookup starting at `C` and the
+                    // first argument as the receiver.
+                    if let Some(class) = unbound_method_class(lowering, obj, &name, args.len() - kwnames.len()) {
+                        let mut args = args;
+                        let receiver = args.remove(0);
+                        lowering.func.block_mut(block).insts.push(Inst::CallSuper {
+                            dst, obj: receiver, name, args, kwnames, class: Some(class),
+                        });
+                        lowering.push(dst);
+                        return Ok(());
+                    }
                     // A method every class implements with a generator builds
                     // one rather than running anything, and the lattice has to
                     // be told: dispatch merges its branches, so the tag has no
@@ -5031,6 +5045,36 @@ fn next_attribute_is(lowering: &Lowering<'_>, instruction: &PyInstruction, name:
         .and_then(|index| instructions.get(index + 1))
         .is_some_and(|next| matches!(next.opname.as_str(), "LOAD_ATTR" | "LOAD_METHOD")
             && name_of(next).as_deref() == Some(name))
+}
+
+/// The class `C` of a `C.name(obj, ...)` call that is an instance method
+/// called through its class, when that is what it is: the receiver is a
+/// class this program defines, at least one positional argument is there to
+/// bind `self`, and `name` is nothing a class reaches differently -- a static
+/// or class method, a property, a decorated or runtime-implemented method,
+/// a generator method, or `__setattr__`, whose base call is a raw store.
+fn unbound_method_class(lowering: &Lowering<'_>, obj: ValueId, name: &str, positional: usize) -> Option<String> {
+    let symbols = lowering.symbols;
+    if positional == 0
+        || name.starts_with('$')
+        || name == "__setattr__"
+        || symbols.is_unbound_method(name)
+        || symbols.is_opaque_method(name)
+        || symbols.is_generator_method(name)
+        || symbols.is_property_name(name)
+    {
+        return None;
+    }
+    let class = lowering.func.blocks.iter().flat_map(|block| &block.insts).find_map(|inst| match inst {
+        Inst::ClassRef { dst, name } if *dst == obj => Some(name.clone()),
+        _ => None,
+    })?;
+    let qualname = if class.contains(':') {
+        symbols.resolve_key(&class)
+    } else {
+        symbols.resolve(&lowering.unit.module, &class)
+    };
+    symbols.is_class(&qualname).then_some(class)
 }
 
 fn const_str_value(lowering: &Lowering<'_>, value: ValueId) -> Option<String> {

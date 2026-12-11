@@ -1386,6 +1386,7 @@ fn compile_units_inner<'ctx>(
         gc_allocated_ptr,
         gc_threshold_ptr,
         function_gc: false,
+        slice_builtin: false,
         current_closure_ptr,
         gen_done_ptr,
         gen_sent_value_ptr,
@@ -1479,6 +1480,11 @@ fn compile_units_inner<'ctx>(
             if !func.is_module_body && !func.is_generator
                 && crate::compiler::ir_codegen::has_function_safepoints(func, tags))
         });
+    state.slice_builtin = ir_program.units().any(|(_, lowered)| {
+        matches!(lowered, crate::ir::program::Lowered::Ok { func, .. }
+            if func.blocks.iter().flat_map(|block| &block.insts).any(|inst| matches!(inst,
+                crate::ir::Inst::CallBuiltin { builtin: crate::ir::Builtin::Slice, .. })))
+    });
     crate::telemetry::metadata(
         serde_json::json!({"analysis_rounds":ir_program.analysis.rounds,
         "converged":ir_program.analysis.converged, "runtime":format!("{runtime:?}"),

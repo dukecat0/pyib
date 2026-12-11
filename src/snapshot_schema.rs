@@ -1,7 +1,7 @@
 // The snapshot schema: instruction kinds and their field layout. `SCHEMA`
 // identifies this layout in each snapshot header; change it with the layout.
 use super::*;
-pub const SCHEMA: &str = "e1326fc5a40f78a8ae90073f8ea6fd8b6fa5652b7c9ae48930a1dff3830d3bf4";
+pub const SCHEMA: &str = "6ad7b4cda7f69d6b78f07e1885f244c22cb11b336f77409236142cbeb2b913ba";
 pub const INST_KINDS: usize = 57;
 #[cfg(feature = "compact-ir")]
 pub const INST_NAMES: [&str; INST_KINDS] = ["Const", "Bin", "Un", "Cmp", "LoadLocal", "StoreLocal", "LoadGlobal", "CheckBound", "StoreGlobal", "MakeFunction", "CallSuper", "MakeClosure", "BindClosure", "FunctionRef", "GetAttr", "SetAttr", "Construct", "ClassRef", "Subscript", "Slice", "IndexTuple", "SetSubscript", "SetSlice", "BuildSeq", "BuildConstKeyMap", "BuildMap", "BuildSet", "SetAdd", "SetUpdate", "ListExtend", "ListAppend", "MakeRange", "GetIter", "CallMethod", "CallStatic", "CallValue", "ContextExit", "CallStar", "MakeGenerator", "SetSent", "SentValue", "CallBuiltin", "FormatValue", "Import", "ModuleMember", "CallStdlib", "ImportFrom", "Catch", "ExcClass", "MakeExc", "SetCause", "Raise", "Reraise", "ExcPush", "ExcMatches", "ExcHandled", "BuildString"];
@@ -216,6 +216,8 @@ Self::HasAttr => { w.push(39);  },
 Self::IsSubclass => { w.push(40);  },
 Self::Iter => { w.push(41);  },
 Self::Hash => { w.push(42);  },
+Self::Slice => { w.push(43);  },
+Self::Id => { w.push(44);  },
 } Ok(()) }
 fn get(r: &mut Reader) -> Result<Self, Error> { Ok(match r.byte()? {
 0 => Self::Print,
@@ -261,6 +263,8 @@ fn get(r: &mut Reader) -> Result<Self, Error> { Ok(match r.byte()? {
 40 => Self::IsSubclass,
 41 => Self::Iter,
 42 => Self::Hash,
+43 => Self::Slice,
+44 => Self::Id,
 _ => return Err(Error::Tag), }) }
 fn skip(r: &mut Reader) -> Result<(), Error> { match r.byte()? {
 0 => {  },
@@ -306,6 +310,8 @@ fn skip(r: &mut Reader) -> Result<(), Error> { match r.byte()? {
 40 => {  },
 41 => {  },
 42 => {  },
+43 => {  },
+44 => {  },
 _ => return Err(Error::Tag), } Ok(()) }
 }
 impl Wire for Tag {
@@ -442,7 +448,7 @@ Self::LoadGlobal { dst,name } => { w.push(6); dst.put(w)?;name.put(w)?; },
 Self::CheckBound { val,name } => { w.push(7); val.put(w)?;name.put(w)?; },
 Self::StoreGlobal { name,val } => { w.push(8); name.put(w)?;val.put(w)?; },
 Self::MakeFunction { dst,func,defaults,kwdefaults } => { w.push(9); dst.put(w)?;func.put(w)?;defaults.put(w)?;kwdefaults.put(w)?; },
-Self::CallSuper { dst,obj,name,args,kwnames } => { w.push(10); dst.put(w)?;obj.put(w)?;name.put(w)?;args.put(w)?;kwnames.put(w)?; },
+Self::CallSuper { dst,obj,name,args,kwnames,class } => { w.push(10); dst.put(w)?;obj.put(w)?;name.put(w)?;args.put(w)?;kwnames.put(w)?;class.put(w)?; },
 Self::MakeClosure { dst,func,cells } => { w.push(11); dst.put(w)?;func.put(w)?;cells.put(w)?; },
 Self::BindClosure { dst } => { w.push(12); dst.put(w)?; },
 Self::FunctionRef { dst,func } => { w.push(13); dst.put(w)?;func.put(w)?; },
@@ -501,7 +507,7 @@ fn get(r: &mut Reader) -> Result<Self, Error> { Ok(match r.byte()? {
 7 => Self::CheckBound { val:<ValueId as Wire>::get(r)?,name:<String as Wire>::get(r)? },
 8 => Self::StoreGlobal { name:<String as Wire>::get(r)?,val:<ValueId as Wire>::get(r)? },
 9 => Self::MakeFunction { dst:<ValueId as Wire>::get(r)?,func:<String as Wire>::get(r)?,defaults:<Option<ValueId> as Wire>::get(r)?,kwdefaults:<Option<ValueId> as Wire>::get(r)? },
-10 => Self::CallSuper { dst:<ValueId as Wire>::get(r)?,obj:<ValueId as Wire>::get(r)?,name:<String as Wire>::get(r)?,args:<Vec<ValueId> as Wire>::get(r)?,kwnames:<Vec<String> as Wire>::get(r)? },
+10 => Self::CallSuper { dst:<ValueId as Wire>::get(r)?,obj:<ValueId as Wire>::get(r)?,name:<String as Wire>::get(r)?,args:<Vec<ValueId> as Wire>::get(r)?,kwnames:<Vec<String> as Wire>::get(r)?,class:<Option<String> as Wire>::get(r)? },
 11 => Self::MakeClosure { dst:<ValueId as Wire>::get(r)?,func:<String as Wire>::get(r)?,cells:<ValueId as Wire>::get(r)? },
 12 => Self::BindClosure { dst:<ValueId as Wire>::get(r)? },
 13 => Self::FunctionRef { dst:<ValueId as Wire>::get(r)?,func:<String as Wire>::get(r)? },
@@ -560,7 +566,7 @@ fn skip(r: &mut Reader) -> Result<(), Error> { match r.byte()? {
 7 => { <ValueId as Wire>::skip(r)?;<String as Wire>::skip(r)?; },
 8 => { <String as Wire>::skip(r)?;<ValueId as Wire>::skip(r)?; },
 9 => { <ValueId as Wire>::skip(r)?;<String as Wire>::skip(r)?;<Option<ValueId> as Wire>::skip(r)?;<Option<ValueId> as Wire>::skip(r)?; },
-10 => { <ValueId as Wire>::skip(r)?;<ValueId as Wire>::skip(r)?;<String as Wire>::skip(r)?;<Vec<ValueId> as Wire>::skip(r)?;<Vec<String> as Wire>::skip(r)?; },
+10 => { <ValueId as Wire>::skip(r)?;<ValueId as Wire>::skip(r)?;<String as Wire>::skip(r)?;<Vec<ValueId> as Wire>::skip(r)?;<Vec<String> as Wire>::skip(r)?;<Option<String> as Wire>::skip(r)?; },
 11 => { <ValueId as Wire>::skip(r)?;<String as Wire>::skip(r)?;<ValueId as Wire>::skip(r)?; },
 12 => { <ValueId as Wire>::skip(r)?; },
 13 => { <ValueId as Wire>::skip(r)?;<String as Wire>::skip(r)?; },
@@ -827,6 +833,8 @@ Builtin::HasAttr,
 Builtin::IsSubclass,
 Builtin::Iter,
 Builtin::Hash,
+Builtin::Slice,
+Builtin::Id,
 ] }
 #[cfg(test)]
 pub fn samples_tag()->Vec<Tag> { vec![
@@ -881,7 +889,7 @@ Inst::LoadGlobal { dst:ValueId(0),name:"snapshot 台北".into() },
 Inst::CheckBound { val:ValueId(0),name:"snapshot 台北".into() },
 Inst::StoreGlobal { name:"snapshot 台北".into(),val:ValueId(0) },
 Inst::MakeFunction { dst:ValueId(0),func:"snapshot 台北".into(),defaults:Some(ValueId(0)),kwdefaults:Some(ValueId(0)) },
-Inst::CallSuper { dst:ValueId(0),obj:ValueId(0),name:"snapshot 台北".into(),args:vec![ValueId(0)],kwnames:vec!["snapshot 台北".into()] },
+Inst::CallSuper { dst:ValueId(0),obj:ValueId(0),name:"snapshot 台北".into(),args:vec![ValueId(0)],kwnames:vec!["snapshot 台北".into()],class:Some("snapshot 台北".into()) },
 Inst::MakeClosure { dst:ValueId(0),func:"snapshot 台北".into(),cells:ValueId(0) },
 Inst::BindClosure { dst:ValueId(0) },
 Inst::FunctionRef { dst:ValueId(0),func:"snapshot 台北".into() },

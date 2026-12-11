@@ -25,6 +25,7 @@ pub enum BuiltinType {
     DefaultDict,
     Counter,
     OrderedDict,
+    Slice,
 }
 
 impl BuiltinType {
@@ -37,10 +38,11 @@ impl BuiltinType {
         Self::Set, Self::DefaultDict, Self::Counter, Self::OrderedDict,
     ];
     /// Every identity, the five above first.
-    pub const IDENTITIES: [Self; 18] = [
+    pub const IDENTITIES: [Self; 19] = [
         Self::Str, Self::Int, Self::Float, Self::Bool, Self::Tuple, Self::List, Self::Dict,
         Self::Set, Self::Frozenset, Self::Bytes, Self::Range, Self::Complex, Self::NoneType,
         Self::NdArray, Self::Function, Self::DefaultDict, Self::Counter, Self::OrderedDict,
+        Self::Slice,
     ];
     pub const BASE: u64 = 1 << 30;
 
@@ -83,6 +85,7 @@ impl BuiltinType {
             Self::DefaultDict => "defaultdict",
             Self::Counter => "Counter",
             Self::OrderedDict => "OrderedDict",
+            Self::Slice => "slice",
         }
     }
 

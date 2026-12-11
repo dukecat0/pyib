@@ -141,11 +141,6 @@ Each item is a gap that remains, and how the code avoids it:
 - **NumPy breadth**: `np.expand_dims`, `np.squeeze`, `np.broadcast_to`,
   `np.allclose` and `np.array2string` don't exist in pyib, so they are written
   with `reshape`, `+ zeros` and `abs`/`all`.
-- **`slice()` and `id()`** builtins are missing: `narrow` uses `swapaxes` and
-  a basic slice, and `Tensor` is unhashable (it defines `__eq__`, as torch's
-  does, without torch's `__hash__`).
-- **Explicit base calls** like `Tensor.__repr__(self)` are refused; use
-  `super()`.
 - **Modules as values**: a module can't be passed to a function, so
   `weights.py` imports `minitorch` itself.
 - **Submodules are stored twice.** `Module.__setattr__` registers a

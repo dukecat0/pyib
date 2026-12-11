@@ -162,7 +162,7 @@ double pyib_dict_missing(double dict, double key, int32_t key_tag, int32_t *out_
     case PYIB_TYPE_FLOAT: tag = PYIB_TAG_FLOAT; break;
     case PYIB_TYPE_BOOL: tag = PYIB_TAG_BOOL; break;
     case PYIB_TYPE_STR: value = pyib_str_new("", 0); tag = PYIB_TAG_STRING; break;
-    case PYIB_TYPE_COMPLEX: case PYIB_TYPE_FROZENSET: case PYIB_TYPE_BYTES: case PYIB_TYPE_RANGE:
+    case PYIB_TYPE_COMPLEX: case PYIB_TYPE_FROZENSET: case PYIB_TYPE_BYTES: case PYIB_TYPE_RANGE: case PYIB_TYPE_SLICE:
     case PYIB_TYPE_NONE: case PYIB_TYPE_NDARRAY: case PYIB_TYPE_FUNCTION:
         fprintf(stderr, "pyib: defaultdict(%s) is not supported\n",
                 pyib_builtin_type_name(factories[id]));

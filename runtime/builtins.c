@@ -614,6 +614,7 @@ double pyib_class_is(double value, int32_t tag, double class_payload) {
     case PYIB_TYPE_FROZENSET: return tag == PYIB_TAG_SET && pyib_set_is_frozen(value);
     case PYIB_TYPE_BYTES: return tag == PYIB_TAG_BYTES;
     case PYIB_TYPE_RANGE: return tag == PYIB_TAG_RANGE;
+    case PYIB_TYPE_SLICE: return tag == PYIB_TAG_SLICE;
     case PYIB_TYPE_COMPLEX: return tag == PYIB_TAG_COMPLEX;
     case PYIB_TYPE_NONE: return tag == PYIB_TAG_NONE;
     case PYIB_TYPE_NDARRAY: return tag == PYIB_TAG_ARRAY && !pyib_array_is_scalar(value);
@@ -664,6 +665,7 @@ const char *pyib_builtin_type_name(double class_payload) {
     case PYIB_TYPE_FROZENSET: return "frozenset";
     case PYIB_TYPE_BYTES: return "bytes";
     case PYIB_TYPE_RANGE: return "range";
+    case PYIB_TYPE_SLICE: return "slice";
     case PYIB_TYPE_COMPLEX: return "complex";
     case PYIB_TYPE_NONE: return "NoneType";
     case PYIB_TYPE_NDARRAY: return "ndarray";
@@ -699,6 +701,7 @@ double pyib_instance_class(double value, int32_t tag) {
     case PYIB_TAG_SET: return pyib_set_is_frozen(value) ? PYIB_TYPE_FROZENSET : PYIB_TYPE_SET;
     case PYIB_TAG_BYTES: return PYIB_TYPE_BYTES;
     case PYIB_TAG_RANGE: return PYIB_TYPE_RANGE;
+    case PYIB_TAG_SLICE: return PYIB_TYPE_SLICE;
     case PYIB_TAG_COMPLEX: return PYIB_TYPE_COMPLEX;
     case PYIB_TAG_NONE: return PYIB_TYPE_NONE;
     case PYIB_TAG_FUNCTION: case PYIB_TAG_CLOSURE: return PYIB_TYPE_FUNCTION;

@@ -316,6 +316,10 @@ class Tensor:
     def __ne__(self, other):
         return Tensor(self.data != unwrap(other))
 
+    # `==` builds a tensor, so a tensor hashes by identity, as torch's does.
+    def __hash__(self):
+        return id(self)
+
     def __invert__(self):
         return Tensor(np.logical_not(self.data))
 
@@ -553,8 +557,9 @@ def stack(tensors, dim=0):
 
 
 def narrow(input, dim, start, length):
-    moved = np.swapaxes(input.data, 0, dim)
-    return Tensor(np.swapaxes(moved[start:start + length], 0, dim))
+    index = [slice(None)] * input.data.ndim
+    index[dim] = slice(start, start + length)
+    return Tensor(input.data[tuple(index)])
 
 
 def where(condition, input, other):

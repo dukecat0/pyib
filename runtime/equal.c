@@ -499,3 +499,23 @@ double pyib_value_hash(double value, int32_t tag, int32_t *status, double *messa
     }
     return (double)hash_at(value, tag, 0);
 }
+
+/* id(v). `is` holds when the tags match and the payloads compare equal, so
+ * the id is built from exactly those two. A heap value's payload is a
+ * non-negative whole number below 2^46 (a handle), and so is any small int:
+ * payload * 64 + tag is exact and distinct per (payload, tag). Anything else
+ * -- a float, a negative or large int -- gets a 52-bit mix of its bits above
+ * that range, which can collide only with another such value. -0.0 and 0.0
+ * are `is`-equal and share an id. */
+double pyib_value_id(double value, int32_t tag) {
+    const double limit = 70368744177664.0; /* 2^46 */
+    if (value == 0.0) value = 0.0;
+    if (value >= 0.0 && value < limit && value == floor(value)) {
+        return value * 64.0 + (double)(tag & 63);
+    }
+    uint64_t bits;
+    memcpy(&bits, &value, sizeof bits);
+    uint64_t mix = (bits ^ ((uint64_t)(uint32_t)tag << 32)) * 0x9E3779B97F4A7C15ull;
+    mix ^= mix >> 29;
+    return 4503599627370496.0 /* 2^52 */ + (double)(mix & ((1ull << 52) - 1));
+}

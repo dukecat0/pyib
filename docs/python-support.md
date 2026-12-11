@@ -37,7 +37,10 @@ and [backend setup](../DESIGN.md#numpy).
 - **Generators**: `yield` and `yield from`, driven by iteration only.
 - **Classes**: `__init__`, attributes, methods with `self`, single/multiple
   inheritance, `@property` with direct same-class setters and deleters,
-  `super()`, `@staticmethod`/`@classmethod`.
+  `super()`, `@staticmethod`/`@classmethod`, and base calls through the class
+  (`Base.__init__(self, x)`, `Base.method(obj, ...)`), which find the method
+  along the named class's MRO; reading such a method as a value
+  (`f = Base.method`) is still refused.
   Classes with lowered method defaults capture straight-line class data and
   defaults in source order, including reads of earlier class-local values.
   Custom method decorators can return native functions or closures, with
@@ -68,8 +71,10 @@ and [backend setup](../DESIGN.md#numpy).
   ones ([design](../DESIGN.md#operator-protocol-unary-orderings--bitwise-and-abs)).
   `__getitem__` receives slice objects and tuples (`t[1:, 0]`), and a key held
   in a variable indexes a list, a string or an ndarray as the same index
-  written in place would; Ellipsis keys on instances and the `slice()` builtin
-  remain unfinished ([design](../DESIGN.md#slice-objects-and-run-time-keys)).
+  written in place would. The `slice()` builtin builds the same objects, with
+  `start`/`stop`/`step` and `isinstance(k, slice)`, and `id()` is an int that
+  is equal exactly when `is` holds; Ellipsis keys on instances remain
+  unfinished ([design](../DESIGN.md#slice-objects-and-run-time-keys)).
   A class wrapping an ndarray may reuse its names (`shape`, `sum`, `T`), and
   `__eq__`/`__ne__` may return a non-bool such as an elementwise mask
   ([design](../DESIGN.md#wrapper-classes-over-ndarrays));

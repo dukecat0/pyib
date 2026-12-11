@@ -885,6 +885,8 @@ fn builtin_tag(builtin: Builtin) -> Tag {
             Builtin::IsSubclass => Tag::Bool,
             Builtin::Iter => Tag::List,
             Builtin::Hash => Tag::Int,
+            Builtin::Id => Tag::Int,
+            Builtin::Slice => Tag::Top,
     }
 }
 

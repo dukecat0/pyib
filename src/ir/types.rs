@@ -332,6 +332,11 @@ pub enum Inst {
         name: String,
         args: Vec<ValueId>,
         kwnames: Vec<String>,
+        /// `None` for `super()`, whose lookup starts at the bases of the
+        /// method's own class. `Some(C)` for `C.name(obj, ...)`, an instance
+        /// method called through a class: the lookup starts at `C` itself,
+        /// and `obj` is the first argument rather than this method's `self`.
+        class: Option<String>,
     },
     /// `MAKE_FUNCTION` with the closure flag: the same function value, plus the
     /// cells it captured.
@@ -959,6 +964,11 @@ pub enum Builtin {
     Iter,
     /// `hash(x)`.
     Hash,
+    /// `slice(stop)` / `slice(start, stop[, step])`: a slice object.
+    Slice,
+    /// `id(x)`: an int that is equal for two values exactly when `is` says
+    /// they are the same object.
+    Id,
 }
 
 impl Builtin {
@@ -1007,6 +1017,8 @@ impl Builtin {
             Builtin::IsSubclass => "issubclass",
             Builtin::Iter => "iter",
             Builtin::Hash => "hash",
+            Builtin::Slice => "slice",
+            Builtin::Id => "id",
         }
     }
 
@@ -1065,6 +1077,8 @@ impl Builtin {
             "issubclass" => Some(Builtin::IsSubclass),
             "iter" => Some(Builtin::Iter),
             "hash" => Some(Builtin::Hash),
+            "slice" => Some(Builtin::Slice),
+            "id" => Some(Builtin::Id),
             _ => None,
         }
     }

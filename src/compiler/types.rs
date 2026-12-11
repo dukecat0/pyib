@@ -625,6 +625,9 @@ pub(crate) struct CompilerState<'ctx> {
     pub(crate) gc_threshold_ptr: PointerValue<'ctx>,
     /// Whether this program contains a function loop that can collect.
     pub(crate) function_gc: bool,
+    /// Whether the program calls the `slice` builtin, which builds slice
+    /// objects whether or not any class defines `__getitem__`.
+    pub(crate) slice_builtin: bool,
     /// The closure a `CallValue` is dispatching through, read by the callee's
     /// `BindClosure`. See the comment where it is created.
     pub(crate) current_closure_ptr: PointerValue<'ctx>,
@@ -912,11 +915,12 @@ impl<'ctx> CompilerState<'ctx> {
     }
 
     /// Whether a slice *object* (`TAG_SLICE`, a three-element row) can exist
-    /// at run time: only an instance's `__getitem__` is ever handed one, so
-    /// a program where no class defines it never builds one, and every
-    /// subscript keeps its plain shape.
+    /// at run time: the `slice` builtin builds one, and otherwise only an
+    /// instance's `__getitem__` is ever handed one, so a program with neither
+    /// never builds one, and every subscript keeps its plain shape.
     pub(crate) fn uses_slice_objects(&self) -> bool {
-        self.uses_objects() && !self.member_implementations("__getitem__", false).is_empty()
+        self.slice_builtin
+            || self.uses_objects() && !self.member_implementations("__getitem__", false).is_empty()
     }
 
     /// Native NumPy and C extension buffers can both produce array values.
