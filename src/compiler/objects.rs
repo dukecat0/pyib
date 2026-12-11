@@ -53,17 +53,30 @@ mod tests {
             compiled.module().verify().unwrap();
             let invoke = compiled.module().get_function("py_fn___main___invoke")
                 .expect("invoke must be emitted");
-            let dispatches = invoke.get_basic_blocks().iter().filter(|block| {
+            // Inside a function an unknown call goes through the shared helper
+            // for its shape (`outline`): every site calls it, and the dispatch
+            // is emitted once, in the helper, however many sites there are.
+            let helpers: Vec<_> = compiled.module().get_functions()
+                .filter(|function| function.get_name().to_bytes().starts_with(b"pyib_call_shape_"))
+                .collect();
+            assert_eq!(helpers.len(), 1, "one call shape, one helper");
+            let helper = helpers[0];
+            let helper_name = helper.get_name().to_str().unwrap().to_owned();
+            let site_calls = invoke.get_basic_blocks().iter().flat_map(|block| block.get_instructions())
+                .filter(|instruction| instruction.print_to_string().to_string().contains(&format!("@{helper_name}(")))
+                .count();
+            assert_eq!(site_calls, call_count, "each unknown call site calls the shared helper");
+
+            let blocks = helper.get_basic_blocks();
+            let dispatches = blocks.iter().filter(|block| {
                 block.get_name().to_bytes().starts_with(b"func_call_switch")
             }).count();
-
-            assert_eq!(dispatches, call_count,
-                "each unknown call must emit one function-index dispatch, not one per callable tag");
-            let blocks = invoke.get_basic_blocks();
+            assert_eq!(dispatches, 1,
+                "the helper emits one function-index dispatch, not one per callable tag");
             let unknown_calls = blocks.iter().filter(|block| {
                 block.get_name().to_bytes().starts_with(b"value_call_function")
             }).count();
-            assert_eq!(unknown_calls, call_count, "the fixture must reach unknown-call dispatch");
+            assert_eq!(unknown_calls, 1, "the fixture must reach unknown-call dispatch");
             let mut joins = 0;
             let mut closure_stores = 0;
             for block in blocks {
@@ -79,8 +92,8 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(joins, call_count, "each shared dispatch needs a function-index phi");
-            assert_eq!(closure_stores, call_count);
+            assert_eq!(joins, 1, "the shared dispatch needs a function-index phi");
+            assert_eq!(closure_stores, 1);
         }
     }
 }
@@ -1887,6 +1900,31 @@ fn emit_call_value<'ctx>(
     kw_names: Option<&[String]>,
     functions_only: bool,
 ) -> Result<RuntimeValue<'ctx>, String> {
+    if !outlines_calls(state) {
+        return emit_call_value_inline(state, unit, instruction, callee, args, kw_names, functions_only);
+    }
+    // The dispatch reads the arity, the keyword names and which arms exist,
+    // so those are the shape; the callee and the arguments are operands.
+    let key = format!("value:{}:{kw_names:?}:{functions_only}", args.len());
+    let mut operands = Vec::with_capacity(args.len() + 1);
+    operands.push(callee);
+    operands.extend_from_slice(args);
+    let keywords = kw_names.map(<[String]>::to_vec);
+    emit_outlined_call(state, unit, instruction, &key, &operands, |state, unit, instruction, operands| {
+        emit_call_value_inline(state, unit, instruction, operands[0], &operands[1..], keywords.as_deref(), functions_only)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_call_value_inline<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    callee: StackValueInfo<'ctx>,
+    args: &[StackValueInfo<'ctx>],
+    kw_names: Option<&[String]>,
+    functions_only: bool,
+) -> Result<RuntimeValue<'ctx>, String> {
     let function = state
         .builder
         .get_insert_block()
@@ -3074,6 +3112,47 @@ pub(crate) fn emit_method_call<'ctx>(
     args: &[StackValueInfo<'ctx>],
     kw_names: Option<&[String]>,
     // The class the call *named*, for `C.m()`. `None` for an ordinary receiver.
+    receiver_class: Option<&str>,
+) -> Result<(), String> {
+    if receiver_class.is_none() && outlines_calls(state) && method_dispatch_is_shared(state, name) {
+        let receiver = pop_value(state, unit)?;
+        let key = format!("method:{name}:{}:{kw_names:?}", args.len());
+        let mut operands = Vec::with_capacity(args.len() + 1);
+        operands.push(StackValueInfo { runtime: receiver, known_string_id: None, known_tag: None,
+            known_argparser_id: None, known_global_name: None });
+        operands.extend_from_slice(args);
+        let keywords = kw_names.map(<[String]>::to_vec);
+        let result = emit_outlined_call(state, unit, instruction, &key, &operands, |state, unit, instruction, operands| {
+            push_value_info(state, unit, operands[0])?;
+            emit_method_call_inline(state, unit, instruction, name, &operands[1..], keywords.as_deref(), None)?;
+            pop_value(state, unit)
+        })?;
+        return push_value(state, unit, result);
+    }
+    emit_method_call_inline(state, unit, instruction, name, args, kw_names, receiver_class)
+}
+
+/// Whether `obj.name(...)` dispatches over enough to be worth a shared helper:
+/// a method installed at run time, or two or more classes defining it. A
+/// dispatch whose every arm is a generator stays inline, since the site needs
+/// the generator tag at compile time to drive it.
+fn method_dispatch_is_shared(state: &CompilerState<'_>, name: &str) -> bool {
+    if state.runtime_method_names.contains(name) {
+        return true;
+    }
+    let implementations = state.member_implementations(name, false);
+    implementations.len() >= 2
+        && !implementations.iter().all(|(_, qualname)| state.generators.contains_key(qualname)
+            && !state.function_method_decorators.contains_key(qualname))
+}
+
+fn emit_method_call_inline<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    name: &str,
+    args: &[StackValueInfo<'ctx>],
+    kw_names: Option<&[String]>,
     receiver_class: Option<&str>,
 ) -> Result<(), String> {
     let receiver = pop_value(state, unit)?;

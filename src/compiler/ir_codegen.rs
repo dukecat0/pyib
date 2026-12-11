@@ -2759,7 +2759,10 @@ pub(crate) fn try_emit_from_ir<'ctx>(
     if let Err(reason) = can_emit(state, func, &unit.module, tags, origins, &facts.range_dsts) {
         return Ok(Some(reason));
     }
-    emit_func_from_ir(
+    // Call dispatch inside a function goes through the shared per-shape
+    // helpers; a module body keeps it inline (see `outline`).
+    let outline = std::mem::replace(&mut state.outline_calls, !func.is_module_body);
+    let emitted = emit_func_from_ir(
         state,
         func,
         &unit.module,
@@ -2771,7 +2774,9 @@ pub(crate) fn try_emit_from_ir<'ctx>(
         program.fresh(),
         program.keeps_exceptions(),
         program.global_tags(),
-    )?;
+    );
+    state.outline_calls = outline;
+    emitted?;
     Ok(None)
 }
 

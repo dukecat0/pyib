@@ -91,46 +91,7 @@ pub(crate) fn emit_negative_status_raise<'ctx>(
         .map_err(builder_error)?
         .into_float_value();
     if state.uses_exceptions {
-        let type_error = state
-            .exc_classes
-            .builtin_code("TypeError")
-            .ok_or("missing TypeError")?;
-        // -1 ValueError, -2 TypeError, -3 IndexError, -4 KeyError,
-        // -5 AttributeError.
-        let index_error = state.exc_classes.builtin_code("IndexError").ok_or("missing IndexError")?;
-        let key_error = state.exc_classes.builtin_code("KeyError").ok_or("missing KeyError")?;
-        let attribute_error = state.exc_classes.builtin_code("AttributeError").ok_or("missing AttributeError")?;
-        let mut code = state.i32_type.const_int(EXC_CODE_VALUE, false);
-        for (status, class) in [(-2i64, type_error), (-3, index_error), (-4, key_error), (-5, attribute_error)] {
-            let matches = state
-                .builder
-                .build_int_compare(
-                    inkwell::IntPredicate::EQ,
-                    tag,
-                    state.i32_type.const_int(status as u64, true),
-                    "status_kind",
-                )
-                .map_err(builder_error)?;
-            code = state
-                .builder
-                .build_select(matches, state.i32_type.const_int(class, false), code, "status_error_code")
-                .map_err(builder_error)?
-                .into_int_value();
-        }
-        let instance = emit_construct_exception(
-            state,
-            unit,
-            code,
-            &[StackValueInfo {
-                runtime: RuntimeValue::new(message, tag_const(state, TAG_STRING)),
-                known_tag: Some(TAG_STRING),
-                known_string_id: None,
-                known_argparser_id: None,
-                known_global_name: None,
-            }],
-        )?;
-        let instance_id = emit_id_index(state, instance.payload(), "status_error_instance")?;
-        store_raised(state, code, instance_id)?;
+        emit_status_raise_in_flight(state, tag, message)?;
         emit_raise_transfer(state, unit, instruction)?;
     } else {
         let (name, length) = intern_cstr_global(state, uncaught_value_error);

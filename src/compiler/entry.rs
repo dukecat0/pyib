@@ -1400,6 +1400,8 @@ fn compile_units_inner<'ctx>(
         defer_propagation: false,
         uses_dynamic_attributes: uses_dynamic_attributes(units),
         pending_compare_join: None,
+        outline_calls: false,
+        outlined_calls: HashMap::new(),
         uses_collections: units.iter().any(|unit| {
             unit.instructions.iter().any(|instr| {
                 instr.opname == "IMPORT_NAME" && instr.argval.as_str() == Some("collections")

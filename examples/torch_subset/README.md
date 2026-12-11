@@ -127,7 +127,10 @@ the ones listed under the next heading:
 - Call-site size. `self.fc(x)` through a `__getattr__` registry dispatches
   over everything callable. The dispatch was emitted once per class arm, which
   made a three-line `forward` 570,000 lines of LLVM IR and the MLP's JIT
-  compile take 58 s. It is now emitted once per call site: 10 s.
+  compile take 58 s. It is now emitted once per call *shape*, as a shared
+  internal function every site with that shape calls, and the raise paths of
+  fallible runtime calls are shared the same way. The MLP's JIT run takes
+  4.6 s.
 
 ## Where the package is shaped by the compiler
 
@@ -155,9 +158,12 @@ Each item is a gap that remains, and how the code avoids it:
 
 ## Compile time
 
-A `forward` is small, but every `self.fc(x)` is a call through a value whose
-type the compiler can't know, because a `__setattr__` override hides
-attribute types. Each such site still carries a dispatch over every
-constructor, function and `__call__` in the program, about 44,000 lines of IR
-for three calls. The fix is to outline that dispatch into one shared function
-per call shape instead of emitting it inline at each site.
+Building an executable takes 15–16 seconds. Almost all of it is LLVM
+optimising and clang compiling the module: about 130,000 lines of IR from the
+program and 90,000 from the runtime functions it uses. A program printing one
+line builds in under a second, so the cost scales with the code.
+
+Most of the program's IR is now ordinary code. Call dispatch the compiler
+can't settle is emitted once per call shape (see
+[DESIGN.md](../../DESIGN.md#call-dispatch-per-call-shape)), so a `forward`
+full of `self.fc(x)` calls is a few calls into shared helpers.
