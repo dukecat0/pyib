@@ -66,12 +66,12 @@ The JIT output is identical to CPython's. In the executables, one printed
 float32 digit in the sixth decimal place moves: `clang -O2` contracts a
 multiply-add differently. The harness tolerance is 1e-5.
 
-Timings, best of five, whole process:
+Timings, whole process, best of five (compiles best of three):
 
 | Program | Compile to executable | Executable | CPython + NumPy |
 | --- | ---: | ---: | ---: |
-| `mlp.py` | 31.5 s | 4.8 ms | 157 ms |
-| `tiny_gpt.py` | 36.9 s | 70 ms | 196 ms |
+| `mlp.py` | 14.6 s | 2.9 ms | 70 ms |
+| `tiny_gpt.py` | 15.2 s | 49 ms | 77 ms |
 
 Most of CPython's time is interpreter and NumPy startup. Compilation is slow
 for the reason described under "Compile time" below.
@@ -155,7 +155,7 @@ Each item is a gap that remains, and how the code avoids it:
 
 ## Compile time
 
-Building an executable takes 15–16 seconds. Almost all of it is LLVM
+Building an executable takes about 15 seconds. Almost all of it is LLVM
 optimising and clang compiling the module: about 130,000 lines of IR from the
 program and 90,000 from the runtime functions it uses. A program printing one
 line builds in under a second, so the cost scales with the code.
