@@ -494,6 +494,19 @@ pub(crate) fn emit_array_method<'ctx>(
         let result = emit_transpose(state, receiver, axes)?;
         return push_value(state, unit, result);
     }
+    // `a.squeeze(axis=None)`: `np.squeeze(a, axis)`.
+    if name == "squeeze" {
+        let mut call_args = vec![StackValueInfo {
+            runtime: receiver, known_tag: Some(TAG_ARRAY), known_string_id: None,
+            known_argparser_id: None, known_global_name: None,
+        }];
+        call_args.extend(args);
+        if call_args.len() > 2 || names.iter().any(|key| key != "axis") {
+            return Err(error_at(instruction, "ndarray.squeeze() takes only an axis"));
+        }
+        let result = emit_np_squeeze(state, unit, instruction, &call_args, names)?;
+        return push_value(state, unit, result);
+    }
     if name == "swapaxes" && names.is_empty() {
         arity(2)?;
         let result = emit_swapaxes(state, receiver, args[0].runtime, args[1].runtime)?;
@@ -1675,6 +1688,21 @@ pub(crate) fn numpy_members() -> Vec<super::stdlib::StdlibMember> {
             .keywords(&["axes"])
             .with_lists(),
         function("swapaxes", Arity::Exactly(3), TAG_ARRAY, emit_np_swapaxes).with_lists(),
+        function("expand_dims", Arity::Between(1, 2), TAG_ARRAY, emit_np_expand_dims)
+            .keywords(&["axis"])
+            .with_lists(),
+        function("squeeze", Arity::Between(1, 2), TAG_ARRAY, emit_np_squeeze)
+            .keywords(&["axis"])
+            .with_lists(),
+        function("broadcast_to", Arity::Between(1, 2), TAG_ARRAY, emit_np_broadcast_to)
+            .keywords(&["shape"])
+            .with_lists(),
+        function("isclose", Arity::Between(2, 5), TAG_ARRAY, emit_np_isclose::<false>)
+            .keywords(&["rtol", "atol", "equal_nan"])
+            .with_lists(),
+        function("allclose", Arity::Between(2, 5), TAG_BOOL, emit_np_isclose::<true>)
+            .keywords(&["rtol", "atol", "equal_nan"])
+            .with_lists(),
         function("invert", Arity::Exactly(1), TAG_ARRAY, emit_np_invert).with_lists(),
         function("bitwise_not", Arity::Exactly(1), TAG_ARRAY, emit_np_invert).with_lists(),
         function("logical_not", Arity::Exactly(1), TAG_ARRAY, emit_np_logical_not).with_lists(),
@@ -2156,6 +2184,91 @@ fn emit_np_swapaxes<'ctx>(
     _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
     emit_swapaxes(state, args[0].runtime, args[1].runtime, args[2].runtime)
+}
+
+/// `np.expand_dims(a, axis)`: a view with length-one axes inserted.
+fn emit_np_expand_dims<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let axis = numpy_required(state, args, names, "expand_dims", "axis", 1)?;
+    emit_axis_view(state, "pyib_numpy_expand_dims", args[0].runtime, axis)
+}
+
+/// `np.squeeze(a, axis=None)`: a view without length-one axes.
+fn emit_np_squeeze<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let none = numpy_none(state);
+    let axis = numpy_optional(state, args, names, "axis", Some(1), none)?;
+    emit_axis_view(state, "pyib_numpy_squeeze", args[0].runtime, axis)
+}
+
+/// `np.broadcast_to(a, shape)`: see `pyib_numpy_broadcast_to`, which copies.
+fn emit_np_broadcast_to<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let shape = numpy_required(state, args, names, "broadcast_to", "shape", 1)?;
+    emit_axis_view(state, "pyib_numpy_broadcast_to", args[0].runtime, shape)
+}
+
+/// A runtime entry taking an operand and one more argument, returning an array.
+fn emit_axis_view<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    entry: &str,
+    source: RuntimeValue<'ctx>,
+    argument: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let id = call_array(
+        state,
+        entry,
+        &[source.payload().into(), source.tag().into(), argument.payload().into(), argument.tag().into()],
+        "numpy_axis_view",
+    )?;
+    Ok(array_value(state, id))
+}
+
+/// `np.isclose(a, b, rtol=1e-05, atol=1e-08, equal_nan=False)` (a bool array)
+/// and, with ALL, `np.allclose` (a Python bool).
+fn emit_np_isclose<'ctx, const ALL: bool>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let rtol_default = RuntimeValue::new(state.f64_type.const_float(1e-5), tag_const(state, TAG_FLOAT));
+    let atol_default = RuntimeValue::new(state.f64_type.const_float(1e-8), tag_const(state, TAG_FLOAT));
+    let nan_default = RuntimeValue::new(state.f64_type.const_zero(), tag_const(state, TAG_BOOL));
+    let rtol = numpy_optional(state, args, names, "rtol", Some(2), rtol_default)?;
+    let atol = numpy_optional(state, args, names, "atol", Some(3), atol_default)?;
+    let equal_nan = numpy_optional(state, args, names, "equal_nan", Some(4), nan_default)?;
+    let (a, b) = (args[0].runtime, args[1].runtime);
+    let value = call_array(
+        state,
+        "pyib_numpy_isclose",
+        &[
+            a.payload().into(), a.tag().into(),
+            b.payload().into(), b.tag().into(),
+            rtol.payload().into(), rtol.tag().into(),
+            atol.payload().into(), atol.tag().into(),
+            equal_nan.payload().into(), equal_nan.tag().into(),
+            state.i32_type.const_int(ALL as u64, false).into(),
+        ],
+        if ALL { "numpy_allclose" } else { "numpy_isclose" },
+    )?;
+    Ok(if ALL { RuntimeValue::new(value, tag_const(state, TAG_BOOL)) } else { array_value(state, value) })
 }
 
 /// `~a`, `np.invert(a)`, `np.bitwise_not(a)`: see `pyib_numpy_invert`.

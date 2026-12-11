@@ -720,6 +720,11 @@ runtime_api! {
     fn pyib_numpy_full_like(value: F64, tag: I32, fill: F64, fill_tag: I32, dtype: F64, dtype_tag: I32) -> F64;
     fn pyib_numpy_transpose(value: F64, tag: I32, axes: F64, axes_tag: I32) -> F64;
     fn pyib_numpy_swapaxes(value: F64, tag: I32, first: F64, first_tag: I32, second: F64, second_tag: I32) -> F64;
+    fn pyib_numpy_expand_dims(value: F64, tag: I32, axis: F64, axis_tag: I32) -> F64;
+    fn pyib_numpy_squeeze(value: F64, tag: I32, axis: F64, axis_tag: I32) -> F64;
+    fn pyib_numpy_broadcast_to(value: F64, tag: I32, target: F64, target_tag: I32) -> F64;
+    fn pyib_numpy_isclose(left: F64, left_tag: I32, right: F64, right_tag: I32, rtol: F64, rtol_tag: I32,
+        atol: F64, atol_tag: I32, equal_nan: F64, equal_nan_tag: I32, all: I32) -> F64;
     fn pyib_numpy_split(value: F64, tag: I32, sections: F64, sections_tag: I32, axis: F64, axis_tag: I32) -> F64;
     fn pyib_numpy_var(value: F64, tag: I32, axis: F64, axis_tag: I32, ddof: F64, ddof_tag: I32, keepdims: F64, keepdims_tag: I32) -> F64;
     fn pyib_array_binop(left: F64, right: F64, op: I32) -> F64;

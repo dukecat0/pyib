@@ -65,19 +65,6 @@ def is_grad_enabled():
     return GRAD_MODE.enabled
 
 
-def expand_dims(array, dim):
-    rank = array.ndim + 1
-    axis = dim % rank
-    shape = []
-    for index in range(array.ndim):
-        if index == axis:
-            shape.append(1)
-        shape.append(array.shape[index])
-    if axis == array.ndim:
-        shape.append(1)
-    return array.reshape(tuple(shape))
-
-
 def unwrap(value):
     if isinstance(value, Tensor):
         return value.data
@@ -210,16 +197,15 @@ class Tensor:
         return Tensor(self.data.reshape(tuple(new_shape)))
 
     def unsqueeze(self, dim):
-        return Tensor(expand_dims(self.data, dim))
+        return Tensor(np.expand_dims(self.data, dim))
 
     def squeeze(self, dim=None):
-        shape = []
-        rank = self.data.ndim
-        for axis in range(rank):
-            extent = self.data.shape[axis]
-            if extent != 1 or (dim is not None and axis != dim % rank):
-                shape.append(extent)
-        return Tensor(self.data.reshape(tuple(shape)))
+        if dim is None:
+            return Tensor(np.squeeze(self.data))
+        # torch leaves a dimension that isn't 1 alone; NumPy refuses it.
+        if self.data.shape[dim] != 1:
+            return Tensor(self.data)
+        return Tensor(np.squeeze(self.data, dim))
 
     def transpose(self, dim0, dim1):
         return Tensor(np.swapaxes(self.data, dim0, dim1))
@@ -236,7 +222,7 @@ class Tensor:
                 target.append(self.data.shape[axis - offset])
             else:
                 target.append(sizes[axis])
-        return Tensor(self.data + np.zeros(tuple(target), dtype=self.data.dtype))
+        return Tensor(np.broadcast_to(self.data, tuple(target)))
 
     def split(self, size, dim=0):
         pieces = []
@@ -430,7 +416,7 @@ class Tensor:
             return Tensor(np.array(np.argmax(self.data), dtype=np.int64))
         out = np.argmax(self.data, axis=dim)
         if keepdim:
-            out = expand_dims(out, dim)
+            out = np.expand_dims(out, dim)
         return Tensor(out.astype(np.int64))
 
     def argmin(self, dim=None, keepdim=False):
@@ -438,7 +424,7 @@ class Tensor:
             return Tensor(np.array(np.argmin(self.data), dtype=np.int64))
         out = np.argmin(self.data, axis=dim)
         if keepdim:
-            out = expand_dims(out, dim)
+            out = np.expand_dims(out, dim)
         return Tensor(out.astype(np.int64))
 
     def softmax(self, dim):
@@ -552,7 +538,7 @@ def cat(tensors, dim=0):
 def stack(tensors, dim=0):
     arrays = []
     for item in tensors:
-        arrays.append(expand_dims(item.data, dim))
+        arrays.append(np.expand_dims(item.data, dim))
     return Tensor(np.concatenate(arrays, axis=dim))
 
 
@@ -611,8 +597,7 @@ def argmax(input, dim=None, keepdim=False):
 
 
 def allclose(input, other, rtol=1e-05, atol=1e-08):
-    difference = np.abs(input.data - other.data)
-    return bool((difference <= atol + rtol * np.abs(other.data)).all())
+    return np.allclose(input.data, other.data, rtol, atol)
 
 
 # -- random numbers ----------------------------------------------------------

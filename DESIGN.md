@@ -2216,6 +2216,20 @@ out-of-bounds messages). `split(a, sections_or_indices, axis=0)` returns a list
 of views along the axis: an integer must divide it evenly, a list of indices
 cuts at each, clipped like a slice. A list operand's view is copied out, since
 the temporary array it reads is released.
+`expand_dims(a, axis)` and `squeeze(a, axis=None)` / `a.squeeze(axis=None)`
+are views too, built by `pyib_array_strided_view`: an inserted axis has stride
+0, as `None` indexing gives it, and `axis` may be an integer or a tuple, with
+NumPy's repeated-axis, out-of-bounds and "size not equal to one" messages.
+`broadcast_to(a, shape)` is the one that differs from NumPy: NumPy returns a
+read-only view with stride-0 axes, and the runtime has no read-only arrays, so
+it returns a copy. Reads agree; a write into the result, which NumPy refuses,
+succeeds and leaves `a` alone. Its two failure messages are NumPy's.
+`isclose(a, b, rtol=1e-05, atol=1e-08, equal_nan=False)` and `allclose` (a
+Python bool) are NumPy's `|x - y| <= atol + rtol * |y| & isfinite(y) | x == y`,
+computed in float32 when every array operand is float32 (a Python number is a
+weak operand and doesn't widen it), float64 otherwise, with contraction off so
+`atol + rtol * |y|` rounds twice as NumPy's does. float16 operands are compared
+in float32, so a value right at the tolerance can differ.
 `argsort` (`axis`, default -1, or `None` to flatten) is a stable merge sort
 with NaN last. Every `kind` sorts stably: NumPy leaves the order of equal
 elements unspecified for its default quicksort, so on ties the two can differ,

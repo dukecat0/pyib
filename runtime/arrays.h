@@ -175,6 +175,12 @@ double pyib_numpy_full_like(double value, int32_t tag, double fill, int32_t fill
 double pyib_numpy_transpose(double value, int32_t tag, double axes, int32_t axes_tag);
 double pyib_numpy_swapaxes(double value, int32_t tag, double first, int32_t first_tag,
                            double second, int32_t second_tag);
+double pyib_numpy_expand_dims(double value, int32_t tag, double axis, int32_t axis_tag);
+double pyib_numpy_squeeze(double value, int32_t tag, double axis, int32_t axis_tag);
+double pyib_numpy_broadcast_to(double value, int32_t tag, double target, int32_t target_tag);
+double pyib_numpy_isclose(double left, int32_t left_tag, double right, int32_t right_tag,
+                          double rtol, int32_t rtol_tag, double atol, int32_t atol_tag,
+                          double equal_nan, int32_t equal_nan_tag, int32_t all);
 double pyib_numpy_split(double value, int32_t tag, double sections, int32_t sections_tag,
                         double axis, int32_t axis_tag);
 double pyib_numpy_var(double value, int32_t tag, double axis, int32_t axis_tag, double ddof, int32_t ddof_tag, double keepdims, int32_t keepdims_tag);
@@ -185,6 +191,9 @@ double pyib_array_tril(double packed, int64_t k);
 double pyib_array_triu(double packed, int64_t k);
 double pyib_array_permute(double packed, const int64_t *perm);
 double pyib_array_axis_slice(double packed, int32_t axis, int64_t start, int64_t stop);
+double pyib_array_strided_view(double packed, int32_t ndim, const int64_t *shape, const int64_t *strides);
+double pyib_array_isclose(double left, double right, bool weak_left, bool weak_right,
+                          double rtol, double atol, bool equal_nan, bool all);
 double pyib_array_argsort(double packed, bool axis_given, int64_t axis);
 double pyib_numpy_argsort(double value, int32_t tag, double axis, int32_t axis_tag);
 double pyib_numpy_index_operand(double value, int32_t tag, int32_t *out_tag);
