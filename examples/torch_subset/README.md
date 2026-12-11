@@ -63,15 +63,15 @@ PASS
 ```
 
 The JIT output is identical to CPython's. In the executables, one printed
-float32 digit in the sixth decimal place moves: `clang -O2` contracts a
-multiply-add differently. The harness tolerance is 1e-5.
+float32 digit in the sixth decimal place moves: the `O2` pipeline contracts
+a multiply-add differently. The harness tolerance is 1e-5.
 
 Timings, whole process, best of five (compiles best of three):
 
 | Program | Compile to executable | Executable | CPython + NumPy |
 | --- | ---: | ---: | ---: |
-| `mlp.py` | 14.6 s | 2.9 ms | 70 ms |
-| `tiny_gpt.py` | 15.2 s | 49 ms | 77 ms |
+| `mlp.py` | 11.3 s | 3.4 ms | 76 ms |
+| `tiny_gpt.py` | 13.1 s | 54 ms | 97 ms |
 
 Most of CPython's time is interpreter and NumPy startup. Compilation is slow
 for the reason described under "Compile time" below.
@@ -150,10 +150,13 @@ Each item is a gap that remains, and how the code avoids it:
 
 ## Compile time
 
-Building an executable takes about 15 seconds. Almost all of it is LLVM
-optimising and clang compiling the module: about 130,000 lines of IR from the
-program and 90,000 from the runtime functions it uses. A program printing one
-line builds in under a second, so the cost scales with the code.
+Building an executable takes 11 to 13 seconds. Almost all of it is LLVM
+optimising the module once at `O2` and clang generating code from it: about
+130,000 lines of IR from the program and 90,000 from the runtime functions it
+uses. A program printing one line builds in under a second, so the cost scales
+with the code. Before the pipeline was cut down to one optimization pass, it
+took 17 to 18 seconds (see
+[DESIGN.md](../../DESIGN.md#executable-build-time)).
 
 Most of the program's IR is now ordinary code. Call dispatch the compiler
 can't settle is emitted once per call shape (see
