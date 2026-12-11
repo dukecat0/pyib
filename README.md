@@ -21,7 +21,8 @@ Python script, but in binary
 - Reports unsupported module-level constructs by name. Unsupported function
   bodies can become terminating runtime stubs; `PYIB_STRICT=1` rejects them
   during compilation.
-- Invokes `clang -O2` to emit an executable.
+- Optimizes the module once at `O2`, then invokes clang to generate code and
+  link an executable.
 - With `--jit`, hands the verified LLVM module directly to ORC LLJIT to execute
   native code in memory. Runtime bitcode is loaded from embedded bytes. See
   [DESIGN.md](DESIGN.md#current-compilerbackend-boundary) for module ownership.

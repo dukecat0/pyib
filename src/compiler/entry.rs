@@ -178,8 +178,11 @@ pub(crate) fn compile<'ctx>(
     // bytecode path, where every one of these facts is a scan over opcodes.
     source: Option<&crate::frontend::SourceProgram>,
     runtime: crate::runtime::Linkage,
+    // Building an executable, rather than running in the JIT: the module
+    // pipeline then runs at O2, and clang only generates code (aot.rs).
+    executable: bool,
 ) -> Result<crate::backend::Compiled<'ctx>, String> {
-    let options = CompilerOptions::from_env();
+    let options = CompilerOptions::from_env(executable);
     // A module body that will not lower is not necessarily fatal: the module
     // may only be imported from a branch the program never takes.
     // `platformdirs/android.py` is the case in point -- it decorates with
@@ -2072,9 +2075,9 @@ fn compile_units_inner<'ctx>(
 /// of* the program. An archive member is opaque to the optimiser: every call
 /// into it is a call, and anything the program does not use survives to the
 /// linker, where `--gc-sections` can drop whole functions but not the arms
-/// inside one. Merged in here, before `default<O1>` and before clang's `-O2`
-/// sees the result, `pyib_deep_equal` on two numbers inlines to a compare and
-/// `pyib_print_value` folds to the single arm the caller's tag selects.
+/// inside one. Merged in here, before the module pipeline sees the result,
+/// `pyib_deep_equal` on two numbers inlines to a compare and `pyib_print_value`
+/// folds to the single arm the caller's tag selects.
 ///
 /// Everything the runtime defines is made internal first. That is what licenses
 /// the dead-stripping: an external definition has to survive in case something
@@ -2098,6 +2101,13 @@ fn link_runtime_bitcode<'ctx>(
     // `pyib_string_ptrs`, both defined in `strings.c`, and an internal symbol is
     // invisible to a later link -- so internalizing as we went left print.bc's
     // declarations permanently unresolved.
+    //
+    // They are gathered into one module of their own first, and that module
+    // is linked into the program once. Each link scans the *destination*
+    // module's types, so linking the runtime's modules one by one into the
+    // program scanned the whole program once per runtime module: 2.2 s of
+    // the MLP example's build, most of it repeated work.
+    let combined = context.create_module("pyib-runtime");
     let mut defined: Vec<String> = Vec::new();
     for (index, bytes) in crate::runtime::bitcode_modules().iter().enumerate() {
         // SAFETY: these bytes are embedded for the process lifetime. Bitcode
@@ -2132,10 +2142,13 @@ fn link_runtime_bitcode<'ctx>(
                 ),
         );
 
-        module
+        combined
             .link_in_module(runtime)
             .map_err(|msg| format!("failed to link embedded runtime module {index}: {msg}"))?;
     }
+    module
+        .link_in_module(combined)
+        .map_err(|msg| format!("failed to link the embedded runtime: {msg}"))?;
 
     // Two things happen to every runtime definition here, and the second is
     // easy to miss.
@@ -2190,21 +2203,24 @@ fn link_runtime_bitcode<'ctx>(
 /// halves of pyib's optimisation (this pipeline, and the `-O` clang links with)
 /// can be moved independently and measured apart. Codon compiles at `-O3`.
 ///
-/// The default is `O1`, and the case for raising it got *weaker* once the
-/// target attributes above came off. **LLVM's `O1` has no loop vectorizer**, so
-/// on its own this pass cannot use the host `TargetMachine` built below -- but
-/// it does not have to, because clang runs `-O2 -march=native` over the same
-/// module afterwards and, with the attributes gone, that second pass now
-/// vectorizes what this one skipped. The two were measured together on the
-/// eleven-program corpus: `O2` here is 1.0065x on wall time for +5.1% on
-/// compile time, one program in fifteen moving more than 2%. Compile time is a
-/// column `bench_compare.py` reports and an axis pyib means to win, so that
-/// trade is not worth taking by default and `PYIB_MODULE_OPT=2` is how to take
-/// it anyway. See DESIGN.md#performance finding 23.
+/// The default is `O2` for an executable and `O1` for the JIT.
+///
+/// An executable used to get `O1` here, then clang ran `-O2 -march=native`
+/// over the same module. That second pass was where vectorization happened,
+/// because LLVM's `O1` has no loop vectorizer. It also re-optimized everything
+/// `O1` had already done, and it parsed the module back from text first. Now
+/// the whole optimization happens here, once, at `O2` with the host target
+/// machine, and clang only generates code (`codegen_only` in aot.rs). The
+/// executables run at the same speed, and the MLP example builds in 12.2 s
+/// instead of 17.3 s. See DESIGN.md#executable-build-time.
+///
+/// The JIT keeps `O1`: it has no second pass, and its launch time is the
+/// point.
 struct CompilerOptions { level: String, no_opt: bool, emit_ir: bool, new_optimizations: bool }
 impl CompilerOptions {
-    fn from_env() -> Self {
-        Self { level: std::env::var("PYIB_MODULE_OPT").unwrap_or_else(|_| "1".into()),
+    fn from_env(executable: bool) -> Self {
+        let default = if executable { "2" } else { "1" };
+        Self { level: std::env::var("PYIB_MODULE_OPT").unwrap_or_else(|_| default.into()),
             no_opt: std::env::var_os("PYIB_NO_OPT").is_some(),
             emit_ir: std::env::var_os("PYIB_EMIT_IR").is_some(),
             new_optimizations: std::env::var_os("PYIB_DISABLE_NEW_OPTIMIZATIONS").is_none() }
@@ -2217,7 +2233,12 @@ fn module_opt_level(level: &str) -> (String, OptimizationLevel) {
         "3" => OptimizationLevel::Aggressive,
         _ => OptimizationLevel::Less,
     };
-    (format!("default<O{level}>"), machine)
+    // `globaldce` first: the runtime is linked in whole and internalized, and
+    // the pipeline's early function passes would otherwise simplify every
+    // runtime function before anything deletes the ones the program never
+    // reaches -- more than half of them for the MLP example, 0.5 s of its
+    // build.
+    (format!("globaldce,default<O{level}>"), machine)
 }
 
 fn optimize_module_with_options(module: &Module<'_>, options: &CompilerOptions) -> Result<(), String> {

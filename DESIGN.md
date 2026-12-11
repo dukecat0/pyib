@@ -696,6 +696,49 @@ lines are runtime code linked in as bitcode. The unit test
 `unknown_calls_share_one_dynamic_dispatch` checks that two unknown calls in
 one function share one helper with one dispatch.
 
+#### Executable build time
+
+An executable build used to do three expensive things more than once:
+
+- **Runtime linking.** The runtime's bitcode modules were linked into the program module one at a time. Each link scans the destination module's types, so the scan of the whole program repeated once per runtime module. The runtime modules are now linked into an empty module first, and that module is linked into the program once (`link_runtime_bitcode`).
+- **Optimization, twice.** The module was optimized here at `O1`, printed as text, then parsed by clang and optimized again at `-O2`. Now the pipeline runs once, at `O2` with the host target machine (`module_opt_level`). clang gets bitcode with `-Xclang -disable-llvm-optzns`, so it only generates code and links (`codegen_only` in aot.rs).
+- **Dead runtime code.** The runtime is linked in whole. A `globaldce` before the pipeline drops the functions the program never reaches before the first function passes run over them.
+
+The readable `.ll` is still written. It is printed while clang works on the bitcode.
+
+clang still runs its own pipeline in four cases:
+
+- with `PYIB_PGO=1`, whose instrumentation lives there;
+- in sanitizer builds, for the same reason;
+- with `PYIB_NO_OPT=1`, which keeps its meaning (pyib's pipeline off, clang's on);
+- with an explicit `PYIB_CLANG_OPT`.
+
+The JIT is unchanged: it stays at `O1`.
+
+MLP phases, in seconds:
+
+| Phase | Before | After |
+| --- | ---: | ---: |
+| Runtime linking | 2.2 | 0.6 |
+| Module pipeline | 4.9 (`O1`) | 6.0 (`O2`) |
+| clang | 9.3 | 4.5 |
+| **Whole build** | **17.3** | **12.2** |
+
+Whole build and best-of-nine run time, old pipeline then new. Run times differ by no more than run-to-run noise. `benchmark_n_queens` measured 24.6 against 30.2 ms once, and in alternating reruns the two builds traded places between 27 and 32 ms. Output is identical for every program.
+
+| Program | Build (s) | Run (ms) |
+| --- | --- | --- |
+| `benchmark_dataset` | 4.9 → 3.8 | 891 → 871 |
+| `benchmark_dict` | 3.6 → 2.7 | 11.7 → 10.5 |
+| `benchmark_gc_scan` | 4.0 → 3.1 | 84.6 → 87.5 |
+| `benchmark_generators` | 4.1 → 3.2 | 26.1 → 27.5 |
+| `benchmark_objects` | 3.5 → 2.7 | 11.7 → 11.8 |
+| `benchmark_string_keys` | 4.1 → 3.1 | 481 → 489 |
+| `mlp.py` | 16.9 → 11.9 | 2.7 → 2.6 |
+| `tiny_gpt.py` | 18.1 → 12.3 | 46.0 → 46.3 |
+
+What is left is roughly half optimization and half code generation of a module whose size scales with the program. Cutting it further means emitting less IR per construct, as the call-shape helpers above do.
+
 #### `del c[k]`, `__setitem__` and `list.sort(key=...)`
 
 `del c[k]` lowers to `c.__delitem__(k)` (`DELETE_SUBSCR` in `lower.rs`; the

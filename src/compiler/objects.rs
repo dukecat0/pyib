@@ -49,7 +49,7 @@ mod tests {
             let invoke = function("__main__:invoke", calls).with_params(&["callee"]);
             let context = crate::backend::CompilationContext::new();
             let compiled = compile(&context, &[module, target, invoke], None,
-                crate::runtime::Linkage::Archive).unwrap();
+                crate::runtime::Linkage::Archive, false).unwrap();
             compiled.module().verify().unwrap();
             let invoke = compiled.module().get_function("py_fn___main___invoke")
                 .expect("invoke must be emitted");
