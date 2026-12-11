@@ -3844,6 +3844,79 @@ double pyib_array_permute(double packed, const int64_t *perm) {
     return array_id_of(view);
 }
 
+/* A view with the given shape and strides over `packed`'s buffer, from the
+ * same offset: `np.expand_dims` and `np.squeeze`. The caller keeps every
+ * reachable element inside the source's. */
+double pyib_array_strided_view(double packed, int32_t ndim, const int64_t *shape, const int64_t *strides) {
+    int32_t id = array_index(packed);
+    if (ndim < 0 || ndim > PYIB_ARRAY_MAX_NDIM) array_fail("numpy: rank exceeds 64 dimensions");
+    int32_t view = array_new_view(id, ndim);
+    array_offsets[view] = array_offsets[id];
+    for (int32_t axis = 0; axis < ndim; axis++) {
+        array_shapes[view][axis] = shape[axis];
+        array_strides[view][axis] = strides[axis];
+    }
+    return array_id_of(view);
+}
+
+/* `np.isclose(a, b, rtol, atol, equal_nan)`, NumPy's formula:
+ *
+ *     (|x - y| <= atol + rtol * |y|) & isfinite(y) | (x == y)
+ *     (| isnan(x) & isnan(y) with equal_nan)
+ *
+ * in float32 when every strong operand is float32 or float16 (a Python number
+ * is weak and does not widen it), and in float64 otherwise. With `all`, the
+ * Python bool `np.allclose` gives; otherwise the bool array, 0-d (a NumPy
+ * scalar) when both operands are. `atol + rtol * |y|` is two roundings, as
+ * NumPy's multiply and add are, so contraction is off (see linspace). */
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
+double pyib_array_isclose(double left, double right, bool weak_left, bool weak_right,
+                          double rtol, double atol, bool equal_nan, bool all) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    int32_t a = array_index(left), b = array_index(right);
+    int32_t ndim = 0;
+    int64_t shape[PYIB_ARRAY_MAX_NDIM] = {0};
+    broadcast_merge(a, &ndim, shape);
+    broadcast_merge(b, &ndim, shape);
+    bool any_strong = !weak_left || !weak_right;
+    bool single = any_strong;
+    if (!weak_left) single &= array_dtypes[a] == PYIB_DTYPE_F32 || array_dtypes[a] == PYIB_DTYPE_F16;
+    if (!weak_right) single &= array_dtypes[b] == PYIB_DTYPE_F32 || array_dtypes[b] == PYIB_DTYPE_F16;
+    int64_t size = 1;
+    for (int32_t axis = 0; axis < ndim; axis++) size *= shape[axis];
+    int32_t out = -1;
+    if (!all) {
+        validate_shape_capacity(PYIB_DTYPE_BOOL, ndim, shape);
+        out = array_new_shape_at(PYIB_DTYPE_BOOL, ndim, shape);
+    }
+    bool every = true;
+    for (int64_t i = 0; i < size; i++) {
+        double x = array_get_at(a, broadcast_index(a, ndim, shape, i));
+        double y = array_get_at(b, broadcast_index(b, ndim, shape, i));
+        bool close;
+        if (single) {
+            float fx = (float)x, fy = (float)y;
+            float bound = (float)atol + (float)rtol * fabsf(fy);
+            close = (fabsf(fx - fy) <= bound && isfinite(fy)) || fx == fy;
+        } else {
+            close = (fabs(x - y) <= atol + rtol * fabs(y) && isfinite(y)) || x == y;
+        }
+        if (equal_nan && isnan(x) && isnan(y)) close = true;
+        if (all) {
+            if (!close) { every = false; break; }
+        } else {
+            array_set_at(out, i, close ? 1.0 : 0.0);
+        }
+    }
+    if (all) return every ? 1.0 : 0.0;
+    array_scalars[out] = ndim == 0;
+    return array_id_of(out);
+}
+
 /* A view of elements start..stop (0 <= start <= stop <= extent) along one
  * axis, everything else whole: one piece of `np.split`. */
 double pyib_array_axis_slice(double packed, int32_t axis, int64_t start, int64_t stop) {

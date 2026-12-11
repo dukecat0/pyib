@@ -1194,6 +1194,151 @@ double pyib_numpy_swapaxes(double value, int32_t tag, double first, int32_t firs
     return view_result(pyib_array_permute(input, perm), input, tag);
 }
 
+/* The source's shape and element strides, for building a reshaped view. */
+static int32_t shape_and_strides(double input, int64_t shape[PYIB_ARRAY_MAX_NDIM],
+                                 int64_t strides[PYIB_ARRAY_MAX_NDIM]) {
+    int32_t ndim = pyib_array_ndim(input);
+    int64_t item = (int64_t)pyib_array_itemsize(input);
+    for (int32_t axis = 0; axis < ndim; axis++) {
+        shape[axis] = (int64_t)pyib_array_shape_at(input, axis);
+        strides[axis] = (int64_t)pyib_array_stride_at(input, axis) / item;
+    }
+    return ndim;
+}
+
+/* An integer, or a tuple or list of them, normalized against `ndim` with no
+ * axis named twice: `expand_dims`'s and `squeeze`'s `axis`. */
+static int32_t axis_set(double axis, int32_t axis_tag, int32_t ndim, bool chosen[PYIB_ARRAY_MAX_NDIM]) {
+    memset(chosen, 0, PYIB_ARRAY_MAX_NDIM * sizeof(bool));
+    if (axis_tag != PYIB_TAG_TUPLE && axis_tag != PYIB_TAG_LIST) {
+        chosen[normalized_axis(axis, axis_tag, ndim)] = true;
+        return 1;
+    }
+    int32_t list = pyib_list_index(axis);
+    int32_t count = pyib_list_lengths[list];
+    for (int32_t i = 0; i < count; i++) {
+        int64_t which = normalized_axis(pyib_list_value_ptrs[list][i], pyib_list_tag_ptrs[list][i], ndim);
+        if (chosen[which]) pyib_array_trap("numpy: repeated axis");
+        chosen[which] = true;
+    }
+    return count;
+}
+
+/* `np.expand_dims(a, axis)`: a view with a length-one axis at each position
+ * `axis` names in the result. */
+double pyib_numpy_expand_dims(double value, int32_t tag, double axis, int32_t axis_tag) {
+    double input = pyib_numpy_array_operand(value, tag);
+    int64_t shape[PYIB_ARRAY_MAX_NDIM], strides[PYIB_ARRAY_MAX_NDIM];
+    int32_t ndim = shape_and_strides(input, shape, strides);
+    int32_t added = axis_tag == PYIB_TAG_TUPLE || axis_tag == PYIB_TAG_LIST
+        ? pyib_list_lengths[pyib_list_index(axis)] : 1;
+    if (ndim + added > PYIB_ARRAY_MAX_NDIM) pyib_array_trap("numpy: rank exceeds 64 dimensions");
+    int32_t out_ndim = ndim + added;
+    bool chosen[PYIB_ARRAY_MAX_NDIM];
+    (void)axis_set(axis, axis_tag, out_ndim, chosen);
+    int64_t out_shape[PYIB_ARRAY_MAX_NDIM], out_strides[PYIB_ARRAY_MAX_NDIM];
+    for (int32_t at = 0, from = 0; at < out_ndim; at++) {
+        if (chosen[at]) { out_shape[at] = 1; out_strides[at] = 0; }
+        else { out_shape[at] = shape[from]; out_strides[at] = strides[from]; from++; }
+    }
+    return view_result(pyib_array_strided_view(input, out_ndim, out_shape, out_strides), input, tag);
+}
+
+/* `np.squeeze(a, axis=None)` / `a.squeeze(axis=None)`: a view without the
+ * length-one axes, or without the ones `axis` names, each of which must be
+ * length one. */
+double pyib_numpy_squeeze(double value, int32_t tag, double axis, int32_t axis_tag) {
+    double input = pyib_numpy_array_operand(value, tag);
+    int64_t shape[PYIB_ARRAY_MAX_NDIM], strides[PYIB_ARRAY_MAX_NDIM];
+    int32_t ndim = shape_and_strides(input, shape, strides);
+    bool chosen[PYIB_ARRAY_MAX_NDIM];
+    if (axis_tag == PYIB_TAG_NONE) {
+        for (int32_t at = 0; at < ndim; at++) chosen[at] = shape[at] == 1;
+    } else {
+        (void)axis_set(axis, axis_tag, ndim, chosen);
+        for (int32_t at = 0; at < ndim; at++)
+            if (chosen[at] && shape[at] != 1)
+                pyib_array_trap("numpy: cannot select an axis to squeeze out which has size not equal to one");
+    }
+    int64_t out_shape[PYIB_ARRAY_MAX_NDIM], out_strides[PYIB_ARRAY_MAX_NDIM];
+    int32_t out_ndim = 0;
+    for (int32_t at = 0; at < ndim; at++) {
+        if (chosen[at]) continue;
+        out_shape[out_ndim] = shape[at];
+        out_strides[out_ndim] = strides[at];
+        out_ndim++;
+    }
+    return view_result(pyib_array_strided_view(input, out_ndim, out_shape, out_strides), input, tag);
+}
+
+/* `(3,)`, `(2,3)`: a shape the way NumPy's broadcast messages write it. Writes
+ * at most `cap` bytes and returns how many it wrote. */
+static int compact_shape(char *out, size_t cap, int32_t ndim, const int64_t *shape) {
+    size_t used = 0;
+    if (cap == 0) return 0;
+    used += (size_t)snprintf(out, cap, "(");
+    for (int32_t axis = 0; axis < ndim && used < cap; axis++)
+        used += (size_t)snprintf(out + used, cap - used, axis + 1 < ndim || ndim == 1 ? "%lld," : "%lld",
+                                 (long long)shape[axis]);
+    if (used < cap) used += (size_t)snprintf(out + used, cap - used, ")");
+    return (int)(used < cap ? used : cap - 1);
+}
+
+/* `np.broadcast_to(a, shape)`: `a` repeated to `shape` under the broadcasting
+ * rules. NumPy returns a read-only view; this returns a copy, which reads the
+ * same and costs the memory of the full shape. Writing into the result, which
+ * NumPy refuses, succeeds here and leaves `a` alone. */
+double pyib_numpy_broadcast_to(double value, int32_t tag, double target, int32_t target_tag) {
+    double input = pyib_numpy_array_operand(value, tag);
+    int64_t shape[PYIB_ARRAY_MAX_NDIM], strides[PYIB_ARRAY_MAX_NDIM];
+    int32_t ndim = shape_and_strides(input, shape, strides);
+    int64_t wanted[PYIB_ARRAY_MAX_NDIM];
+    int32_t out_ndim = numpy_shape(target, target_tag, wanted);
+    bool fits = true;
+    int64_t out_strides[PYIB_ARRAY_MAX_NDIM] = {0};
+    if (out_ndim < ndim) pyib_array_trap("numpy: input operand has more dimensions than allowed by the axis remapping");
+    for (int32_t at = 0; fits && at < ndim; at++) {
+        int32_t out = out_ndim - ndim + at;
+        if (shape[at] == wanted[out]) out_strides[out] = strides[at];
+        else if (shape[at] == 1) out_strides[out] = 0;
+        else fits = false;
+    }
+    if (!fits) {
+        char message[4096]; /* 64 axes of 20 digits, twice, fit. */
+        int used = snprintf(message, sizeof message,
+                            "numpy: operands could not be broadcast together with remapped shapes [original->remapped]: ");
+        used += compact_shape(message + used, sizeof message - (size_t)used, ndim, shape);
+        used += snprintf(message + used, sizeof message - (size_t)used, "  and requested shape ");
+        (void)compact_shape(message + used, sizeof message - (size_t)used, out_ndim, wanted);
+        pyib_array_trap(message);
+    }
+    double view = pyib_array_strided_view(input, out_ndim, wanted, out_strides);
+    double result = pyib_array_copy(view);
+    pyib_array_release(view);
+    if (tag != PYIB_TAG_ARRAY) pyib_array_release(input);
+    return result;
+}
+
+/* `np.isclose` (`all` false) and `np.allclose` (`all` true): see
+ * `pyib_array_isclose`. A Python number is a weak operand; a list is not. */
+double pyib_numpy_isclose(double left, int32_t left_tag, double right, int32_t right_tag,
+                          double rtol, int32_t rtol_tag, double atol, int32_t atol_tag,
+                          double equal_nan, int32_t equal_nan_tag, int32_t all) {
+    if ((rtol_tag != PYIB_TAG_INT && rtol_tag != PYIB_TAG_FLOAT && rtol_tag != PYIB_TAG_BOOL)
+        || (atol_tag != PYIB_TAG_INT && atol_tag != PYIB_TAG_FLOAT && atol_tag != PYIB_TAG_BOOL))
+        pyib_array_trap("numpy: rtol and atol must be numbers here");
+    if (equal_nan_tag != PYIB_TAG_BOOL && equal_nan_tag != PYIB_TAG_INT)
+        pyib_array_trap("numpy: equal_nan must be a bool");
+    bool weak_left = left_tag == PYIB_TAG_INT || left_tag == PYIB_TAG_FLOAT || left_tag == PYIB_TAG_BOOL;
+    bool weak_right = right_tag == PYIB_TAG_INT || right_tag == PYIB_TAG_FLOAT || right_tag == PYIB_TAG_BOOL;
+    double a = pyib_numpy_array_operand(left, left_tag);
+    double b = pyib_numpy_array_operand(right, right_tag);
+    double result = pyib_array_isclose(a, b, weak_left, weak_right, rtol, atol, equal_nan != 0, all != 0);
+    if (left_tag != PYIB_TAG_ARRAY) pyib_array_release(a);
+    if (right_tag != PYIB_TAG_ARRAY) pyib_array_release(b);
+    return result;
+}
+
 /* `np.split(a, indices_or_sections, axis=0)`: a list of views. An integer
  * must divide the axis evenly; a list or tuple of indices cuts at each,
  * clipped to the axis like a slice. */

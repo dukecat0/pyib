@@ -138,9 +138,8 @@ the ones listed under the next heading:
 
 Each item is a gap that remains, and how the code avoids it:
 
-- **NumPy breadth**: `np.expand_dims`, `np.squeeze`, `np.broadcast_to`,
-  `np.allclose` and `np.array2string` don't exist in pyib, so they are written
-  with `reshape`, `+ zeros` and `abs`/`all`.
+- **NumPy breadth**: `np.array2string` doesn't exist in pyib, so
+  `Tensor.__repr__` indents the lines of `str(array)` itself.
 - **Modules as values**: a module can't be passed to a function, so
   `weights.py` imports `minitorch` itself.
 - **Submodules are stored twice.** `Module.__setattr__` registers a
