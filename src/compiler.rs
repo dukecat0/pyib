@@ -60,6 +60,8 @@ mod generators;
 mod numpy_builtins;
 mod objects;
 mod runtime_methods;
+// Call dispatch emitted once per call shape; see the module's header.
+mod outline;
 mod ops;
 mod os_builtins;
 mod path_builtins;
@@ -122,6 +124,7 @@ use generators::*;
 use numpy_builtins::*;
 use objects::*;
 use runtime_methods::*;
+use outline::*;
 use ops::*;
 use os_builtins::*;
 use path_builtins::*;

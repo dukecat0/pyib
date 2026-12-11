@@ -1101,12 +1101,7 @@ pub(crate) fn emit_raise_builtin<'ctx>(
 ) -> Result<(), String> {
     let code_value = state.i32_type.const_int(code, false);
     let message_id = state.f64_type.const_float(string_id(state, message)? as f64);
-    let args_id = allocate_list(state, unit)?;
-    let args_tuple = RuntimeValue::new(args_id, tag_const(state, TAG_TUPLE));
-    let text = runtime_string_value(state, string_id(state, message)?)?;
-    emit_list_append_value(state, unit, args_tuple, text)?;
-    let instance = emit_new_exception_call(state, code_value, message_id, args_tuple.payload())?;
-    store_raised(state, code_value, instance)?;
+    emit_raise_builtin_in_flight(state, code_value, message_id)?;
     emit_raise_transfer(state, unit, instruction)
 }
 

@@ -591,9 +591,67 @@ used to emit its own unknown-callee call. They now store the callable in a
 slot and branch to one shared call block per site
 (`emit_runtime_method_call`), which cut a three-call `forward` from 570,000
 lines of IR to under 50,000 and the torch-subset MLP's JIT compile from 58 s
-to about 10 s. The remaining cost is that dispatch inlined at each site;
-outlining it per call shape is the next step.
+to about 10 s. The dispatch itself then moved out of the site altogether;
+see the next section.
 `tests/cases/wrapper_name_collisions.py`, `tests/torch_subset_compare.py`.
+
+#### Call dispatch per call shape
+
+A call whose target the compiler can't settle expands into a switch with an
+arm per possible target, and each arm binds the arguments and calls inline.
+There are two such switches: a method call that several classes define
+(`x.forward(h)`, over the receiver's class id), and a call through a value of
+unknown type (`emit_call_value`, over the callee's tag: classes, functions,
+closures, `__call__` instances, dtypes). Neither depends on anything about
+the site except its shape: the method name, the argument count and the
+keyword names. Yet each was emitted again at every site.
+
+`compiler/outline.rs` emits each shape once, as an internal function
+`pyib_call_shape_N(payload, tag, ...) -> {payload, tag}` cached by a key of
+the shape and the module. A site calls it and checks for an exception, so a
+site is a handful of instructions. The helper's body is the same emitter
+that ran inline, given the helper's parameters as its operands, so outlined
+and inline dispatch can't diverge. The sites lose only compile-time facts
+about the operands (a constant tag, a known string), and the dispatch tests
+those at run time anyway.
+
+- **Exceptions.** The helper has no exception table, so a raise inside it
+  returns with the exception in flight, and the site's propagation check
+  sends it to the handler the inline raise would have jumped to.
+- **The collector.** Only sites inside functions are outlined (the
+  `outline_calls` flag, set per unit in `try_emit_from_ir`). A direct callee
+  of the module body may collect, relying on its caller having preserved its
+  live values, and the helper would be an unknown frame holding the callee
+  and arguments in registers. Below a function frame, a callee is at least
+  two calls deep and never collects, so the helper changes nothing there.
+- **What stays inline.** A method one class defines is a direct call already.
+  A dispatch whose arms are all generators needs the generator tag at the site.
+  A call that names its class (`C.m()`) is static.
+- **Refusals.** An emitter that refuses a shape the caller then falls back
+  from deletes the half-built helper, so the module still verifies.
+
+The error paths got the same treatment. `emit_raise_builtin` (a fixed class
+and message) and a negative runtime status each built the exception inline:
+an args tuple, a `pyib_list_append` the optimiser inlines, the instance, the
+in-flight globals. Repeated at every fallible runtime call, that cold code
+was the largest share of the optimised IR in a numeric program. Both now call
+one internal `cold` function (`pyib_raise_builtin_shared`,
+`pyib_raise_status_shared`) to put the exception in flight; the site keeps
+only the transfer, which depends on where it is.
+
+On the torch-subset examples:
+
+| | Optimised IR (lines) | JIT run | Build executable |
+| --- | ---: | ---: | ---: |
+| MLP before | 303,000 | 8.4 s | 22.2 s |
+| MLP after | 219,000 | 4.6 s | 15.3 s |
+| GPT before | 365,000 | 11.7 s | 26.8 s |
+| GPT after | 231,000 | 4.7 s | 16.3 s |
+
+The executables also run slightly faster. About 88,000 of the remaining
+lines are runtime code linked in as bitcode. The unit test
+`unknown_calls_share_one_dynamic_dispatch` checks that two unknown calls in
+one function share one helper with one dispatch.
 
 #### `del c[k]`, `__setitem__` and `list.sort(key=...)`
 

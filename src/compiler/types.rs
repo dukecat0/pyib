@@ -786,6 +786,11 @@ pub(crate) struct CompilerState<'ctx> {
     /// time: the array side already stored its answer here and jumps to the
     /// block, and the instruction loop stores the scalar answer and joins.
     /// See the `Cmp` arm of `emit_inst`.
+    /// Call sites in the unit being emitted go through `outline`'s shared
+    /// per-shape helpers: true while a function (not a module body) is emitted.
+    pub(crate) outline_calls: bool,
+    /// The helper emitted for each call shape, keyed as `outline` keys them.
+    pub(crate) outlined_calls: HashMap<String, FunctionValue<'ctx>>,
     pub(crate) pending_compare_join:
         Option<(inkwell::basic_block::BasicBlock<'ctx>, PointerValue<'ctx>, PointerValue<'ctx>)>,
     /// The program names attributes at run time or reads `__dict__`: every
