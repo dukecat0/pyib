@@ -1828,16 +1828,8 @@ fn can_emit(
                     }
                     ir::StarCallee::Static(name) => {
                         let qualname = resolve_ir_name(state, module, name);
-                        // Anything with a named parameter would need the callee
-                        // to unpack at runtime against a list fixed at compile
-                        // time.
-                        let only_varargs = state
-                            .function_params
-                            .get(&qualname)
-                            .is_some_and(Vec::is_empty)
-                            && state.function_varargs.contains_key(&qualname);
-                        if !only_varargs {
-                            return Err(format!("'{name}(*xs)' takes named parameters"));
+                        if !state.function_params.contains_key(&qualname) {
+                            return Err(format!("'{name}(*xs)' has no known signature"));
                         }
                     }
                 },
@@ -10024,6 +10016,19 @@ fn emit_inst<'ctx>(
                 ir::StarCallee::Stdlib(_) => {
                     emit_path_join_sequence(state, scratch, packed)?
                 }
+                ir::StarCallee::Static(name)
+                    if !star_takes_only_varargs(state, &resolve_ir_name(state, &scratch.module, name)) =>
+                {
+                    // Named or keyword-only parameters: the sequence is bound
+                    // against the signature at run time, under the "*"
+                    // marker `bind_call_arguments` reads -- the binding
+                    // `f(*xs, **kw)` already takes.
+                    let qualname = resolve_ir_name(state, &scratch.module, name);
+                    let sequence = StackValueInfo { runtime: packed, known_tag: None, known_string_id: None,
+                        known_argparser_id: None, known_global_name: None };
+                    let star = ["*".to_owned()];
+                    emit_direct_call(state, scratch, &instruction, &qualname, &[sequence], Some(&star))?
+                }
                 ir::StarCallee::Static(name) => {
                     let qualname = resolve_ir_name(state, &scratch.module, name);
                     let target = *state
@@ -10167,6 +10172,14 @@ fn emit_inst<'ctx>(
         }
     }
     Ok(())
+}
+
+/// Whether `f(*xs)` can hand the packed sequence straight to `qualname`: its
+/// only parameter is `*args`, so the tuple *is* its argument list.
+fn star_takes_only_varargs(state: &CompilerState<'_>, qualname: &str) -> bool {
+    state.function_params.get(qualname).is_some_and(Vec::is_empty)
+        && state.function_varargs.contains_key(qualname)
+        && !state.function_kwargs.contains_key(qualname)
 }
 
 /// Mint a row in the range table holding `start`, `end` and `step`, returning
