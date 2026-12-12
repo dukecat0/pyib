@@ -1076,8 +1076,14 @@ and header parameters join those roots. Returns and exception paths restore
 the previous root scope and function depth.
 
 Generator steps, deeper calls, unrooted callbacks, certain optimized
-`enumerate`/`zip` frames and headers carrying hidden live SSA state defer
-collection. Native i64 variants also count toward function depth because
+`enumerate`/`zip` loops and headers carrying hidden live SSA state defer
+collection. An `enumerate`/`zip` index loop reads its sources from the call's
+arguments rather than from block parameters, so in a function the loops that
+contain or sit inside one have no safepoint; the function's other loops keep
+theirs, since every other value live across a header is a block parameter.
+Removing all of them had left a training loop after
+`{c: i for i, c in enumerate(cs)}` uncollected (6.4 GB in
+`examples/autograd_gpt`). Native i64 variants also count toward function depth because
 equality can call user code. Remove an exclusion only with its missing proof.
 
 The ordinary threshold is `min(INT32_MAX, max(4096, 2 * live))` allocation units.

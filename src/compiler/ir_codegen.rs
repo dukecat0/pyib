@@ -4162,18 +4162,67 @@ fn lookup<'ctx>(
 /// one active frame and a rooted direct module caller. The active function's
 /// local slots and header parameters are spilled only when collection is due.
 /// Deeper calls, callbacks without a registered caller, generator steps, and
-/// optimized enumerate/zip frames retain region-only reclamation until their
-/// suspended values can be rooted.
+/// a function's loops that run an optimized enumerate/zip index loop (see
+/// `index_loop_blocks`) retain region-only reclamation until their suspended
+/// values can be rooted.
 fn safepoint_blocks(func: &ir::Func, tags: &ir::tags::TagInfo) -> BTreeSet<ir::BlockId> {
-    if func.is_generator || (!func.is_module_body && !enumerate_index_loops(func).0.is_empty()) {
+    if func.is_generator {
         return BTreeSet::new();
     }
-    ir::escape::loop_headers(func)
+    let headers = ir::escape::loop_headers(func);
+    let Some(tainted) = index_loop_blocks(func, &headers) else {
+        return BTreeSet::new();
+    };
+    headers
         .into_iter()
         .filter(|header| {
-            live_across_is_only_parameters(func, *header) && loop_can_allocate(func, tags, *header)
+            live_across_is_only_parameters(func, *header)
+                && loop_can_allocate(func, tags, *header)
+                && loop_body_blocks(func, *header).is_disjoint(&tainted)
         })
         .collect()
+}
+
+/// The blocks of every loop, in a function, that runs an `enumerate`/`zip`
+/// index loop: the index loop itself and every loop around it.
+///
+/// An index loop's body reads its sources straight from the call's arguments
+/// rather than from its block parameters, so a function safepoint anywhere in
+/// such a body would not root them. A module safepoint pushes them as extras
+/// (see the caller of `emit_safepoint`) and needs no exclusion. Every other
+/// value the IR keeps live across a header is a block parameter, so a loop
+/// that neither contains an index loop nor sits inside one keeps its
+/// safepoint. `None` asks for no safepoint at all: an index loop's `ForIter`
+/// that no loop body covers is a shape this reasoning does not account for.
+fn index_loop_blocks(func: &ir::Func, headers: &BTreeSet<ir::BlockId>) -> Option<BTreeSet<ir::BlockId>> {
+    let mut tainted = BTreeSet::new();
+    if func.is_module_body {
+        return Some(tainted);
+    }
+    let (_, for_iter_call) = enumerate_index_loops(func);
+    let drivers: Vec<ir::BlockId> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, block)| {
+            matches!(&block.term, ir::Terminator::ForIter { iter, .. } if for_iter_call.contains_key(iter))
+        })
+        .map(|(index, _)| ir::BlockId(index as u32))
+        .collect();
+    for driver in drivers {
+        let mut covered = false;
+        for header in headers {
+            let body = loop_body_blocks(func, *header);
+            if body.contains(&driver) {
+                covered = true;
+                tainted.extend(body);
+            }
+        }
+        if !covered {
+            return None;
+        }
+    }
+    Some(tainted)
 }
 
 pub(crate) fn has_function_safepoints(func: &ir::Func, tags: &ir::tags::TagInfo) -> bool {
