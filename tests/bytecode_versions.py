@@ -109,6 +109,34 @@ print(list(gen()))
 print(any(i > 2 for i in range(4)), all(i >= 0 for i in range(4)))
 
 ''',
+    # From 3.13 a call's NULL follows its callee. After a plain attribute,
+    # `super()` attribute or computed callee, a marker left above the value
+    # claimed the next load as its call target: `xs[0](f, 6)` called `f`, and
+    # `super().__init__(**kw)` called `self`.
+    'null_after_computed_callees': '''
+def double(value): return value * 2
+def add(a, b): return a + b
+def apply(callback, value): return callback(value)
+def kept(callback): return [callback]
+def returned(callback): return callback
+def make_offset(delta):
+    def offset(value): return value + delta
+    def twice(fn, value): return fn(offset(value))
+    return twice
+class Base:
+    def __init__(self, **kwargs): self.x = kwargs.get('x', 0)
+class Child(Base):
+    def __init__(self, y=1, **kwargs):
+        self.y = y
+        super().__init__(**kwargs)
+        self.fns = [apply]
+    def run(self): return self.fns[0](double, 1), returned(apply)(double, 2)
+table = {'apply': apply}
+print(kept(apply)[0](double, 6), returned(apply)(double, 7), table['apply'](double, 8))
+print(make_offset(1)(double, 9), kept(add)[0](add(1, 2), 3))
+child = Child(y=2, x=3)
+print(child.x, child.y, child.run())
+''',
     'exceptions_and_context_managers': '''
 from pathlib import Path
 p = Path('__PYIB_TEST_FILE__')
@@ -128,6 +156,9 @@ finally:
 
 CASES['numeric_edges'] = (ROOT / 'tests/cases/numeric_edges.py').read_text(encoding='utf-8')
 CASES['dict_iteration_edges'] = (ROOT / 'tests/cases/dict_iteration_edges.py').read_text(encoding='utf-8')
+# Corpus programs whose calls depend on where 3.13+ puts the NULL slot.
+for _name in ('dynamic_attributes', 'hf_config', 'kwargs_unpacking', 'function_target_dispatch'):
+    CASES[_name] = (ROOT / 'tests/cases' / (_name + '.py')).read_text(encoding='utf-8')
 
 
 class BytecodeVersionTests(unittest.TestCase):

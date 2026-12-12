@@ -2362,6 +2362,9 @@ const ELLIPSIS_MARK: &str = "\u{0}pyib-ellipsis";
 /// The argrepr the bytecode bridge gives a LOAD_FAST that was LOAD_FAST_CHECK
 /// (`UNBOUND_CHECK` in `python_bytecode.py`).
 pub const UNBOUND_CHECK: &str = "$unbound-check";
+/// The argrepr the bytecode bridge gives a 3.13+ `PUSH_NULL` it left after a
+/// computed callee (`NULL_AFTER_CALLEE` in `python_bytecode.py`).
+pub const NULL_AFTER_CALLEE: &str = "$null-after-callee";
 /// `CheckBound` on a local rather than a class binding: the name after this
 /// prefix is the local's, and the check raises UnboundLocalError.
 pub const UNBOUND_LOCAL_PREFIX: &str = "$local:";
@@ -2496,6 +2499,27 @@ fn lower_inst(
                 value: Const::Int(number),
             });
             lowering.push(dst);
+        }
+        // 3.13 pushes NULL *above* a computed callee: `xs[0](f, 6)` is
+        // `LOAD xs; LOAD 0; BINARY_SUBSCR; PUSH_NULL; LOAD f; ...`. Recorded at
+        // the callee's own height, the marker sits where 3.12's NULL did, under
+        // the value. At the top of the stack it would read as pending a call
+        // here and make the next resolving load (`f`) take it, calling `f`
+        // with the arguments meant for `xs[0]`. When the preceding load left a
+        // callee rather than a value, there is no value to file it under.
+        "PUSH_NULL"
+            if instruction.argrepr == NULL_AFTER_CALLEE
+                && !lowering.stack.is_empty()
+                && lowering
+                    .callees
+                    .last()
+                    .is_none_or(|pending| pending.value_height < lowering.stack.len()) =>
+        {
+            lowering.fresh_class_callee = false;
+            lowering.callees.push(PendingCallee {
+                callee: Callee::Unresolved,
+                value_height: lowering.stack.len() - 1,
+            });
         }
         "PUSH_NULL" => lowering.push_callee(Callee::Unresolved),
         // Through the callee stack, so the `PUSH_NULL` before every class

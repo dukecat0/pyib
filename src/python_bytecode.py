@@ -17,6 +17,12 @@ OFFSET_STRIDE = 32 if sys.version_info >= (3, 13) else 1
 # raises UnboundLocalError. LOAD_FAST's own argrepr is otherwise unused.
 UNBOUND_CHECK = "$unbound-check"
 
+# The argrepr of a 3.13+ PUSH_NULL that stays after a computed callee, such
+# as `xs[0](f)` or `make()(f)`. The 3.12 dialect has its NULL below the callee;
+# lowering files the marker under the value already on the stack instead of
+# letting the next load claim it as its own call's marker.
+NULL_AFTER_CALLEE = "$null-after-callee"
+
 
 def bytecode_offset(offset):
     return offset * OFFSET_STRIDE
@@ -137,7 +143,11 @@ def normalized_instructions(code, convert):
             result.append(item)
         elif op == "PUSH_NULL" and sys.version_info >= (3, 14) and index + 1 < len(raw) and raw[index + 1].opname == "CALL_FUNCTION_EX":
             emit("NOP")
-        elif op == "PUSH_NULL" and result and result[-1]["opname"] == "LOAD_ATTR":
+        elif op == "PUSH_NULL" and result and result[-1]["opname"] in {"LOAD_ATTR", "LOAD_SUPER_ATTR"}:
+            # 3.13 loads a plain attribute and then pushes NULL above it, as in
+            # `super().__init__(**kw)` before CALL_FUNCTION_EX. The 3.12
+            # dialect's method-load bit leaves the same two slots without a
+            # NULL marker stranded above the callee.
             result[-1]["arg"] |= 1
             emit("NOP")
         elif op == "PUSH_NULL" and result and result[-1]["opname"] in {"LOAD_NAME", "LOAD_FAST", "LOAD_BUILD_CLASS"}:
@@ -147,6 +157,9 @@ def normalized_instructions(code, convert):
             previous = result.pop()
             item["offset"], previous["offset"] = previous["offset"], item["offset"]
             result.extend((item, previous))
+        elif op == "PUSH_NULL":
+            item["argrepr"] = NULL_AFTER_CALLEE
+            result.append(item)
         elif op == "BINARY_OP" and instruction.argrepr == "[]":
             item["opname"] = "BINARY_SUBSCR"
             result.append(item)
