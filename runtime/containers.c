@@ -98,7 +98,19 @@ double pyib_empty_tuple = -1.0;
  * There is no deletion anywhere in pyib, so no tombstones and no rehash on
  * removal. */
 static int32_t **pyib_dict_key_hashes = NULL;
-static int32_t **pyib_dict_index_slots = NULL;
+static int64_t **pyib_dict_index_slots = NULL;
+
+/* A probe slot carries the entry's hash beside its index: the index in the low
+ * 32 bits, the hash in the high 32, and -1 (index -1) when empty. A probe that
+ * meets another key's entry settles it from the slot it already loaded --
+ * linear probing keeps its neighbours on the same cache line -- instead of
+ * reading `key_hashes[entry]`, a separate array indexed at random. On a dict
+ * bigger than the cache that was a miss per probe on top of the slot's own. */
+static inline int64_t dict_slot(int32_t entry, uint32_t hash) {
+    return (int64_t)(((uint64_t)hash << 32) | (uint32_t)entry);
+}
+static inline int32_t slot_entry(int64_t slot) { return (int32_t)(uint32_t)slot; }
+static inline uint32_t slot_hash(int64_t slot) { return (uint32_t)((uint64_t)slot >> 32); }
 static int32_t *pyib_dict_index_masks = NULL;
 
 /* ------------------------------------------------------------ id tables */
@@ -1570,7 +1582,7 @@ __attribute__((noinline)) static int32_t dict_fresh_row(void) {
         pyib_dict_lengths = realloc(pyib_dict_lengths, (size_t)capacity * sizeof(int32_t));
         pyib_dict_capacities = realloc(pyib_dict_capacities, (size_t)capacity * sizeof(int32_t));
         pyib_dict_key_hashes = realloc(pyib_dict_key_hashes, (size_t)capacity * sizeof(int32_t *));
-        pyib_dict_index_slots = realloc(pyib_dict_index_slots, (size_t)capacity * sizeof(int32_t *));
+        pyib_dict_index_slots = realloc(pyib_dict_index_slots, (size_t)capacity * sizeof(int64_t *));
         pyib_dict_index_masks = realloc(pyib_dict_index_masks, (size_t)capacity * sizeof(int32_t));
         pyib_dict_gens = realloc(pyib_dict_gens, (size_t)capacity * sizeof(uint32_t));
         pyib_dict_table_capacity = capacity;
@@ -1608,7 +1620,7 @@ double pyib_dict_new(void) {
 
     /* Allocated here rather than lazily, so "length > 0 implies a probe table"
      * holds from the moment the id exists and no caller has to check. */
-    int32_t *slots = pyib_pool_alloc(PYIB_INITIAL_DICT_SLOTS * sizeof(int32_t));
+    int64_t *slots = pyib_pool_alloc(PYIB_INITIAL_DICT_SLOTS * sizeof(int64_t));
     for (int32_t i = 0; i < PYIB_INITIAL_DICT_SLOTS; i++) {
         slots[i] = -1;
     }
@@ -1629,10 +1641,10 @@ static void dict_rebuild_index(int32_t id, int32_t entries) {
     /* A fresh block rather than a grow: every slot is overwritten with -1 below,
      * so carrying the old contents across would be copying bytes on their way to
      * being discarded. */
-    int32_t *old = pyib_dict_index_slots[id];
+    int64_t *old = pyib_dict_index_slots[id];
     int32_t old_count = old == NULL ? 0 : pyib_dict_index_masks[id] + 1;
-    int32_t *slots = pyib_pool_alloc((size_t)slot_count * sizeof(int32_t));
-    pyib_pool_free(old, (size_t)old_count * sizeof(int32_t));
+    int64_t *slots = pyib_pool_alloc((size_t)slot_count * sizeof(int64_t));
+    pyib_pool_free(old, (size_t)old_count * sizeof(int64_t));
     for (int32_t i = 0; i < slot_count; i++) {
         slots[i] = -1;
     }
@@ -1642,10 +1654,10 @@ static void dict_rebuild_index(int32_t id, int32_t entries) {
     int32_t length = pyib_dict_lengths[id];
     for (int32_t entry = 0; entry < length; entry++) {
         uint32_t probe = (uint32_t)hashes[entry] & mask;
-        while (slots[probe] >= 0) {
+        while (slot_entry(slots[probe]) >= 0) {
             probe = (probe + 1) & mask;
         }
-        slots[probe] = entry;
+        slots[probe] = dict_slot(entry, (uint32_t)hashes[entry]);
     }
 
     pyib_dict_index_slots[id] = slots;
@@ -1660,13 +1672,13 @@ static void dict_index_insert(int32_t id, int32_t entry, uint32_t hash) {
         dict_rebuild_index(id, entry + 1);
         return;
     }
-    int32_t *slots = pyib_dict_index_slots[id];
+    int64_t *slots = pyib_dict_index_slots[id];
     uint32_t mask = (uint32_t)pyib_dict_index_masks[id];
     uint32_t probe = hash & mask;
-    while (slots[probe] >= 0) {
+    while (slot_entry(slots[probe]) >= 0) {
         probe = (probe + 1) & mask;
     }
-    slots[probe] = entry;
+    slots[probe] = dict_slot(entry, hash);
 }
 
 /* `pyib_dict_find` once the hash is already in hand, so storing does not hash
@@ -1676,15 +1688,15 @@ static int32_t dict_find_hashed(int32_t id, double key, int32_t key_tag, uint32_
     if (length <= 0) {
         return -1;
     }
-    const int32_t *slots = pyib_dict_index_slots[id];
-    const int32_t *hashes = pyib_dict_key_hashes[id];
+    const int64_t *slots = pyib_dict_index_slots[id];
     const double *keys = pyib_dict_key_values[id];
     const int32_t *key_tags = pyib_dict_key_tags[id];
     uint32_t mask = (uint32_t)pyib_dict_index_masks[id];
 
     uint32_t probe = hash & mask;
     for (;;) {
-        int32_t entry = slots[probe];
+        int64_t slot = slots[probe];
+        int32_t entry = slot_entry(slot);
         if (entry < 0) {
             return -1;
         }
@@ -1698,7 +1710,7 @@ static int32_t dict_find_hashed(int32_t id, double key, int32_t key_tag, uint32_
          * lookup: `pyib_deep_equal` was 16% of `benchmark_dict`. The call
          * remains for the case only it can answer -- two strings with the same
          * text under different ids. */
-        if ((uint32_t)hashes[entry] == hash
+        if (slot_hash(slot) == hash
             && (pyib_same_value(keys[entry], key_tags[entry], key, key_tag)
                 || pyib_deep_equal(keys[entry], key_tags[entry], key, key_tag))) {
             return entry;
@@ -1923,7 +1935,7 @@ void pyib_dict_release(double packed) {
     pyib_pool_free(pyib_dict_values[id], capacity * sizeof(double));
     pyib_pool_free(pyib_dict_value_tags[id], capacity * sizeof(int32_t));
     pyib_pool_free(pyib_dict_key_hashes[id], capacity * sizeof(int32_t));
-    pyib_pool_free(pyib_dict_index_slots[id], slots * sizeof(int32_t));
+    pyib_pool_free(pyib_dict_index_slots[id], slots * sizeof(int64_t));
     pyib_dict_key_values[id] = NULL;
     pyib_dict_key_tags[id] = NULL;
     pyib_dict_values[id] = NULL;
@@ -1952,7 +1964,7 @@ void pyib_dict_free_all(void) {
         pyib_pool_free(pyib_dict_values[id], capacity * sizeof(double));
         pyib_pool_free(pyib_dict_value_tags[id], capacity * sizeof(int32_t));
         pyib_pool_free(pyib_dict_key_hashes[id], capacity * sizeof(int32_t));
-        pyib_pool_free(pyib_dict_index_slots[id], slots * sizeof(int32_t));
+        pyib_pool_free(pyib_dict_index_slots[id], slots * sizeof(int64_t));
     }
     free(pyib_dict_key_values);
     free(pyib_dict_key_tags);
