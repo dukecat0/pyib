@@ -94,8 +94,10 @@ and [backend setup](../DESIGN.md#numpy).
   user subclasses of `Exception`, `raise X from Y`, `assert`, and bare re-raise
   with nested handler state restored on exit. A read of a local that no
   assignment reached raises `UnboundLocalError` (a `NameError`) where CPython
-  checks it, in both frontends; `del` of a local does not unbind it yet, and
-  generator locals are not checked.
+  checks it, in both frontends and in generators. `del` of a local unbinds it,
+  so a later read or a second `del` raises the same way; `del` of a module
+  global does not unbind it yet. `issubclass` accepts exception classes,
+  including `type(e)` of a caught exception.
 - **Imports**: local and installed pure-Python modules and packages compiled
   into one binary, with aliases, transitive imports, and namespace packages.
   `PYIB_PACKAGE_PATH` adds build-time source search directories. Packages must

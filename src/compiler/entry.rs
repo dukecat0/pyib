@@ -854,10 +854,11 @@ fn compile_units_inner<'ctx>(
         intern_string(&mut string_ids, &mut string_values, &format!("name '{bare}' is not defined"));
     }
     // The UnboundLocalError of each checked local read (`CheckBound` on
-    // `$local:name`), raised with a message interned like the NameError above.
+    // `$local:name`) and of each `del` of a local, which checks the same way;
+    // raised with a message interned like the NameError above.
     for unit in units {
         for instruction in &unit.instructions {
-            if instruction.argrepr == crate::ir::lower::UNBOUND_CHECK {
+            if instruction.argrepr == crate::ir::lower::UNBOUND_CHECK || instruction.opname == "DELETE_FAST" {
                 if let Some(name) = extract_name(instruction) {
                     let message = crate::ir::lower::unbound_local_message(&name);
                     intern_string(&mut string_ids, &mut string_values, &message);
