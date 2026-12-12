@@ -656,6 +656,7 @@ double pyib_tuple_from_iterable(double value, int32_t tag);
  * each `pyib_list_append` would have done, and the caller writes the elements
  * itself and sets the length last. */
 double pyib_list_new_reserved(int32_t room);
+double pyib_tuple_new_reserved(int32_t room);
 double pyib_tuple_subclass(double value, int32_t class_id, double specification);
 int32_t pyib_tuple_type_id(double value);
 const char *pyib_tuple_type_name(double value);

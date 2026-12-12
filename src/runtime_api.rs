@@ -490,6 +490,7 @@ runtime_api! {
     // stores the elements in place and sets the length itself, which is what
     // takes the per-element `pyib_list_append` call out of a literal.
     fn pyib_list_new_reserved(room: I32) -> F64;
+    fn pyib_tuple_new_reserved(room: I32) -> F64;
     fn pyib_tuple_subclass(value: F64, class_id: I32, specification: F64) -> F64;
     fn pyib_tuple_type_id(value: F64) -> I32;
     fn pyib_tuple_attr_value(value: F64, name: F64) -> F64;

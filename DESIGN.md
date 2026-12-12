@@ -2702,6 +2702,8 @@ their proof obligations; the historical section holds dated timings.
 | 41 | Untyped `+ - * / // %` test for two numbers before the array, bytes, string and sequence paths. |
 | 42 | `==` on two values whose tags are only known at run time compares two inline numbers as doubles before calling `pyib_deep_equal` (which inlines to a compare only for constant tags). |
 | 43 | Untyped attribute access in a program that sets function attributes builds the attribute-name str inside the function arm only; before, every instance attribute read and store allocated one. |
+| 44 | A tuple literal reserves exactly its length (`pyib_tuple_new_reserved`) instead of a list's eight slots; a pair's storage went from 96 to 32 bytes of pool blocks. See [object-graph allocation](#object-graph-allocation-2026-12-12). |
+| 45 | An instance's slot values and tags share one pool block, values first, so an attribute read touches one data line rather than two. |
 
 LLVM/codegen tests should prove work was removed in accepted cases and retained
 in invalidating controls. Timing alone can mistake noise, stale artifacts or a
@@ -3800,3 +3802,32 @@ a tagged boxed result: the actual runtime bits determine its representation.
 The landed Int/Float distinction retains the f64/i32 pair, and the public
 `RuntimeValue` seam allows later representation experiments without making one
 an assumed roadmap commitment.
+
+### Object-graph allocation, 2026-12-12
+
+`examples/autograd_gpt` builds and drops an autograd graph of tens of thousands
+of `Value` instances per training step, each holding two small tuples. It ran
+at about twice CPython's speed, and a `perf` profile put 40% of its time in
+creating and releasing list rows. Every tuple literal reserved a list's eight
+slots: a pair took a 64-byte value block and a 32-byte tag block to hold 24
+bytes. Measured in one cloud container, 200 steps:
+
+| Build | Time | Peak RSS |
+|---|---:|---:|
+| CPython 3.12 | 29.3 s | 38 MB |
+| Before, source frontend | 14.7 s | 112 MB |
+| Exact-length tuples (record 44) | 4.2 s | 76 MB |
+| And one block per instance's slots (record 45) | 3.7-3.8 s | 76 MB |
+
+Record 45 measured 0.947 s against 1.015 s of CPU time, the means of twelve
+alternating 40-step runs; outputs were identical throughout. The thirteen
+`tests/cases/benchmark_*` programs were unchanged within noise at 25 to 41
+rounds each.
+
+Rejected: keeping each pool class's free blocks on a pointer array instead of
+threading the link through the blocks. The profile blamed the intrusive list's
+dependent cache misses, but eight alternating runs measured 1.040 s against
+0.977 s, slower if anything, and it was reverted. Prefetching the next free
+block, tried earlier, also made no measurable difference. What remains in the
+profile is mostly attribute and tuple reads through the per-table columns
+(generation, pointers, length) on cold rows.

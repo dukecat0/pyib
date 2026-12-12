@@ -70,7 +70,16 @@ pub(crate) fn emit_build_sequence_value<'ctx>(
             .ok_or_else(|| "pyib_tuple_empty returned void".to_owned())?.into_float_value();
         return Ok(RuntimeValue::new(id, tag_const(state, TAG_TUPLE)));
     }
-    let id = allocate_list_reserved(state, unit, items.len())?;
+    let id = if tag == TAG_TUPLE {
+        state.builder.build_call(
+            state.rt.get("pyib_tuple_new_reserved"),
+            &[state.i32_type.const_int(items.len() as u64, false).into()],
+            "tuple_new_reserved",
+        ).map_err(builder_error)?.try_as_basic_value().basic()
+            .ok_or_else(|| "pyib_tuple_new_reserved returned void".to_owned())?.into_float_value()
+    } else {
+        allocate_list_reserved(state, unit, items.len())?
+    };
     let sequence = RuntimeValue::new(id, tag_const(state, tag));
     if items.is_empty() {
         return Ok(sequence);
