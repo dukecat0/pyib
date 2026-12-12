@@ -2359,6 +2359,117 @@ fn lower_const(
 /// Python string constant the bridge would send.
 const ELLIPSIS_MARK: &str = "\u{0}pyib-ellipsis";
 
+/// The argrepr the bytecode bridge gives a LOAD_FAST that was LOAD_FAST_CHECK
+/// (`UNBOUND_CHECK` in `python_bytecode.py`).
+pub const UNBOUND_CHECK: &str = "$unbound-check";
+/// `CheckBound` on a local rather than a class binding: the name after this
+/// prefix is the local's, and the check raises UnboundLocalError.
+pub const UNBOUND_LOCAL_PREFIX: &str = "$local:";
+
+/// The message of the UnboundLocalError a read of local `name` raises.
+pub fn unbound_local_message(name: &str) -> String {
+    format!("cannot access local variable '{name}' where it is not associated with a value")
+}
+
+/// Mark each `LOAD_FAST` that some path reaches without assigning the local,
+/// as CPython's compiler does when it emits `LOAD_FAST_CHECK`.
+///
+/// For the source frontend, whose units have no CPython to decide this. The
+/// same forward "definitely assigned" analysis over the instruction stream:
+/// the parameters are assigned on entry, `STORE_FAST` assigns, `DELETE_FAST`
+/// and `LOAD_FAST_AND_CLEAR` unassign, paths meet by intersection, and a
+/// handler is entered with the state before any instruction its range covers.
+/// Erring towards a check is safe -- a check on a local that is in fact
+/// assigned never fires -- so the only requirement is that no read that can
+/// miss goes unmarked. Generators are left alone, as codegen leaves their
+/// checks (their frame slots are never initialised).
+pub fn mark_unbound_checks(unit: &mut CodeUnit) {
+    if unit.is_module_body || unit.is_generator || is_class_body(unit) || unit.instructions.is_empty() {
+        return;
+    }
+    let fast = |opname: &str| matches!(opname, "LOAD_FAST" | "STORE_FAST" | "DELETE_FAST" | "LOAD_FAST_AND_CLEAR");
+    let mut slots: HashMap<String, usize> = HashMap::new();
+    for name in unit.varnames.iter().map(String::as_str).chain(
+        unit.instructions.iter().filter(|i| fast(&i.opname)).filter_map(|i| i.argval.as_str()),
+    ) {
+        let next = slots.len();
+        slots.entry(name.to_owned()).or_insert(next);
+    }
+    let words = slots.len().div_ceil(64).max(1);
+    let set = |bits: &mut [u64], slot: usize, on: bool| {
+        if on { bits[slot / 64] |= 1 << (slot % 64) } else { bits[slot / 64] &= !(1 << (slot % 64)) }
+    };
+    let mut entry = vec![0u64; words];
+    let params = unit.varnames.iter().take(unit.arg_count).map(String::as_str)
+        .chain(unit.vararg_name.as_deref())
+        .chain(unit.kwarg_name.as_deref());
+    for name in params {
+        if let Some(&slot) = slots.get(name) {
+            set(&mut entry, slot, true);
+        }
+    }
+    let index_of: HashMap<usize, usize> =
+        unit.instructions.iter().enumerate().map(|(index, i)| (i.offset, index)).collect();
+    let count = unit.instructions.len();
+    let mut states: Vec<Option<Vec<u64>>> = vec![None; count];
+    let mut work = vec![0usize];
+    states[0] = Some(entry);
+    let meet = |states: &mut Vec<Option<Vec<u64>>>, work: &mut Vec<usize>, at: usize, bits: &[u64]| {
+        match &mut states[at] {
+            None => {
+                states[at] = Some(bits.to_vec());
+                work.push(at);
+            }
+            Some(old) => {
+                let mut changed = false;
+                for (word, incoming) in old.iter_mut().zip(bits) {
+                    let next = *word & incoming;
+                    changed |= next != *word;
+                    *word = next;
+                }
+                if changed {
+                    work.push(at);
+                }
+            }
+        }
+    };
+    while let Some(index) = work.pop() {
+        let instruction = &unit.instructions[index];
+        let mut bits = states[index].clone().unwrap_or_default();
+        if let Some(handler) = covering_entry(&unit.exception_table, instruction.offset)
+            .and_then(|entry| index_of.get(&entry.target).copied())
+        {
+            meet(&mut states, &mut work, handler, &bits);
+        }
+        let opname = instruction.opname.as_str();
+        if let Some(&slot) = instruction.argval.as_str().and_then(|name| slots.get(name)) {
+            match opname {
+                "STORE_FAST" => set(&mut bits, slot, true),
+                "DELETE_FAST" | "LOAD_FAST_AND_CLEAR" => set(&mut bits, slot, false),
+                _ => {}
+            }
+        }
+        let target = jump_target(instruction).and_then(|target| index_of.get(&target).copied());
+        let branches = is_conditional_jump(opname) || is_iteration_step(opname);
+        if branches || is_unconditional_jump(opname) {
+            if let Some(target) = target {
+                meet(&mut states, &mut work, target, &bits);
+            }
+        }
+        let falls_through = !(is_unconditional_jump(opname) || is_return(opname) || is_raise(opname));
+        if falls_through && index + 1 < count {
+            meet(&mut states, &mut work, index + 1, &bits);
+        }
+    }
+    for (instruction, state) in unit.instructions.iter_mut().zip(&states) {
+        let (Some(state), "LOAD_FAST") = (state, instruction.opname.as_str()) else { continue };
+        let Some(&slot) = instruction.argval.as_str().and_then(|name| slots.get(name)) else { continue };
+        if state[slot / 64] & (1 << (slot % 64)) == 0 {
+            instruction.argrepr = UNBOUND_CHECK.to_owned();
+        }
+    }
+}
+
 fn lower_inst(
     lowering: &mut Lowering<'_>,
     instruction: &PyInstruction,
@@ -2731,6 +2842,15 @@ fn lower_inst(
                 .block_mut(block)
                 .insts
                 .push(Inst::LoadLocal { dst, local });
+            // CPython emitted LOAD_FAST_CHECK: some path reaches this read
+            // without assigning the local, so the read raises
+            // UnboundLocalError on that path (`UNBOUND_CHECK` in the bridge).
+            if instruction.argrepr == UNBOUND_CHECK {
+                lowering.func.block_mut(block).insts.push(Inst::CheckBound {
+                    val: dst,
+                    name: format!("{UNBOUND_LOCAL_PREFIX}{name}"),
+                });
+            }
             lowering.push(dst);
         }
         // A cell: a one-element list in the local slot of the name it belongs

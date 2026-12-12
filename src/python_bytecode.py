@@ -12,6 +12,12 @@ SUPPORTED_VERSIONS = {(3, 12), (3, 13), (3, 14), (3, 15)}
 OFFSET_STRIDE = 32 if sys.version_info >= (3, 13) else 1
 
 
+# The argrepr of a LOAD_FAST that came from LOAD_FAST_CHECK: CPython could
+# not prove the local assigned on every path here, so lowering checks it and
+# raises UnboundLocalError. LOAD_FAST's own argrepr is otherwise unused.
+UNBOUND_CHECK = "$unbound-check"
+
+
 def bytecode_offset(offset):
     return offset * OFFSET_STRIDE
 
@@ -20,13 +26,14 @@ def normalized_instructions(code, convert):
     raw = list(dis.get_instructions(code))
     if sys.version_info < (3, 13):
         # 3.12 checks a load that may follow a `del` or an unassigned path
-        # with LOAD_FAST_CHECK; lowering reads it as LOAD_FAST, as it does
-        # the same instruction on later versions below.
+        # with LOAD_FAST_CHECK; lowering reads it as a LOAD_FAST marked with
+        # UNBOUND_CHECK, as it does the same instruction on later versions.
         result = []
         for instruction in raw:
             item = convert(instruction)
             if item["opname"] == "LOAD_FAST_CHECK":
                 item["opname"] = "LOAD_FAST"
+                item["argrepr"] = UNBOUND_CHECK
             result.append(item)
         return result
 
@@ -103,7 +110,12 @@ def normalized_instructions(code, convert):
                 emit(name, arg, value, value)
         elif op in {"LOAD_FAST_BORROW", "LOAD_FAST_CHECK"}:
             # From 3.13 LOAD_CLOSURE is assembled as a fast load of a cell.
-            item["opname"] = "LOAD_CLOSURE" if instruction.argval in code.co_cellvars + code.co_freevars else "LOAD_FAST"
+            if instruction.argval in code.co_cellvars + code.co_freevars:
+                item["opname"] = "LOAD_CLOSURE"
+            else:
+                item["opname"] = "LOAD_FAST"
+                if op == "LOAD_FAST_CHECK":
+                    item["argrepr"] = UNBOUND_CHECK
             result.append(item)
         elif op == "LOAD_FAST" and instruction.argval in code.co_cellvars + code.co_freevars:
             item["opname"] = "LOAD_CLOSURE"

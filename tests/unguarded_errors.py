@@ -170,6 +170,24 @@ SHAPES = [
         "print(2 * V(3))\n",
         "TypeError: unsupported operand type(s) for *: 'int' and 'V'",
     ),
+    # A local read on a path that never assigned it (CPython's LOAD_FAST_CHECK),
+    # including after a loop whose body did not run.
+    (
+        "unbound_local",
+        "def last(n):\n"
+        "    for i in range(n):\n"
+        "        value = i\n"
+        "    return value\n"
+        "print(last(3))\n"
+        "print(last(0))\n",
+        "UnboundLocalError: cannot access local variable 'value' where it is not associated with a value",
+    ),
+    # Arguments that cannot bind are CPython's TypeError when the call runs.
+    (
+        "call_missing_argument",
+        "def f(a, b):\n    return a + b\nprint(f(1, 2))\nprint(f(1))\n",
+        "TypeError: f() missing 1 required positional argument: 'b'",
+    ),
 ]
 
 

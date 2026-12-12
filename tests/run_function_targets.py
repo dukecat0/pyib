@@ -366,11 +366,12 @@ print('after')
                     self.assertEqual(built.returncode, 0, built.stderr)
                     actual = self.run_command([str(binary)], env)
                     self.assertEqual(actual.returncode, 1)
-                    self.assertIn(b"cannot take 0 argument(s)", actual.stderr)
-                    self.assertNotIn(b"after", actual.stdout)
+                    # CPython's TypeError, raised when the call runs; pyib
+                    # prints its last traceback line and no frames.
+                    self.assertEqual(actual.stderr.splitlines()[-1:], reference.stderr.splitlines()[-1:])
+                    self.assertEqual(actual.stdout, reference.stdout)
                     results.append((actual.returncode, actual.stdout, actual.stderr))
-            # pyib currently traps, rather than raising a catchable TypeError.
-            # Preserve that existing contract instead of suppressing stderr.
+            self.assertEqual(len(results), 2)
             self.assertEqual(results[0], results[1])
 
     def test_semantics_across_native_modes(self):

@@ -82,6 +82,137 @@ pub(crate) fn call_binds(
             || state.function_keyword_defaults.get(name).is_some_and(|names| names.contains(&params[index])))
 }
 
+/// `'a'`, `'a' and 'b'`, `'a', 'b', and 'c'`: CPython's `format_missing`.
+fn quoted_names(names: &[&str]) -> String {
+    let quoted: Vec<String> = names.iter().map(|name| format!("'{name}'")).collect();
+    match quoted.len() {
+        0 => String::new(),
+        1 => quoted[0].clone(),
+        2 => format!("{} and {}", quoted[0], quoted[1]),
+        n => format!("{}, and {}", quoted[..n - 1].join(", "), quoted[n - 1]),
+    }
+}
+
+/// The TypeError CPython raises for calling `name` with `positional`
+/// positional arguments and keywords `kw_names`, or `None` when they bind.
+///
+/// The checks run in `initialize_locals`'s order (Python/ceval.c), because
+/// the first failure is the message: each keyword in turn (one naming no
+/// parameter is "unexpected", unless some keyword names a positional-only
+/// parameter; one naming a filled parameter is "multiple values"), then too
+/// many positionals, then missing positionals, then missing keyword-only
+/// parameters. The function is named by its qualname, as CPython names it,
+/// and a method's count includes `self`.
+pub(crate) fn call_bind_error(
+    state: &CompilerState<'_>,
+    name: &str,
+    positional: usize,
+    kw_names: &[String],
+) -> Option<String> {
+    let params = state.function_params.get(name)?;
+    let qualname = name.rsplit(':').next().unwrap_or(name);
+    let vararg = state.function_varargs.contains_key(name);
+    let kwarg = state.function_kwargs.contains_key(name);
+    let limit = state.function_positional_counts.get(name).copied().unwrap_or(params.len());
+    let posonly = state.function_posonly_counts.get(name).copied().unwrap_or(0);
+    let mut filled = vec![false; params.len()];
+    for slot in filled.iter_mut().take(positional.min(limit)) {
+        *slot = true;
+    }
+    for keyword in kw_names {
+        match params.iter().enumerate().skip(posonly).find(|(_, param)| *param == keyword).map(|(i, _)| i) {
+            Some(index) if filled[index] => {
+                return Some(format!("{qualname}() got multiple values for argument '{keyword}'"));
+            }
+            Some(index) => filled[index] = true,
+            None if kwarg => {}
+            None => {
+                let positional_only: Vec<&str> = kw_names
+                    .iter()
+                    .filter(|key| params[..posonly].contains(key))
+                    .map(String::as_str)
+                    .collect();
+                if !positional_only.is_empty() {
+                    return Some(format!(
+                        "{qualname}() got some positional-only arguments passed as keyword arguments: '{}'",
+                        positional_only.join(", ")
+                    ));
+                }
+                return Some(format!("{qualname}() got an unexpected keyword argument '{keyword}'"));
+            }
+        }
+    }
+    let defaults = state
+        .function_defaults
+        .get(name)
+        .map(Vec::len)
+        .or_else(|| state.function_runtime_defaults.get(name).copied())
+        .unwrap_or(0)
+        .min(limit);
+    if positional > limit && !vararg {
+        let (takes, plural) = if defaults > 0 {
+            (format!("from {} to {limit}", limit - defaults), true)
+        } else {
+            (limit.to_string(), limit != 1)
+        };
+        let keyword_only = filled[limit..].iter().filter(|given| **given).count();
+        let given = if keyword_only > 0 {
+            format!(
+                "{positional} positional argument{} (and {keyword_only} keyword-only argument{})",
+                if positional != 1 { "s" } else { "" },
+                if keyword_only != 1 { "s" } else { "" }
+            )
+        } else {
+            positional.to_string()
+        };
+        let verb = if positional == 1 && keyword_only == 0 { "was" } else { "were" };
+        return Some(format!(
+            "{qualname}() takes {takes} positional argument{} but {given} {verb} given",
+            if plural { "s" } else { "" }
+        ));
+    }
+    let missing = |names: Vec<&str>, kind: &str| {
+        format!(
+            "{qualname}() missing {} required {kind} argument{}: {}",
+            names.len(),
+            if names.len() == 1 { "" } else { "s" },
+            quoted_names(&names)
+        )
+    };
+    let required = limit - defaults;
+    let positional_missing: Vec<&str> = (positional.min(required)..required)
+        .filter(|index| !filled[*index])
+        .map(|index| params[index].as_str())
+        .collect();
+    if !positional_missing.is_empty() {
+        return Some(missing(positional_missing, "positional"));
+    }
+    let keyword_defaults = state.function_keyword_defaults.get(name);
+    let keyword_missing: Vec<&str> = (limit..params.len())
+        .filter(|index| !filled[*index] && !keyword_defaults.is_some_and(|names| names.contains(&params[*index])))
+        .map(|index| params[index].as_str())
+        .collect();
+    if !keyword_missing.is_empty() {
+        return Some(missing(keyword_missing, "keyword-only"));
+    }
+    None
+}
+
+/// Raise `TypeError(message)` here, unconditionally. What follows is emitted
+/// into a block nothing reaches, so the call it replaces stays well formed.
+pub(crate) fn emit_call_type_error<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    message: &str,
+) -> Result<(), String> {
+    let text = emit_text_value(state, message)?;
+    let slot = entry_alloca(state, state.f64_type, "call_error_message")?;
+    state.builder.build_store(slot, text.payload()).map_err(builder_error)?;
+    let code = state.i32_type.const_int((-2i64) as u64, true);
+    emit_negative_status_raise(state, unit, instruction, code, slot, "TypeError")
+}
+
 /// Resolve a call's arguments into one value per parameter, in declaration
 /// order.
 ///
@@ -129,6 +260,26 @@ pub(crate) fn bind_call_arguments<'ctx>(
     let positional_count = args.len() - kw_names.len();
     let positional_limit = state.function_positional_counts.get(name).copied().unwrap_or(params.len());
     let posonly = state.function_posonly_counts.get(name).copied().unwrap_or(0);
+
+    // Arguments that cannot bind are CPython's TypeError when the call runs,
+    // after they are evaluated -- not a compile error. The call itself is
+    // still emitted, with None for every parameter, where nothing reaches it.
+    if star_tuple.is_none() && star_mapping.is_none() {
+        if let Some(message) = call_bind_error(state, name, positional_count, kw_names) {
+            emit_call_type_error(state, unit, instruction, &message)?;
+            let mut bound: Vec<RuntimeValue<'ctx>> = (0..params.len()).map(|_| none_value(state)).collect();
+            if vararg.is_some() {
+                bound.push(emit_build_tuple_value(state, unit, &[])?);
+            }
+            if kwarg.is_some() {
+                let dict = state.builder.build_call(state.rt.get("pyib_dict_new"), &[], "kwargs_dict")
+                    .map_err(builder_error)?.try_as_basic_value().basic()
+                    .ok_or_else(|| "pyib_dict_new returned void".to_owned())?.into_float_value();
+                bound.push(RuntimeValue::new(dict, tag_const(state, TAG_DICT)));
+            }
+            return Ok(bound);
+        }
+    }
 
     if positional_count > positional_limit && vararg.is_none() {
         return Err(error_at(

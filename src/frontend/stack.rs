@@ -32,6 +32,10 @@ pub fn load(path: &Path) -> Result<Loaded> {
     let mut visited = HashSet::new();
     let root = path.parent().unwrap_or(Path::new("."));
     visit(path, "__main__", false, root, &mut visited, &mut units)?;
+    // CPython's LOAD_FAST_CHECK, which the bytecode frontend gets for free.
+    for unit in &mut units {
+        crate::ir::lower::mark_unbound_checks(unit);
+    }
     Ok(Loaded {
         units,
         source: Some(super::SourceProgram::default()),

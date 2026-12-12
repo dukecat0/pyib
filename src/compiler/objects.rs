@@ -1472,13 +1472,11 @@ pub(crate) fn emit_instantiate<'ctx>(
                 object.payload().into(), args[0].runtime.payload().into(), args[0].runtime.tag().into(),
             ])?;
         }
+        // No `__init__` anywhere in the MRO: `object.__init__` takes nothing,
+        // and CPython's TypeError names the class.
         None if !args.is_empty() => {
-            return Err(error_at(
-                instruction,
-                format!(
-                    "class '{class_name}' takes no constructor arguments (it defines no __init__)"
-                ),
-            ));
+            let display = class_name.rsplit(':').next().unwrap_or(class_name);
+            emit_call_type_error(state, unit, instruction, &format!("{display}() takes no arguments"))?;
         }
         None => {}
     } }
@@ -1798,13 +1796,20 @@ pub(crate) fn emit_function_call_with_targets<'ctx>(
         // reached when the runtime index names this function.
         let arity_ok = call_binds(state, name, args.len(), kw_names);
         if !arity_ok {
-            emit_trap(
-                state,
-                &format!(
-                    "pyib: function '{name}' cannot take {} argument(s)",
-                    args.len()
-                ),
-            )?;
+            // CPython's TypeError for this function, when the arguments are
+            // all explicit; a `*`/`**` call keeps the trap.
+            let keywords = kw_names.unwrap_or(&[]);
+            let explicit = !keywords.iter().any(|key| key == "*" || key == "**");
+            match call_bind_error(state, name, args.len() - keywords.len(), keywords).filter(|_| explicit) {
+                Some(message) => {
+                    emit_call_type_error(state, unit, instruction, &message)?;
+                    state.builder.build_unreachable().map_err(builder_error)?;
+                }
+                None => emit_trap(
+                    state,
+                    &format!("pyib: function '{name}' cannot take {} argument(s)", args.len()),
+                )?,
+            }
             continue;
         }
         let result = emit_direct_call(state, unit, instruction, name, args, kw_names)?;
@@ -2111,7 +2116,7 @@ fn emit_call_value_inline<'ctx>(
         let binding = state.member_binding("__call__").map_err(|msg| error_at(instruction, msg))?;
         let argc = args.len() + usize::from(binding != MemberBinding::Static);
         let binds = state.member_implementations("__call__", false).iter().any(|(_, qualname)|
-            state.function_method_decorators.contains_key(qualname) || call_binds(state, qualname, argc, kw_names));
+            arm_takes_call(state, qualname, argc, kw_names));
         if binds {
             push_value(state, unit, callee.runtime)?;
             emit_method_call(state, unit, instruction, "__call__", args, kw_names, None)?;
@@ -3099,9 +3104,23 @@ pub(crate) fn any_class_binds(state: &CompilerState<'_>, name: &str, argc: usize
     let Ok(binding) = state.member_binding(name) else { return true };
     let argc = argc + usize::from(binding != MemberBinding::Static);
     let kw_names = (!kw_names.is_empty()).then_some(kw_names);
-    state.member_implementations(name, false).iter().any(|(_, qualname)| {
-        state.function_method_decorators.contains_key(qualname) || call_binds(state, qualname, argc, kw_names)
-    })
+    state.member_implementations(name, false).iter().any(|(_, qualname)| arm_takes_call(state, qualname, argc, kw_names))
+}
+
+/// Whether a dispatch arm for method `qualname` is worth emitting for a call
+/// of `argc` arguments (the receiver included) and these keywords.
+///
+/// One that binds, or a decorated one, which binds its own way. One that
+/// cannot bind still gets its arm when every argument is explicit: there
+/// `bind_call_arguments` raises CPython's TypeError, naming this method, when
+/// a receiver of this class takes the arm. A `*`/`**` call and a generator
+/// are left out, as they were before.
+pub(crate) fn arm_takes_call(state: &CompilerState<'_>, qualname: &str, argc: usize, kw_names: Option<&[String]>) -> bool {
+    if state.function_method_decorators.contains_key(qualname) || call_binds(state, qualname, argc, kw_names) {
+        return true;
+    }
+    let explicit = !kw_names.unwrap_or(&[]).iter().any(|key| key == "*" || key == "**");
+    explicit && state.function_params.contains_key(qualname) && !state.generators.contains_key(qualname)
 }
 
 pub(crate) fn emit_method_call<'ctx>(
@@ -3209,8 +3228,7 @@ fn emit_method_call_inline<'ctx>(
         let argc = args.len() + usize::from(binding != MemberBinding::Static);
         let bindable: Vec<(u64, String)> = candidates
             .iter()
-            .filter(|(_, qualname)| state.function_method_decorators.contains_key(qualname)
-                || call_binds(state, qualname, argc, kw_names))
+            .filter(|(_, qualname)| arm_takes_call(state, qualname, argc, kw_names))
             .cloned()
             .collect();
         if bindable.is_empty() {

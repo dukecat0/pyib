@@ -164,19 +164,6 @@ fn emit_static_str<'ctx>(state: &mut CompilerState<'ctx>, text: &str) -> Result<
         .ok_or("pyib_str_new returned void")?.into_float_value())
 }
 
-fn unknown_keyword<'a>(
-    state: &CompilerState<'_>,
-    qualname: &str,
-    kwnames: &'a [String],
-) -> Option<&'a String> {
-    let params = state.function_params.get(qualname)?;
-    if state.function_kwargs.contains_key(qualname) {
-        return None;
-    }
-    // "**" is a `**mapping`, whose keys are checked at run time.
-    kwnames.iter().find(|keyword| *keyword != "**" && *keyword != "*" && !params.contains(keyword))
-}
-
 /// The keyword names in the shape `bind_call_arguments` wants: `None` where
 /// there were none, so a call with no keywords takes exactly the path it took
 /// before this existed.
@@ -839,8 +826,7 @@ fn emit_object_or_builtin_method<'ctx>(
         Ok(binding) => {
             let argc = owned.len() + usize::from(binding != MemberBinding::Static);
             state.member_implementations(name, false).iter().any(|(_, qualname)| {
-                state.function_method_decorators.contains_key(qualname)
-                    || call_binds(state, qualname, argc, kw.as_deref())
+                crate::compiler::objects::arm_takes_call(state, qualname, argc, kw.as_deref())
             })
         }
         Err(_) => true,
@@ -2082,7 +2068,7 @@ ir::Inst::GetIter { iterable, .. } => {
                         ));
                     }
                 }
-                ir::Inst::Construct { class, kwnames, .. } => {
+                ir::Inst::Construct { class, .. } => {
                     let qualname = resolve_ir_name(state, module, class);
                     if !state.classes.contains_key(&qualname) {
                         return Err(format!("'{class}' is not a class this program defines"));
@@ -2097,24 +2083,11 @@ ir::Inst::GetIter { iterable, .. } => {
                             , class));
                         }
                     }
-                    // The keywords have to name `__init__`'s parameters, and
-                    // `__init__` may be inherited -- so through the MRO, the
-                    // same way `emit_instantiate` finds it.
-                    if let Some(initializer) = state.resolve_member(&qualname, "__init__", false) {
-                        if let Some(unknown) = unknown_keyword(state, &initializer, kwnames) {
-                            return Err(format!(
-                                "'{class}.__init__' has no parameter named '{unknown}'"
-                            ));
-                        }
-                    }
                 }
-                ir::Inst::CallStatic { func: callee, args, kwnames, .. } => {
+                ir::Inst::CallStatic { func: callee, .. } => {
                     let qualname = resolve_ir_name(state, module, callee);
-                    if state.function_params.contains_key(&qualname)
-                        && !call_binds(state, &qualname, args.len(), keywords(kwnames))
-                    {
-                        return Err(format!("function '{qualname}' cannot bind these positional and keyword arguments"));
-                    }
+                    // Arguments that cannot bind are emitted as the TypeError
+                    // CPython raises when the call runs (`call_bind_error`).
                     if qualname == "enum:Enum"
                         || qualname.ends_with(":Enum")
                         || qualname.ends_with(".Enum")
@@ -2124,15 +2097,6 @@ ir::Inst::GetIter { iterable, .. } => {
                     }
                     if !state.functions.contains_key(&qualname) {
                         return Err(format!("call target '{callee}' is not a compiled unit"));
-                    }
-                    // A keyword naming no parameter is an error
-                    // `bind_call_arguments` raises at emission -- which is past
-                    // the point of no return here, where the emitter would still
-                    // have fallen back to a stub. Cheaper to catch the same case
-                    // early than to leave the two paths disagreeing about which
-                    // programs build.
-                    if let Some(unknown) = unknown_keyword(state, &qualname, kwnames) {
-                        return Err(format!("'{callee}' has no parameter named '{unknown}'"));
                     }
                     // A generator is *built* rather than called, and the lowerer
                     // says so with `MakeGenerator`. One reaching here means the
@@ -3465,6 +3429,15 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     // other, so they land in the frame for free, which is the entire reason a
     // spill was made an ordinary local rather than a construct of its own.
     let mut slots: Vec<Slot<'ctx>> = Vec::with_capacity(func.locals.len());
+    let checked_locals: HashSet<&str> = func
+        .blocks
+        .iter()
+        .flat_map(|block| &block.insts)
+        .filter_map(|inst| match inst {
+            ir::Inst::CheckBound { name, .. } => name.strip_prefix(ir::lower::UNBOUND_LOCAL_PREFIX),
+            _ => None,
+        })
+        .collect();
     for (index, name) in func.locals.iter().enumerate() {
         let ident = sanitize_ident(name);
         if let Some((_, frame)) = &generator {
@@ -3489,9 +3462,12 @@ pub(crate) fn emit_func_from_ir<'ctx>(
         let value = entry_alloca(state, state.f64_type, &format!("{ident}_value"))?;
         let tag = entry_alloca(state, state.i32_type, &format!("{ident}_tag"))?;
         // Zeroed so a local read before its first store is a deterministic
-        // `0`/TAG_FLOAT rather than whatever the frame held. CPython raises
-        // UnboundLocalError; pyib has no unbound locals anywhere, so this
-        // matches the emitter rather than improving on it.
+        // `0`/TAG_FLOAT rather than whatever the frame held -- except a local
+        // some read checks (`CheckBound` on `$local:name`, from CPython's
+        // LOAD_FAST_CHECK), whose tag starts as TAG_UNSET so that read raises
+        // UnboundLocalError until a store reaches it. Only those: TAG_UNSET in
+        // every slot would be one more tag for every consumer of a slot to
+        // tolerate, for reads CPython proved need no check.
         //
         // A generator's cannot be zeroed here, and are not zeroed anywhere: this
         // block runs again on every resume, so zeroing would wipe the state the
@@ -3501,9 +3477,10 @@ pub(crate) fn emit_func_from_ir<'ctx>(
             .builder
             .build_store(value, state.f64_type.const_zero())
             .map_err(builder_error)?;
+        let initial = if checked_locals.contains(name.as_str()) { TAG_UNSET } else { 0 };
         state
             .builder
-            .build_store(tag, state.i32_type.const_zero())
+            .build_store(tag, state.i32_type.const_int(initial, false))
             .map_err(builder_error)?;
         slots.push(Slot { value, tag });
     }
@@ -5112,13 +5089,40 @@ fn emit_inst<'ctx>(
             values.insert(*dst, RuntimeValue::new(value, tag));
         }
         ir::Inst::CheckBound { val, name } => {
+            let local = name.strip_prefix(ir::lower::UNBOUND_LOCAL_PREFIX);
+            // A generator's slots live in its frame and are never initialised
+            // (see the slot setup), so a missing store cannot be told from a
+            // stale one there: its locals stay unchecked, as before.
+            if local.is_some() && func.is_generator {
+                return Ok(());
+            }
             let value = lookup(values, *val, &func.name)?;
             let unbound = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
-                value.tag(), tag_const(state, TAG_UNSET), "class_binding_unbound").map_err(builder_error)?;
-            let bare = name.rsplit(':').next().unwrap_or(name);
-            let code = state.exc_classes.builtin_code("NameError").ok_or("missing native NameError")?;
-            emit_condition_error_check(state, scratch, &placeholder_instruction("LOAD_GLOBAL", 0),
-                unbound, code, &format!("name '{bare}' is not defined"))?;
+                value.tag(), tag_const(state, TAG_UNSET), "binding_unbound").map_err(builder_error)?;
+            let (exception, message) = match local {
+                Some(local) => ("UnboundLocalError", ir::lower::unbound_local_message(local)),
+                None => {
+                    let bare = name.rsplit(':').next().unwrap_or(name);
+                    ("NameError", format!("name '{bare}' is not defined"))
+                }
+            };
+            let code = state.exc_classes.builtin_code(exception)
+                .ok_or_else(|| format!("missing native {exception}"))?;
+            if state.uses_exceptions {
+                emit_condition_error_check(state, scratch, &placeholder_instruction("LOAD_GLOBAL", 0),
+                    unbound, code, &message)?;
+            } else {
+                // Nothing can catch it: end as CPython's uncaught exception
+                // does, with its last traceback line and status 1.
+                let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
+                    .ok_or("no function for an unbound check")?;
+                let raise = state.context.append_basic_block(function, "unbound_exit");
+                let ok = state.context.append_basic_block(function, "bound");
+                state.builder.build_conditional_branch(unbound, raise, ok).map_err(builder_error)?;
+                state.builder.position_at_end(raise);
+                emit_trap(state, &format!("{exception}: {message}"))?;
+                state.builder.position_at_end(ok);
+            }
         }
         // The function value a `def` produces: its compile-time index under
         // `TAG_FUNCTION`, so a later `CallValue` on it runs the right body.
