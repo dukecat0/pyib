@@ -2366,6 +2366,12 @@ pub const UNBOUND_CHECK: &str = "$unbound-check";
 /// prefix is the local's, and the check raises UnboundLocalError.
 pub const UNBOUND_LOCAL_PREFIX: &str = "$local:";
 
+/// The constant `del x` stores into a local: codegen gives it TAG_UNSET, which
+/// is what a checked read (`CheckBound` on `$local:x`) raises on. A string
+/// marker for the same reason as `ELLIPSIS_MARK`: no program text can spell it,
+/// and it needs no new constant kind in the IR or its snapshot schema.
+pub const UNSET_MARK: &str = "\u{0}pyib-unset";
+
 /// The message of the UnboundLocalError a read of local `name` raises.
 pub fn unbound_local_message(name: &str) -> String {
     format!("cannot access local variable '{name}' where it is not associated with a value")
@@ -2381,10 +2387,9 @@ pub fn unbound_local_message(name: &str) -> String {
 /// handler is entered with the state before any instruction its range covers.
 /// Erring towards a check is safe -- a check on a local that is in fact
 /// assigned never fires -- so the only requirement is that no read that can
-/// miss goes unmarked. Generators are left alone, as codegen leaves their
-/// checks (their frame slots are never initialised).
+/// miss goes unmarked.
 pub fn mark_unbound_checks(unit: &mut CodeUnit) {
-    if unit.is_module_body || unit.is_generator || is_class_body(unit) || unit.instructions.is_empty() {
+    if unit.is_module_body || is_class_body(unit) || unit.instructions.is_empty() {
         return;
     }
     let fast = |opname: &str| matches!(opname, "LOAD_FAST" | "STORE_FAST" | "DELETE_FAST" | "LOAD_FAST_AND_CLEAR");
@@ -3254,17 +3259,32 @@ fn lower_inst(
             lowering.push(dst);
             lowering.push_callee(Callee::AssertionError);
         }
-        // Nothing, which is exactly what the emitter's arm does. pyib has no
-        // unbound binding to leave behind: a name is a slot, and reading a
-        // deleted one reads what was there. That inaccuracy is shared rather
-        // than introduced here, and matching it is what keeps the two paths
-        // comparable.
+        // `del x` of a local: CPython raises UnboundLocalError if `x` is
+        // already unbound, then unbinds it, so a later read (which CPython
+        // marks LOAD_FAST_CHECK) raises too. A read, a check, and a store of
+        // the unset marker. `except E as e` ends in exactly this for `e`,
+        // right after storing None, so there the check is a constant.
+        "DELETE_FAST" => {
+            let name = extract_name(instruction)
+                .ok_or_else(|| lowering.refuse(Some(instruction), "DELETE_FAST without a name"))?;
+            let local = lowering.func.local(&name);
+            let current = lowering.func.new_value();
+            let unset = lowering.func.new_value();
+            let insts = &mut lowering.func.block_mut(block).insts;
+            insts.push(Inst::LoadLocal { dst: current, local });
+            insts.push(Inst::CheckBound { val: current, name: format!("{UNBOUND_LOCAL_PREFIX}{name}") });
+            insts.push(Inst::Const { dst: unset, value: Const::Str(UNSET_MARK.to_owned()) });
+            insts.push(Inst::StoreLocal { local, val: unset });
+        }
+        // Nothing for a module-level name, which is exactly what the
+        // emitter's arm does: a global keeps what it held, and reading a
+        // deleted one reads what was there.
         //
-        // Worth having despite being empty: `except E as e` compiles to a
-        // `DELETE_NAME e` in an implicit `finally`, so this is a blocker on
-        // seven units that have no other one (DESIGN.md, *Exceptions in the
-        // IR*).
-        "DELETE_NAME" | "DELETE_FAST" => {}
+        // Worth having despite being empty: `except E as e` at module level
+        // compiles to a `DELETE_NAME e` in an implicit `finally`, so this is a
+        // blocker on units that have no other one (DESIGN.md, *Exceptions in
+        // the IR*).
+        "DELETE_NAME" => {}
         // Both are pure stack shape, and in SSA that is all they are: a value
         // is immutable, so duplicating its id is a duplicate of the value.
         // The emitter has to move the runtime slots around (`emit_copy`,

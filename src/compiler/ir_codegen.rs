@@ -3469,10 +3469,11 @@ pub(crate) fn emit_func_from_ir<'ctx>(
         // every slot would be one more tag for every consumer of a slot to
         // tolerate, for reads CPython proved need no check.
         //
-        // A generator's cannot be zeroed here, and are not zeroed anywhere: this
-        // block runs again on every resume, so zeroing would wipe the state the
-        // frame exists to keep. What a never-stored local holds is whatever
-        // `malloc` returned -- exactly as on the emitter's generator path.
+        // A generator's cannot be initialised here: this block runs again on
+        // every resume, so it would wipe the state the frame exists to keep.
+        // `emit_make_generator` zeroes every local's tag when it builds the
+        // frame, and the checked ones are set to TAG_UNSET on the way into
+        // resume point 0 (`unset_generator_locals` below).
         state
             .builder
             .build_store(value, state.f64_type.const_zero())
@@ -3660,6 +3661,36 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     // same thing as this list and cost a construct. Every resume block takes no
     // parameters -- the pass emptied them -- so the switch lands at the top of
     // one with nothing to supply.
+    // Resume point 0 is the body's first step, and the one place a generator
+    // can start the locals its checked reads look at as unset: in a block of
+    // its own, between the dispatch and the body. Parameters are skipped --
+    // the call site already stored the arguments in their slots.
+    let body_start = |degen: &ir::degen::Degen| blocks[degen.resume_blocks.first().map_or(0, |b| b.0 as usize)];
+    let unset_generator_locals: Vec<usize> = match &generator {
+        Some(_) => func.locals.iter().enumerate()
+            .filter(|(index, name)| checked_locals.contains(name.as_str())
+                && *index >= func.param_count
+                && func.vararg.map_or(true, |local| local.0 as usize != *index)
+                && func.kwarg.map_or(true, |local| local.0 as usize != *index))
+            .map(|(index, _)| index)
+            .collect(),
+        None => Vec::new(),
+    };
+    let first_step = match (&generator, degen) {
+        (Some(_), Some(degen)) if !unset_generator_locals.is_empty() => {
+            let entry = state.builder.get_insert_block().ok_or("no generator entry block")?;
+            let init = state.context.append_basic_block(function, "ir_gen_unset_locals");
+            state.builder.position_at_end(init);
+            for index in &unset_generator_locals {
+                state.builder.build_store(slots[*index].tag, tag_const(state, TAG_UNSET))
+                    .map_err(builder_error)?;
+            }
+            state.builder.build_unconditional_branch(body_start(degen)).map_err(builder_error)?;
+            state.builder.position_at_end(entry);
+            Some(init)
+        }
+        _ => None,
+    };
     match (&generator, degen) {
         (Some((_, frame)), Some(degen)) if degen.resume_blocks.len() > 1 => {
             let resume = state
@@ -3672,10 +3703,11 @@ pub(crate) fn emit_func_from_ir<'ctx>(
                 .iter()
                 .enumerate()
                 .map(|(index, block)| {
-                    (
-                        state.i32_type.const_int(index as u64, false),
-                        blocks[block.0 as usize],
-                    )
+                    let target = match (index, first_step) {
+                        (0, Some(init)) => init,
+                        _ => blocks[block.0 as usize],
+                    };
+                    (state.i32_type.const_int(index as u64, false), target)
                 })
                 .collect();
             state
@@ -3688,7 +3720,7 @@ pub(crate) fn emit_func_from_ir<'ctx>(
         _ => {
             state
                 .builder
-                .build_unconditional_branch(blocks[0])
+                .build_unconditional_branch(first_step.unwrap_or(blocks[0]))
                 .map_err(builder_error)?;
         }
     }
@@ -5090,12 +5122,6 @@ fn emit_inst<'ctx>(
         }
         ir::Inst::CheckBound { val, name } => {
             let local = name.strip_prefix(ir::lower::UNBOUND_LOCAL_PREFIX);
-            // A generator's slots live in its frame and are never initialised
-            // (see the slot setup), so a missing store cannot be told from a
-            // stale one there: its locals stay unchecked, as before.
-            if local.is_some() && func.is_generator {
-                return Ok(());
-            }
             let value = lookup(values, *val, &func.name)?;
             let unbound = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
                 value.tag(), tag_const(state, TAG_UNSET), "binding_unbound").map_err(builder_error)?;
@@ -10905,6 +10931,10 @@ fn emit_const<'ctx>(
             }
             emit_build_sequence_value(state, scratch, &elements, TAG_TUPLE)?
         }
+        ir::Const::Str(text) if text == ir::lower::UNSET_MARK => RuntimeValue::new(
+            state.f64_type.const_float(0.0),
+            tag_const(state, TAG_UNSET),
+        ),
         ir::Const::Str(text) => {
             // Interned by `collect_string_constants` before any unit compiles,
             // and every string in the IR came from a `LOAD_CONST`, so a miss is

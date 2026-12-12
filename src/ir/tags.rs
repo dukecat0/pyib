@@ -825,6 +825,9 @@ fn const_tag(value: &Const) -> Tag {
         Const::Int(_) => Tag::Int,
         Const::BigInt(_) => Tag::BigInt,
         Const::Float(_) => Tag::Float,
+        // `del x`'s unset marker: never read as a value -- a read raises
+        // first -- so it claims nothing about what the local holds.
+        Const::Str(text) if text == super::lower::UNSET_MARK => Tag::Top,
         Const::Str(_) => Tag::Str,
         Const::Complex(_, _) => Tag::Complex,
         // Consumed by `MakeFunction` and never read; the placeholder it lowers

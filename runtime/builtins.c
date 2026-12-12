@@ -916,7 +916,10 @@ double pyib_bytes_decode_utf8(double bytes, int32_t mode, int32_t *status, doubl
 
 /* `issubclass(cls, base)`: `base` a class value or a tuple of them. Builtin
  * identities compare by identity, with bool a subclass of int; user classes
- * walk the bases table. */
+ * walk the bases table. An exception class -- a builtin one, a user subclass,
+ * or `type(e)` of a caught exception -- is a TAG_EXC_CLASS value holding its
+ * class code, and walks the exception hierarchy `isinstance` walks; it is
+ * never a subclass of an ordinary class, nor an ordinary class of it. */
 static bool subclass_of(double cls, double base) {
     int32_t have = (int32_t)cls, want = (int32_t)base;
     if (have == want) return true;
@@ -925,10 +928,24 @@ static bool subclass_of(double cls, double base) {
     return class_has_base(have, want);
 }
 
+static bool exception_subclass_of(double cls, double base) {
+    int32_t code = (int32_t)cls, want = (int32_t)base;
+    while (code > 0 && code < pyib_exc_class_count) {
+        if (code == want) return true;
+        code = pyib_exc_parents[code];
+    }
+    return false;
+}
+
+static bool subclass_matches(double cls, int32_t tag, double base, int32_t base_tag) {
+    if (base_tag != tag) return false;
+    return tag == PYIB_TAG_EXC_CLASS ? exception_subclass_of(cls, base) : subclass_of(cls, base);
+}
+
 double pyib_issubclass(double cls, int32_t tag, double base, int32_t base_tag,
                        int32_t *status, double *message) {
     *status = 0;
-    if (tag != PYIB_TAG_CLASS) {
+    if (tag != PYIB_TAG_CLASS && tag != PYIB_TAG_EXC_CLASS) {
         const char *text = "issubclass() arg 1 must be a class";
         *status = -2;
         *message = pyib_str_new(text, (int32_t)strlen(text));
@@ -937,17 +954,17 @@ double pyib_issubclass(double cls, int32_t tag, double base, int32_t base_tag,
     if (base_tag == PYIB_TAG_TUPLE) {
         int32_t list = pyib_list_index(base);
         for (int32_t i = 0; i < pyib_list_lengths[list]; i++) {
-            if (pyib_list_tag_ptrs[list][i] == PYIB_TAG_CLASS && subclass_of(cls, pyib_list_value_ptrs[list][i])) return 1;
+            if (subclass_matches(cls, tag, pyib_list_value_ptrs[list][i], pyib_list_tag_ptrs[list][i])) return 1;
         }
         return 0;
     }
-    if (base_tag != PYIB_TAG_CLASS) {
+    if (base_tag != PYIB_TAG_CLASS && base_tag != PYIB_TAG_EXC_CLASS) {
         const char *text = "issubclass() arg 2 must be a class, a tuple of classes, or a union";
         *status = -2;
         *message = pyib_str_new(text, (int32_t)strlen(text));
         return 0;
     }
-    return subclass_of(cls, base) ? 1 : 0;
+    return subclass_matches(cls, tag, base, base_tag) ? 1 : 0;
 }
 
 /* `math.isclose(a, b, rel_tol=, abs_tol=)`, CPython's algorithm (including

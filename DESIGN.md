@@ -3046,7 +3046,13 @@ assigned" analysis over the instructions it emitted
 (`ir::lower::mark_unbound_checks`), and its HIR path refuses a read it cannot
 prove assigned, which sends the program to the stack lowering. A checked
 local is never promoted to an i64 register by `int_loops`, whose write-back
-would overwrite the unset tag when the loop body did not run. Runtime class mutation and dynamic inheritance still need
+would overwrite the unset tag when the loop body did not run. `del x` of a
+local lowers to a checked read of `x` and a store of `UNSET_MARK`, a reserved
+string constant codegen emits as TAG_UNSET (no new IR constant kind, so the
+snapshot schema is unchanged); `except E as e` ends in one for `e`. A
+generator's frame tags are zeroed when it is built, and its checked
+non-parameter locals are set to TAG_UNSET in a block between the resume
+dispatch and resume point 0, the only step that starts the body. Runtime class mutation and dynamic inheritance still need
 their own semantics; they are not implied by decorator application.
 
 Current priorities are consolidated in the [roadmap](#roadmap).
