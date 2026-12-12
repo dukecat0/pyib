@@ -35,6 +35,32 @@ def reference_python():
     return None
 
 
+def jit_supported(env, artifacts):
+    # Probe the binary rather than the environment: PYIB_SANITIZE controls the
+    # build, so its current value need not describe the compiler being tested.
+    probe = artifacts / 'jit_probe.py'
+    probe.write_text('print(42)\n')
+    result = run([COMPILER, '--jit', probe], env)
+    if result.returncode == 1 and b'JIT is unavailable in a PYIB_SANITIZE=1 build' in result.stderr:
+        return False
+    assert (result.returncode, result.stdout) == (0, b'42\n'), result.stderr
+    return True
+
+
+def refused(script, env, jit, message):
+    """Whether compiling and running `script` stops with `message`: in the JIT
+    or, without one, at compile time or when the executable runs."""
+    if jit:
+        actual = run([COMPILER, '--jit', script], env)
+        return actual.returncode == 1 and message in actual.stderr
+    binary = script.with_suffix('')
+    built = run([COMPILER, script, binary], env)
+    if built.returncode:
+        return built.returncode == 1 and message in built.stderr
+    actual = run([binary], env)
+    return actual.returncode == 1 and message in actual.stderr
+
+
 def main():
     reference = reference_python()
     if reference is None:
@@ -49,6 +75,9 @@ def main():
     base = {**os.environ, 'PYIB_FRONTEND': 'bytecode', 'PYIB_PYTHON': sys.executable}
     for key in ('PYIB_GC_STRESS', 'PYIB_NO_BITCODE', 'PYIB_JIT_BITCODE'):
         base.pop(key, None)
+    jit_modes = (False, True) if jit_supported(base, artifacts) else (False,)
+    if len(jit_modes) == 1:
+        print('note: sanitizer build -- using AOT; JIT unavailable')
     checked = 0
     for archive in (False, True):
         env = dict(base)
@@ -63,7 +92,7 @@ def main():
             return 1
         for stress in (False, True):
             active = {**env, **({'PYIB_GC_STRESS': '1'} if stress else {})}
-            for jit in (False, True):
+            for jit in jit_modes:
                 actual = run([COMPILER, '--jit', FIXTURE] if jit else [binary], active)
                 if b'built without Tcl/Tk headers' in actual.stderr:
                     print('SKIP: pyib was built without Tcl/Tk headers')
@@ -104,14 +133,13 @@ def main():
     for name, source, message in refusals:
         script = artifacts / (name + '.py')
         script.write_text(source)
-        actual = run([COMPILER, '--jit', script], base)
-        assert actual.returncode == 1 and message in actual.stderr, (name, actual.returncode, actual.stderr)
+        assert refused(script, base, len(jit_modes) == 2, message), name
     native = run([sys.executable, ROOT / 'tests/tk_support/check_runtime.py'], base)
     if native.returncode:
         print(native.stderr.decode(), file=sys.stderr)
         return 1
     print(native.stdout.decode().strip())
-    print(f'{checked} real-Tcl AOT/JIT, archive/bitcode and GC-stress runs matched CPython')
+    print(f'{checked} real-Tcl {"AOT/JIT" if len(jit_modes) == 2 else "AOT"}, archive/bitcode and GC-stress runs matched CPython')
     print('native-link independence and 4 named Tk boundary refusals passed')
     return 0
 
