@@ -446,6 +446,42 @@ WIDGETS_IN_LOOP = (
     "print(total)\n"
 )
 
+# Objects built by a callee in a function loop, in a function that also runs
+# an `enumerate` index loop. Returned objects are not the loop region's to
+# free, so the function loop's safepoint is the only thing that reclaims them.
+# Any index loop in a function used to remove every safepoint in it, and the
+# source frontend compiles `{ch: i for i, ch in enumerate(...)}` inline as
+# one, so this leaked 216 B/iter there (331MB at 1.6M; the autograd GPT
+# example peaked at 6.4GB) while the same program built from bytecode stayed
+# flat. Only the loops that contain or sit inside an index loop give up their
+# safepoint now. See `SOURCE_FRONTEND_SHAPES`.
+OBJECTS_AFTER_ENUMERATE_IN_FN = (
+    "class Node:\n"
+    "    def __init__(self, prev):\n"
+    "        self.prev = prev\n"
+    "\n"
+    "def chain(k):\n"
+    "    node = None\n"
+    "    for _ in range(k):\n"
+    "        node = Node(node)\n"
+    "    return node\n"
+    "\n"
+    "def work(n):\n"
+    "    index = {ch: i for i, ch in enumerate(\"abc\")}\n"
+    "    total = 0\n"
+    "    for i in range(n):\n"
+    "        if chain(3) is not None:\n"
+    "            total = total + index[\"b\"]\n"
+    "    return total\n"
+    "\n"
+    "print(work({count}))\n"
+)
+
+# Shapes whose leak only one frontend produced, compiled with that frontend.
+# An executable is built from bytecode by default, which would measure the
+# other one.
+SOURCE_FRONTEND_SHAPES = {"objects_after_enumerate_in_fn"}
+
 SHAPES_WHOLE_PROGRAM: dict[str, str] = {
     "retained_lists_in_fn": (
         "def work(n):\n    keep = []\n    total = 0\n"
@@ -512,6 +548,7 @@ SHAPES_WHOLE_PROGRAM: dict[str, str] = {
     "exception_in_fn": EXCEPTION_IN_FN,
     "exception_from_callee_in_fn": EXCEPTION_FROM_CALLEE_IN_FN,
     "widgets_in_loop": WIDGETS_IN_LOOP,
+    "objects_after_enumerate_in_fn": OBJECTS_AFTER_ENUMERATE_IN_FN,
 }
 
 # The one ceiling table. Regions and id reuse run on every build now, and these
@@ -646,6 +683,9 @@ CEILINGS_WITH_REGIONS: dict[str, float] = {
     # Skipped entirely when this pyib was built without Tcl/Tk headers -- see
     # `tkinter_available`, which asks the compiler rather than the machine.
     "widgets_in_loop": 30.0,
+    # 0.0 B/iter with the source frontend, against 216 B/iter while any index
+    # loop removed every safepoint in its function.
+    "objects_after_enumerate_in_fn": 5.0,
 }
 
 # Below this the slope is noise rather than a leak, and the shape of the line
@@ -849,11 +889,15 @@ def main() -> int:
             source = artifacts / f"memory_{name}_{count}.py"
             binary = artifacts / f"memory_{name}_{count}"
             source.write_text(source_for(name, count), encoding="utf-8")
+            compile_env = None
+            if name in SOURCE_FRONTEND_SHAPES:
+                compile_env = dict(os.environ, PYIB_FRONTEND="source")
             compiled = subprocess.run(
                 [str(pyib), str(source), str(binary)],
                 capture_output=True,
                 text=True,
                 cwd=str(project_root),
+                env=compile_env,
             )
             if compiled.returncode != 0:
                 failures.append(f"  {name}: pyib failed to compile it: {compiled.stderr.strip()}")

@@ -305,6 +305,10 @@ compatibility.
   instance stores and deletion preserve the class fallback. Computed data
   capture currently requires a class with lowered method defaults, method
   decorators, class decorators, or dataclass definition preludes. Scalar constants retain their existing static path.
+  Constant tuple defaults (`children=()`) bind in both frontends. A function
+  hands back the tuple its `def` stored, so identity holds as in CPython; a
+  method's default is an equal tuple built at each call that omits it, so
+  `Node().children is Node().children` is `False` there.
   Runtime descriptors/function binding in captured assignments is explicitly
   refused. Nested classes, class control flow, scope-producing
   expressions, namespace introspection, computed special members/bases, and defaults on nested or loop-defined

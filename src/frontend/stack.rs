@@ -1069,7 +1069,7 @@ impl<'a> Emitter<'a> {
         } else {
             if let Some(values) = defaults
                 .iter()
-                .map(|d| literal(d))
+                .map(|d| default_literal(d))
                 .collect::<Option<Vec<_>>>()
             {
                 self.constant(Value::Array(values));
@@ -2371,6 +2371,17 @@ fn comprehension_names(target: &ast::Expr, names: &mut Vec<String>) {
             }
         }
         _ => {}
+    }
+}
+
+/// A default's constant value. Beyond `literal`, a tuple of constants
+/// (`children=()`) folds to one constant, as CPython folds it into the
+/// defaults tuple. The call binder then knows the value even where the `def`
+/// stores no defaults table, as for a method in a class body.
+fn default_literal(expr: &ast::Expr) -> Option<Value> {
+    match expr {
+        ast::Expr::Tuple(tuple) => tuple.elts.iter().map(default_literal).collect::<Option<Vec<_>>>().map(Value::Array),
+        _ => literal(expr),
     }
 }
 

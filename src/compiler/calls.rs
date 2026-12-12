@@ -575,7 +575,16 @@ fn emit_parameter_default<'ctx>(
     }
     if index >= first_defaulted && index < positional_limit {
         return Ok(Some(match const_defaults {
-            Some(values) => const_json_runtime_value(state, instruction, &values[index - first_defaulted])?,
+            // A tuple default keeps its identity when the `def` stored the
+            // tuple in the defaults table, as CPython's function object
+            // keeps it; a method's class body stores none, so it gets an
+            // equal tuple built here.
+            Some(values) if values[index - first_defaulted].is_array()
+                && state.function_runtime_defaults.contains_key(name) =>
+            {
+                emit_runtime_default(state, unit, instruction, name, index - first_defaulted)?
+            }
+            Some(values) => const_default_value(state, unit, instruction, &values[index - first_defaulted])?,
             None => emit_runtime_default(state, unit, instruction, name, index - first_defaulted)?,
         }));
     }
@@ -587,6 +596,28 @@ fn emit_parameter_default<'ctx>(
         return Ok(Some(emit_plain_dict_load_key(state, unit, dictionary, key, Some(instruction))?));
     }
     Ok(None)
+}
+
+/// A constant default as a run-time value. A tuple (`children=()`) with no
+/// defaults-table entry is built element by element, as a `LOAD_CONST` of a
+/// tuple is everywhere else, so each call that omits the argument gets an
+/// equal, immutable tuple rather than the same one.
+fn const_default_value<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    instruction: &PyInstruction,
+    value: &serde_json::Value,
+) -> Result<RuntimeValue<'ctx>, String> {
+    match value.as_array() {
+        Some(items) => {
+            let mut elements = Vec::with_capacity(items.len());
+            for item in items {
+                elements.push(const_default_value(state, unit, instruction, item)?);
+            }
+            crate::compiler::lists::emit_build_sequence_value(state, unit, &elements, TAG_TUPLE)
+        }
+        None => const_json_runtime_value(state, instruction, value),
+    }
 }
 
 /// `name(args..., &status, &message)` for the `**mapping` helpers.
