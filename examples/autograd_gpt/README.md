@@ -68,16 +68,17 @@ arithmetic and `math` calls done in the same order in every runtime.
 | Run | Time | Peak RSS |
 | --- | ---: | ---: |
 | CPython 3.12 | 29.3 s | 38 MB |
-| Executable, bytecode frontend | 15.1 s | 112 MB |
-| Executable, source frontend | 14.7 s | 112 MB |
+| Executable, bytecode frontend | 4.1-4.3 s | 71 MB |
+| Executable, source frontend | 3.7-3.8 s | 76 MB |
 
-About twice CPython's speed. In a `perf` profile of the executable, `backward`
-is about a third of the time, `pyib_list_new_reserved` a quarter and
-`pyib_list_release` a seventh: each `Value` holds two small tuples, and a
-tuple is a list row. Inside `pyib_list_new_reserved` nearly all the samples
-land on popping the pool allocator's free lists, which is what a cache miss on
-a recycled block looks like. Prefetching the next free block did not change
-the time measurably, so that is a lead rather than a diagnosis.
+About seven times CPython's speed. It was twice, at 14.7 s, until a tuple
+literal stopped reserving a list's eight slots: each `Value` holds two small
+tuples, and a pair took 96 bytes of storage to hold 24. Putting an instance's
+attribute values and tags in one block took off another 7%. In a `perf`
+profile what remains is mostly `backward` reading attributes and tuple
+elements off cold rows, and the collector. The record, with what was tried
+and did not help, is in
+[DESIGN.md](../../DESIGN.md#object-graph-allocation-2026-12-12).
 
 ## What it took
 

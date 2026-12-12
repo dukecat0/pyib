@@ -185,9 +185,8 @@ static int32_t list_take_row(void) {
  * length that publishes them -- a row whose length covered slots nothing had
  * written would be readable, by a collector walking the table if by nothing
  * else, before it held values. */
-double pyib_list_new_reserved(int32_t room) {
+static double list_new_with_capacity(int32_t capacity) {
     int32_t id = list_take_row();
-    int32_t capacity = room > PYIB_INITIAL_LIST_CAPACITY ? room : PYIB_INITIAL_LIST_CAPACITY;
 
     pyib_list_lengths[id] = 0;
     pyib_list_type_ids[id] = -1;
@@ -200,6 +199,23 @@ double pyib_list_new_reserved(int32_t room) {
     pyib_list_value_ptrs[id] = pyib_pool_alloc((size_t)capacity * sizeof(double));
     pyib_list_tag_ptrs[id] = pyib_pool_alloc((size_t)capacity * sizeof(int32_t));
     return pyib_id_pack(id, pyib_list_gens[id]);
+}
+
+double pyib_list_new_reserved(int32_t room) {
+    return list_new_with_capacity(room > PYIB_INITIAL_LIST_CAPACITY ? room : PYIB_INITIAL_LIST_CAPACITY);
+}
+
+/* A row for a tuple literal of `room` elements, with exactly that much room.
+ *
+ * A list literal reserves `PYIB_INITIAL_LIST_CAPACITY` so its first appends
+ * need no growth, but a tuple is never appended to, and the slack was most of
+ * its cost: a pair took 64 + 32 bytes of pool blocks to hold 16 + 8. Code
+ * building small tuples by the million (an autograd graph keeps two per node)
+ * touched three times the memory it used. A capacity of zero marks a free
+ * row, so the smallest is one; anything that does grow such a row goes
+ * through `pyib_list_reserve` like any other. */
+double pyib_tuple_new_reserved(int32_t room) {
+    return list_new_with_capacity(room > 0 ? room : 1);
 }
 
 double pyib_list_new(void) {
@@ -2478,6 +2494,13 @@ static int32_t slots_take_row(void) {
     return slots_fresh_row();
 }
 
+/* The one block holding a row's `count` values and, after them, its tags. A
+ * row with no slots has no block, and the pool takes a size of zero as nothing
+ * to free. */
+static size_t slots_block_bytes(int32_t count) {
+    return count > 0 ? (size_t)count * (sizeof(double) + sizeof(int32_t)) : 0;
+}
+
 double pyib_slots_new(int32_t count) {
     int32_t id = slots_take_row();
     double packed = pyib_id_pack(id, pyib_slot_gens[id]);
@@ -2491,8 +2514,12 @@ double pyib_slots_new(int32_t count) {
         return packed;
     }
 
-    pyib_slot_values[id] = pyib_pool_alloc((size_t)count * sizeof(double));
-    int32_t *tags = pyib_pool_alloc((size_t)count * sizeof(int32_t));
+    /* One block, the values and then the tags, so an attribute read finds its
+     * payload and its tag on the same cache line rather than on two. An object
+     * graph is read node by node, so that line is usually cold. */
+    double *values = pyib_pool_alloc(slots_block_bytes(count));
+    pyib_slot_values[id] = values;
+    int32_t *tags = (int32_t *)(values + count);
     /* Unset rather than zero: a slot exists from construction, so "has a slot"
      * is not "has a value", and reading one before `__init__` assigns it has to
      * stay the trap it was when the miss was a failed dict probe. */
@@ -2514,8 +2541,7 @@ void pyib_slots_release(double packed) {
     if (count < 0) {
         return;
     }
-    pyib_pool_free(pyib_slot_values[id], (size_t)count * sizeof(double));
-    pyib_pool_free(pyib_slot_tags[id], (size_t)count * sizeof(int32_t));
+    pyib_pool_free(pyib_slot_values[id], slots_block_bytes(count));
     pyib_slot_values[id] = NULL;
     pyib_slot_tags[id] = NULL;
     /* Bump the generation before the row is reachable again -- see
@@ -2533,8 +2559,7 @@ void pyib_slots_free_all(void) {
         if (count < 0) {
             continue;
         }
-        pyib_pool_free(pyib_slot_values[id], (size_t)count * sizeof(double));
-        pyib_pool_free(pyib_slot_tags[id], (size_t)count * sizeof(int32_t));
+        pyib_pool_free(pyib_slot_values[id], slots_block_bytes(count));
     }
     free(pyib_slot_values);
     free(pyib_slot_tags);
