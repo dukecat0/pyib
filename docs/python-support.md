@@ -92,7 +92,10 @@ and [backend setup](../DESIGN.md#numpy).
   incomplete; see [docs/python-support.md](#implemented-prerequisites).
 - **Exceptions**: full `try`/`except`/`else`/`finally`, typed and bare clauses,
   user subclasses of `Exception`, `raise X from Y`, `assert`, and bare re-raise
-  with nested handler state restored on exit.
+  with nested handler state restored on exit. A read of a local that no
+  assignment reached raises `UnboundLocalError` (a `NameError`) where CPython
+  checks it, in both frontends; `del` of a local does not unbind it yet, and
+  generator locals are not checked.
 - **Imports**: local and installed pure-Python modules and packages compiled
   into one binary, with aliases, transitive imports, and namespace packages.
   `PYIB_PACKAGE_PATH` adds build-time source search directories. Packages must
@@ -309,7 +312,10 @@ compatibility.
   `**mapping` calls, so torch-style `def zeros(*size, dtype=None)` APIs need
   no CPython for compilation. A call bound through `*sequence` or `**mapping`
   raises CPython's TypeError at run time for a missing or doubly supplied
-  argument; other known invalid bindings produce compiler diagnostics.
+  argument. So does a call with plain positional and keyword arguments that
+  cannot bind -- too many or too few, an unknown, duplicate or positional-only
+  keyword, or arguments to a class without `__init__` -- with CPython's
+  message, raised when the call runs rather than refused at compile time.
 
 - Native application of class decorators on single, straight-line module-level
   declarations with static native layouts, including supported named tuples.

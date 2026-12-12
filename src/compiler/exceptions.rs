@@ -66,6 +66,9 @@ static BUILTIN_EXCEPTIONS: &[(&str, u64)] = &[
     ("EOFError", EXC_CODE_EXCEPTION),
     ("NotImplementedError", EXC_CODE_RUNTIME),
     ("OSError", EXC_CODE_EXCEPTION),
+    // A local read before any assignment reached it (`LOAD_FAST_CHECK`).
+    // A NameError, so `except NameError` catches it as CPython's does.
+    ("UnboundLocalError", 10),
 ];
 
 /// The names a program can write for a builtin exception class, `BaseException`

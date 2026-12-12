@@ -3035,7 +3035,18 @@ Definition lowering captures decorator expressions before class data/default
 initialization and retains Python's final name store after application.
 `CheckBound` exposes uninitialized binding reads as potentially raising IR,
 preserving exception handlers and preventing pure-load optimizations from
-dropping the check. Runtime class mutation and dynamic inheritance still need
+dropping the check. The same instruction checks locals: the bytecode bridge
+marks each `LOAD_FAST_CHECK` (CPython's own "may be unassigned" verdict), the
+lowerer follows that load with `CheckBound` on `$local:name`, and codegen
+starts exactly those locals' tags at `TAG_UNSET` and raises
+`UnboundLocalError`, a builtin `NameError` subclass. Reads CPython proved
+assigned carry no check and keep their zeroed slots. The source frontend has
+no CPython to ask: its stack lowering runs the same forward "definitely
+assigned" analysis over the instructions it emitted
+(`ir::lower::mark_unbound_checks`), and its HIR path refuses a read it cannot
+prove assigned, which sends the program to the stack lowering. A checked
+local is never promoted to an i64 register by `int_loops`, whose write-back
+would overwrite the unset tag when the loop body did not run. Runtime class mutation and dynamic inheritance still need
 their own semantics; they are not implied by decorator application.
 
 Current priorities are consolidated in the [roadmap](#roadmap).

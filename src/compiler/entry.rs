@@ -853,6 +853,18 @@ fn compile_units_inner<'ctx>(
         let bare = name.rsplit(':').next().unwrap_or(name);
         intern_string(&mut string_ids, &mut string_values, &format!("name '{bare}' is not defined"));
     }
+    // The UnboundLocalError of each checked local read (`CheckBound` on
+    // `$local:name`), raised with a message interned like the NameError above.
+    for unit in units {
+        for instruction in &unit.instructions {
+            if instruction.argrepr == crate::ir::lower::UNBOUND_CHECK {
+                if let Some(name) = extract_name(instruction) {
+                    let message = crate::ir::lower::unbound_local_message(&name);
+                    intern_string(&mut string_ids, &mut string_values, &message);
+                }
+            }
+        }
+    }
     // With a `__setattr__` override, `obj.x = v` lowers to the call
     // `obj.__setattr__("x", v)`, whose name is a string constant the bytecode
     // never held (`lower_attribute_store`).

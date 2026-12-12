@@ -348,8 +348,16 @@ fn eligible(
 /// function rather than of the region: the seed comes from before the loop and
 /// the write-back lands after it, so a store anywhere else that puts something
 /// else in the slot is what would make the round trip lossy.
+///
+/// A local some read checks for being unassigned (`CheckBound` on
+/// `$local:name`) is never one: the write-back after a loop whose body did not
+/// run would store an int over the TAG_UNSET that check is looking for.
 fn local_is_int(func: &ir::Func, tags: &ir::tags::TagInfo, local: u32) -> bool {
-    func.blocks
+    let name = func.locals.get(local as usize).map(String::as_str);
+    let checked = func.blocks.iter().flat_map(|block| &block.insts).any(|inst| matches!(inst,
+        ir::Inst::CheckBound { name: checked, .. }
+            if checked.strip_prefix(ir::lower::UNBOUND_LOCAL_PREFIX).is_some_and(|checked| Some(checked) == name)));
+    !checked && func.blocks
         .iter()
         .flat_map(|block| block.insts.iter())
         .all(|inst| match inst {
