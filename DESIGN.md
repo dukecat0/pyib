@@ -2928,8 +2928,8 @@ disagreed with CPython in both JIT and executable modes.
 
 | Case | CPython | pyib | Priority |
 | --- | --- | --- | --- |
-| `re.match(b'a', 'a')` | Raises `TypeError` | Returns a value printed as `0.0` | Preserve bytes/string distinction or refuse the domain |
-| `except 42` while handling `ValueError` | Raises `TypeError` | Propagates `ValueError` | Validate exception matcher types |
+| `re.match(b'a', 'a')` | Raises `TypeError` | Returns a value printed as `0.0` | Since refused by name: `re` stops on any bytes operand (`tests/unguarded_errors.py`) |
+| `except 42` while handling `ValueError` | Raises `TypeError` | Propagates `ValueError` | Fixed: raises `TypeError` when reached (`tests/cases/exception_match_types.py`) |
 
 These counts have not been recomputed for every later change. The stored audit records two crashing probes covering huge right shifts and
 negative shift counts. The numeric increment below fixes counts within pyib's
@@ -3171,9 +3171,11 @@ then library breadth and measured performance.
 - Resolve attribute/method dispatch when attribute types disagree between
   classes. Builtin/class name collisions must use receiver facts or runtime tags;
   see `tests/cases/attribute_types.py`.
-- Reprobe the audit's regex bytes/str mismatch, invalid exception matcher,
-  comprehension/closure/view and escaping-generator exception findings, then
-  retain minimal regressions for actual remaining defects.
+- Reprobe the audit's comprehension/closure/view and escaping-generator
+  exception findings, then retain minimal regressions for actual remaining
+  defects. `re` refuses bytes rather than matching them: give it a bytes
+  domain (a bytes pattern over a bytes subject, as CPython allows) and raise
+  CPython's `TypeError` for a bytes/str mix instead of stopping.
 - Investigate the statistics subnormal rounding example in the dated review
   before changing its exact summation/rounding implementation.
 - Extend collector root proofs for nested/dynamic frames, hidden SSA and

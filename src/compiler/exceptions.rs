@@ -144,6 +144,7 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
         "property has no deleter",
         "object has no such attribute",
         "isinstance() arg 2 must be a type, a tuple of types, or a union",
+        "catching classes that do not inherit from BaseException is not allowed",
         "rounded value too large to represent",
         "cannot convert float NaN to integer",
         "cannot convert float infinity to integer",
@@ -2078,6 +2079,37 @@ pub(crate) fn emit_exc_match_info<'ctx>(
     // at runtime. `Exception` (code 1) catches everything we model; the base
     // classes ArithmeticError/LookupError additionally catch their subclasses.
     let is_tuple = cls.known_tag == Some(TAG_TUPLE) || cls.known_tag == Some(TAG_LIST);
+    // `except 42:` is a TypeError when it is reached, not a clause that never
+    // matches: CPython raises "catching classes that do not inherit from
+    // BaseException is not allowed" in place of the exception being handled,
+    // and the handler around the `try` sees that instead. Every exception
+    // class value carries `TAG_EXC_CLASS`, so the check is on the tag -- and
+    // folds away for the ordinary `except ValueError:`, whose tag is a
+    // constant. A value the lattice could not settle that turns out to be a
+    // tuple keeps the path it had.
+    let not_class = |state: &mut CompilerState<'ctx>, tag: IntValue<'ctx>, allow_sequence: bool|
+     -> Result<IntValue<'ctx>, String> {
+        let mut bad = state
+            .builder
+            .build_int_compare(inkwell::IntPredicate::NE, tag, tag_const(state, TAG_EXC_CLASS), "exc_cls_not_class")
+            .map_err(builder_error)?;
+        if allow_sequence {
+            for sequence in [TAG_TUPLE, TAG_LIST] {
+                let other = state
+                    .builder
+                    .build_int_compare(inkwell::IntPredicate::NE, tag, tag_const(state, sequence), "exc_cls_not_seq")
+                    .map_err(builder_error)?;
+                bad = state.builder.build_and(bad, other, "exc_cls_bad").map_err(builder_error)?;
+            }
+        }
+        Ok(bad)
+    };
+    let bad_class_message = "catching classes that do not inherit from BaseException is not allowed";
+    if !is_tuple {
+        let bad = not_class(state, cls.runtime.tag(), cls.known_tag.is_none())?;
+        emit_condition_error_check(state, unit, &placeholder_instruction("CHECK_EXC_MATCH", 0), bad,
+            EXC_CODE_TYPE, bad_class_message)?;
+    }
     let matched = if is_tuple {
         // `except (A, B):` matches when the exception matches any tuple element.
         let acc_ptr = entry_alloca(state, state.context.bool_type(), "exc_tuple_match")?;
@@ -2100,6 +2132,9 @@ pub(crate) fn emit_exc_match_info<'ctx>(
                 .map_err(builder_error)?
                 .into_int_value();
             let elem = emit_list_load_index(state, unit, cls_runtime, index)?;
+            let bad = not_class(state, elem.tag(), false)?;
+            emit_condition_error_check(state, unit, &placeholder_instruction("CHECK_EXC_MATCH", 0), bad,
+                EXC_CODE_TYPE, bad_class_message)?;
             let m = emit_exc_match_value(state, exc_value, elem.payload())?;
             let cur = state
                 .builder
