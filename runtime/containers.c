@@ -1317,6 +1317,28 @@ double pyib_list_sum(double id_value, int32_t *out_tag) {
             tags = pyib_list_tag_ptrs[id];
             continue;
         }
+        /* A complex element makes the total complex from there on. Its
+         * payload is a complex-table id, so adding it as a number read the
+         * id: `sum([1j, 1j])` came out 0.0. */
+        if (tags[i] == PYIB_TAG_COMPLEX || total_tag == PYIB_TAG_COMPLEX) {
+            if (total_tag == PYIB_TAG_BIGINT || tags[i] == PYIB_TAG_BIGINT)
+                pyib_trap_math("BigInt mixed-complex sum is not supported yet");
+            double re = total_tag == PYIB_TAG_COMPLEX ? pyib_complex_real(total) : total;
+            double im = total_tag == PYIB_TAG_COMPLEX ? pyib_complex_imag(total) : 0.0;
+            if (tags[i] == PYIB_TAG_COMPLEX) {
+                re += pyib_complex_real(values[i]);
+                im += pyib_complex_imag(values[i]);
+            } else {
+                re += values[i];
+            }
+            /* The running total is ours; the element is borrowed. */
+            if (total_tag == PYIB_TAG_COMPLEX) pyib_complex_release(total);
+            total = pyib_complex_new(re, im);
+            total_tag = PYIB_TAG_COMPLEX;
+            values = pyib_list_value_ptrs[id];
+            tags = pyib_list_tag_ptrs[id];
+            continue;
+        }
         bool integer = tags[i] == PYIB_TAG_INT || tags[i] == PYIB_TAG_BOOL || tags[i] == PYIB_TAG_BIGINT;
         if (total_tag != PYIB_TAG_FLOAT && integer) {
             if (total_tag != PYIB_TAG_BIGINT && tags[i] != PYIB_TAG_BIGINT &&

@@ -425,6 +425,22 @@ void pyib_collections_update(double dict, double src, int32_t tag, int32_t sign,
  * Counter keeping only the positive results, `a`'s keys first. `op` 0 is +,
  * 1 is -. NaN-free counts are assumed numbers. Returns -1 (not a Counter
  * pair, or another operator) for the caller's TypeError. */
+/* `-c` on a Counter: each count negated, keeping those that come out
+ * positive, as `Counter.__neg__` does. -1 when `c` is not a Counter. */
+double pyib_counter_negate(double c, int32_t tag) {
+    if (tag != PYIB_TAG_DICT || pyib_dict_kind(c) != KIND_COUNTER) return -1;
+    double out = pyib_dict_new();
+    set_kind(out, KIND_COUNTER);
+    int32_t ic = pyib_dict_index(c);
+    for (int32_t i = 0; i < pyib_dict_lengths[ic]; i++) {
+        double count = -pyib_dict_values[ic][i];
+        if (count > 0)
+            pyib_dict_store(out, pyib_dict_key_values[ic][i], pyib_dict_key_tags[ic][i], count,
+                            pyib_dict_value_tags[ic][i]);
+    }
+    return out;
+}
+
 double pyib_counter_binary(double a, int32_t a_tag, double b, int32_t b_tag, int32_t op) {
     if (a_tag != PYIB_TAG_DICT || b_tag != PYIB_TAG_DICT || (op != 0 && op != 1)) return -1;
     if (pyib_dict_kind(a) != KIND_COUNTER || pyib_dict_kind(b) != KIND_COUNTER) return -1;

@@ -756,21 +756,6 @@ fn emit_ndim<'ctx>(
         .into_int_value())
 }
 
-/// `a.shape[axis]`, as a Python `int`.
-pub(crate) fn emit_shape_at<'ctx>(
-    state: &CompilerState<'ctx>,
-    id: FloatValue<'ctx>,
-    axis: u64,
-) -> Result<RuntimeValue<'ctx>, String> {
-    let extent = call_number(
-        state,
-        "pyib_array_shape_at",
-        &[id.into(), state.i32_type.const_int(axis, false).into()],
-        "array_shape_at",
-    )?;
-    Ok(RuntimeValue::new(extent, tag_const(state, TAG_INT)))
-}
-
 /// The array's first axis, as an `i32` -- what an index is checked against and
 /// what `len(a)` answers.
 fn emit_axis_length<'ctx>(

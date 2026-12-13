@@ -95,6 +95,95 @@ pub(crate) fn emit_protocol_tagged<'ctx>(
     Ok(RuntimeValue::new(payload, tag))
 }
 
+/// The start of `for x in v` when `v`'s kind is only known at run time
+/// (`pyib_value_iter_begin`): the value the counted loop walks -- the iterable
+/// itself for a kind it walks natively, the protocol's list for any other --
+/// and its (start, end, step). An instance with `__iter__` is iterated through
+/// it first, as `pyib_value_iter_list`'s callers are.
+#[allow(clippy::type_complexity)]
+pub(crate) fn emit_protocol_iter_begin<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    value: RuntimeValue<'ctx>,
+) -> Result<(RuntimeValue<'ctx>, (FloatValue<'ctx>, FloatValue<'ctx>, FloatValue<'ctx>)), String> {
+    let mut value = value;
+    if value.tag().get_zero_extended_constant().is_none_or(|tag| tag == TAG_OBJECT) {
+        if let Some(list) = emit_dunder_iter_list(state, unit, value)? {
+            value = list;
+        }
+    }
+    let start = entry_alloca(state, state.f64_type, "iter_begin_start")?;
+    let end = entry_alloca(state, state.f64_type, "iter_begin_end")?;
+    let step = entry_alloca(state, state.f64_type, "iter_begin_step")?;
+    let begin = |state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>| {
+        emit_protocol_tagged(
+            state,
+            unit,
+            "pyib_value_iter_begin",
+            &[value.payload().into(), value.tag().into(), start.into(), end.into(), step.into()],
+        )
+    };
+    // A list, tuple or bytes -- what an untyped loop walks far more often than
+    // anything else -- counts to its length inline, saving the call in a nested
+    // loop over untyped rows. Every other tag still asks the protocol.
+    let walked = if value.tag().get_zero_extended_constant().is_none() && state.uses_list {
+        const LIST_TABLE: [u64; 3] = [TAG_LIST, TAG_TUPLE, TAG_BYTES];
+        let listed = emit_tag_in(state, value.tag(), &LIST_TABLE)?;
+        emit_branch_value(
+            state,
+            unit,
+            listed,
+            |state, unit| {
+                let length = super::lists::emit_list_length(state, unit, value)?;
+                let length = state
+                    .builder
+                    .build_unsigned_int_to_float(length, state.f64_type, "iter_list_len")
+                    .map_err(builder_error)?;
+                state.builder.build_store(start, state.f64_type.const_zero()).map_err(builder_error)?;
+                state.builder.build_store(end, length).map_err(builder_error)?;
+                state.builder.build_store(step, state.f64_type.const_float(1.0)).map_err(builder_error)?;
+                Ok(value)
+            },
+            begin,
+        )?
+    } else {
+        begin(state, unit)?
+    };
+    let load = |state: &CompilerState<'ctx>, slot: PointerValue<'ctx>, name: &str| -> Result<FloatValue<'ctx>, String> {
+        Ok(state.builder.build_load(state.f64_type, slot, name).map_err(builder_error)?.into_float_value())
+    };
+    let bounds = (load(state, start, "iter_start")?, load(state, end, "iter_end")?, load(state, step, "iter_step")?);
+    Ok((walked, bounds))
+}
+
+/// The element at the counted loop's position `at` of a value
+/// `pyib_value_iter_begin` handed back (`pyib_value_iter_item`): a str's
+/// character, a dict's key, a sequence's element, a range's number.
+pub(crate) fn emit_protocol_iter_item<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    value: RuntimeValue<'ctx>,
+    at: FloatValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    emit_protocol_tagged(state, unit, "pyib_value_iter_item", &[value.payload().into(), value.tag().into(), at.into()])
+}
+
+/// `except cls:` for any `cls` (`pyib_value_exc_match`): whether the
+/// exception instance `exc` is caught, as an `i1`, or CPython's TypeError for
+/// a `cls` that is neither an exception class nor a tuple of them.
+pub(crate) fn emit_protocol_exc_match<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    exc: FloatValue<'ctx>,
+    cls: RuntimeValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    let matched = emit_attribute_call(state, unit, "pyib_value_exc_match", &[exc.into(), cls.payload().into(), cls.tag().into()])?;
+    state
+        .builder
+        .build_float_compare(FloatPredicate::ONE, matched, state.f64_type.const_zero(), "exc_matched")
+        .map_err(builder_error)
+}
+
 /// `v[i]` through `pyib_value_getitem`: a range's element, or the TypeError
 /// of a kind that is not subscriptable.
 pub(crate) fn emit_protocol_getitem<'ctx>(
@@ -188,6 +277,18 @@ pub(crate) fn emit_branch_value<'ctx>(
     Ok(RuntimeValue::new(payload, tag))
 }
 
+/// `-v` (`negate`) or `~v` through `pyib_value_unary`, for an operand whose
+/// kind is not a number the inline arithmetic can take.
+pub(crate) fn emit_protocol_unary<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    operand: RuntimeValue<'ctx>,
+    negate: bool,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let op = state.i32_type.const_int(if negate { 0 } else { 1 }, false);
+    emit_protocol_tagged(state, unit, "pyib_value_unary", &[operand.payload().into(), operand.tag().into(), op.into()])
+}
+
 /// The TypeErrors of `needle in container` (`pyib_value_contains_check`).
 pub(crate) fn emit_protocol_contains_check<'ctx>(
     state: &mut CompilerState<'ctx>,
@@ -260,17 +361,17 @@ pub(crate) fn emit_protocol_contains<'ctx>(
         .map_err(builder_error)
 }
 
-/// The list-table membership scan, or the protocol for a range or an array
-/// whose tag is only known at run time: the scan would read their ids as
-/// list rows.
+/// The list-table membership scan for a list, tuple or bytes, and the
+/// protocol for every other kind whose tag is only known at run time -- a
+/// range, an array, an instance, and whatever nobody listed: the scan would
+/// read their ids as list rows.
 pub(crate) fn emit_sequence_or_protocol_contains<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     container: RuntimeValue<'ctx>,
     needle: RuntimeValue<'ctx>,
 ) -> Result<IntValue<'ctx>, String> {
-    let slow = emit_tag_in(state, container.tag(), &[TAG_RANGE, TAG_ARRAY, TAG_OBJECT])?;
-    let fast = state.builder.build_not(slow, "contains_is_sequence").map_err(builder_error)?;
+    let fast = emit_tag_in(state, container.tag(), &[TAG_LIST, TAG_TUPLE, TAG_BYTES])?;
     let as_value = |state: &CompilerState<'ctx>, bit: IntValue<'ctx>| -> Result<RuntimeValue<'ctx>, String> {
         let payload = state
             .builder

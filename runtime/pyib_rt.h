@@ -673,6 +673,16 @@ double pyib_object_default_repr(double value);
 double pyib_value_len(double value, int32_t tag, int32_t *status, double *message);
 double pyib_value_iter_list(double value, int32_t tag, int32_t *status, double *message);
 double pyib_value_iter_copy(double value, int32_t tag, int32_t *status, double *message);
+double pyib_value_iter_begin(double value, int32_t tag, double *start, double *end, double *step,
+                             int32_t *out_tag, int32_t *status, double *message);
+double pyib_value_iter_item(double value, int32_t tag, double at, int32_t *out_tag, int32_t *status,
+                            double *message);
+double pyib_value_exc_match(double exc, double cls, int32_t cls_tag, int32_t *status, double *message);
+void pyib_register_callable_name(int32_t table, int32_t index, const char *qualname);
+const char *pyib_opaque_repr(double value, int32_t tag, char *out, size_t size);
+int32_t pyib_gen_kind_of(double id);
+double pyib_value_unary(double value, int32_t tag, int32_t op, int32_t *out_tag, int32_t *status, double *message);
+double pyib_counter_negate(double c, int32_t tag);
 double pyib_value_sum_check(double items, int32_t tag, int32_t *status, double *message);
 double pyib_value_order_check(double items, int32_t tag, int32_t *status, double *message);
 double pyib_value_min_check(double items, int32_t tag, int32_t *status, double *message);

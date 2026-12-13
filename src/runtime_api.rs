@@ -505,6 +505,11 @@ runtime_api! {
     fn pyib_value_len(value: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
     fn pyib_value_iter_list(value: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
     fn pyib_value_iter_copy(value: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_value_iter_begin(value: F64, tag: I32, start: Ptr, end: Ptr, step: Ptr, out_tag: Ptr, status: Ptr, message: Ptr) -> F64;
+    fn pyib_value_iter_item(value: F64, tag: I32, at: F64, out_tag: Ptr, status: Ptr, message: Ptr) -> F64;
+    fn pyib_value_exc_match(exc: F64, cls: F64, cls_tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_register_callable_name(table: I32, index: I32, qualname: Ptr) -> Void;
+    fn pyib_value_unary(value: F64, tag: I32, op: I32, out_tag: Ptr, status: Ptr, message: Ptr) -> F64;
     fn pyib_value_sum_check(items: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
     fn pyib_value_order_check(items: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
     fn pyib_value_min_check(items: F64, tag: I32, status: Ptr, message: Ptr) -> F64;

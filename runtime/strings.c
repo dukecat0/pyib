@@ -2754,9 +2754,13 @@ double pyib_str_of(double value, int32_t tag) {
     case PYIB_TAG_NUMPY_DTYPE:
         return pyib_print_text_of(value, tag);
 
-    /* Numbers, and anything without a rendering of its own. */
-    default:
+    case PYIB_TAG_FLOAT:
         return pyib_str_from_number(value);
+
+    /* Anything without a str of its own shows its repr, as CPython's
+     * `object.__str__` does: never its payload as a number. */
+    default:
+        return pyib_repr_of(value, tag);
     }
 }
 
