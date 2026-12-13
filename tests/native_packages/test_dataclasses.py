@@ -7,7 +7,7 @@ import subprocess
 import sys
 import unittest
 
-from test_packages import PYIB, ROOT, temporary_directory
+from test_packages import PYIB, ROOT, run_jit, temporary_directory
 
 
 class DecoratorResolution(unittest.TestCase):
@@ -117,7 +117,9 @@ print(A(), B(), A(7) == A(value=7))
 
     def test_unsupported_shapes_are_named(self):
         bodies = [
-            "@dataclass(frozen=True)\nclass C:\n x: int = 1\n",
+            # A frozen dataclass compiles; assigning one of its fields cannot be
+            # intercepted, so a program that does is refused.
+            "@dataclass(frozen=True)\nclass C:\n x: int = 1\nC().x = 2\n",
             "@dataclass(order=True)\nclass C:\n x: int = 1\n",
             "@dataclass(slots=True)\nclass C:\n x: int = 1\n",
             "@dataclass(unsafe_hash=True)\nclass C:\n x: int = 1\n",
@@ -147,8 +149,7 @@ def evaluate():
  print("default executed during compilation")
  return 1
 ''' + body + "print(C())\n", encoding="utf-8")
-                native = subprocess.run([str(PYIB), "--jit", str(script)], env=self.environment(),
-                                        capture_output=True, timeout=60)
+                native = run_jit(script, self.environment())
                 self.assertNotEqual(native.returncode, 0)
                 self.assertIn(b"native dataclass:", native.stderr)
                 self.assertIn(b"not supported", native.stderr)
@@ -222,8 +223,7 @@ class C:
 ''' + call + "\n", encoding="utf-8")
                 reference = subprocess.run([sys.executable, str(script)], capture_output=True, timeout=15)
                 self.assertNotEqual(reference.returncode, 0)
-                actual = subprocess.run([str(PYIB), "--jit", str(script)], env=self.environment(),
-                                        capture_output=True, timeout=60)
+                actual = run_jit(script, self.environment())
                 self.assertNotEqual(actual.returncode, 0)
                 self.assertIn(b"__init__", actual.stderr)
 
@@ -235,8 +235,7 @@ class C:
             script.write_text("from dataclasses import dataclass\n@dataclass\nclass C:\n value: int\nprint(C(3).value)\n", encoding="utf-8")
             reference = subprocess.run([sys.executable, str(script)], capture_output=True, timeout=15)
             self.assertNotEqual(reference.returncode, 0)
-            actual = subprocess.run([str(PYIB), "--jit", str(script)], env=self.environment(),
-                                    capture_output=True, timeout=60)
+            actual = run_jit(script, self.environment())
             self.assertNotEqual(actual.returncode, 0)
             self.assertIn(b"class this program can construct", actual.stderr)
 
@@ -260,8 +259,7 @@ print(options.ascii_only, options.max_width, options.height)
 ''', encoding="utf-8")
             expected = subprocess.run([sys.executable, str(script)], capture_output=True, timeout=15)
             self.assertEqual(expected.returncode, 0, expected.stderr)
-            actual = subprocess.run([str(PYIB), "--jit", str(script)], env=self.environment(),
-                                    capture_output=True, timeout=60)
+            actual = run_jit(script, self.environment())
             self.assertEqual((actual.returncode, actual.stdout, actual.stderr),
                              (0, expected.stdout, expected.stderr))
 
@@ -285,8 +283,7 @@ print(left, right, left._cells is right._cells, left.flexible)
 ''', encoding="utf-8")
             expected = subprocess.run([sys.executable, str(script)], capture_output=True, timeout=15)
             self.assertEqual(expected.returncode, 0, expected.stderr)
-            actual = subprocess.run([str(PYIB), "--jit", str(script)], env=self.environment(),
-                                    capture_output=True, timeout=60)
+            actual = run_jit(script, self.environment())
             self.assertEqual((actual.returncode, actual.stdout, actual.stderr),
                              (0, expected.stdout, expected.stderr))
 

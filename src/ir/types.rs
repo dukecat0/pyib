@@ -332,6 +332,11 @@ pub enum Inst {
         name: String,
         args: Vec<ValueId>,
         kwnames: Vec<String>,
+        /// `None` for `super()`, whose lookup starts at the bases of the
+        /// method's own class. `Some(C)` for `C.name(obj, ...)`, an instance
+        /// method called through a class: the lookup starts at `C` itself,
+        /// and `obj` is the first argument rather than this method's `self`.
+        class: Option<String>,
     },
     /// `MAKE_FUNCTION` with the closure flag: the same function value, plus the
     /// cells it captured.
@@ -454,7 +459,9 @@ pub enum Inst {
     /// three times over. Kept as two flat vectors rather than a vector of an
     /// enum so the snapshot codec stays generated. An omitted bound is a
     /// `None` value and is recognised by its runtime tag, so a `None` that
-    /// arrives through a variable is omitted too.
+    /// arrives through a variable is omitted too. A `None` in an integer
+    /// position is `np.newaxis`. An Ellipsis axis is a slice whose three
+    /// parts are one and the same value (no `BUILD_SLICE` makes that shape).
     IndexTuple {
         dst: ValueId,
         container: ValueId,
@@ -618,12 +625,12 @@ pub enum Inst {
     },
     /// Leaving a `with` block: `__exit__(None, None, None)`.
     ///
-    /// pyib's only context manager is a file, and `Path.open()` has already read
-    /// it in full, so there is nothing to release and the call evaluates to
-    /// `False` -- an exception in the body is re-raised. It is an instruction
-    /// rather than the constant it lowers to so the requirement stays checkable:
-    /// codegen refuses a manager it cannot prove is a file, which is what the
-    /// emitter refuses at `BEFORE_WITH`.
+    /// For a file, `Path.open()` has already read it in full, so there is
+    /// nothing to release (a write handle is closed) and the call evaluates to
+    /// `False`. For an instance of a context-manager class codegen calls its
+    /// `__exit__` (DESIGN.md#context-managers-__enter__-and-__exit__). It is an
+    /// instruction rather than a call so the requirement stays checkable:
+    /// codegen refuses a manager that is neither.
     ContextExit {
         dst: ValueId,
         manager: ValueId,
@@ -904,6 +911,9 @@ pub enum Builtin {
     /// and the questions only the type answers -- printing, hashability --
     /// are runtime reads anyway.
     Frozenset,
+    /// `bytes()`, `bytes(n)`, `bytes(ints)`: an immutable byte sequence, the
+    /// list-backed `Tag::Bytes`.
+    Bytes,
     /// `repr(x)`: the same rendering the printer gives a container element,
     /// as a string value instead of a trip to stdout.
     Repr,
@@ -937,6 +947,28 @@ pub enum Builtin {
     /// A generator is the one iterator this program can build, so this is a
     /// builtin row against generator machinery that already works.
     Next,
+    /// `type(v)`: the class value of `v` -- a user class, or one of the
+    /// reserved built-in identities (`ir/builtin_types.rs`).
+    Type,
+    /// `getattr(obj, name[, default])`, `setattr(obj, name, value)` and
+    /// `hasattr(obj, name)` with a name only the run time knows -- a literal
+    /// name lowers to an ordinary attribute access instead (see the `CALL`
+    /// arm in lower.rs).
+    GetAttr,
+    SetAttr,
+    HasAttr,
+    /// `issubclass(cls, base_or_tuple)`.
+    IsSubclass,
+    /// `iter(v)`: here, the elements as a list -- what every consumer of an
+    /// iterator in pyib walks (an instance's `__iter__` is called).
+    Iter,
+    /// `hash(x)`.
+    Hash,
+    /// `slice(stop)` / `slice(start, stop[, step])`: a slice object.
+    Slice,
+    /// `id(x)`: an int that is equal for two values exactly when `is` says
+    /// they are the same object.
+    Id,
 }
 
 impl Builtin {
@@ -968,6 +1000,7 @@ impl Builtin {
             Builtin::Dict => "dict",
             Builtin::Set => "set",
             Builtin::Frozenset => "frozenset",
+            Builtin::Bytes => "bytes",
             Builtin::Repr => "repr",
             Builtin::IsInstance => "isinstance",
             Builtin::Ord => "ord",
@@ -977,6 +1010,15 @@ impl Builtin {
             Builtin::Map => "map",
             Builtin::Input => "input",
             Builtin::Next => "next",
+            Builtin::Type => "type",
+            Builtin::GetAttr => "getattr",
+            Builtin::SetAttr => "setattr",
+            Builtin::HasAttr => "hasattr",
+            Builtin::IsSubclass => "issubclass",
+            Builtin::Iter => "iter",
+            Builtin::Hash => "hash",
+            Builtin::Slice => "slice",
+            Builtin::Id => "id",
         }
     }
 
@@ -1018,6 +1060,7 @@ impl Builtin {
             "dict" => Some(Builtin::Dict),
             "set" => Some(Builtin::Set),
             "frozenset" => Some(Builtin::Frozenset),
+            "bytes" => Some(Builtin::Bytes),
             "repr" => Some(Builtin::Repr),
             "isinstance" => Some(Builtin::IsInstance),
             "ord" => Some(Builtin::Ord),
@@ -1027,6 +1070,15 @@ impl Builtin {
             "map" => Some(Builtin::Map),
             "input" => Some(Builtin::Input),
             "next" => Some(Builtin::Next),
+            "type" => Some(Builtin::Type),
+            "getattr" => Some(Builtin::GetAttr),
+            "setattr" => Some(Builtin::SetAttr),
+            "hasattr" => Some(Builtin::HasAttr),
+            "issubclass" => Some(Builtin::IsSubclass),
+            "iter" => Some(Builtin::Iter),
+            "hash" => Some(Builtin::Hash),
+            "slice" => Some(Builtin::Slice),
+            "id" => Some(Builtin::Id),
             _ => None,
         }
     }

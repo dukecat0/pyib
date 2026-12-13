@@ -98,7 +98,19 @@ double pyib_empty_tuple = -1.0;
  * There is no deletion anywhere in pyib, so no tombstones and no rehash on
  * removal. */
 static int32_t **pyib_dict_key_hashes = NULL;
-static int32_t **pyib_dict_index_slots = NULL;
+static int64_t **pyib_dict_index_slots = NULL;
+
+/* A probe slot carries the entry's hash beside its index: the index in the low
+ * 32 bits, the hash in the high 32, and -1 (index -1) when empty. A probe that
+ * meets another key's entry settles it from the slot it already loaded --
+ * linear probing keeps its neighbours on the same cache line -- instead of
+ * reading `key_hashes[entry]`, a separate array indexed at random. On a dict
+ * bigger than the cache that was a miss per probe on top of the slot's own. */
+static inline int64_t dict_slot(int32_t entry, uint32_t hash) {
+    return (int64_t)(((uint64_t)hash << 32) | (uint32_t)entry);
+}
+static inline int32_t slot_entry(int64_t slot) { return (int32_t)(uint32_t)slot; }
+static inline uint32_t slot_hash(int64_t slot) { return (uint32_t)((uint64_t)slot >> 32); }
 static int32_t *pyib_dict_index_masks = NULL;
 
 /* ------------------------------------------------------------ id tables */
@@ -173,9 +185,8 @@ static int32_t list_take_row(void) {
  * length that publishes them -- a row whose length covered slots nothing had
  * written would be readable, by a collector walking the table if by nothing
  * else, before it held values. */
-double pyib_list_new_reserved(int32_t room) {
+static double list_new_with_capacity(int32_t capacity) {
     int32_t id = list_take_row();
-    int32_t capacity = room > PYIB_INITIAL_LIST_CAPACITY ? room : PYIB_INITIAL_LIST_CAPACITY;
 
     pyib_list_lengths[id] = 0;
     pyib_list_type_ids[id] = -1;
@@ -188,6 +199,23 @@ double pyib_list_new_reserved(int32_t room) {
     pyib_list_value_ptrs[id] = pyib_pool_alloc((size_t)capacity * sizeof(double));
     pyib_list_tag_ptrs[id] = pyib_pool_alloc((size_t)capacity * sizeof(int32_t));
     return pyib_id_pack(id, pyib_list_gens[id]);
+}
+
+double pyib_list_new_reserved(int32_t room) {
+    return list_new_with_capacity(room > PYIB_INITIAL_LIST_CAPACITY ? room : PYIB_INITIAL_LIST_CAPACITY);
+}
+
+/* A row for a tuple literal of `room` elements, with exactly that much room.
+ *
+ * A list literal reserves `PYIB_INITIAL_LIST_CAPACITY` so its first appends
+ * need no growth, but a tuple is never appended to, and the slack was most of
+ * its cost: a pair took 64 + 32 bytes of pool blocks to hold 16 + 8. Code
+ * building small tuples by the million (an autograd graph keeps two per node)
+ * touched three times the memory it used. A capacity of zero marks a free
+ * row, so the smallest is one; anything that does grow such a row goes
+ * through `pyib_list_reserve` like any other. */
+double pyib_tuple_new_reserved(int32_t room) {
+    return list_new_with_capacity(room > 0 ? room : 1);
 }
 
 double pyib_list_new(void) {
@@ -1273,31 +1301,22 @@ double pyib_list_sum(double id_value, int32_t *out_tag) {
      * integer 0, as it does there. */
     int32_t total_tag = PYIB_TAG_INT;
     for (int32_t i = 0; i < length; i++) {
-        /* An array element -- a NumPy scalar like `a[0]` or a row -- adds
-         * through NumPy's `+`, so `sum([a[0], a[1]])` is `np.float64(...)`
-         * and a sum of rows is a row. The payload is a descriptor id, which
-         * the float arm below used to add as a number. Each partial total is
-         * a fresh array nothing else holds, so it is released once replaced;
-         * the elements themselves are borrowed from the list. */
+        /* An ndarray element -- NumPy scalars from `sum(a)` over a 1-D
+         * array, rows from a deeper one -- is added as `+` adds it, left to
+         * right like Python's `sum`, with NumPy's promotion. */
         if (tags[i] == PYIB_TAG_ARRAY || total_tag == PYIB_TAG_ARRAY) {
-            if (tags[i] == PYIB_TAG_BIGINT || total_tag == PYIB_TAG_BIGINT)
-                pyib_trap_math("BigInt mixed-array sum is not supported yet");
-            if (tags[i] != PYIB_TAG_ARRAY && tags[i] != PYIB_TAG_INT && tags[i] != PYIB_TAG_BOOL &&
-                tags[i] != PYIB_TAG_FLOAT)
-                pyib_trap_math("sum: unsupported operand type for + with an array");
-            double previous = total;
-            bool previous_owned = total_tag == PYIB_TAG_ARRAY;
-            total = pyib_numpy_binary(total, total_tag, values[i], tags[i], 0,
-                                      0.0, PYIB_TAG_NONE, 1.0, PYIB_TAG_BOOL);
+            double next = pyib_numpy_binary(total, total_tag, values[i], tags[i], PYIB_OP_ADD,
+                                            0.0, PYIB_TAG_NONE, 1.0, PYIB_TAG_BOOL);
+            if (total_tag == PYIB_TAG_ARRAY) pyib_array_release(total);
+            else if (total_tag == PYIB_TAG_BIGINT) pyib_bigint_release(total);
+            total = next;
             total_tag = PYIB_TAG_ARRAY;
-            if (previous_owned) pyib_array_release(previous);
+            /* `values` may have moved: the array table grew, not the list
+             * table, but re-read both columns to be safe. */
+            values = pyib_list_value_ptrs[id];
+            tags = pyib_list_tag_ptrs[id];
             continue;
         }
-        /* Anything else that is not a number would add its table id: a string,
-         * a list, None. CPython raises TypeError for all of them. */
-        if (tags[i] != PYIB_TAG_INT && tags[i] != PYIB_TAG_BOOL && tags[i] != PYIB_TAG_BIGINT &&
-            tags[i] != PYIB_TAG_FLOAT)
-            pyib_trap_math("sum: unsupported operand type(s) for +");
         bool integer = tags[i] == PYIB_TAG_INT || tags[i] == PYIB_TAG_BOOL || tags[i] == PYIB_TAG_BIGINT;
         if (total_tag != PYIB_TAG_FLOAT && integer) {
             if (total_tag != PYIB_TAG_BIGINT && tags[i] != PYIB_TAG_BIGINT &&
@@ -1356,6 +1375,32 @@ double pyib_list_min_max(double id_value, bool want_max, int32_t *out_tag) {
     }
     *out_tag = best_tag;
     return best;
+}
+
+/* `min(xs, key=f)` / `max(xs, key=f)`: `keys` is `f` mapped over `items`.
+ * The element whose key is strictly best wins, so the first of several equal
+ * keys does, as in CPython. An empty `items` sets `*out_tag` to -1, which the
+ * caller raises as ValueError. */
+double pyib_list_min_max_by(double items_id, double keys_id, bool want_max, int32_t *out_tag) {
+    int32_t items = pyib_list_index(items_id);
+    int32_t keys = pyib_list_index(keys_id);
+    int32_t length = pyib_list_lengths[items];
+    if (length <= 0) {
+        *out_tag = -1;
+        return 0.0;
+    }
+    if (pyib_list_lengths[keys] != length) {
+        pyib_trap_math("min()/max(): key count does not match element count");
+    }
+    const double *key_values = pyib_list_value_ptrs[keys];
+    const int32_t *key_tags = pyib_list_tag_ptrs[keys];
+    int32_t best = 0;
+    for (int32_t i = 1; i < length; i++) {
+        int32_t order = pyib_value_cmp(key_values[i], key_tags[i], key_values[best], key_tags[best]);
+        if (want_max ? order > 0 : order < 0) best = i;
+    }
+    *out_tag = pyib_list_tag_ptrs[items][best];
+    return pyib_list_value_ptrs[items][best];
 }
 
 /* `min(a, b)` / `max(a, b)`: the two-argument form. The winning element's tag
@@ -1427,11 +1472,18 @@ void pyib_list_extend(double list, double source) {
  * tags the result -- list or tuple follows the left operand, which is what
  * makes `[1] + (2,)`-shaped mistakes the emitter's business rather than ours.
  * One reservation covers both inputs; neither input's buffer is touched. */
+/* `xs *= n`: the list repeated in place, empty for n <= 0. */
+double pyib_list_imul(double list, double count) {
+    double repeated = pyib_list_repeat(list, (int32_t)fmax(count, 0));
+    pyib_list_lengths[pyib_list_index(list)] = 0;
+    pyib_list_extend(list, repeated);
+    return list;
+}
+
 double pyib_list_iadd(double a, double b, int32_t tag) {
-    if (tag != PYIB_TAG_LIST && tag != PYIB_TAG_TUPLE) {
-        fprintf(stderr, "pyib: list += iterable: this iterable type is not supported\n");
-        exit(1);
-    }
+    /* A list subclass instance, a str, a set, a dict or a range: their
+     * elements as a list (`pyib_iterable_to_list` traps on the rest). */
+    if (tag != PYIB_TAG_LIST && tag != PYIB_TAG_TUPLE) b = pyib_iterable_to_list(b, tag);
     pyib_list_extend(a, b);
     return a;
 }
@@ -1546,7 +1598,7 @@ __attribute__((noinline)) static int32_t dict_fresh_row(void) {
         pyib_dict_lengths = realloc(pyib_dict_lengths, (size_t)capacity * sizeof(int32_t));
         pyib_dict_capacities = realloc(pyib_dict_capacities, (size_t)capacity * sizeof(int32_t));
         pyib_dict_key_hashes = realloc(pyib_dict_key_hashes, (size_t)capacity * sizeof(int32_t *));
-        pyib_dict_index_slots = realloc(pyib_dict_index_slots, (size_t)capacity * sizeof(int32_t *));
+        pyib_dict_index_slots = realloc(pyib_dict_index_slots, (size_t)capacity * sizeof(int64_t *));
         pyib_dict_index_masks = realloc(pyib_dict_index_masks, (size_t)capacity * sizeof(int32_t));
         pyib_dict_gens = realloc(pyib_dict_gens, (size_t)capacity * sizeof(uint32_t));
         pyib_dict_table_capacity = capacity;
@@ -1584,7 +1636,7 @@ double pyib_dict_new(void) {
 
     /* Allocated here rather than lazily, so "length > 0 implies a probe table"
      * holds from the moment the id exists and no caller has to check. */
-    int32_t *slots = pyib_pool_alloc(PYIB_INITIAL_DICT_SLOTS * sizeof(int32_t));
+    int64_t *slots = pyib_pool_alloc(PYIB_INITIAL_DICT_SLOTS * sizeof(int64_t));
     for (int32_t i = 0; i < PYIB_INITIAL_DICT_SLOTS; i++) {
         slots[i] = -1;
     }
@@ -1605,10 +1657,10 @@ static void dict_rebuild_index(int32_t id, int32_t entries) {
     /* A fresh block rather than a grow: every slot is overwritten with -1 below,
      * so carrying the old contents across would be copying bytes on their way to
      * being discarded. */
-    int32_t *old = pyib_dict_index_slots[id];
+    int64_t *old = pyib_dict_index_slots[id];
     int32_t old_count = old == NULL ? 0 : pyib_dict_index_masks[id] + 1;
-    int32_t *slots = pyib_pool_alloc((size_t)slot_count * sizeof(int32_t));
-    pyib_pool_free(old, (size_t)old_count * sizeof(int32_t));
+    int64_t *slots = pyib_pool_alloc((size_t)slot_count * sizeof(int64_t));
+    pyib_pool_free(old, (size_t)old_count * sizeof(int64_t));
     for (int32_t i = 0; i < slot_count; i++) {
         slots[i] = -1;
     }
@@ -1618,10 +1670,10 @@ static void dict_rebuild_index(int32_t id, int32_t entries) {
     int32_t length = pyib_dict_lengths[id];
     for (int32_t entry = 0; entry < length; entry++) {
         uint32_t probe = (uint32_t)hashes[entry] & mask;
-        while (slots[probe] >= 0) {
+        while (slot_entry(slots[probe]) >= 0) {
             probe = (probe + 1) & mask;
         }
-        slots[probe] = entry;
+        slots[probe] = dict_slot(entry, (uint32_t)hashes[entry]);
     }
 
     pyib_dict_index_slots[id] = slots;
@@ -1636,13 +1688,13 @@ static void dict_index_insert(int32_t id, int32_t entry, uint32_t hash) {
         dict_rebuild_index(id, entry + 1);
         return;
     }
-    int32_t *slots = pyib_dict_index_slots[id];
+    int64_t *slots = pyib_dict_index_slots[id];
     uint32_t mask = (uint32_t)pyib_dict_index_masks[id];
     uint32_t probe = hash & mask;
-    while (slots[probe] >= 0) {
+    while (slot_entry(slots[probe]) >= 0) {
         probe = (probe + 1) & mask;
     }
-    slots[probe] = entry;
+    slots[probe] = dict_slot(entry, hash);
 }
 
 /* `pyib_dict_find` once the hash is already in hand, so storing does not hash
@@ -1652,15 +1704,15 @@ static int32_t dict_find_hashed(int32_t id, double key, int32_t key_tag, uint32_
     if (length <= 0) {
         return -1;
     }
-    const int32_t *slots = pyib_dict_index_slots[id];
-    const int32_t *hashes = pyib_dict_key_hashes[id];
+    const int64_t *slots = pyib_dict_index_slots[id];
     const double *keys = pyib_dict_key_values[id];
     const int32_t *key_tags = pyib_dict_key_tags[id];
     uint32_t mask = (uint32_t)pyib_dict_index_masks[id];
 
     uint32_t probe = hash & mask;
     for (;;) {
-        int32_t entry = slots[probe];
+        int64_t slot = slots[probe];
+        int32_t entry = slot_entry(slot);
         if (entry < 0) {
             return -1;
         }
@@ -1674,7 +1726,7 @@ static int32_t dict_find_hashed(int32_t id, double key, int32_t key_tag, uint32_
          * lookup: `pyib_deep_equal` was 16% of `benchmark_dict`. The call
          * remains for the case only it can answer -- two strings with the same
          * text under different ids. */
-        if ((uint32_t)hashes[entry] == hash
+        if (slot_hash(slot) == hash
             && (pyib_same_value(keys[entry], key_tags[entry], key, key_tag)
                 || pyib_deep_equal(keys[entry], key_tags[entry], key, key_tag))) {
             return entry;
@@ -1825,6 +1877,26 @@ void pyib_dict_remove_at(double id_value, int32_t index) {
     dict_rebuild_index(id, length - 1);
 }
 
+/* `dict.fromkeys(items, value)`: every key mapped to the same value, later
+ * duplicates keeping the first position. `items` is a list. */
+double pyib_dict_fromkeys(double items, double value, int32_t tag) {
+    double out = pyib_dict_new();
+    int32_t row = pyib_list_index(items);
+    int32_t count = pyib_list_lengths[row];
+    for (int32_t i = 0; i < count; i++) {
+        row = pyib_list_index(items);
+        pyib_dict_store(out, pyib_list_value_ptrs[row][i], pyib_list_tag_ptrs[row][i], value, tag);
+    }
+    return out;
+}
+
+/* `d.clear()`: no entries, and an index that knows it. */
+void pyib_dict_clear(double id_value) {
+    int32_t id = pyib_dict_index(id_value);
+    pyib_dict_lengths[id] = 0;
+    dict_rebuild_index(id, 0);
+}
+
 /* `.keys()` / `.values()` as a fresh list, in insertion order -- which is what
  * the entry columns are, so this is a straight walk of 0..length. */
 double pyib_dict_keys_or_values(double id_value, bool want_keys) {
@@ -1879,7 +1951,7 @@ void pyib_dict_release(double packed) {
     pyib_pool_free(pyib_dict_values[id], capacity * sizeof(double));
     pyib_pool_free(pyib_dict_value_tags[id], capacity * sizeof(int32_t));
     pyib_pool_free(pyib_dict_key_hashes[id], capacity * sizeof(int32_t));
-    pyib_pool_free(pyib_dict_index_slots[id], slots * sizeof(int32_t));
+    pyib_pool_free(pyib_dict_index_slots[id], slots * sizeof(int64_t));
     pyib_dict_key_values[id] = NULL;
     pyib_dict_key_tags[id] = NULL;
     pyib_dict_values[id] = NULL;
@@ -1891,6 +1963,7 @@ void pyib_dict_release(double packed) {
     /* Bump the generation before the row is reachable again -- see
      * pyib_list_release and pyib_id.h. */
     pyib_dict_gens[id] = (uint32_t)((pyib_dict_gens[id] + 1) & PYIB_ID_GEN_MASK);
+    pyib_collections_forget(id);
     pyib_dict_lengths[id] = pyib_dict_free_head;
     pyib_dict_free_head = id;
 }
@@ -1907,7 +1980,7 @@ void pyib_dict_free_all(void) {
         pyib_pool_free(pyib_dict_values[id], capacity * sizeof(double));
         pyib_pool_free(pyib_dict_value_tags[id], capacity * sizeof(int32_t));
         pyib_pool_free(pyib_dict_key_hashes[id], capacity * sizeof(int32_t));
-        pyib_pool_free(pyib_dict_index_slots[id], slots * sizeof(int32_t));
+        pyib_pool_free(pyib_dict_index_slots[id], slots * sizeof(int64_t));
     }
     free(pyib_dict_key_values);
     free(pyib_dict_key_tags);
@@ -1932,6 +2005,22 @@ void pyib_dict_free_all(void) {
     pyib_dict_index_masks = NULL;
     pyib_next_dict_id = 0;
     pyib_dict_table_capacity = 0;
+}
+
+/* --------------------------------------------------------------- slices */
+
+/* A slice object, `TAG_SLICE`: a list row holding start, stop and step, so it
+ * is stored, collected and walked as a tuple is. Slices written in a
+ * subscript never become one -- their parts go straight to the indexer -- so a
+ * value exists only where Python hands one over: `obj[a:b]` reaching a class's
+ * `__getitem__`. */
+double pyib_slice_new(double start, int32_t start_tag, double stop, int32_t stop_tag,
+                      double step, int32_t step_tag) {
+    double id = pyib_list_new_reserved(3);
+    pyib_list_append(id, start, start_tag);
+    pyib_list_append(id, stop, stop_tag);
+    pyib_list_append(id, step, step_tag);
+    return id;
 }
 
 /* --------------------------------------------------------------- ranges */
@@ -2405,6 +2494,13 @@ static int32_t slots_take_row(void) {
     return slots_fresh_row();
 }
 
+/* The one block holding a row's `count` values and, after them, its tags. A
+ * row with no slots has no block, and the pool takes a size of zero as nothing
+ * to free. */
+static size_t slots_block_bytes(int32_t count) {
+    return count > 0 ? (size_t)count * (sizeof(double) + sizeof(int32_t)) : 0;
+}
+
 double pyib_slots_new(int32_t count) {
     int32_t id = slots_take_row();
     double packed = pyib_id_pack(id, pyib_slot_gens[id]);
@@ -2418,8 +2514,12 @@ double pyib_slots_new(int32_t count) {
         return packed;
     }
 
-    pyib_slot_values[id] = pyib_pool_alloc((size_t)count * sizeof(double));
-    int32_t *tags = pyib_pool_alloc((size_t)count * sizeof(int32_t));
+    /* One block, the values and then the tags, so an attribute read finds its
+     * payload and its tag on the same cache line rather than on two. An object
+     * graph is read node by node, so that line is usually cold. */
+    double *values = pyib_pool_alloc(slots_block_bytes(count));
+    pyib_slot_values[id] = values;
+    int32_t *tags = (int32_t *)(values + count);
     /* Unset rather than zero: a slot exists from construction, so "has a slot"
      * is not "has a value", and reading one before `__init__` assigns it has to
      * stay the trap it was when the miss was a failed dict probe. */
@@ -2441,8 +2541,7 @@ void pyib_slots_release(double packed) {
     if (count < 0) {
         return;
     }
-    pyib_pool_free(pyib_slot_values[id], (size_t)count * sizeof(double));
-    pyib_pool_free(pyib_slot_tags[id], (size_t)count * sizeof(int32_t));
+    pyib_pool_free(pyib_slot_values[id], slots_block_bytes(count));
     pyib_slot_values[id] = NULL;
     pyib_slot_tags[id] = NULL;
     /* Bump the generation before the row is reachable again -- see
@@ -2460,8 +2559,7 @@ void pyib_slots_free_all(void) {
         if (count < 0) {
             continue;
         }
-        pyib_pool_free(pyib_slot_values[id], (size_t)count * sizeof(double));
-        pyib_pool_free(pyib_slot_tags[id], (size_t)count * sizeof(int32_t));
+        pyib_pool_free(pyib_slot_values[id], slots_block_bytes(count));
     }
     free(pyib_slot_values);
     free(pyib_slot_tags);

@@ -456,10 +456,20 @@ int32_t pyib_str_char_count(double id) {
  *
  * `index` counts characters and has already been bounds-checked by the caller
  * against `pyib_str_char_count`. For a string that is all single-byte the offset
- * is the index; otherwise the bytes are walked, which makes indexing a non-ASCII
- * string O(i) and iterating one O(n^2). Sequential access could be cached, but
- * a non-ASCII string long enough for that to matter is not a shape this
- * compiler is aimed at. */
+ * is the index. Otherwise the bytes are walked -- from the last position this
+ * thread looked up in the same string when that is not past `index`, so `for c
+ * in s` and `s[i]` in a counting loop are linear rather than O(n^2). A BPE
+ * tokenizer decoding 200 KB of text spent 19 s here before the cursor, 0.02 s
+ * after. The cursor is keyed by the packed id, whose generation changes when a
+ * row is recycled, and by the buffer, so a stale entry is never trusted. It is
+ * plain static rather than `_Thread_local`: the JIT's linker cannot resolve a
+ * TLS relocation in the runtime archive, and string tables are not shared
+ * across native threads anyway. */
+static double cursor_subject = -1.0;
+static const char *cursor_bytes;
+static int32_t cursor_index;
+static int32_t cursor_offset;
+
 double pyib_str_char_at(double subject, int32_t index) {
     int32_t id = pyib_str_index(subject);
     const char *bytes = pyib_string_ptrs[id];
@@ -470,13 +480,22 @@ double pyib_str_char_at(double subject, int32_t index) {
     }
 
     int32_t offset = 0;
-    for (int32_t seen = 0; seen < index && offset < length;) {
+    int32_t seen = 0;
+    if (cursor_subject == subject && cursor_bytes == bytes && cursor_index <= index) {
+        offset = cursor_offset;
+        seen = cursor_index;
+    }
+    for (; seen < index && offset < length;) {
         offset++;
         while (offset < length && ((unsigned char)bytes[offset] & 0xC0) == 0x80) {
             offset++;
         }
         seen++;
     }
+    cursor_subject = subject;
+    cursor_bytes = bytes;
+    cursor_index = index;
+    cursor_offset = offset;
     int32_t width = 1;
     while (offset + width < length && ((unsigned char)bytes[offset + width] & 0xC0) == 0x80) {
         width++;
@@ -1753,6 +1772,26 @@ double pyib_str_isdecimal(double s) { return classify_string(s, IS_DECIMAL); }
 double pyib_str_isdigit(double s) { return classify_string(s, IS_DIGIT); }
 double pyib_str_isnumeric(double s) { return classify_string(s, IS_NUMERIC); }
 double pyib_str_isalnum(double s) { return classify_string(s, IS_ALNUM); }
+
+/* One code point, for `re`: 0 is `\w` (alnum or `_`, CPython's
+ * SRE_UNI_IS_WORD), 1 is `\d` (a decimal digit), 2 is `\s`. */
+bool pyib_cp_is(uint32_t cp, int32_t which) {
+    switch (which) {
+        case 0: return cp == '_' || class_holds(cp, IS_ALNUM);
+        case 1: return PYIB_DECIMAL(cp);
+        default: return PYIB_SPACE(cp);
+    }
+}
+
+/* The simple (one code point) lower or upper case of `cp`, for `re`'s
+ * IGNORECASE: a character whose full mapping expands keeps itself. */
+uint32_t pyib_cp_simple_case(uint32_t cp, bool upper) {
+    char buffer[16];
+    int32_t bytes = map_case(buffer, cp, upper ? CASE_UPPER : CASE_LOWER);
+    uint32_t out;
+    if (utf8_decode(buffer, bytes, 0, &out) != bytes) return cp;
+    return out;
+}
 double pyib_str_isspace(double s) { return classify_string(s, IS_SPACE); }
 double pyib_str_islower(double s) { return classify_string(s, IS_LOWER); }
 double pyib_str_isupper(double s) { return classify_string(s, IS_UPPER); }
@@ -2709,13 +2748,11 @@ double pyib_str_of(double value, int32_t tag) {
     case PYIB_TAG_CLASS:
         return pyib_repr_of(value, tag);
 
-    /* The printer's types: each payload is a row id, which the number arm
-     * below rendered as a number -- `str(v)` on an untyped array printed
-     * `4294967300.0`. */
+    case PYIB_TAG_BYTES:
     case PYIB_TAG_ARRAY:
     case PYIB_TAG_COMPLEX:
-    case PYIB_TAG_BYTES:
-        return pyib_printed_str_of(value, tag);
+    case PYIB_TAG_NUMPY_DTYPE:
+        return pyib_print_text_of(value, tag);
 
     /* Numbers, and anything without a rendering of its own. */
     default:

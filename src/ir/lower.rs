@@ -233,6 +233,13 @@ enum Callee {
     /// value stack beneath the arguments, which is where the emitter leaves it
     /// too. `ValueError("x")` reaches its `CALL` this way.
     ExcClassValue,
+    /// The builtin `object`, loaded only as the receiver of the
+    /// `__setattr__` named next; a placeholder value sits on the stack for
+    /// it. Any other use of `object` is still refused at its load.
+    ObjectType,
+    /// `object.__setattr__(obj, name, value)`: the raw store, which runs no
+    /// class's `__setattr__`. The three arguments are ordinary values.
+    ObjectSetattr,
     /// `assert x, "why"`. `LOAD_ASSERTION_ERROR` pushes the class with no
     /// `PUSH_NULL`, and CPython passes the message in the self slot, so the
     /// `CALL` that follows has an argument count of 0 with the message still on
@@ -320,6 +327,9 @@ struct PendingGenexp {
     value: ValueId,
     /// The unit the generator's body lives in.
     func: String,
+    /// The cell tuple of a genexp that closes over its scope: passed as the
+    /// body's `.closure` parameter, after the iterable.
+    cells: Option<ValueId>,
 }
 
 /// `xs[a:b:c]`'s three operands, as values rather than as a slice object.
@@ -369,6 +379,11 @@ struct Lowering<'a> {
     /// that goes anywhere *other* than straight into a subscript is refused
     /// rather than silently read as a number.
     pending_slice: Option<(ValueId, PendingSlice)>,
+    /// The instruction just lowered left a class *callee* (`C` in `C(...)`
+    /// or `C.m(...)`). Only then does an attribute load that follows read the
+    /// class as its receiver; a class callee further back belongs to an
+    /// enclosing call (`Ex(D.norm(t))`).
+    fresh_class_callee: bool,
     /// Every `BUILD_SLICE` placeholder in this block, so a `BUILD_TUPLE` of
     /// them -- the `w[:, a:b]` shape, where the slices are built one after
     /// another and only then joined -- can recover each one's parts.
@@ -377,6 +392,13 @@ struct Lowering<'a> {
     /// in its place: the `items`/`slices` of the `IndexTuple` the subscript
     /// after it becomes. Any other consumer of the placeholder is refused.
     index_tuples: HashMap<ValueId, (Vec<ValueId>, Vec<bool>)>,
+    /// Values that are the `...` constant (the bridge tags it; it loads as the
+    /// string `"Ellipsis"`, which is what printing it shows). In an index
+    /// tuple each becomes an Ellipsis axis -- see `Inst::IndexTuple`.
+    ellipsis_values: std::collections::HashSet<ValueId>,
+    /// A folded tuple constant holding `...` (`x[..., None]` is one
+    /// `LOAD_CONST`), by its value: the elements, for the subscript to expand.
+    ellipsis_tuples: HashMap<ValueId, Vec<Const>>,
     /// Names this unit made a *cell* for, with `MAKE_CELL`.
     ///
     /// A cell is a one-element list living in the ordinary local slot of that
@@ -415,6 +437,12 @@ struct Lowering<'a> {
 const CLOSURE_LOCAL: &str = ".closure";
 
 impl<'a> Lowering<'a> {
+    /// Whether this unit receives its closure as the `.closure` parameter
+    /// (a genexp closing over its scope; see `convert_code` in the bridge).
+    fn closure_is_parameter(&self) -> bool {
+        self.unit.is_generator && self.unit.varnames.iter().any(|name| name == CLOSURE_LOCAL)
+    }
+
     /// The cell a `LOAD_DEREF`/`STORE_DEREF` of `name` reads through.
     ///
     /// Two cases and one rule: a name this unit made a cell for lives in its
@@ -446,10 +474,13 @@ impl<'a> Lowering<'a> {
         let local = self.func.local(CLOSURE_LOCAL);
         let closure = self.func.new_value();
         self.func.block_mut(block).insts.push(Inst::LoadLocal { dst: closure, local });
+        // A genexp's closure is its parameter: the bare cell tuple, with no
+        // function index in front.
+        let offset = if self.closure_is_parameter() { 0 } else { 1 };
         let index = self.func.new_value();
         self.func.block_mut(block).insts.push(Inst::Const {
             dst: index,
-            value: Const::Int(slot as i64 + 1),
+            value: Const::Int(slot as i64 + offset),
         });
         let cell = self.func.new_value();
         self.func.block_mut(block).insts.push(Inst::Subscript {
@@ -474,6 +505,7 @@ impl<'a> Lowering<'a> {
 
     /// Record a pending callee, at its height above the current value stack.
     fn push_callee(&mut self, callee: Callee) {
+        self.fresh_class_callee = matches!(callee, Callee::Class(_));
         self.callees.push(PendingCallee {
             callee,
             value_height: self.stack.len(),
@@ -663,8 +695,16 @@ fn lower_module_member(
     // `print(os.getenv("HOME"))` refused for an indirect call it does not have.
     // A member that is only a *value* leaves the marker alone -- the call it
     // heads is genuinely indirect, and that is what the refusal is for.
+    //
+    // Only for a plain attribute load. A method-form load (`LOAD_METHOD`, or
+    // `LOAD_ATTR` with bit 0 set) supplies its own NULL slot, so a marker
+    // under it belongs to an enclosing call: `nn.ReLU()(x)` is
+    // `PUSH_NULL; LOAD nn; LOAD_METHOD ReLU; CALL 0; LOAD x; CALL 1`, and
+    // taking the marker there left the outer call without its callee.
+    let method_form = instruction.opname == "LOAD_METHOD"
+        || instruction.arg.is_some_and(|arg| arg & 1 == 1);
     let take_marker = |lowering: &mut Lowering<'_>| {
-        if lowering.last_callee() == Some(&Callee::Unresolved) {
+        if !method_form && lowering.last_callee() == Some(&Callee::Unresolved) {
             lowering.callees.pop();
         }
     };
@@ -885,6 +925,7 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "RETURN_GENERATOR"
             | "BEFORE_WITH"
             | "WITH_EXCEPT_START"
+            | "WITH_EXCEPT_EXIT"
             | "PUSH_EXC_INFO"
             | "POP_EXCEPT"
             | "CHECK_EXC_MATCH"
@@ -924,7 +965,10 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "BINARY_SUBSCR"
             | "BUILD_SLICE"
             | "CALL_FUNCTION_EX"
+            | "DICT_MERGE"
+            | "DICT_UPDATE"
             | "STORE_SUBSCR"
+            | "DELETE_SUBSCR"
             | "BUILD_CONST_KEY_MAP"
             | "LOAD_BUILD_CLASS"
             | "IS_OP"
@@ -1292,7 +1336,11 @@ pub fn lower_unit(
             Some(_) => {}
             slot @ None => *slot = Some(entry.depth),
         }
-        entry_callees[index] = Some(Vec::new());
+        // Left for the first edge in: a raise inside `with` hands its
+        // handler the pending `ContextExit` beneath the manager
+        // (`lower_raise`). A handler only ever entered by unwinding starts
+        // with none, which `lower_block`'s fallback supplies.
+        let _ = index;
     }
     let mut lowering = Lowering {
         unit,
@@ -1306,8 +1354,11 @@ pub fn lower_unit(
         entry_callees,
         pending_kwnames: None,
         pending_slice: None,
+        fresh_class_callee: false,
         slice_parts: HashMap::new(),
         index_tuples: HashMap::new(),
+        ellipsis_values: std::collections::HashSet::new(),
+        ellipsis_tuples: HashMap::new(),
         cells: HashSet::new(),
         pending_genexp: Vec::new(),
         iter_values: BTreeSet::new(),
@@ -1373,6 +1424,15 @@ pub fn lower_unit(
             &offset_to_block,
             runs.get(index + 1),
         )?;
+    }
+
+    // A closing genexp's value is a placeholder until its call builds it; one
+    // that is stored or passed instead of called would hand out `None`.
+    if lowering.pending_genexp.iter().any(|pending| pending.cells.is_some()) {
+        return Err(lowering.refuse(
+            None,
+            "a generator expression that closes over its scope must be iterated where it is made",
+        ));
     }
 
     Ok(lowering.func)
@@ -1442,6 +1502,17 @@ fn set_handler(
         ));
     };
     let args = stack[..k].to_vec();
+    // The calls pending beneath the handler's depth go to the handler with
+    // the values (`lower_raise` does the same for an explicit raise).
+    let inherited: Vec<PendingCallee> =
+        lowering.callees.iter().filter(|callee| callee.value_height < k).cloned().collect();
+    match &lowering.entry_callees[target.0 as usize] {
+        Some(existing) if existing != &inherited => {
+            return Err(lowering.refuse(at, "a handler is entered with two different pending calls"));
+        }
+        Some(_) => {}
+        None => lowering.entry_callees[target.0 as usize] = Some(inherited),
+    }
     match &lowering.func.block(block).handler {
         Some(existing) if existing.args != args => {
             Err(lowering.refuse(at, "the values this block hands its handler change mid-block"))
@@ -1674,7 +1745,14 @@ fn lower_raise(
         ));
     };
     let args = lowering.stack[..k].to_vec();
-    lowering.edge(target, &args, Some(instruction))?;
+    // The handler inherits the calls pending beneath its depth -- a `with`
+    // block's `ContextExit` -- and none of those above it, which unwinding
+    // abandons along with their values.
+    let pending = lowering.callees.clone();
+    lowering.callees.retain(|callee| callee.value_height < k);
+    let result = lowering.edge(target, &args, Some(instruction));
+    lowering.callees = pending;
+    result?;
     lowering.func.block_mut(block).term = Terminator::Jump { target, args };
     Ok(())
 }
@@ -2010,8 +2088,12 @@ fn lower_for_iter(
     // carry their own copy of the stack, and by then the iterator rides block
     // parameters rather than anyone's definition.
     let iter = match lowering.stack.last() {
+        // A delegation's sub-iterator always comes from the
+        // `GET_YIELD_FROM_ITER` before it; the edge's last value is the sent
+        // one, so the predecessor check would wrongly iterate *that*.
         Some(&found)
-            if lowering.iter_values.contains(&found)
+            if delegating
+                || lowering.iter_values.contains(&found)
                 || predecessor_ends_with_get_iter(lowering, block) =>
         {
             found
@@ -2168,6 +2250,11 @@ fn const_from(instruction: &PyInstruction) -> Option<Const> {
         JsonValue::Object(_) if crate::numeric::bigint_decimal(&instruction.argval).is_some() => {
             crate::numeric::bigint_decimal(&instruction.argval).map(|decimal| Const::BigInt(decimal.to_owned()))
         }
+        // `...`, tagged by the bridge. It loads as the text CPython prints for
+        // it; the lowering also remembers which values it is, for indexing.
+        JsonValue::Object(map) if map.len() == 1 && map.contains_key("__pyib_ellipsis__") => {
+            Some(Const::Str("Ellipsis".to_owned()))
+        }
         JsonValue::Object(map) if map.len() == 1 => match map.get("__pyib_complex__") {
             Some(JsonValue::Array(parts)) if parts.len() == 2 => {
                 let (re, im) = match (parts[0].as_f64(), parts[1].as_f64()) {
@@ -2201,6 +2288,32 @@ fn lower_const(
     instruction: &PyInstruction,
     block: super::types::BlockId,
 ) -> Result<ValueId, LowerError> {
+    // `b"..."`: its byte values, built into a bytes object the way
+    // `bytes([...])` builds one (the bridge tags it; see `normalize`).
+    if let Some(JsonValue::Array(octets)) = instruction.argval.get("__pyib_bytes__") {
+        let mut items = Vec::with_capacity(octets.len());
+        for octet in octets {
+            let Some(octet) = octet.as_i64() else {
+                return Err(lowering.refuse(Some(instruction), "malformed bytes constant"));
+            };
+            let item = lowering.func.new_value();
+            lowering.func.block_mut(block).insts.push(Inst::Const { dst: item, value: Const::Int(octet) });
+            items.push(item);
+        }
+        let list = lowering.func.new_value();
+        lowering.func.block_mut(block).insts.push(Inst::BuildSeq { dst: list, items, tuple: false });
+        let dst = lowering.func.new_value();
+        lowering.func.block_mut(block).insts.push(Inst::CallBuiltin {
+            dst,
+            builtin: Builtin::Bytes,
+            args: vec![list],
+            key: None,
+            reverse: None,
+            sep: None,
+            end: None,
+        });
+        return Ok(dst);
+    }
     crate::numeric::validate_json_constants(&instruction.argval)
         .map_err(|message| lowering.refuse(Some(instruction), message))?;
     let Some(value) = const_from(instruction) else {
@@ -2216,6 +2329,24 @@ fn lower_const(
         return Err(lowering.refuse(Some(instruction), what));
     };
     let dst = lowering.func.new_value();
+    let is_ellipsis = |value: &JsonValue| {
+        value.as_object().is_some_and(|map| map.len() == 1 && map.contains_key("__pyib_ellipsis__"))
+    };
+    if is_ellipsis(&instruction.argval) {
+        lowering.ellipsis_values.insert(dst);
+    } else if let (JsonValue::Array(items), Const::Tuple(elements)) = (&instruction.argval, &value) {
+        if items.iter().any(is_ellipsis) {
+            let marked = items
+                .iter()
+                .zip(elements)
+                .map(|(item, element)| match is_ellipsis(item) {
+                    true => Const::Str(ELLIPSIS_MARK.to_owned()),
+                    false => element.clone(),
+                })
+                .collect();
+            lowering.ellipsis_tuples.insert(dst, marked);
+        }
+    }
     lowering
         .func
         .block_mut(block)
@@ -2224,11 +2355,132 @@ fn lower_const(
     Ok(dst)
 }
 
+/// Stands for `...` among `ellipsis_tuples`' elements; not spellable as a
+/// Python string constant the bridge would send.
+const ELLIPSIS_MARK: &str = "\u{0}pyib-ellipsis";
+
+/// The argrepr the bytecode bridge gives a LOAD_FAST that was LOAD_FAST_CHECK
+/// (`UNBOUND_CHECK` in `python_bytecode.py`).
+pub const UNBOUND_CHECK: &str = "$unbound-check";
+/// `CheckBound` on a local rather than a class binding: the name after this
+/// prefix is the local's, and the check raises UnboundLocalError.
+pub const UNBOUND_LOCAL_PREFIX: &str = "$local:";
+
+/// The constant `del x` stores into a local: codegen gives it TAG_UNSET, which
+/// is what a checked read (`CheckBound` on `$local:x`) raises on. A string
+/// marker for the same reason as `ELLIPSIS_MARK`: no program text can spell it,
+/// and it needs no new constant kind in the IR or its snapshot schema.
+pub const UNSET_MARK: &str = "\u{0}pyib-unset";
+
+/// The message of the UnboundLocalError a read of local `name` raises.
+pub fn unbound_local_message(name: &str) -> String {
+    format!("cannot access local variable '{name}' where it is not associated with a value")
+}
+
+/// Mark each `LOAD_FAST` that some path reaches without assigning the local,
+/// as CPython's compiler does when it emits `LOAD_FAST_CHECK`.
+///
+/// For the source frontend, whose units have no CPython to decide this. The
+/// same forward "definitely assigned" analysis over the instruction stream:
+/// the parameters are assigned on entry, `STORE_FAST` assigns, `DELETE_FAST`
+/// and `LOAD_FAST_AND_CLEAR` unassign, paths meet by intersection, and a
+/// handler is entered with the state before any instruction its range covers.
+/// Erring towards a check is safe -- a check on a local that is in fact
+/// assigned never fires -- so the only requirement is that no read that can
+/// miss goes unmarked.
+pub fn mark_unbound_checks(unit: &mut CodeUnit) {
+    if unit.is_module_body || is_class_body(unit) || unit.instructions.is_empty() {
+        return;
+    }
+    let fast = |opname: &str| matches!(opname, "LOAD_FAST" | "STORE_FAST" | "DELETE_FAST" | "LOAD_FAST_AND_CLEAR");
+    let mut slots: HashMap<String, usize> = HashMap::new();
+    for name in unit.varnames.iter().map(String::as_str).chain(
+        unit.instructions.iter().filter(|i| fast(&i.opname)).filter_map(|i| i.argval.as_str()),
+    ) {
+        let next = slots.len();
+        slots.entry(name.to_owned()).or_insert(next);
+    }
+    let words = slots.len().div_ceil(64).max(1);
+    let set = |bits: &mut [u64], slot: usize, on: bool| {
+        if on { bits[slot / 64] |= 1 << (slot % 64) } else { bits[slot / 64] &= !(1 << (slot % 64)) }
+    };
+    let mut entry = vec![0u64; words];
+    let params = unit.varnames.iter().take(unit.arg_count).map(String::as_str)
+        .chain(unit.vararg_name.as_deref())
+        .chain(unit.kwarg_name.as_deref());
+    for name in params {
+        if let Some(&slot) = slots.get(name) {
+            set(&mut entry, slot, true);
+        }
+    }
+    let index_of: HashMap<usize, usize> =
+        unit.instructions.iter().enumerate().map(|(index, i)| (i.offset, index)).collect();
+    let count = unit.instructions.len();
+    let mut states: Vec<Option<Vec<u64>>> = vec![None; count];
+    let mut work = vec![0usize];
+    states[0] = Some(entry);
+    let meet = |states: &mut Vec<Option<Vec<u64>>>, work: &mut Vec<usize>, at: usize, bits: &[u64]| {
+        match &mut states[at] {
+            None => {
+                states[at] = Some(bits.to_vec());
+                work.push(at);
+            }
+            Some(old) => {
+                let mut changed = false;
+                for (word, incoming) in old.iter_mut().zip(bits) {
+                    let next = *word & incoming;
+                    changed |= next != *word;
+                    *word = next;
+                }
+                if changed {
+                    work.push(at);
+                }
+            }
+        }
+    };
+    while let Some(index) = work.pop() {
+        let instruction = &unit.instructions[index];
+        let mut bits = states[index].clone().unwrap_or_default();
+        if let Some(handler) = covering_entry(&unit.exception_table, instruction.offset)
+            .and_then(|entry| index_of.get(&entry.target).copied())
+        {
+            meet(&mut states, &mut work, handler, &bits);
+        }
+        let opname = instruction.opname.as_str();
+        if let Some(&slot) = instruction.argval.as_str().and_then(|name| slots.get(name)) {
+            match opname {
+                "STORE_FAST" => set(&mut bits, slot, true),
+                "DELETE_FAST" | "LOAD_FAST_AND_CLEAR" => set(&mut bits, slot, false),
+                _ => {}
+            }
+        }
+        let target = jump_target(instruction).and_then(|target| index_of.get(&target).copied());
+        let branches = is_conditional_jump(opname) || is_iteration_step(opname);
+        if branches || is_unconditional_jump(opname) {
+            if let Some(target) = target {
+                meet(&mut states, &mut work, target, &bits);
+            }
+        }
+        let falls_through = !(is_unconditional_jump(opname) || is_return(opname) || is_raise(opname));
+        if falls_through && index + 1 < count {
+            meet(&mut states, &mut work, index + 1, &bits);
+        }
+    }
+    for (instruction, state) in unit.instructions.iter_mut().zip(&states) {
+        let (Some(state), "LOAD_FAST") = (state, instruction.opname.as_str()) else { continue };
+        let Some(&slot) = instruction.argval.as_str().and_then(|name| slots.get(name)) else { continue };
+        if state[slot / 64] & (1 << (slot % 64)) == 0 {
+            instruction.argrepr = UNBOUND_CHECK.to_owned();
+        }
+    }
+}
+
 fn lower_inst(
     lowering: &mut Lowering<'_>,
     instruction: &PyInstruction,
     block: super::types::BlockId,
 ) -> Result<(), LowerError> {
+    let class_callee_fresh = std::mem::replace(&mut lowering.fresh_class_callee, false);
     match instruction.opname.as_str() {
         "LOAD_CONST" => {
             let value = lower_const(lowering, instruction, block)?;
@@ -2280,6 +2532,20 @@ fn lower_inst(
             // is then a call on a `None` value, which refuses, and the second
             // prints the wrong thing for code nobody writes. Gated on the name
             // being unbound, so a variable called `super` still shadows it.
+            // `object.__setattr__(...)`, the raw store a `__setattr__` override
+            // ends in. Only that spelling: `object` as a value, `object()`
+            // and its other attributes stay refused at the load below.
+            if name == "object" && instruction.opname != "LOAD_FAST"
+                && !lowering.is_bound_name(&name)
+                && !lowering.symbols.is_module_global(&lowering.symbols.resolve(&lowering.unit.module, &name))
+                && next_attribute_is(lowering, instruction, "__setattr__")
+            {
+                let dst = lowering.func.new_value();
+                lowering.func.block_mut(block).insts.push(Inst::Const { dst, value: Const::None });
+                lowering.push(dst);
+                lowering.push_callee(Callee::ObjectType);
+                return Ok(());
+            }
             if name == "super" && !lowering.is_bound_name(&name) {
                 let dst = lowering.func.new_value();
                 lowering.func.block_mut(block).insts.push(Inst::Const {
@@ -2438,7 +2704,7 @@ fn lower_inst(
                     || (instruction.opname == "LOAD_GLOBAL"
                         && instruction.arg.is_some_and(|arg| arg & 1 == 1));
                 if !in_call {
-                    if let Some(ty) = super::builtin_types::BuiltinType::from_name(&name) {
+                    if let Some(ty) = super::builtin_types::BuiltinType::identity_from_name(&name) {
                         let dst = lowering.func.new_value();
                         lowering.func.block_mut(block).insts.push(Inst::ClassRef {
                             dst,
@@ -2461,8 +2727,25 @@ fn lower_inst(
                 // class out of a global, so the marker still has to be there for
                 // the CALL when the attribute load pushes a value.
                 let is_module = matches!(callee, Callee::ModuleRef(_));
-                if !is_module && lowering.pending_call_here() {
+                // A `LOAD_GLOBAL` carrying its own NULL bit is its own marker:
+                // a `PUSH_NULL` before it belongs to an enclosing call --
+                // `type(x)(y)` in a function is `PUSH_NULL; LOAD_GLOBAL (NULL +
+                // type)` -- and has to stay for that call.
+                let own_marker = instruction.opname == "LOAD_GLOBAL"
+                    && instruction.arg.is_some_and(|arg| arg & 1 == 1);
+                if !is_module && !own_marker && lowering.pending_call_here() {
                     lowering.callees.pop();
+                }
+                // 3.12 folds the call's NULL into `LOAD_GLOBAL (NULL + np)`.
+                // The module is not the callee, so the marker goes under it:
+                // a callable member's load removes it again (`take_marker`),
+                // and a value member -- `np.float64(1.5)` -- is the indirect
+                // call the marker is for.
+                if is_module
+                    && instruction.opname == "LOAD_GLOBAL"
+                    && instruction.arg.is_some_and(|arg| arg & 1 == 1)
+                {
+                    lowering.push_callee(Callee::Unresolved);
                 }
                 lowering.push_callee(callee);
                 return Ok(());
@@ -2500,6 +2783,24 @@ fn lower_inst(
                         return Ok(());
                     }
                     Some(MemberShape::Callable(_)) => {
+                        // `isinstance(x, OrderedDict)`, `f = defaultdict`: a
+                        // collections class outside call position is its class
+                        // identity, the value `type(x)` gives for one.
+                        let in_call = lowering.pending_call_here()
+                            || (instruction.opname == "LOAD_GLOBAL"
+                                && instruction.arg.is_some_and(|arg| arg & 1 == 1));
+                        let identity = match dotted.as_str() {
+                            "collections.OrderedDict" => Some(super::builtin_types::BuiltinType::OrderedDict),
+                            "collections.defaultdict" => Some(super::builtin_types::BuiltinType::DefaultDict),
+                            "collections.Counter" => Some(super::builtin_types::BuiltinType::Counter),
+                            _ => None,
+                        };
+                        if let (false, Some(ty)) = (in_call, identity) {
+                            let dst = lowering.func.new_value();
+                            lowering.func.block_mut(block).insts.push(Inst::ClassRef { dst, name: ty.reference() });
+                            lowering.push(dst);
+                            return Ok(());
+                        }
                         if lowering.last_callee() == Some(&Callee::Unresolved) {
                             lowering.callees.pop();
                         }
@@ -2546,6 +2847,15 @@ fn lower_inst(
                 .block_mut(block)
                 .insts
                 .push(Inst::LoadLocal { dst, local });
+            // CPython emitted LOAD_FAST_CHECK: some path reaches this read
+            // without assigning the local, so the read raises
+            // UnboundLocalError on that path (`UNBOUND_CHECK` in the bridge).
+            if instruction.argrepr == UNBOUND_CHECK {
+                lowering.func.block_mut(block).insts.push(Inst::CheckBound {
+                    val: dst,
+                    name: format!("{UNBOUND_LOCAL_PREFIX}{name}"),
+                });
+            }
             lowering.push(dst);
         }
         // A cell: a one-element list in the local slot of the name it belongs
@@ -2601,6 +2911,10 @@ fn lower_inst(
         // that a call the body makes later cannot disturb it -- the global it
         // is read from belongs to whichever call is being dispatched *now*.
         "COPY_FREE_VARS" => {
+            if lowering.closure_is_parameter() {
+                // Already in its local: the parameter of the same name.
+                return Ok(());
+            }
             let dst = lowering.func.new_value();
             lowering.func.block_mut(block).insts.push(Inst::BindClosure { dst });
             let local = lowering.func.local(CLOSURE_LOCAL);
@@ -2781,6 +3095,16 @@ fn lower_inst(
         }
         "POP_TOP" => {
             lowering.pop(instruction)?;
+            // A `with` whose `__exit__` swallowed the exception pops the
+            // bound `__exit__` -- the manager, in this model -- instead of
+            // calling it, so the `ContextExit` waiting for that call goes too.
+            // Otherwise the path rejoins the normal exit with one pending call
+            // more than it has.
+            if lowering.callees.last().is_some_and(|pending| {
+                pending.callee == Callee::ContextExit && pending.value_height == lowering.stack.len()
+            }) {
+                lowering.callees.pop();
+            }
         }
         // `[.., exc]` becomes `[.., prev, exc]`, preserving outer handlers.
         "PUSH_EXC_INFO" => {
@@ -2867,20 +3191,63 @@ fn lower_inst(
         // `__exit__` followed by `__enter__()`'s result; pyib has no objects
         // with those methods -- only a file, which is its own `__enter__` -- so
         // both slots get the manager itself.
-        "BEFORE_WITH" => {
+        //
+        // In a program where some class defines `__enter__` or `__exit__`, the
+        // manager may be one of its instances, so the bound value is the call
+        // `manager.__enter__()`; codegen answers it for a file with the file
+        // itself (`emit_context_protocol`), so both kinds share one lowering.
+        // The source frontend keeps the manager in a temporary and asks for
+        // the two halves separately (`frontend::stack::WITH_EXIT_ONLY` and
+        // `WITH_ENTER_ONLY`): an exit-only one is the file-era shape, the
+        // manager standing in for its own `__exit__`; an enter-only one is
+        // just the bound value.
+        "BEFORE_WITH" if instruction.arg == Some(WITH_EXIT_ONLY) => {
             let manager = lowering.pop(instruction)?;
             lowering.push_callee(Callee::ContextExit);
             lowering.push(manager);
             lowering.push(manager);
         }
-        // The exception path's `__exit__`: same answer, and it pushes without
-        // consuming the exception triple below it.
+        "BEFORE_WITH" if instruction.arg == Some(WITH_ENTER_ONLY) => {
+            let manager = lowering.pop(instruction)?;
+            let entered = enter_context(lowering, block, manager);
+            lowering.push(entered);
+        }
+        // The source frontend's exception path (`with_items`): the manager on
+        // top of the caught exception, replaced by `__exit__`'s answer, as
+        // `WITH_EXCEPT_START` below leaves it.
+        "WITH_EXCEPT_EXIT" => {
+            let manager = lowering.pop(instruction)?;
+            let exc = *lowering.stack.last().ok_or_else(|| lowering.refuse(Some(instruction),
+                "a `with` exception path with no exception on the stack"))?;
+            let dst = exit_context(lowering, block, manager, exc);
+            lowering.push(dst);
+        }
+        "BEFORE_WITH" => {
+            let manager = lowering.pop(instruction)?;
+            lowering.push_callee(Callee::ContextExit);
+            lowering.push(manager);
+            let entered = enter_context(lowering, block, manager);
+            lowering.push(entered);
+        }
+        // The exception path's `__exit__`: it pushes without consuming the
+        // exception triple below it. For a file it suppresses nothing. For a
+        // class's instance it is `manager.__exit__(type(e), e, None)`, whose
+        // truth the following `POP_JUMP_IF_TRUE` reads to swallow the
+        // exception; the manager is the value `BEFORE_WITH` left, four slots
+        // down beneath the lasti slot, the previous exception and `e`.
         "WITH_EXCEPT_START" => {
-            let dst = lowering.func.new_value();
-            lowering.func.block_mut(block).insts.push(Inst::Const {
-                dst,
-                value: Const::Bool(false),
-            });
+            let depth = lowering.stack.len();
+            let dst = if lowering.symbols.has_context_managers() && depth >= 4 {
+                let (manager, exc) = (lowering.stack[depth - 4], lowering.stack[depth - 1]);
+                exit_context(lowering, block, manager, exc)
+            } else {
+                let dst = lowering.func.new_value();
+                lowering.func.block_mut(block).insts.push(Inst::Const {
+                    dst,
+                    value: Const::Bool(false),
+                });
+                dst
+            };
             lowering.push(dst);
         }
         "LOAD_ASSERTION_ERROR" => {
@@ -2892,17 +3259,32 @@ fn lower_inst(
             lowering.push(dst);
             lowering.push_callee(Callee::AssertionError);
         }
-        // Nothing, which is exactly what the emitter's arm does. pyib has no
-        // unbound binding to leave behind: a name is a slot, and reading a
-        // deleted one reads what was there. That inaccuracy is shared rather
-        // than introduced here, and matching it is what keeps the two paths
-        // comparable.
+        // `del x` of a local: CPython raises UnboundLocalError if `x` is
+        // already unbound, then unbinds it, so a later read (which CPython
+        // marks LOAD_FAST_CHECK) raises too. A read, a check, and a store of
+        // the unset marker. `except E as e` ends in exactly this for `e`,
+        // right after storing None, so there the check is a constant.
+        "DELETE_FAST" => {
+            let name = extract_name(instruction)
+                .ok_or_else(|| lowering.refuse(Some(instruction), "DELETE_FAST without a name"))?;
+            let local = lowering.func.local(&name);
+            let current = lowering.func.new_value();
+            let unset = lowering.func.new_value();
+            let insts = &mut lowering.func.block_mut(block).insts;
+            insts.push(Inst::LoadLocal { dst: current, local });
+            insts.push(Inst::CheckBound { val: current, name: format!("{UNBOUND_LOCAL_PREFIX}{name}") });
+            insts.push(Inst::Const { dst: unset, value: Const::Str(UNSET_MARK.to_owned()) });
+            insts.push(Inst::StoreLocal { local, val: unset });
+        }
+        // Nothing for a module-level name, which is exactly what the
+        // emitter's arm does: a global keeps what it held, and reading a
+        // deleted one reads what was there.
         //
-        // Worth having despite being empty: `except E as e` compiles to a
-        // `DELETE_NAME e` in an implicit `finally`, so this is a blocker on
-        // seven units that have no other one (DESIGN.md, *Exceptions in the
-        // IR*).
-        "DELETE_NAME" | "DELETE_FAST" => {}
+        // Worth having despite being empty: `except E as e` at module level
+        // compiles to a `DELETE_NAME e` in an implicit `finally`, so this is a
+        // blocker on units that have no other one (DESIGN.md, *Exceptions in
+        // the IR*).
+        "DELETE_NAME" => {}
         // Both are pure stack shape, and in SSA that is all they are: a value
         // is immutable, so duplicating its id is a duplicate of the value.
         // The emitter has to move the runtime slots around (`emit_copy`,
@@ -3177,14 +3559,36 @@ fn lower_inst(
             // not a value. Nothing is built; the subscript after it takes the
             // parts, three per axis.
             if instruction.opname == "BUILD_TUPLE"
-                && items.iter().any(|item| lowering.slice_parts.contains_key(item))
+                && items.iter().any(|item| {
+                    lowering.slice_parts.contains_key(item) || lowering.ellipsis_values.contains(item)
+                })
             {
                 let mut parts = Vec::with_capacity(items.len() * 3);
                 let mut slices = Vec::with_capacity(items.len());
                 for item in &items {
                     match lowering.slice_parts.get(item) {
                         Some(slice) => {
-                            parts.extend([slice.start, slice.end, slice.step]);
+                            // An omitted step is None here, as in CPython's
+                            // slice object -- what an instance's
+                            // `__getitem__` sees; the array indexer reads
+                            // None as "omitted" for any bound.
+                            let step = if slice.step_none {
+                                let none = lowering.func.new_value();
+                                lowering.func.block_mut(block).insts.push(Inst::Const {
+                                    dst: none,
+                                    value: Const::None,
+                                });
+                                none
+                            } else {
+                                slice.step
+                            };
+                            parts.extend([slice.start, slice.end, step]);
+                            slices.push(true);
+                        }
+                        // An Ellipsis axis: a slice whose three parts are one
+                        // value, which no `BUILD_SLICE` produces.
+                        None if lowering.ellipsis_values.contains(item) => {
+                            parts.extend([*item, *item, *item]);
                             slices.push(true);
                         }
                         None => {
@@ -3429,12 +3833,81 @@ fn lower_inst(
             });
             lowering.push(dst);
         }
-        // `f(*xs)`. Bit 0 of the oparg means a keyword mapping came too, which
-        // pyib does not model.
-        "CALL_FUNCTION_EX" => {
-            if instruction.arg.is_some_and(|flags| flags & 1 != 0) {
-                return Err(lowering.refuse(Some(instruction), "**kwargs unpacking"));
+        // `{**a, **b}` and the mapping a `f(**kw)` call builds: an update of
+        // the dict `arg` slots down. (CPython's DICT_MERGE also refuses a key
+        // twice; that TypeError is not modelled.)
+        "DICT_MERGE" | "DICT_UPDATE" => {
+            let depth = instruction
+                .arg
+                .and_then(|value| usize::try_from(value).ok())
+                .unwrap_or(1);
+            let source = lowering.pop(instruction)?;
+            if lowering.stack.len() < depth {
+                return Err(lowering.refuse(Some(instruction), "DICT_MERGE has no dict"));
             }
+            let dict = lowering.stack[lowering.stack.len() - depth];
+            let dst = lowering.func.new_value();
+            lowering.func.block_mut(block).insts.push(Inst::CallMethod {
+                dst,
+                obj: dict,
+                name: "$merge".to_owned(),
+                args: vec![source],
+                kwnames: Vec::new(),
+                generator: false,
+            });
+        }
+        // `f(*xs, **kw)` with a keyword mapping: the positional part must be
+        // a sequence whose elements are known here, and the call is lowered as
+        // the ordinary `CALL` it is equivalent to, with the mapping passed
+        // last under the keyword name "**" -- bound against the callee's
+        // signature at run time (`bind_call_arguments`).
+        // A positional sequence only the run time knows goes in as "*" the
+        // same way, unless it is the plain `f(*xs)` the `CallStar` below
+        // already serves.
+        "CALL_FUNCTION_EX"
+            if instruction.arg.is_some_and(|flags| flags & 1 != 0)
+                || !matches!(
+                    lowering.callees.last().map(|pending| &pending.callee),
+                    Some(Callee::Stdlib(_) | Callee::Static(_))
+                ) =>
+        {
+            let mapping = match instruction.arg.is_some_and(|flags| flags & 1 != 0) {
+                true => Some(lowering.pop(instruction)?),
+                false => None,
+            };
+            let positional = lowering.pop(instruction)?;
+            let mut names = Vec::new();
+            let mut count = 0;
+            match known_sequence_items(lowering, block, positional) {
+                Some(items) => {
+                    count += items.len();
+                    lowering.stack.extend(items);
+                }
+                None => {
+                    count += 1;
+                    lowering.stack.push(positional);
+                    names.push("*".to_owned());
+                }
+            }
+            if let Some(mapping) = mapping {
+                count += 1;
+                lowering.stack.push(mapping);
+                names.push("**".to_owned());
+            }
+            if !names.is_empty() {
+                lowering.pending_kwnames = Some(names);
+            }
+            let call = PyInstruction {
+                opname: "CALL".to_owned(),
+                arg: Some(count as i64),
+                argval: serde_json::json!(count),
+                argrepr: String::new(),
+                offset: instruction.offset,
+            };
+            return lower_inst(lowering, &call, block);
+        }
+        // `f(*xs)`.
+        "CALL_FUNCTION_EX" => {
             let sequence = lowering.pop(instruction)?;
             let Some(callee) = lowering.pop_callee() else {
                 return Err(lowering.refuse(Some(instruction), "a star call with no callee"));
@@ -3518,6 +3991,29 @@ fn lower_inst(
                 lowering.push(dst);
                 return Ok(());
             }
+            // `x[..., None]`, `x[None, ...]`: a folded tuple constant. Each
+            // element becomes its own constant, as a `BUILD_TUPLE` would have
+            // pushed it.
+            if let Some(elements) = lowering.ellipsis_tuples.get(&index).cloned() {
+                let mut items = Vec::with_capacity(elements.len() * 3);
+                let mut slices = Vec::with_capacity(elements.len());
+                for element in elements {
+                    let value = lowering.func.new_value();
+                    let ellipsis = matches!(&element, Const::Str(text) if text == ELLIPSIS_MARK);
+                    let constant = if ellipsis { Const::Str("Ellipsis".to_owned()) } else { element };
+                    lowering.func.block_mut(block).insts.push(Inst::Const { dst: value, value: constant });
+                    items.extend([value, value, value]);
+                    slices.push(ellipsis);
+                }
+                lowering.func.block_mut(block).insts.push(Inst::IndexTuple {
+                    dst,
+                    container,
+                    items,
+                    slices,
+                });
+                lowering.push(dst);
+                return Ok(());
+            }
             // A `BUILD_SLICE` immediately before this one leaves its parts
             // rather than a value, and this is where they land.
             match lowering.pending_slice.take() {
@@ -3550,6 +4046,40 @@ fn lower_inst(
             lowering.push(dst);
         }
         // `[value, container, index]` on the stack, top last.
+        // `del c[k]`. A slice without a step is `c[a:b] = []`; anything else
+        // is a `__delitem__` call, which a class's own method answers through
+        // ordinary dispatch and a list or dict answers in its method emitter.
+        "DELETE_SUBSCR" => {
+            let index = lowering.pop(instruction)?;
+            let container = lowering.pop(instruction)?;
+            if lowering.pending_slice.as_ref().is_some_and(|(marker, _)| *marker == index) {
+                let (_, slice) = lowering.pending_slice.take().expect("checked above");
+                {
+                    if !slice.step_none {
+                        return Err(lowering.refuse(Some(instruction), "deleting a stepped slice is not supported"));
+                    }
+                    let (start, end, start_none, end_none) = (slice.start, slice.end, slice.start_none, slice.end_none);
+                    let value = lowering.func.new_value();
+                    lowering.func.block_mut(block).insts.push(Inst::BuildSeq { dst: value, items: Vec::new(), tuple: false });
+                    lowering.func.block_mut(block).insts.push(Inst::SetSlice {
+                        container, start, end, value, start_none, end_none,
+                    });
+                    return Ok(());
+                }
+            }
+            if lowering.index_tuples.contains_key(&index) {
+                return Err(lowering.refuse(Some(instruction), "deleting through a multi-axis index is not supported"));
+            }
+            let dst = lowering.func.new_value();
+            lowering.func.block_mut(block).insts.push(Inst::CallMethod {
+                dst,
+                obj: container,
+                name: "__delitem__".to_owned(),
+                args: vec![index],
+                kwnames: Vec::new(),
+                generator: false,
+            });
+        }
         "STORE_SUBSCR" => {
             let index = lowering.pop(instruction)?;
             let container = lowering.pop(instruction)?;
@@ -3652,6 +4182,16 @@ fn lower_inst(
                 lowering.callees.pop();
                 return lower_module_member(lowering, instruction, block, &source, &name);
             }
+            if lowering.last_callee() == Some(&Callee::ObjectType) {
+                lowering.callees.pop();
+                let _placeholder = lowering.pop(instruction)?;
+                if !is_method || name != "__setattr__" {
+                    return Err(lowering.refuse(Some(instruction),
+                        "object.__setattr__ is supported only as a direct call"));
+                }
+                lowering.push_callee(Callee::ObjectSetattr);
+                return Ok(());
+            }
             // __class__ is a value even in CPython's method-call spelling.
             // Calling it invokes the class constructor, not an instance method.
             if name == "__class__" && !lowering.symbols.is_class_member(&name) {
@@ -3677,7 +4217,7 @@ fn lower_inst(
             // ordinary class value under the arguments, exactly where an
             // instance receiver would be, and the two call forms `C.s()` and
             // `C().s()` meet in one place instead of two.
-            if is_method {
+            if is_method && class_callee_fresh {
                 if let Some(Callee::Class(qualname)) = lowering.last_callee().cloned() {
                     lowering.callees.pop();
                     let dst = lowering.func.new_value();
@@ -3702,6 +4242,23 @@ fn lower_inst(
             // no class has. The marker still resolves at `CALL`, where
             // `Callee::Unresolved` lowers to a call through a value -- which is
             // what a callee that is not an attribute load actually is.
+            // `C.attr` with no method bit while `C` is a pending callee:
+            // `PUSH_NULL; LOAD_NAME C` read as a constructor call, but the
+            // callee is an expression built from the class --
+            // `C.registry["x"](...)`. The class is a value after all, and the
+            // marker it consumed goes back for the call that follows.
+            if !is_method && class_callee_fresh {
+                if let Some(Callee::Class(qualname)) = lowering.last_callee().cloned() {
+                    lowering.callees.pop();
+                    lowering.push_callee(Callee::Unresolved);
+                    let class = lowering.func.new_value();
+                    lowering.func.block_mut(block).insts.push(Inst::ClassRef { dst: class, name: qualname });
+                    let dst = lowering.func.new_value();
+                    lowering.func.block_mut(block).insts.push(Inst::GetAttr { dst, obj: class, name });
+                    lowering.push(dst);
+                    return Ok(());
+                }
+            }
             if is_method {
                 // The receiver goes back on the stack under the arguments the
                 // following `CALL` will push, and the name becomes the pending
@@ -3725,18 +4282,7 @@ fn lower_inst(
             };
             let obj = lowering.pop(instruction)?;
             let val = lowering.pop(instruction)?;
-            if lowering.symbols.is_property_name(&name) {
-                let dst = lowering.func.new_value();
-                lowering.func.block_mut(block).insts.push(Inst::CallMethod {
-                    dst, obj, name: format!("$pyib$set${name}"), args: vec![val], kwnames: Vec::new(), generator: false,
-                });
-                return Ok(());
-            }
-            lowering
-                .func
-                .block_mut(block)
-                .insts
-                .push(Inst::SetAttr { obj, name, val });
+            lower_attribute_store(lowering, instruction, block, obj, name, val)?;
         }
         "DELETE_ATTR" => {
             let Some(name) = name_of(instruction) else {
@@ -3863,9 +4409,20 @@ fn lower_inst(
                 .unwrap_or_else(|| lowering.symbols.resolve(&lowering.unit.module, &name));
             let qualified = resolve_unit_instance(lowering, &qualified);
             let dst = lowering.func.new_value();
+            let genexp_cells = cells.filter(|_| lowering.symbols.is_generator(&qualified));
             let inst = match cells {
+                // A closing genexp: the generator is built at its call, with
+                // the cells as a parameter, so its value is a placeholder.
+                Some(_) if genexp_cells.is_some() => Inst::Const { dst, value: Const::None },
                 Some(cells) => {
-                    if defaults.is_some() || kwdefaults.is_some() {
+                    // Constant defaults (`def inc(step=1)`) are the ones the
+                    // compile-time collector records for the unit, so the
+                    // closure needs no stored tuple of its own.
+                    let constant_defaults = defaults.is_none_or(|value| {
+                        lowering.func.blocks.iter().flat_map(|block| &block.insts)
+                            .any(|inst| matches!(inst, Inst::Const { dst, .. } if *dst == value))
+                    });
+                    if !constant_defaults || kwdefaults.is_some() {
                         return Err(lowering.refuse(
                             Some(instruction),
                             "a closure with default arguments is not supported",
@@ -3888,7 +4445,9 @@ fn lower_inst(
                 lowering.pending_genexp.push(PendingGenexp {
                     value: dst,
                     func: qualified,
+                    cells: genexp_cells,
                 });
+
             }
         }
         // Names the trailing arguments of the next `CALL`, with no stack
@@ -3915,7 +4474,21 @@ fn lower_inst(
                 .and_then(|value| usize::try_from(value).ok())
                 .unwrap_or(0);
             if lowering.stack.len() < argc {
-                return Err(lowering.refuse(Some(instruction), "call has too few arguments"));
+                // A builtin or class passed as an argument -- `sorted(xs,
+                // key=len)` -- was pushed as a pending callee, not a value, so
+                // the stack is short. Name that rather than the count.
+                let value_callee = lowering.callees.iter().rev().find_map(|pending| match &pending.callee {
+                    Callee::Builtin(builtin) => Some(format!("builtin '{}'", builtin.name())),
+                    Callee::Class(name) => Some(format!("class '{name}'")),
+                    _ => None,
+                });
+                return Err(lowering.refuse(
+                    Some(instruction),
+                    match value_callee {
+                        Some(what) => format!("{what} is used as a value, which needs an indirect call"),
+                        None => "call has too few arguments".to_owned(),
+                    },
+                ));
             }
             let mut args = lowering.stack.split_off(lowering.stack.len() - argc);
             let mut kwnames = lowering.pending_kwnames.take().unwrap_or_default();
@@ -3937,8 +4510,17 @@ fn lower_inst(
             // record alone rather than clearing it: the iterable's own
             // computation can hold a zero-argument call (`tick()`), and the
             // record's value id cannot match anything but its own genexp.
+            // A method call with no arguments on the genexp's iterable --
+            // `c for c in "a b".split()` -- leaves the same stack shape: the
+            // genexp's function, then the receiver. Its callee was pushed with
+            // the receiver already on the stack, so a pending callee at the
+            // current height is this call's own and the genexp stays open.
             let closes_genexp = argc == 0
                 && kwnames.is_empty()
+                && !lowering
+                    .callees
+                    .last()
+                    .is_some_and(|pending| pending.value_height == lowering.stack.len())
                 && lowering.stack.len() >= 2
                 && lowering
                     .pending_genexp
@@ -3954,11 +4536,70 @@ fn lower_inst(
                 // stack effect says, and never read again.
                 lowering.pop(instruction)?;
                 let dst = lowering.func.new_value();
+                let mut args = vec![iterable];
+                args.extend(pending.cells);
                 lowering.func.block_mut(block).insts.push(Inst::MakeGenerator {
                     dst,
                     func: pending.func,
-                    args: vec![iterable],
+                    args,
                     kwnames,
+                });
+                lowering.push(dst);
+                return Ok(());
+            }
+            // `min(xs, key=f)` / `max(a, b, key=f)`: the key rides the same
+            // field a keyed `sorted` uses. Several positional values are one
+            // list, built here, so codegen sees the iterable form only.
+            if !kwnames.is_empty()
+                && matches!(
+                    lowering.callees.last().map(|pending| &pending.callee),
+                    Some(Callee::Builtin(Builtin::Min | Builtin::Max))
+                )
+            {
+                let builtin = match lowering.pop_callee() {
+                    Some(Callee::Builtin(builtin)) => builtin,
+                    _ => unreachable!("checked above"),
+                };
+                let named: Vec<ValueId> = args.split_off(args.len() - kwnames.len());
+                let mut key: Option<ValueId> = None;
+                for (name, value) in kwnames.iter().zip(named.iter()) {
+                    match name.as_str() {
+                        "key" if key.is_none() => key = Some(*value),
+                        other => {
+                            return Err(lowering.refuse(
+                                Some(instruction),
+                                format!("'{}' keyword argument '{other}' is not supported", builtin.name()),
+                            ));
+                        }
+                    }
+                }
+                let iterable = match args.len() {
+                    0 => {
+                        return Err(lowering.refuse(
+                            Some(instruction),
+                            format!("{}() expected at least 1 argument, got 0", builtin.name()),
+                        ))
+                    }
+                    1 => args[0],
+                    _ => {
+                        let list = lowering.func.new_value();
+                        lowering.func.block_mut(block).insts.push(Inst::BuildSeq {
+                            dst: list,
+                            items: args.clone(),
+                            tuple: false,
+                        });
+                        list
+                    }
+                };
+                let dst = lowering.func.new_value();
+                lowering.func.block_mut(block).insts.push(Inst::CallBuiltin {
+                    dst,
+                    builtin,
+                    args: vec![iterable],
+                    key,
+                    reverse: None,
+                    sep: None,
+                    end: None,
                 });
                 lowering.push(dst);
                 return Ok(());
@@ -4204,16 +4845,102 @@ fn lower_inst(
                 }
                 Callee::Super(name) => {
                     let obj = lowering.pop(instruction)?;
-                    Inst::CallSuper { dst, obj, name, args, kwnames }
+                    Inst::CallSuper { dst, obj, name, args, kwnames, class: None }
+                }
+                Callee::ObjectType => {
+                    return Err(lowering.refuse(Some(instruction), "calling 'object' is not supported"));
+                }
+                // A literal name is the raw `SetAttr` -- slot, `$dict` or
+                // function attribute, with the name's tag facts -- and a name
+                // known only at run time goes to the runtime's by-name store.
+                Callee::ObjectSetattr => {
+                    if args.len() != 3 || !kwnames.is_empty() {
+                        return Err(lowering.refuse(Some(instruction),
+                            "object.__setattr__ takes exactly three positional arguments"));
+                    }
+                    match const_str_value(lowering, args[1]) {
+                        Some(name) => {
+                            lowering.func.block_mut(block).insts.push(Inst::SetAttr { obj: args[0], name, val: args[2] });
+                            Inst::Const { dst, value: Const::None }
+                        }
+                        None => Inst::CallMethod {
+                            dst, obj: args[0], name: OBJECT_SETATTR.to_owned(), args: vec![args[1], args[2]],
+                            kwnames: Vec::new(), generator: false,
+                        },
+                    }
+                }
+                // `xs.sort(key=f, reverse=r)` with no class's `sort` in sight:
+                // `xs[:] = sorted(xs, key=f, reverse=r)`, which is what the list
+                // method does -- a stable sort, in place, returning None.
+                Callee::Method(name)
+                    if name == "sort" && !kwnames.is_empty() && args.len() == kwnames.len()
+                        && !lowering.symbols.is_class_member("sort")
+                        && kwnames.iter().all(|k| k == "key" || k == "reverse") =>
+                {
+                    let obj = lowering.pop(instruction)?;
+                    let mut key = None;
+                    let mut reverse = None;
+                    for (keyword, value) in kwnames.iter().zip(args.iter()) {
+                        let slot = if keyword == "key" { &mut key } else { &mut reverse };
+                        if slot.replace(*value).is_some() {
+                            return Err(lowering.refuse(Some(instruction),
+                                format!("sort() got multiple values for '{keyword}'")));
+                        }
+                    }
+                    let sorted = lowering.func.new_value();
+                    let none = lowering.func.new_value();
+                    let insts = &mut lowering.func.block_mut(block).insts;
+                    insts.push(Inst::CallBuiltin {
+                        dst: sorted, builtin: Builtin::Sorted, args: vec![obj], key, reverse, sep: None, end: None,
+                    });
+                    insts.push(Inst::Const { dst: none, value: Const::None });
+                    insts.push(Inst::SetSlice {
+                        container: obj, start: none, end: none, value: sorted, start_none: true, end_none: true,
+                    });
+                    Inst::Const { dst, value: Const::None }
                 }
                 Callee::Method(name) => {
                     let obj = lowering.pop(instruction)?;
+                    // `C.name(obj, ...)`: an instance method called through
+                    // its class, which is how a subclass calls a base's
+                    // implementation by name (`Base.__init__(self, x)`). It is
+                    // `super()`'s call with the lookup starting at `C` and the
+                    // first argument as the receiver.
+                    if let Some(class) = unbound_method_class(lowering, obj, &name, args.len() - kwnames.len()) {
+                        let mut args = args;
+                        let receiver = args.remove(0);
+                        lowering.func.block_mut(block).insts.push(Inst::CallSuper {
+                            dst, obj: receiver, name, args, kwnames, class: Some(class),
+                        });
+                        lowering.push(dst);
+                        return Ok(());
+                    }
                     // A method every class implements with a generator builds
                     // one rather than running anything, and the lattice has to
                     // be told: dispatch merges its branches, so the tag has no
                     // other way through.
                     let generator = lowering.symbols.is_generator_method(&name);
                     Inst::CallMethod { dst, obj, name, args, kwnames, generator }
+                }
+                Callee::Builtin(builtin @ (Builtin::GetAttr | Builtin::SetAttr | Builtin::HasAttr))
+                    if args.len() >= 2 && const_str_value(lowering, args[1]).is_some() =>
+                {
+                    // A literal attribute name is an ordinary attribute access:
+                    // properties, methods and class attributes resolve the way
+                    // `obj.name` does. `getattr` with a default and `hasattr`
+                    // keep the run-time path unless a class defines the name.
+                    let name = const_str_value(lowering, args[1]).expect("checked above");
+                    let member = lowering.symbols.is_class_member(&name);
+                    match (builtin, args.len()) {
+                        (Builtin::GetAttr, 2) => Inst::GetAttr { dst, obj: args[0], name },
+                        (Builtin::GetAttr, 3) if member => Inst::GetAttr { dst, obj: args[0], name },
+                        (Builtin::SetAttr, 3) => {
+                            lower_attribute_store(lowering, instruction, block, args[0], name, args[2])?;
+                            Inst::Const { dst, value: Const::None }
+                        }
+                        (Builtin::HasAttr, 2) if member => Inst::Const { dst, value: Const::Bool(true) },
+                        _ => Inst::CallBuiltin { dst, builtin, args, key: None, reverse: None, sep: None, end: None },
+                    }
                 }
                 Callee::Builtin(builtin) => {
                     let mut args = args;
@@ -4296,4 +5023,203 @@ fn lower_inst(
         }
     }
     Ok(())
+}
+
+/// The elements of a positional tuple a `CALL_FUNCTION_EX` hands over, when
+/// they are known at this point: a constant tuple (each element re-emitted as
+/// its own constant), a built tuple, or a built list converted to one with no
+/// `*` extension in between. `None` for a sequence only the run time knows.
+fn known_sequence_items(
+    lowering: &mut Lowering<'_>,
+    block: BlockId,
+    value: ValueId,
+) -> Option<Vec<ValueId>> {
+    let definition = lowering
+        .func
+        .blocks
+        .iter()
+        .flat_map(|block| &block.insts)
+        .find(|inst| inst.defined_value() == Some(value))
+        .cloned()?;
+    match definition {
+        Inst::Const { value: Const::Tuple(items), .. } => Some(
+            items
+                .into_iter()
+                .map(|item| {
+                    let dst = lowering.func.new_value();
+                    lowering.func.block_mut(block).insts.push(Inst::Const { dst, value: item });
+                    dst
+                })
+                .collect(),
+        ),
+        Inst::BuildSeq { items, tuple: true, .. } => Some(items),
+        Inst::CallBuiltin { builtin: Builtin::Tuple, args, .. } if args.len() == 1 => {
+            let list = args[0];
+            let extended = lowering.func.blocks.iter().flat_map(|block| &block.insts).any(|inst| {
+                matches!(inst, Inst::ListExtend { list: target, .. } | Inst::ListAppend { list: target, .. }
+                    if *target == list)
+            });
+            if extended {
+                return None;
+            }
+            match lowering.func.blocks.iter().flat_map(|block| &block.insts).find(|inst| inst.defined_value() == Some(list))? {
+                Inst::BuildSeq { items, tuple: false, .. } => Some(items.clone()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `BEFORE_WITH`'s arguments in the source frontend's `with` lowering
+/// (`frontend::stack::WITH_EXIT_ONLY` / `WITH_ENTER_ONLY`).
+const WITH_EXIT_ONLY: i64 = 1;
+const WITH_ENTER_ONLY: i64 = 2;
+
+/// What `with manager as x:` binds: `manager.__enter__()` in a program with
+/// a context-manager class (codegen answers it for a file with the file), the
+/// manager itself otherwise -- a file being its own `__enter__`.
+fn enter_context(lowering: &mut Lowering<'_>, block: BlockId, manager: ValueId) -> ValueId {
+    if !lowering.symbols.has_context_managers() {
+        return manager;
+    }
+    let entered = lowering.func.new_value();
+    lowering.func.block_mut(block).insts.push(Inst::CallMethod {
+        dst: entered,
+        obj: manager,
+        name: "__enter__".to_owned(),
+        args: Vec::new(),
+        kwnames: Vec::new(),
+        generator: false,
+    });
+    entered
+}
+
+/// `manager.__exit__(type(exc), exc, None)` on a `with` block's exception
+/// path, whose truth decides whether `exc` is swallowed. Without a
+/// context-manager class the manager is a file: its exit is `ContextExit`'s
+/// (closing a write handle), which suppresses nothing.
+fn exit_context(lowering: &mut Lowering<'_>, block: BlockId, manager: ValueId, exc: ValueId) -> ValueId {
+    let dst = lowering.func.new_value();
+    if !lowering.symbols.has_context_managers() {
+        lowering.func.block_mut(block).insts.push(Inst::ContextExit { dst, manager });
+        return dst;
+    }
+    let cls = lowering.func.new_value();
+    let none = lowering.func.new_value();
+    let insts = &mut lowering.func.block_mut(block).insts;
+    insts.push(Inst::CallBuiltin {
+        dst: cls,
+        builtin: Builtin::Type,
+        args: vec![exc],
+        key: None,
+        reverse: None,
+        sep: None,
+        end: None,
+    });
+    insts.push(Inst::Const { dst: none, value: Const::None });
+    insts.push(Inst::CallMethod {
+        dst,
+        obj: manager,
+        name: "__exit__".to_owned(),
+        args: vec![cls, exc, none],
+        kwnames: Vec::new(),
+        generator: false,
+    });
+    dst
+}
+
+/// The text of a value that is a str constant, if it is one.
+/// The internal method name of `object.__setattr__` with a name known only
+/// at run time: `obj.$pyib$object_setattr(name, value)`. Like `$pyib$set$`,
+/// unspellable in Python, so no class can define it.
+pub const OBJECT_SETATTR: &str = "$pyib$object_setattr";
+
+/// `obj.name = val`, as Python defines it.
+///
+/// With no `__setattr__` override anywhere, every store is
+/// `object.__setattr__`'s raw write and stays the `SetAttr` it always was. With
+/// one, a store is the call `obj.__setattr__("name", val)`, and lowering it as
+/// that call is the point: escape, effect and tag analysis then see the user
+/// code it may run, as they see any method call, instead of each having to be
+/// taught that a `SetAttr` might. Codegen dispatches the call over the
+/// receiver's class and writes the slot directly for a class that does not
+/// override it.
+fn lower_attribute_store(
+    lowering: &mut Lowering<'_>,
+    instruction: &PyInstruction,
+    block: super::types::BlockId,
+    obj: ValueId,
+    name: String,
+    val: ValueId,
+) -> Result<(), LowerError> {
+    if lowering.symbols.has_setattr_hook() {
+        if lowering.symbols.is_property_name(&name) {
+            return Err(lowering.refuse(Some(instruction),
+                format!("assigning the property '{name}' in a program that overrides __setattr__ is not supported")));
+        }
+        let key = lowering.func.new_value();
+        let dst = lowering.func.new_value();
+        let insts = &mut lowering.func.block_mut(block).insts;
+        insts.push(Inst::Const { dst: key, value: Const::Str(name) });
+        insts.push(Inst::CallMethod {
+            dst, obj, name: "__setattr__".to_owned(), args: vec![key, val], kwnames: Vec::new(), generator: false,
+        });
+        return Ok(());
+    }
+    if lowering.symbols.is_property_name(&name) {
+        let dst = lowering.func.new_value();
+        lowering.func.block_mut(block).insts.push(Inst::CallMethod {
+            dst, obj, name: format!("$pyib$set${name}"), args: vec![val], kwnames: Vec::new(), generator: false,
+        });
+        return Ok(());
+    }
+    lowering.func.block_mut(block).insts.push(Inst::SetAttr { obj, name, val });
+    Ok(())
+}
+
+/// Whether the instruction after `instruction` loads the attribute `name`.
+fn next_attribute_is(lowering: &Lowering<'_>, instruction: &PyInstruction, name: &str) -> bool {
+    let instructions = &lowering.unit.instructions;
+    instructions.iter().position(|candidate| candidate.offset == instruction.offset)
+        .and_then(|index| instructions.get(index + 1))
+        .is_some_and(|next| matches!(next.opname.as_str(), "LOAD_ATTR" | "LOAD_METHOD")
+            && name_of(next).as_deref() == Some(name))
+}
+
+/// The class `C` of a `C.name(obj, ...)` call that is an instance method
+/// called through its class, when that is what it is: the receiver is a
+/// class this program defines, at least one positional argument is there to
+/// bind `self`, and `name` is nothing a class reaches differently -- a static
+/// or class method, a property, a decorated or runtime-implemented method,
+/// a generator method, or `__setattr__`, whose base call is a raw store.
+fn unbound_method_class(lowering: &Lowering<'_>, obj: ValueId, name: &str, positional: usize) -> Option<String> {
+    let symbols = lowering.symbols;
+    if positional == 0
+        || name.starts_with('$')
+        || name == "__setattr__"
+        || symbols.is_unbound_method(name)
+        || symbols.is_opaque_method(name)
+        || symbols.is_generator_method(name)
+        || symbols.is_property_name(name)
+    {
+        return None;
+    }
+    let class = lowering.func.blocks.iter().flat_map(|block| &block.insts).find_map(|inst| match inst {
+        Inst::ClassRef { dst, name } if *dst == obj => Some(name.clone()),
+        _ => None,
+    })?;
+    let qualname = if class.contains(':') {
+        symbols.resolve_key(&class)
+    } else {
+        symbols.resolve(&lowering.unit.module, &class)
+    };
+    symbols.is_class(&qualname).then_some(class)
+}
+
+fn const_str_value(lowering: &Lowering<'_>, value: ValueId) -> Option<String> {
+    lowering.func.blocks.iter().flat_map(|block| &block.insts).find_map(|inst| match inst {
+        Inst::Const { dst, value: Const::Str(text) } if *dst == value => Some(text.clone()),
+        _ => None,
+    })
 }

@@ -43,7 +43,9 @@ def main():
         # C-only embedding must link without generated-program globals and
         # without section GC concealing references to the tagged runtime.
         standalone = directory / 'standalone_check'
-        run([*compiler, '-std=gnu11', '-O1', '-pthread', '-I', config['include_dir'],
+        # Under PYIB_SANITIZE=1 the runtime archive is instrumented, so this
+        # link needs the sanitizer runtimes the same flags pull in.
+        run([*compiler, '-std=gnu11', '-O1', '-pthread', *flags, '-I', config['include_dir'],
              ROOT / 'tests/capi/core_protocol_check.c', ROOT / 'tests/capi/format_check.c',
              *fixtures.values(), config['runtime_archive'], '-lm',
              *([] if sys.platform == 'darwin' else ['-ldl']), '-o', standalone], env=env)

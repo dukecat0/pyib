@@ -1147,6 +1147,10 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
                     class_globals: std::collections::BTreeMap::new(),
                     enum_kind: None,
                     native_str: false,
+                    dict_base: false,
+                    list_base: false,
+                    ordered_base: false,
+                    dict_kind: 0,
                     native_tuple_fields: None,
                     native_local: false,
                     enum_members: Vec::new(),
@@ -1639,6 +1643,37 @@ fn store_attr_receiver(instructions: &[PyInstruction], index: usize) -> Option<S
 ///
 /// The union runs over the MRO, because a subclass instance carries whatever the
 /// base's `__init__` sets on it.
+/// The hidden slot holding a dict subclass instance's dict.
+pub(crate) const DICT_BASE_SLOT: &str = "$base";
+
+/// The hidden slot holding an instance's dynamically named attributes.
+pub(crate) const DYNAMIC_ATTRIBUTE_SLOT: &str = "$dict";
+/// The hidden slot listing an instance's attributes in first-assignment
+/// order, which is what `__dict__` iterates in.
+pub(crate) const ATTRIBUTE_ORDER_SLOT: &str = "$order";
+
+/// Whether the program names attributes at run time or reads `__dict__`.
+///
+/// A `__setattr__` override, or a call of it, counts: it receives the name as a
+/// value and usually ends in `object.__setattr__(self, name, value)`, a store by
+/// a name the slot layout may not have.
+pub(crate) fn uses_dynamic_attributes(units: &[CodeUnit]) -> bool {
+    units.iter().any(|unit| {
+        unit.name.ends_with(".__setattr__")
+            || unit.instructions.iter().any(|instr| match instr.opname.as_str() {
+                "LOAD_GLOBAL" | "LOAD_NAME" => matches!(
+                    instr.argrepr.rsplit(' ').next().unwrap_or("").trim(),
+                    "setattr" | "getattr" | "hasattr" | "delattr" | "vars"
+                ),
+                "LOAD_ATTR" | "LOAD_METHOD" | "LOAD_SUPER_ATTR" => matches!(
+                    instr.argrepr.rsplit(' ').next().unwrap_or("").trim(),
+                    "__dict__" | "__setattr__"
+                ),
+                _ => false,
+            })
+    })
+}
+
 pub(crate) fn assign_attribute_slots(
     units: &[CodeUnit],
     classes: &mut HashMap<String, ClassInfo>,
@@ -1689,12 +1724,23 @@ pub(crate) fn assign_attribute_slots(
         }
     }
 
+    // A program that names attributes at run time (`setattr(self, key, v)`)
+    // or reads `__dict__` gives every class one more slot, `$dict`: a dict of
+    // the attributes no slot was laid out for (`runtime/protocol.c`).
+    if uses_dynamic_attributes(units) {
+        floating.insert(DYNAMIC_ATTRIBUTE_SLOT.to_owned());
+        floating.insert(ATTRIBUTE_ORDER_SLOT.to_owned());
+    }
+
     // Collected before any mutation, since the MRO walk reads the same map.
     // `BTreeSet` is what makes the slot order sorted and so stable across runs.
     let layouts: Vec<(String, Vec<String>)> = class_names
         .iter()
         .map(|class| {
             let mut names = floating.clone();
+            if classes.get(class).is_some_and(|info| info.dict_base || info.list_base) {
+                names.insert(DICT_BASE_SLOT.to_owned());
+            }
             for ancestor in mro_over(classes, class) {
                 if let Some(found) = own.get(&ancestor) {
                     names.extend(found.iter().cloned());
@@ -1904,8 +1950,19 @@ pub(crate) fn collect_function_defaults(units: &[CodeUnit]) -> HashMap<String, V
             else {
                 continue;
             };
+            // A closure's cells (`LOAD_CLOSURE ... BUILD_TUPLE n`, which a
+            // method calling `super()` has for `__class__`) sit between the
+            // defaults tuple and the code object.
+            let mut position = index.wrapping_sub(2);
+            if flags & 0x08 != 0 {
+                let Some(cells) = loads.get(position).filter(|i| i.opname == "BUILD_TUPLE") else {
+                    continue;
+                };
+                let count = cells.arg.and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+                position = position.wrapping_sub(1 + count);
+            }
             let Some(values) = loads
-                .get(index.wrapping_sub(2))
+                .get(position)
                 .and_then(|i| i.argval.as_array())
             else {
                 continue;
@@ -1958,6 +2015,11 @@ pub(crate) fn collect_string_constants(units: &[CodeUnit]) -> (HashMap<String, u
     (ids, values)
 }
 
+/// The bridge's tag for `...` (see `normalize` in python_bridge.rs).
+fn is_ellipsis_marker(value: &JsonValue) -> bool {
+    value.as_object().is_some_and(|map| map.len() == 1 && map.contains_key("__pyib_ellipsis__"))
+}
+
 pub(crate) fn collect_unit_string_constants(
     unit: &CodeUnit,
     ids: &mut HashMap<String, usize>,
@@ -1986,6 +2048,14 @@ pub(crate) fn collect_unit_string_constants(
                     // are enough of them -- so this walks rather than scans.
                     JsonValue::Array(elements) => {
                         intern_nested_strings(elements, ids, values);
+                        if elements.iter().any(is_ellipsis_marker) {
+                            intern_string(ids, values, "Ellipsis");
+                        }
+                        stack.push(None);
+                    }
+                    // `...` loads as the string CPython prints for it.
+                    marker if is_ellipsis_marker(marker) => {
+                        intern_string(ids, values, "Ellipsis");
                         stack.push(None);
                     }
                     _ => stack.push(None),

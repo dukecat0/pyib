@@ -70,7 +70,16 @@ pub(crate) fn emit_build_sequence_value<'ctx>(
             .ok_or_else(|| "pyib_tuple_empty returned void".to_owned())?.into_float_value();
         return Ok(RuntimeValue::new(id, tag_const(state, TAG_TUPLE)));
     }
-    let id = allocate_list_reserved(state, unit, items.len())?;
+    let id = if tag == TAG_TUPLE {
+        state.builder.build_call(
+            state.rt.get("pyib_tuple_new_reserved"),
+            &[state.i32_type.const_int(items.len() as u64, false).into()],
+            "tuple_new_reserved",
+        ).map_err(builder_error)?.try_as_basic_value().basic()
+            .ok_or_else(|| "pyib_tuple_new_reserved returned void".to_owned())?.into_float_value()
+    } else {
+        allocate_list_reserved(state, unit, items.len())?
+    };
     let sequence = RuntimeValue::new(id, tag_const(state, tag));
     if items.is_empty() {
         return Ok(sequence);
@@ -190,86 +199,10 @@ pub(crate) fn emit_iter_item<'ctx>(
         let index = float_to_i32(state, current, "string_iter_index")?;
         return emit_string_char_at(state, iter_marker.runtime, index);
     }
-    // An array's payload is a descriptor id, so like a string it has to be
-    // dispatched before the sequence arms would read it out of the list table.
-    // The element is what `a[i]` gives: a scalar of a 1-D array, a row view of
-    // a deeper one.
-    if known_tag == Some(TAG_ARRAY) {
-        return super::numpy_builtins::emit_array_at_position(
-            state,
-            iter_marker.runtime.payload(),
-            current,
-        );
-    }
     if known_tag.is_none() {
-        if state.uses_arrays() {
-            return emit_maybe_array_iter_item(state, unit, iter_marker.runtime, current);
-        }
         return emit_maybe_string_iter_item(state, unit, iter_marker.runtime, current);
     }
     emit_sequence_iter_item(state, unit, iter_marker.runtime, current)
-}
-
-/// The element of an iterable whose tag is only known at runtime, in a program
-/// that can build arrays: the array element if it is one, and otherwise
-/// whatever `emit_maybe_string_iter_item` makes of it. A branch, not a select,
-/// for the reason that function gives -- each arm reads a different table.
-fn emit_maybe_array_iter_item<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    unit: &mut UnitState<'ctx>,
-    iter_marker: RuntimeValue<'ctx>,
-    current: FloatValue<'ctx>,
-) -> Result<RuntimeValue<'ctx>, String> {
-    let function = state
-        .builder
-        .get_insert_block()
-        .and_then(|block| block.get_parent())
-        .ok_or_else(|| "missing function while yielding iterator item".to_owned())?;
-    let array_bb = state.context.append_basic_block(function, "iter_yield_array");
-    let other_bb = state.context.append_basic_block(function, "iter_yield_not_array");
-    let joined_bb = state.context.append_basic_block(function, "iter_yield_array_joined");
-    let value_ptr = entry_alloca(state, state.f64_type, "iter_array_item_value")?;
-    let tag_ptr = entry_alloca(state, state.i32_type, "iter_array_item_tag")?;
-    let is_array = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::EQ,
-            iter_marker.tag(),
-            tag_const(state, TAG_ARRAY),
-            "iter_marker_is_array",
-        )
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_conditional_branch(is_array, array_bb, other_bb)
-        .map_err(builder_error)?;
-
-    let arms: [(inkwell::basic_block::BasicBlock<'ctx>, bool); 2] =
-        [(array_bb, true), (other_bb, false)];
-    for (block, array) in arms {
-        state.builder.position_at_end(block);
-        let item = if array {
-            super::numpy_builtins::emit_array_at_position(state, iter_marker.payload(), current)?
-        } else {
-            emit_maybe_string_iter_item(state, unit, iter_marker, current)?
-        };
-        state.builder.build_store(value_ptr, item.payload()).map_err(builder_error)?;
-        state.builder.build_store(tag_ptr, item.tag()).map_err(builder_error)?;
-        state.builder.build_unconditional_branch(joined_bb).map_err(builder_error)?;
-    }
-
-    state.builder.position_at_end(joined_bb);
-    let value = state
-        .builder
-        .build_load(state.f64_type, value_ptr, "iter_array_item_value_load")
-        .map_err(builder_error)?
-        .into_float_value();
-    let tag = state
-        .builder
-        .build_load(state.i32_type, tag_ptr, "iter_array_item_tag_load")
-        .map_err(builder_error)?
-        .into_int_value();
-    Ok(RuntimeValue::new(value, tag))
 }
 
 /// The element of an iterable whose tag is only known at runtime: a string if
@@ -1263,6 +1196,54 @@ pub(crate) fn resolve_slice_slots<'ctx>(
         .and_then(|id| unit.slice_slots.get(&id).copied())
 }
 
+/// The six slice operands read out of a slice *object*: its row holds start,
+/// stop and step, each None when it was omitted.
+pub(crate) fn emit_slice_object_operands<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    key: RuntimeValue<'ctx>,
+) -> Result<SliceOperands<'ctx>, String> {
+    let mut parts = Vec::with_capacity(3);
+    for position in 0..3u64 {
+        let part = emit_list_load_index(state, unit, key, state.i32_type.const_int(position, false))?;
+        let none = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+            part.tag(), tag_const(state, TAG_NONE), "slice_part_none").map_err(builder_error)?;
+        let none = state.builder.build_int_z_extend(none, state.i32_type, "slice_part_none_i32")
+            .map_err(builder_error)?;
+        parts.push((part.payload(), none));
+    }
+    Ok(SliceOperands {
+        start_val: parts[0].0,
+        start_none: parts[0].1,
+        end_val: parts[1].0,
+        end_none: parts[1].1,
+        step_val: parts[2].0,
+        step_none: parts[2].1,
+    })
+}
+
+/// A slice object for `start:stop:step`, the key `__getitem__` receives.
+/// An omitted bound is None, as CPython's `slice` stores it.
+pub(crate) fn emit_slice_object<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    bounds: [(RuntimeValue<'ctx>, bool); 3],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let mut args = Vec::with_capacity(6);
+    for (value, omitted) in bounds {
+        if omitted {
+            args.push(state.f64_type.const_zero().into());
+            args.push(tag_const(state, TAG_NONE).into());
+        } else {
+            args.push(value.payload().into());
+            args.push(value.tag().into());
+        }
+    }
+    let id = state.builder.build_call(state.rt.get("pyib_slice_new"), &args, "slice_new")
+        .map_err(builder_error)?.try_as_basic_value().basic()
+        .ok_or("pyib_slice_new returned void")?.into_float_value();
+    Ok(RuntimeValue::new(id, tag_const(state, TAG_SLICE)))
+}
+
 pub(crate) fn emit_load_slice_operands<'ctx>(
     state: &CompilerState<'ctx>,
     slots: SliceSlots<'ctx>,
@@ -1322,6 +1303,13 @@ pub(crate) fn emit_list_slice<'ctx>(
     emit_list_slice_operands(state, unit, instruction, list, operands)
 }
 
+/// Kinds no emitted slice handles: `pyib_value_getslice` slices a range,
+/// fails a dict's key lookup, and raises "not subscriptable" for the rest.
+const PROTOCOL_SLICE_TAGS: [u64; 10] = [
+    TAG_NONE, TAG_INT, TAG_FLOAT, TAG_BOOL, TAG_SET, TAG_OBJECT, TAG_RANGE, TAG_BIGINT, TAG_COMPLEX,
+    TAG_DICT,
+];
+
 pub(crate) fn emit_list_slice_operands<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
@@ -1336,6 +1324,9 @@ pub(crate) fn emit_list_slice_operands<'ctx>(
     // unsettled value that turns out to be a string still gets a string.
     match list.tag().get_zero_extended_constant() {
         Some(TAG_STRING) => return emit_str_slice_operands(state, list, operands),
+        Some(tag) if PROTOCOL_SLICE_TAGS.contains(&tag) => {
+            return emit_protocol_getslice(state, unit, list, operands)
+        }
         Some(_) => return emit_sequence_slice_operands(state, unit, instruction, list, operands),
         None => {}
     }
@@ -1355,7 +1346,15 @@ pub(crate) fn emit_list_slice_operands<'ctx>(
     state.builder.build_store(tag, string.tag()).map_err(builder_error)?;
     state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
     state.builder.position_at_end(other_bb);
-    let other = emit_sequence_slice_operands(state, unit, instruction, list, operands)?;
+    let slow = emit_tag_in(state, list.tag(), &PROTOCOL_SLICE_TAGS)?;
+    let fast = state.builder.build_not(slow, "slice_is_sequence").map_err(builder_error)?;
+    let other = emit_branch_value(
+        state,
+        unit,
+        fast,
+        |state, unit| emit_sequence_slice_operands(state, unit, instruction, list, operands),
+        |state, unit| emit_protocol_getslice(state, unit, list, operands),
+    )?;
     state.builder.build_store(payload, other.payload()).map_err(builder_error)?;
     state.builder.build_store(tag, other.tag()).map_err(builder_error)?;
     state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
@@ -1962,4 +1961,30 @@ pub(crate) fn emit_grow_id_table<'ctx>(
 
     state.builder.position_at_end(after_bb);
     Ok(())
+}
+
+/// An iterable argument as a list row, for the emitters whose runtime half
+/// reads one (`str.join`, `list.extend`). A list passes through. A generator
+/// -- `"".join(f(x) for x in xs)`, the commonest shape -- is drained here,
+/// since that runs emitted code; anything else (a tuple, set, dict, str) is
+/// materialised by `pyib_iterable_borrow`. When the kind is only known at run
+/// time, both are emitted behind a tag test. Handing a non-list payload over
+/// as a list id read another table's row: "list id 0 is out of range".
+pub(crate) fn emit_iterable_as_list<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    value: StackValueInfo<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    match value.known_tag {
+        Some(TAG_LIST) => Ok(value.runtime),
+        Some(TAG_GENERATOR) => emit_drain_generator(state, unit, value.runtime),
+        // Everything else -- settled or not -- through the protocol, which
+        // hands a list back as itself, materialises the other iterables, and
+        // raises CPython's TypeError for what cannot be iterated. A generator
+        // that arrives untyped is drained first, in programs that have one.
+        _ => {
+            let list = emit_dynamic_iterable(state, unit, value.runtime, "pyib_value_iter_list", None)?;
+            Ok(RuntimeValue::new(list, tag_const(state, TAG_LIST)))
+        }
+    }
 }

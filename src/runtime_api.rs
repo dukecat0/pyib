@@ -318,6 +318,12 @@ runtime_api! {
     fn pyib_csv_write_rows(writer: F64, rows: F64, delim: I32, quote: I32) -> Void;
     fn pyib_csv_write_dict(writer: F64, row: F64, delim: I32, quote: I32) -> Void;
 
+    // `json.loads` -- runtime/json.c. A negative `out_tag` is an error: -1 a
+    // malformed document (ValueError), -2 a non-str argument (TypeError), and
+    // `message` then holds the exception's text.
+    fn pyib_json_loads(text: F64, text_tag: I32, out_tag: Ptr, message: Ptr) -> F64;
+    fn pyib_json_dumps(value: F64, tag: I32, indent: F64, indent_tag: I32, sort_keys: F64, ensure_ascii: F64, separators: F64, separators_tag: I32, status: Ptr, message: Ptr) -> F64;
+
     // Regular expressions -- runtime/regex.c. `pyib_re_compile` mints a row a
     // `TAG_PATTERN` payload indexes; the three entry points mint a match row or
     // answer -1, which the emitter turns into `None`.
@@ -384,6 +390,9 @@ runtime_api! {
     fn pyib_tuple_truth_of(value: F64) -> F64;
     fn pyib_register_object_eq(dispatch: Ptr) -> Void;
     fn pyib_register_object_hash_check(dispatch: Ptr) -> Void;
+    fn pyib_register_object_hash(dispatch: Ptr) -> Void;
+    fn pyib_value_hash(value: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_value_id(value: F64, tag: I32) -> F64;
     // An enum class's member tables, registered from `main` before any module
     // body runs. `class_index` is the `ClassInfo.index` an enum member packs in
     // its payload's high half; `names` are string ids, `values`/`tags` the
@@ -481,15 +490,75 @@ runtime_api! {
     // stores the elements in place and sets the length itself, which is what
     // takes the per-element `pyib_list_append` call out of a literal.
     fn pyib_list_new_reserved(room: I32) -> F64;
+    fn pyib_tuple_new_reserved(room: I32) -> F64;
     fn pyib_tuple_subclass(value: F64, class_id: I32, specification: F64) -> F64;
     fn pyib_tuple_type_id(value: F64) -> I32;
     fn pyib_tuple_attr_value(value: F64, name: F64) -> F64;
     fn pyib_tuple_attr_tag(value: F64, name: F64) -> I32;
     fn pyib_dict_new() -> F64;
+    // `dict(x)` -- runtime/builtins.c; a negative status raises, as `json.loads`.
+    fn pyib_dict_from(value: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_str_encode_utf8(text: F64) -> F64;
+    // The dynamic value protocol -- runtime/protocol.c.
+    fn pyib_register_class_name(index: I32, module: Ptr, qualname: Ptr) -> Void;
+    fn pyib_object_default_repr(value: F64) -> F64;
+    fn pyib_value_len(value: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_value_iter_list(value: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_value_iter_copy(value: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_value_sum_check(items: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_value_order_check(items: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_value_min_check(items: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_value_max_check(items: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_value_tuple_of(value: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_value_join_check(items: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_kwargs_copy(mapping: F64, tag: I32, function: F64, status: Ptr, message: Ptr) -> F64;
+    fn pyib_kwargs_take(copy: F64, key: F64, function: F64, mode: I32, out_tag: Ptr, status: Ptr, message: Ptr) -> F64;
+    fn pyib_kwargs_finish(copy: F64, tag: I32, function: F64, status: Ptr, message: Ptr) -> F64;
+    fn pyib_dict_merge(dict: F64, source: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_register_class_slots(index: I32, count: I32, names: Ptr, order: Ptr) -> Void;
+    fn pyib_object_getattr(value: F64, tag: I32, name: F64, name_tag: I32, has_default: I32, fallback: F64, fallback_tag: I32, out_tag: Ptr, status: Ptr, message: Ptr) -> F64;
+    fn pyib_object_setattr(object: F64, tag: I32, name: F64, name_tag: I32, value: F64, value_tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_object_hasattr(value: F64, tag: I32, name: F64, name_tag: I32) -> F64;
+    fn pyib_object_dict(value: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_object_note_slot(object: F64, at: I32) -> Void;
+    fn pyib_dict_base_init(object: F64) -> Void;
+    fn pyib_list_base_init(object: F64) -> Void;
+    fn pyib_object_base_truth(object: F64) -> F64;
+    fn pyib_builtin_base_tag(value: F64, tag: I32) -> I32;
+    fn pyib_math_isclose(a: F64, b: F64, rel_tol: F64, abs_tol: F64) -> F64;
+    fn pyib_function_attr_set(function: F64, tag: I32, name: F64, value: F64, value_tag: I32) -> Void;
+    fn pyib_function_attr_get(function: F64, tag: I32, name: F64, out_tag: Ptr, status: Ptr, message: Ptr) -> F64;
+    fn pyib_exc_class_name_value(code: I32) -> F64;
+    fn pyib_value_round_operand(value: F64, tag: I32, out_tag: Ptr, status: Ptr, message: Ptr) -> F64;
+    fn pyib_value_delitem(container: F64, tag: I32, key: F64, key_tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_builtin_base_or_self(value: F64, tag: I32, out_tag: Ptr) -> F64;
+    fn pyib_list_base_update(object: F64, source: F64, source_tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_list_base_for(value: F64, tag: I32, name: F64, status: Ptr, message: Ptr) -> F64;
+    fn pyib_dict_base_update(object: F64, source: F64, source_tag: I32, keywords: F64, keywords_tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_value_setitem(container: F64, tag: I32, key: F64, key_tag: I32, value: F64, value_tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_dict_base_for(value: F64, tag: I32, name: F64, status: Ptr, message: Ptr) -> F64;
+    fn pyib_args_take(tuple: F64, index: I32, out_tag: Ptr) -> F64;
+    fn pyib_args_tuple(value: F64, tag: I32, function: F64, status: Ptr, message: Ptr) -> F64;
+    fn pyib_args_rest(tuple: F64, from: I32) -> F64;
+    fn pyib_args_count_check(tuple: F64, room: I32, limit: I32, explicit_count: I32, function: F64, status: Ptr, message: Ptr) -> F64;
+    fn pyib_bind_check(tuple_tag: I32, dict_tag: I32, has_default: I32, kind: I32, function: F64, key: F64, status: Ptr, message: Ptr) -> F64;
+    fn pyib_issubclass(cls: F64, tag: I32, base: F64, base_tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_value_contains(container: F64, tag: I32, needle: F64, needle_tag: I32, out_tag: Ptr, status: Ptr, message: Ptr) -> F64;
+    fn pyib_value_getitem(value: F64, tag: I32, index: F64, index_tag: I32, out_tag: Ptr, status: Ptr, message: Ptr) -> F64;
+    fn pyib_value_getslice(value: F64, tag: I32, start: F64, start_none: I32, end: F64, end_none: I32, step: F64, step_none: I32, out_tag: Ptr, status: Ptr, message: Ptr) -> F64;
+    fn pyib_value_contains_check(container: F64, tag: I32, needle: F64, needle_tag: I32, out_tag: Ptr, status: Ptr, message: Ptr) -> F64;
+    fn pyib_value_binary_fallback(lhs: F64, lhs_tag: I32, rhs: F64, rhs_tag: I32, op: I32, out_tag: Ptr, status: Ptr, message: Ptr) -> F64;
+    fn pyib_bytes_from(value: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_numpy_scalar_index_check(id: F64, store: Bool, status: Ptr, message: Ptr) -> Void;
+    fn pyib_value_array_compare(left: F64, left_tag: I32, right: F64, right_tag: I32, op: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_bytes_decode_utf8(bytes: F64, mode: I32, status: Ptr, message: Ptr) -> F64;
+    // Such a status in a program with no exception handling: print, exit 1.
+    fn pyib_fail_status(kind: I32, value_error: Ptr, value_error_length: I32, message: F64) -> Void;
     // A range's row, carrying start, end and step in three columns the module
     // reads back through the externs. It is the one row that owns no memory, so
     // there is no release -- see containers.c.
     fn pyib_range_new(start: F64, end: F64, step: F64) -> F64;
+    fn pyib_slice_new(start: F64, start_tag: I32, stop: F64, stop_tag: I32, step: F64, step_tag: I32) -> F64;
     // `len(r)` of a range: the count of numbers its row would yield.
     fn pyib_range_length(id: F64) -> F64;
     fn pyib_list_reserve(id: F64, index: I32) -> Void;
@@ -615,8 +684,50 @@ runtime_api! {
     fn pyib_array_transpose(id: F64) -> F64;
     fn pyib_array_binary_into(left: F64, right: F64, op: I32, out: F64, mask: F64) -> F64;
     fn pyib_numpy_binary(left: F64, left_tag: I32, right: F64, right_tag: I32, op: I32, out: F64, out_tag: I32, mask: F64, mask_tag: I32) -> F64;
+    fn pyib_numpy_inplace(left: F64, left_tag: I32, right: F64, right_tag: I32, op: I32) -> F64;
     fn pyib_array_reduce(id: F64, op: I32, axis_count: I32, axes: Ptr, keepdims: Bool, dtype: I32, out: F64) -> F64;
     fn pyib_numpy_reduce(value: F64, tag: I32, op: I32, axis: F64, axis_tag: I32, keepdims: F64, keepdims_tag: I32, dtype: F64, dtype_tag: I32, out: F64, out_tag: I32) -> F64;
+    fn pyib_dict_kind(dict: F64) -> I32;
+    fn pyib_defaultdict_new(factory: F64, factory_tag: I32, src: F64, src_tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_defaultdict_factory(dict: F64, out_tag: Ptr) -> F64;
+    fn pyib_dict_missing(dict: F64, key: F64, key_tag: I32, out_tag: Ptr) -> F64;
+    fn pyib_counter_update(counter: F64, src: F64, tag: I32, sign: I32, status: Ptr, message: Ptr) -> Void;
+    fn pyib_counter_new(src: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_counter_most_common(counter: F64, n: F64, n_tag: I32) -> F64;
+    fn pyib_counter_total(counter: F64, out_tag: Ptr) -> F64;
+    fn pyib_counter_elements(counter: F64) -> F64;
+    fn pyib_ordereddict_new(src: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_ordereddict_move_to_end(dict: F64, key: F64, key_tag: I32, last: F64, status: Ptr, message: Ptr) -> Void;
+    fn pyib_dict_copy(dict: F64) -> F64;
+    fn pyib_ordered_base_init(object: F64) -> Void;
+    fn pyib_kinded_base_init(object: F64, kind: I32) -> Void;
+    fn pyib_dict_clear(dict: F64) -> Void;
+    fn pyib_dict_fromkeys(items: F64, value: F64, tag: I32) -> F64;
+    fn pyib_dict_popitem(dict: F64, last: F64, status: Ptr, message: Ptr) -> F64;
+    fn pyib_collections_update(dict: F64, src: F64, tag: I32, sign: I32, status: Ptr, message: Ptr) -> Void;
+    fn pyib_numpy_argsort(value: F64, tag: I32, axis: F64, axis_tag: I32) -> F64;
+    fn pyib_numpy_round(value: F64, tag: I32, decimals: F64, decimals_tag: I32) -> F64;
+    fn pyib_numpy_fancy_index(value: F64, index: F64, index_tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_array_tolist(id: F64, out_tag: Ptr) -> F64;
+    fn pyib_numpy_index_operand(value: F64, tag: I32, out_tag: Ptr) -> F64;
+    fn pyib_numpy_arg_reduce(value: F64, tag: I32, want_max: I32, axis: F64, axis_tag: I32, keepdims: F64, keepdims_tag: I32) -> F64;
+    fn pyib_numpy_where(condition: F64, condition_tag: I32, x: F64, x_tag: I32, y: F64, y_tag: I32) -> F64;
+    fn pyib_numpy_tril(value: F64, tag: I32, k: F64, k_tag: I32) -> F64;
+    fn pyib_numpy_triu(value: F64, tag: I32, k: F64, k_tag: I32) -> F64;
+    fn pyib_numpy_invert(value: F64, tag: I32) -> F64;
+    fn pyib_numpy_logical(left: F64, left_tag: I32, right: F64, right_tag: I32, op: I32) -> F64;
+    fn pyib_numpy_std(value: F64, tag: I32, axis: F64, axis_tag: I32, ddof: F64, ddof_tag: I32, keepdims: F64, keepdims_tag: I32) -> F64;
+    fn pyib_numpy_full_value(shape: F64, shape_tag: I32, fill: F64, fill_tag: I32, dtype: F64, dtype_tag: I32) -> F64;
+    fn pyib_numpy_full_like(value: F64, tag: I32, fill: F64, fill_tag: I32, dtype: F64, dtype_tag: I32) -> F64;
+    fn pyib_numpy_transpose(value: F64, tag: I32, axes: F64, axes_tag: I32) -> F64;
+    fn pyib_numpy_swapaxes(value: F64, tag: I32, first: F64, first_tag: I32, second: F64, second_tag: I32) -> F64;
+    fn pyib_numpy_expand_dims(value: F64, tag: I32, axis: F64, axis_tag: I32) -> F64;
+    fn pyib_numpy_squeeze(value: F64, tag: I32, axis: F64, axis_tag: I32) -> F64;
+    fn pyib_numpy_broadcast_to(value: F64, tag: I32, target: F64, target_tag: I32) -> F64;
+    fn pyib_numpy_isclose(left: F64, left_tag: I32, right: F64, right_tag: I32, rtol: F64, rtol_tag: I32,
+        atol: F64, atol_tag: I32, equal_nan: F64, equal_nan_tag: I32, all: I32) -> F64;
+    fn pyib_numpy_split(value: F64, tag: I32, sections: F64, sections_tag: I32, axis: F64, axis_tag: I32) -> F64;
+    fn pyib_numpy_var(value: F64, tag: I32, axis: F64, axis_tag: I32, ddof: F64, ddof_tag: I32, keepdims: F64, keepdims_tag: I32) -> F64;
     fn pyib_array_binop(left: F64, right: F64, op: I32) -> F64;
     fn pyib_array_scale_add(array: F64, scale: F64, addend: F64) -> F64;
     fn pyib_array_unary(id: F64, op: I32) -> F64;
@@ -647,6 +758,7 @@ runtime_api! {
     fn pyib_list_reverse(id: F64) -> Void;
     fn pyib_list_sum(id: F64, out_tag: Ptr) -> F64;
     fn pyib_list_min_max(id: F64, want_max: Bool, out_tag: Ptr) -> F64;
+    fn pyib_list_min_max_by(items: F64, keys: F64, want_max: Bool, out_tag: Ptr) -> F64;
     fn pyib_pair_min_max(a: F64, a_tag: I32, b: F64, b_tag: I32, want_max: Bool, out_tag: Ptr) -> F64;
     fn pyib_list_copy(id: F64, reverse: Bool) -> F64;
     // `xs * n`: a fresh list, the members repeated in order; negative n is empty.
@@ -654,6 +766,7 @@ runtime_api! {
     fn pyib_tuple_repeat(value: F64, count: F64, tag: I32, status: Ptr) -> F64;
     // `xs + ys`: a fresh list, xs' members then ys'.
     fn pyib_list_concat(a: F64, b: F64) -> F64;
+    fn pyib_list_imul(list: F64, count: F64) -> F64;
     fn pyib_list_iadd(a: F64, b: F64, tag: I32) -> F64;
     fn pyib_set_inplace(lhs: F64, rhs: F64, rhs_tag: I32, op: I32) -> F64;
     fn pyib_list_extend(list: F64, source: F64) -> Void;

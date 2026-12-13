@@ -21,8 +21,8 @@ NATIVE_HARNESSES = (
     "fuzz_string_simd.py", "fuzz_capi.py", "fuzz_capi_context.py",
     "fuzz_capi_diagnostics.py", "fuzz_capi_index.py", "fuzz_capi_protocol.py",
     "fuzz_numpy_capi.py", "fuzz_numpy_arrays.py", "fuzz_numpy_repr.py",
-    "probe_numpy_capi.py", "run_compact_ir.py", "fuzz_sort_simd.py",
-    "numpy_support/check_backend.py", "tk_support/check_runtime.py", "test_memory_budget.py",
+    "probe_numpy_capi.py", "fuzz_sort_simd.py",
+    "numpy_support/check_backend.py", "tk_support/check_runtime.py",
 )
 
 

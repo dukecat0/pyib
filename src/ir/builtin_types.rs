@@ -1,5 +1,10 @@
 //! Native built-in class identities. These share TAG_CLASS with user classes,
 //! but occupy a reserved range, outside the dense user-class tables.
+//!
+//! The first five are the classes pyib can also construct through a class
+//! value and subclass (`ALL`). The rest are identities only: what `type(v)`
+//! answers for a list, a dict, `None` and so on, comparable with `is` and
+//! named by `__name__`, but not callable through a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuiltinType {
     Str,
@@ -7,18 +12,57 @@ pub enum BuiltinType {
     Float,
     Bool,
     Tuple,
+    List,
+    Dict,
+    Set,
+    Frozenset,
+    Bytes,
+    Range,
+    Complex,
+    NoneType,
+    NdArray,
+    Function,
+    DefaultDict,
+    Counter,
+    OrderedDict,
+    Slice,
 }
 
 impl BuiltinType {
+    /// Constructible and subclassable through a class value.
     pub const ALL: [Self; 5] = [Self::Str, Self::Int, Self::Float, Self::Bool, Self::Tuple];
+    /// Callable through a class value (`t = list; t(xs)`, `type(x)()`): the
+    /// five above, the containers and the `collections` kinds.
+    pub const CALLABLE: [Self; 11] = [
+        Self::Str, Self::Int, Self::Float, Self::Bool, Self::Tuple, Self::List, Self::Dict,
+        Self::Set, Self::DefaultDict, Self::Counter, Self::OrderedDict,
+    ];
+    /// Every identity, the five above first.
+    pub const IDENTITIES: [Self; 19] = [
+        Self::Str, Self::Int, Self::Float, Self::Bool, Self::Tuple, Self::List, Self::Dict,
+        Self::Set, Self::Frozenset, Self::Bytes, Self::Range, Self::Complex, Self::NoneType,
+        Self::NdArray, Self::Function, Self::DefaultDict, Self::Counter, Self::OrderedDict,
+        Self::Slice,
+    ];
     pub const BASE: u64 = 1 << 30;
 
+    /// One of the constructible five, by builtin name.
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|ty| ty.name() == name)
     }
 
+    /// Any identity a builtin name spells (`list`, `dict`, ...), for a name
+    /// loaded as a value.
+    pub fn identity_from_name(name: &str) -> Option<Self> {
+        Self::IDENTITIES
+            .into_iter()
+            .filter(|ty| ty.is_builtin_name())
+            .find(|ty| ty.name() == name)
+    }
+
     pub fn from_ref(name: &str) -> Option<Self> {
-        Self::from_name(name.strip_prefix("$builtins:")?)
+        let name = name.strip_prefix("$builtins:")?;
+        Self::IDENTITIES.into_iter().find(|ty| ty.name() == name)
     }
 
     pub fn name(self) -> &'static str {
@@ -28,7 +72,30 @@ impl BuiltinType {
             Self::Float => "float",
             Self::Bool => "bool",
             Self::Tuple => "tuple",
+            Self::List => "list",
+            Self::Dict => "dict",
+            Self::Set => "set",
+            Self::Frozenset => "frozenset",
+            Self::Bytes => "bytes",
+            Self::Range => "range",
+            Self::Complex => "complex",
+            Self::NoneType => "NoneType",
+            Self::NdArray => "ndarray",
+            Self::Function => "function",
+            Self::DefaultDict => "defaultdict",
+            Self::Counter => "Counter",
+            Self::OrderedDict => "OrderedDict",
+            Self::Slice => "slice",
         }
+    }
+
+    /// Whether the name is bound in `builtins` (`NoneType` and friends are not).
+    fn is_builtin_name(self) -> bool {
+        !matches!(
+            self,
+            Self::NoneType | Self::NdArray | Self::Function | Self::DefaultDict | Self::Counter
+                | Self::OrderedDict
+        )
     }
 
     pub fn reference(self) -> String {

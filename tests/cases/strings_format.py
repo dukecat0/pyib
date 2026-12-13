@@ -36,3 +36,10 @@ for i in range(3):
     print("cell {}-{}".format(i, i * i))
 
 print("end")
+
+# The four ways to put a variable into a string.
+language = "Python"
+print(language + " is my favourite programming language.")
+print(f"I code in {language}")
+print("%s is very easy to learn." % (language))
+print("I like the {} programming language.".format(language))

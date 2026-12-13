@@ -146,9 +146,14 @@ fn render_inst(func: &Func, inst: &Inst) -> String {
         }
         Inst::BindClosure { dst } => format!("{dst} = bindclosure"),
         Inst::StoreGlobal { name, val } => format!("store global {name} = {val}"),
-        Inst::CallSuper { dst, obj, name, args, .. } => {
+        Inst::CallSuper { dst, obj, name, args, class: None, .. } => {
             let args = args.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
             format!("{dst} = super({obj}).{name}({args})")
+        }
+        Inst::CallSuper { dst, obj, name, args, kwnames, class: Some(class) } => {
+            let rest = render_call_args(args, kwnames);
+            let sep = if rest.is_empty() { "" } else { ", " };
+            format!("{dst} = {class}.{name}({obj}{sep}{rest})")
         }
         Inst::CallMethod { dst, obj, name, args, kwnames, generator } => {
             let built = if *generator { "generator " } else { "" };

@@ -5,11 +5,211 @@ pub(crate) fn known_tag_of(info: StackValueInfo<'_>) -> Option<u64> {
         .or_else(|| info.runtime.tag().get_zero_extended_constant())
 }
 
+/// Whether an operator on `receiver` has to ask the instance: the operand
+/// could be an instance at all, and either it is settled as one or some class
+/// defines the dunder. An unsettled operand in a program where no class
+/// defines it keeps the operator exactly as it was.
+pub(crate) fn needs_instance_dunder(state: &CompilerState<'_>, receiver: StackValueInfo<'_>, name: &str) -> bool {
+    if !state.uses_objects() { return false; }
+    match known_tag_of(receiver) {
+        Some(TAG_OBJECT) => true,
+        Some(_) => false,
+        None => !state.member_implementations(name, false).is_empty(),
+    }
+}
+
+/// The instance arm of an operator: `receiver.name(*args)` for an instance
+/// whose class resolves `name`, CPython's TypeError (`missing`) for one whose
+/// class does not -- a switch on the class id, so a class without the dunder
+/// raises something `except TypeError` catches instead of reaching the method
+/// call's own "no such method" trap. `None` when every path raised.
+pub(crate) fn emit_instance_dunder_call<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    receiver: StackValueInfo<'ctx>,
+    name: &str,
+    args: &[StackValueInfo<'ctx>],
+    missing: &str,
+) -> Result<Option<RuntimeValue<'ctx>>, String> {
+    emit_instance_dunder_dispatch(state, unit, instruction, receiver, name, args, DunderMiss::Raise(missing))
+}
+
+/// The same, where a class without the dunder is not an error but has a
+/// default of its own -- `==` falls back to identity -- which `miss` emits.
+pub(crate) fn emit_instance_dunder_call_or<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    receiver: StackValueInfo<'ctx>,
+    name: &str,
+    args: &[StackValueInfo<'ctx>],
+    miss: inkwell::basic_block::BasicBlock<'ctx>,
+) -> Result<Option<RuntimeValue<'ctx>>, String> {
+    emit_instance_dunder_dispatch(state, unit, instruction, receiver, name, args, DunderMiss::Branch(miss))
+}
+
+enum DunderMiss<'a, 'ctx> {
+    Raise(&'a str),
+    Branch(inkwell::basic_block::BasicBlock<'ctx>),
+}
+
+fn emit_instance_dunder_dispatch<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    receiver: StackValueInfo<'ctx>,
+    name: &str,
+    args: &[StackValueInfo<'ctx>],
+    missing: DunderMiss<'_, 'ctx>,
+) -> Result<Option<RuntimeValue<'ctx>>, String> {
+    let raise = |state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>| -> Result<(), String> {
+        let missing = match missing {
+            DunderMiss::Branch(block) => {
+                state.builder.build_unconditional_branch(block).map_err(builder_error)?;
+                return Ok(());
+            }
+            DunderMiss::Raise(message) => message,
+        };
+        if state.uses_exceptions {
+            emit_raise_builtin(state, unit, instruction, EXC_CODE_TYPE, missing)?;
+        } else {
+            emit_trap(state, &format!("pyib: {missing}"))?;
+        }
+        if !block_has_terminator(state) { state.builder.build_unreachable().map_err(builder_error)?; }
+        Ok(())
+    };
+    let mut implementers: Vec<u64> = state.classes.iter()
+        .filter(|(class, _)| state.resolve_member(class, name, false).is_some())
+        .map(|(_, info)| info.index)
+        .collect();
+    implementers.sort_unstable();
+    implementers.dedup();
+    if implementers.is_empty() {
+        raise(state, unit)?;
+        return Ok(None);
+    }
+    let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
+        .ok_or("no function for an instance dunder")?;
+    let hit_bb = state.context.append_basic_block(function, "dunder_defined");
+    let miss_bb = state.context.append_basic_block(function, "dunder_undefined");
+    let class_id = emit_object_class(state, unit, receiver.runtime)?;
+    let cases: Vec<_> = implementers.iter().map(|index| (state.i32_type.const_int(*index, false), hit_bb)).collect();
+    state.builder.build_switch(class_id, miss_bb, &cases).map_err(builder_error)?;
+    state.builder.position_at_end(miss_bb);
+    raise(state, unit)?;
+    state.builder.position_at_end(hit_bb);
+    push_value_info(state, unit, receiver)?;
+    emit_method_call(state, unit, instruction, name, args, None, None)?;
+    if block_has_terminator(state) { return Ok(None); }
+    Ok(Some(pop_value(state, unit)?))
+}
+
+/// `receiver.name(*args)` when the receiver is an instance at run time,
+/// `otherwise` when it is not: the operator protocol for the one-receiver
+/// dunders (`-x`, `~x`, `abs(x)`, `x[i, j]`, `x[a:b]`, `x < y`).
+///
+/// The instance arm is the ordinary method call, so the class's own
+/// `__neg__` runs, inherited ones included. An instance whose program defines
+/// no such dunder raises CPython's TypeError (`missing`) rather than applying
+/// the number operation to its row id -- which is what `-v` used to do,
+/// silently giving `v` back. A receiver settled as an instance takes only the
+/// instance arm; one settled as anything else never reaches here
+/// (`needs_instance_dunder`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_instance_dunder<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    receiver: StackValueInfo<'ctx>,
+    name: &str,
+    args: &[StackValueInfo<'ctx>],
+    missing: &str,
+    otherwise: impl FnOnce(&mut CompilerState<'ctx>, &mut UnitState<'ctx>) -> Result<RuntimeValue<'ctx>, String>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    emit_instance_dunder_with(state, unit, instruction, receiver, name, args, missing, false, otherwise)
+}
+
+/// The same, where an instance whose class does not define the dunder takes
+/// `otherwise` too instead of raising: `b[1:3]` on a `list` subclass with no
+/// `__getitem__` of its own is its base's slice.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_instance_dunder_or_base<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    receiver: StackValueInfo<'ctx>,
+    name: &str,
+    args: &[StackValueInfo<'ctx>],
+    otherwise: impl FnOnce(&mut CompilerState<'ctx>, &mut UnitState<'ctx>) -> Result<RuntimeValue<'ctx>, String>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    emit_instance_dunder_with(state, unit, instruction, receiver, name, args, "", true, otherwise)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_instance_dunder_with<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    receiver: StackValueInfo<'ctx>,
+    name: &str,
+    args: &[StackValueInfo<'ctx>],
+    missing: &str,
+    fall_through: bool,
+    otherwise: impl FnOnce(&mut CompilerState<'ctx>, &mut UnitState<'ctx>) -> Result<RuntimeValue<'ctx>, String>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
+        .ok_or("no function for an instance dunder")?;
+    let payload = entry_alloca(state, state.f64_type, "dunder_payload")?;
+    let tag = entry_alloca(state, state.i32_type, "dunder_tag")?;
+    let object_bb = state.context.append_basic_block(function, "dunder_instance");
+    let done_bb = state.context.append_basic_block(function, "dunder_done");
+    let settled = known_tag_of(receiver) == Some(TAG_OBJECT);
+    let other_bb = if settled && fall_through {
+        state.builder.build_unconditional_branch(object_bb).map_err(builder_error)?;
+        Some(state.context.append_basic_block(function, "dunder_other"))
+    } else if settled {
+        state.builder.build_unconditional_branch(object_bb).map_err(builder_error)?;
+        None
+    } else {
+        let other_bb = state.context.append_basic_block(function, "dunder_other");
+        let is_object = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+            receiver.runtime.tag(), tag_const(state, TAG_OBJECT), "dunder_is_instance").map_err(builder_error)?;
+        state.builder.build_conditional_branch(is_object, object_bb, other_bb).map_err(builder_error)?;
+        Some(other_bb)
+    };
+    let store = |state: &mut CompilerState<'ctx>, value: RuntimeValue<'ctx>| -> Result<(), String> {
+        if block_has_terminator(state) { return Ok(()); }
+        state.builder.build_store(payload, value.payload()).map_err(builder_error)?;
+        state.builder.build_store(tag, value.tag()).map_err(builder_error)?;
+        state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
+        Ok(())
+    };
+    state.builder.position_at_end(object_bb);
+    let value = match (fall_through, other_bb) {
+        (true, Some(other_bb)) => emit_instance_dunder_call_or(state, unit, instruction, receiver, name, args, other_bb)?,
+        _ => emit_instance_dunder_call(state, unit, instruction, receiver, name, args, missing)?,
+    };
+    if let Some(value) = value {
+        store(state, value)?;
+    }
+    if let Some(other_bb) = other_bb {
+        state.builder.position_at_end(other_bb);
+        let value = otherwise(state, unit)?;
+        store(state, value)?;
+    }
+    state.builder.position_at_end(done_bb);
+    let value = state.builder.build_load(state.f64_type, payload, "dunder_result").map_err(builder_error)?.into_float_value();
+    let kind = state.builder.build_load(state.i32_type, tag, "dunder_result_tag").map_err(builder_error)?.into_int_value();
+    Ok(RuntimeValue::new(value, kind))
+}
+
 /// `+` when neither operand's tag is known until runtime: concatenate if
 /// either side is a string, concatenate lists if either side is a list,
 /// otherwise add. Mirrors the compile-time split above.
 pub(crate) fn emit_dynamic_add<'ctx>(
     state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
     lhs: RuntimeValue<'ctx>,
     rhs: RuntimeValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
@@ -57,6 +257,9 @@ pub(crate) fn emit_dynamic_add<'ctx>(
         tag_const(state, TAG_STRING),
         "add_rhs_is_string",
     ).map_err(builder_error)?;
+    let both_string = state.builder
+        .build_and(lhs_is_string, rhs_is_string, "add_both_string")
+        .map_err(builder_error)?;
     let either_string = state.builder
         .build_or(lhs_is_string, rhs_is_string, "add_either_string")
         .map_err(builder_error)?;
@@ -67,12 +270,19 @@ pub(crate) fn emit_dynamic_add<'ctx>(
         .build_xor(lhs_is_seq, rhs_is_seq, "add_one_seq")
         .map_err(builder_error)?;
 
-    // Strings first; then, among non-strings: both sequences concatenate, a
-    // sequence mixed with a scalar traps (the numeric path would `fadd` an
-    // id), and plain numbers add.
+    // Two strings concatenate, and a string with anything else is CPython's
+    // TypeError (the protocol, through `seq_mixed_bb`); then, among
+    // non-strings: both sequences concatenate, a sequence mixed with a scalar
+    // is the same TypeError (the numeric path would `fadd` an id), and
+    // everything else goes to the checked arithmetic.
+    let string_check_bb = state.context.append_basic_block(function, "add_string_check");
     let seq_check_bb = state.context.append_basic_block(function, "add_seq_check");
     state.builder
-        .build_conditional_branch(either_string, concat_bb, seq_check_bb)
+        .build_conditional_branch(both_string, concat_bb, string_check_bb)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(string_check_bb);
+    state.builder
+        .build_conditional_branch(either_string, seq_mixed_bb, seq_check_bb)
         .map_err(builder_error)?;
     state.builder.position_at_end(seq_check_bb);
     let seq_mixed_check_bb = state.context.append_basic_block(function, "add_seq_mixed_check");
@@ -117,13 +327,16 @@ pub(crate) fn emit_dynamic_add<'ctx>(
     state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
 
     state.builder.position_at_end(numeric_bb);
-    let sum = emit_checked_scalar_arithmetic(state, lhs, rhs, "+")?;
+    let sum = emit_checked_scalar_arithmetic(state, Some(unit), lhs, rhs, "+")?;
     state.builder.build_store(result_ptr, sum.payload()).map_err(builder_error)?;
     state.builder.build_store(result_tag_ptr, sum.tag()).map_err(builder_error)?;
     state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
 
     state.builder.position_at_end(seq_mixed_bb);
-    emit_trap(state, "pyib: cannot add a sequence and a non-sequence")?;
+    let refused = emit_protocol_binary_fallback(state, unit, lhs, rhs, "+")?;
+    state.builder.build_store(result_ptr, refused.payload()).map_err(builder_error)?;
+    state.builder.build_store(result_tag_ptr, refused.tag()).map_err(builder_error)?;
+    state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
 
     state.builder.position_at_end(after_bb);
     Ok(RuntimeValue::new(
@@ -164,8 +377,14 @@ fn emit_refuse_bigint_operands<'ctx>(
 /// Checked scalar +, - and *; all callers must preserve both returned fields.
 /// Integer operands are never rounded through float arithmetic. Promotion uses
 /// the original tagged operands, not a wrapped i64 or a rounded f64 result.
+///
+/// With a `unit`, operands that are not numbers at all go to the protocol
+/// (`pyib_value_binary_fallback`): CPython's TypeError, or a Counter result.
+/// Without one -- callers whose operands the lattice proved numeric -- that
+/// branch cannot be reached and traps.
 pub(crate) fn emit_checked_scalar_arithmetic<'ctx>(
     state: &mut CompilerState<'ctx>,
+    unit: Option<&mut UnitState<'ctx>>,
     lhs: RuntimeValue<'ctx>,
     rhs: RuntimeValue<'ctx>,
     symbol: &str,
@@ -209,6 +428,54 @@ pub(crate) fn emit_checked_scalar_arithmetic<'ctx>(
     state.builder.build_conditional_branch(bigint, native, float).map_err(builder_error)?;
 
     state.builder.position_at_end(small);
+    // The fast path: both operands and the result within the small range
+    // (|x| <= 2^53 - 1), computed on the f64 payloads directly. Every small
+    // integer is an exact double, so when the true result is small too the
+    // f64 operation is exact; when it is not, the rounded result is at least
+    // 2^53 in magnitude (rounding is monotonic and 2^53 is representable), so
+    // the same test sends it to the exact path below. That keeps the
+    // loop-carried value a double with one fadd/fsub/fmul on its dependency
+    // chain, instead of fptosi, a checked i64 operation and sitofp.
+    let fabs = match state.module.get_function("llvm.fabs.f64") {
+        Some(function) => function,
+        None => state.module.add_function("llvm.fabs.f64",
+            state.f64_type.fn_type(&[state.f64_type.into()], false), None),
+    };
+    let small_limit = state.f64_type.const_float(crate::numeric::SMALL_INTEGER_MAX as f64);
+    let within = |value: FloatValue<'ctx>, label: &str| -> Result<IntValue<'ctx>, String> {
+        let magnitude = state.builder.build_call(fabs, &[value.into()], "arith_magnitude")
+            .map_err(builder_error)?.try_as_basic_value().basic()
+            .ok_or("llvm.fabs.f64 returned void")?.into_float_value();
+        state.builder.build_float_compare(FloatPredicate::OLE, magnitude, small_limit, label)
+            .map_err(builder_error)
+    };
+    let exact = match op {
+        BinOp::Add => state.builder.build_float_add(lhs.payload(), rhs.payload(), "arith_small_fadd"),
+        BinOp::Sub => state.builder.build_float_sub(lhs.payload(), rhs.payload(), "arith_small_fsub"),
+        BinOp::Mul => state.builder.build_float_mul(lhs.payload(), rhs.payload(), "arith_small_fmul"),
+        _ => unreachable!(),
+    }.map_err(builder_error)?;
+    // `0 * -5` is -0.0 as a double; an integer zero is +0.0.
+    let exact = if op == BinOp::Mul {
+        state.builder.build_float_add(exact, state.f64_type.const_zero(), "arith_small_unsigned_zero")
+            .map_err(builder_error)?
+    } else {
+        exact
+    };
+    let lhs_small = within(lhs.payload(), "arith_lhs_within")?;
+    let rhs_small = within(rhs.payload(), "arith_rhs_within")?;
+    let result_small = within(exact, "arith_result_within")?;
+    let operands_small = state.builder.build_and(lhs_small, rhs_small, "arith_operands_within")
+        .map_err(builder_error)?;
+    let fast = state.builder.build_and(operands_small, result_small, "arith_fast")
+        .map_err(builder_error)?;
+    let fast_block = state.context.append_basic_block(function, "arith_small_fast");
+    let exact_block = state.context.append_basic_block(function, "arith_small_exact");
+    state.builder.build_conditional_branch(fast, fast_block, exact_block).map_err(builder_error)?;
+    state.builder.position_at_end(fast_block);
+    state.builder.build_unconditional_branch(after).map_err(builder_error)?;
+
+    state.builder.position_at_end(exact_block);
     let i64_type = state.context.i64_type();
     // Preserve exact wide legacy inputs, but reject NaN/infinity and values
     // outside i64 before fptosi can produce poison. Results are normalized to
@@ -266,7 +533,18 @@ pub(crate) fn emit_checked_scalar_arithmetic<'ctx>(
     let refuse = state.context.append_basic_block(function, "arith_bad_type");
     state.builder.build_conditional_branch(numeric, calculate, refuse).map_err(builder_error)?;
     state.builder.position_at_end(refuse);
-    emit_trap(state, &format!("pyib: unsupported scalar operands for {symbol}"))?;
+    let fallback = match unit {
+        Some(unit) => {
+            let value = emit_protocol_binary_fallback(state, unit, lhs, rhs, symbol)?;
+            let end = state.builder.get_insert_block().ok_or("missing fallback block")?;
+            state.builder.build_unconditional_branch(after).map_err(builder_error)?;
+            Some((value, end))
+        }
+        None => {
+            emit_trap(state, &format!("pyib: unsupported scalar operands for {symbol}"))?;
+            None
+        }
+    };
     state.builder.position_at_end(calculate);
     let float_payload = match op {
         BinOp::Add => state.builder.build_float_add(lhs.payload(), rhs.payload(), "arith_fadd"),
@@ -278,11 +556,15 @@ pub(crate) fn emit_checked_scalar_arithmetic<'ctx>(
 
     state.builder.position_at_end(after);
     let payload = state.builder.build_phi(state.f64_type, "arith_payload").map_err(builder_error)?;
-    payload.add_incoming(&[(&small_payload, boxed_small), (&native_payload, native),
-        (&float_payload, calculate)]);
+    payload.add_incoming(&[(&exact, fast_block), (&small_payload, boxed_small),
+        (&native_payload, native), (&float_payload, calculate)]);
     let tag = state.builder.build_phi(state.i32_type, "arith_result_tag").map_err(builder_error)?;
-    tag.add_incoming(&[(&tag_const(state, TAG_INT), boxed_small), (&native_tag, native),
-        (&tag_const(state, TAG_FLOAT), calculate)]);
+    tag.add_incoming(&[(&tag_const(state, TAG_INT), fast_block), (&tag_const(state, TAG_INT), boxed_small),
+        (&native_tag, native), (&tag_const(state, TAG_FLOAT), calculate)]);
+    if let Some((value, end)) = fallback {
+        payload.add_incoming(&[(&value.payload(), end)]);
+        tag.add_incoming(&[(&value.tag(), end)]);
+    }
     Ok(RuntimeValue::new(payload.as_basic_value().into_float_value(),
         tag.as_basic_value().into_int_value()))
 }
@@ -465,19 +747,8 @@ pub(crate) fn emit_checked_scalar_division<'ctx>(
     state.builder.build_unconditional_branch(after).map_err(builder_error)?;
 
     state.builder.position_at_end(float);
-    let quotient = state.builder.build_float_div(lhs.payload(), rhs.payload(), "division_float_quotient")
-        .map_err(builder_error)?;
-    let floor = state.builder.build_call(state.floor_fn, &[quotient.into()], "division_float_floor")
-        .map_err(builder_error)?.try_as_basic_value().basic()
-        .ok_or("llvm.floor.f64 returned void")?.into_float_value();
-    let float_payload = if code == 3 {
-        floor
-    } else {
-        let product = state.builder.build_float_mul(floor, rhs.payload(), "division_float_product")
-            .map_err(builder_error)?;
-        state.builder.build_float_sub(lhs.payload(), product, "division_float_remainder")
-            .map_err(builder_error)?
-    };
+    let float_payload = emit_float_divmod(state, lhs.payload(), rhs.payload(), code == 3)?;
+    let float = state.builder.get_insert_block().ok_or("no block after float division")?;
     state.builder.build_unconditional_branch(after).map_err(builder_error)?;
 
     state.builder.position_at_end(after);
@@ -489,6 +760,69 @@ pub(crate) fn emit_checked_scalar_division<'ctx>(
         (&tag_const(state, TAG_FLOAT), float)]);
     Ok(RuntimeValue::new(payload.as_basic_value().into_float_value(),
         tag.as_basic_value().into_int_value()))
+}
+
+/// `a // b` (`floor`) or `a % b` of two floats, by CPython's `float_divmod`:
+/// the remainder is `fmod` moved onto the divisor's side, the quotient is
+/// `(a - mod) / b` rounded to the nearest integer below, and zeros carry the
+/// signs CPython gives them. Flooring `a / b` instead is wrong whenever the
+/// quotient rounds up to an integer (`1.0 // 0.1` is 9.0, not 10.0). The
+/// divisor is nonzero here.
+fn emit_float_divmod<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    a: FloatValue<'ctx>,
+    b: FloatValue<'ctx>,
+    floor: bool,
+) -> Result<FloatValue<'ctx>, String> {
+    let copysign = match state.module.get_function("llvm.copysign.f64") {
+        Some(function) => function,
+        None => state.module.add_function("llvm.copysign.f64",
+            state.f64_type.fn_type(&[state.f64_type.into(), state.f64_type.into()], false), None),
+    };
+    let call2 = |state: &CompilerState<'ctx>, x: FloatValue<'ctx>, y: FloatValue<'ctx>, label: &str| {
+        state.builder.build_call(copysign, &[x.into(), y.into()], label).map_err(builder_error)?
+            .try_as_basic_value().basic().ok_or("llvm.copysign.f64 returned void".to_owned())
+            .map(|value| value.into_float_value())
+    };
+    let zero = state.f64_type.const_zero();
+    let one = state.f64_type.const_float(1.0);
+    let modulo = state.builder.build_float_rem(a, b, "float_fmod").map_err(builder_error)?;
+    let divided = state.builder.build_float_sub(a, modulo, "float_minus_mod").map_err(builder_error)?;
+    let divided = state.builder.build_float_div(divided, b, "float_div_raw").map_err(builder_error)?;
+    let mod_nonzero = state.builder.build_float_compare(FloatPredicate::UNE, modulo, zero, "float_mod_nonzero")
+        .map_err(builder_error)?;
+    let b_negative = state.builder.build_float_compare(FloatPredicate::OLT, b, zero, "float_b_negative")
+        .map_err(builder_error)?;
+    let mod_negative = state.builder.build_float_compare(FloatPredicate::OLT, modulo, zero, "float_mod_negative")
+        .map_err(builder_error)?;
+    let differ = state.builder.build_xor(b_negative, mod_negative, "float_signs_differ").map_err(builder_error)?;
+    let adjust = state.builder.build_and(mod_nonzero, differ, "float_adjust").map_err(builder_error)?;
+    if !floor {
+        let moved = state.builder.build_float_add(modulo, b, "float_mod_moved").map_err(builder_error)?;
+        let signed_zero = call2(state, zero, b, "float_mod_zero")?;
+        let nonzero_result = state.builder.build_select(adjust, moved, modulo, "float_mod_adjusted")
+            .map_err(builder_error)?.into_float_value();
+        return Ok(state.builder.build_select(mod_nonzero, nonzero_result, signed_zero, "float_mod")
+            .map_err(builder_error)?.into_float_value());
+    }
+    let lowered = state.builder.build_float_sub(divided, one, "float_div_lowered").map_err(builder_error)?;
+    let div = state.builder.build_select(adjust, lowered, divided, "float_div").map_err(builder_error)?
+        .into_float_value();
+    let floored = state.builder.build_call(state.floor_fn, &[div.into()], "float_floor")
+        .map_err(builder_error)?.try_as_basic_value().basic()
+        .ok_or("llvm.floor.f64 returned void")?.into_float_value();
+    let gap = state.builder.build_float_sub(div, floored, "float_floor_gap").map_err(builder_error)?;
+    let round_up = state.builder.build_float_compare(FloatPredicate::OGT, gap,
+        state.f64_type.const_float(0.5), "float_floor_round_up").map_err(builder_error)?;
+    let raised = state.builder.build_float_add(floored, one, "float_floor_raised").map_err(builder_error)?;
+    let floordiv = state.builder.build_select(round_up, raised, floored, "float_floordiv")
+        .map_err(builder_error)?.into_float_value();
+    let div_nonzero = state.builder.build_float_compare(FloatPredicate::UNE, div, zero, "float_div_nonzero")
+        .map_err(builder_error)?;
+    let quotient = state.builder.build_float_div(a, b, "float_true_quotient").map_err(builder_error)?;
+    let signed_zero = call2(state, zero, quotient, "float_div_zero")?;
+    Ok(state.builder.build_select(div_nonzero, floordiv, signed_zero, "float_floordiv_result")
+        .map_err(builder_error)?.into_float_value())
 }
 
 /// Shared builtin emitter for already-evaluated operands. The runtime returns
@@ -591,7 +925,7 @@ fn emit_numeric_result_tag<'ctx>(
 /// The dunder pair an operator dispatches to on an instance: the forward name
 /// and the reflected one.
 ///
-/// Only the arithmetic operators. Comparison dunders are a different mechanism
+/// The arithmetic, matrix and bitwise operators. Comparison dunders are a different mechanism
 /// -- `__eq__` is reached from `pyib_deep_equal` as well as from a call site,
 /// so it is registered with the runtime rather than emitted here -- and the
 /// in-place forms (`__iadd__`) are deliberately absent: without one Python
@@ -606,6 +940,12 @@ fn operator_dunders(symbol: &str) -> Option<(&'static str, &'static str)> {
         "//" => ("__floordiv__", "__rfloordiv__"),
         "%" => ("__mod__", "__rmod__"),
         "**" => ("__pow__", "__rpow__"),
+        "@" => ("__matmul__", "__rmatmul__"),
+        "&" => ("__and__", "__rand__"),
+        "|" => ("__or__", "__ror__"),
+        "^" => ("__xor__", "__rxor__"),
+        "<<" => ("__lshift__", "__rlshift__"),
+        ">>" => ("__rshift__", "__rrshift__"),
         _ => return None,
     })
 }
@@ -652,15 +992,59 @@ pub(crate) fn emit_binary_op<'ctx>(
     let lhs = emit_capi_scalar_operand(state, lhs)?;
     let rhs = emit_capi_scalar_operand(state, rhs)?;
 
-    // Bytes have their own immutable tag. Until byte arithmetic is modeled,
-    // refuse it explicitly rather than performing arithmetic on list row ids.
-    let unsupported = state.exc_classes.builtin_code("NotImplementedError")
-        .ok_or("missing NotImplementedError")?;
-    for value in [lhs, rhs] {
-        emit_runtime_status_check(state, unit, instruction, value.runtime.tag(), TAG_BYTES,
-            unsupported, "binary arithmetic on bytes is not supported")?;
+    // Bytes arithmetic is the protocol's (`pyib_value_binary_fallback`): a
+    // settled bytes operand goes there outright, an unsettled one branches
+    // there at runtime, and neither ever reaches arithmetic on list row ids.
+    let constant = |value: StackValueInfo<'ctx>| {
+        value.known_tag.or_else(|| value.runtime.tag().get_zero_extended_constant())
+    };
+    let (lhs_kind, rhs_kind) = (constant(lhs), constant(rhs));
+    if lhs_kind == Some(TAG_BYTES) || rhs_kind == Some(TAG_BYTES) {
+        let result = emit_protocol_binary_fallback(state, unit, lhs.runtime, rhs.runtime, symbol)?;
+        return push_value(state, unit, result);
     }
+    if lhs_kind.is_none() || rhs_kind.is_none() {
+        let lhs_bytes = emit_tag_in(state, lhs.runtime.tag(), &[TAG_BYTES])?;
+        let rhs_bytes = emit_tag_in(state, rhs.runtime.tag(), &[TAG_BYTES])?;
+        let any_bytes = state.builder.build_or(lhs_bytes, rhs_bytes, "binary_bytes").map_err(builder_error)?;
+        let fast = state.builder.build_not(any_bytes, "binary_not_bytes").map_err(builder_error)?;
+        let result = emit_branch_value(
+            state,
+            unit,
+            fast,
+            |state, unit| {
+                push_value_info(state, unit, lhs)?;
+                push_value_info(state, unit, rhs)?;
+                emit_binary_op_from_stack(state, unit, instruction, symbol)?;
+                pop_value(state, unit)
+            },
+            |state, unit| emit_protocol_binary_fallback(state, unit, lhs.runtime, rhs.runtime, symbol),
+        )?;
+        return push_value(state, unit, result);
+    }
+    emit_binary_op_operands(state, unit, instruction, symbol, lhs, rhs)
+}
 
+/// `emit_binary_op` once bytes are ruled out: pops its own operands.
+fn emit_binary_op_from_stack<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    symbol: &str,
+) -> Result<(), String> {
+    let rhs = pop_value_info(state, unit)?;
+    let lhs = pop_value_info(state, unit)?;
+    emit_binary_op_operands(state, unit, instruction, symbol, lhs, rhs)
+}
+
+fn emit_binary_op_operands<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    symbol: &str,
+    lhs: StackValueInfo<'ctx>,
+    rhs: StackValueInfo<'ctx>,
+) -> Result<(), String> {
     if symbol.ends_with('=') {
         // Mutable list addition has its own branch even with unsettled tags.
         // Other mutable in-place operations are refused until modelled.
@@ -678,6 +1062,18 @@ pub(crate) fn emit_binary_op<'ctx>(
             let out = state.builder.build_call(state.rt.get("pyib_list_iadd"),
                 &[lhs.runtime.payload().into(), rhs.runtime.payload().into(), rhs.runtime.tag().into()], "list_iadd")
                 .map_err(builder_error)?.try_as_basic_value().basic().ok_or("list_iadd returned void")?.into_float_value();
+            state.builder.build_store(payload, out).map_err(builder_error)?;
+            state.builder.build_store(tag, tag_const(state, TAG_LIST)).map_err(builder_error)?;
+            state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
+        } else if symbol == "*=" {
+            // The count must be an int; anything else is CPython's TypeError.
+            let int_count = emit_tag_in(state, rhs.runtime.tag(), &[TAG_INT, TAG_BOOL])?;
+            let bad_count = state.builder.build_not(int_count, "list_imul_bad_count").map_err(builder_error)?;
+            emit_condition_error_check(state, unit, instruction, bad_count, EXC_CODE_TYPE,
+                "can't multiply sequence by non-int")?;
+            let out = state.builder.build_call(state.rt.get("pyib_list_imul"),
+                &[lhs.runtime.payload().into(), rhs.runtime.payload().into()], "list_imul")
+                .map_err(builder_error)?.try_as_basic_value().basic().ok_or("list_imul returned void")?.into_float_value();
             state.builder.build_store(payload, out).map_err(builder_error)?;
             state.builder.build_store(tag, tag_const(state, TAG_LIST)).map_err(builder_error)?;
             state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
@@ -707,7 +1103,14 @@ pub(crate) fn emit_binary_op<'ctx>(
         let fallback_scalar = state.context.append_basic_block(function, "inplace_nonarray");
         state.builder.build_conditional_branch(is_array, array_bb, fallback_scalar).map_err(builder_error)?;
         state.builder.position_at_end(array_bb);
-        emit_trap(state, &format!("pyib: array {symbol} is not supported"))?;
+        match emit_array_inplace(state, symbol, lhs.runtime, rhs.runtime)? {
+            Some(result) => {
+                state.builder.build_store(payload, result.payload()).map_err(builder_error)?;
+                state.builder.build_store(tag, result.tag()).map_err(builder_error)?;
+                state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
+            }
+            None => emit_trap(state, &format!("pyib: array {symbol} is not supported"))?,
+        }
         state.builder.position_at_end(fallback_scalar);
         // Prefer __iadd__ etc; ordinary forward/reflected dispatch is fallback.
         let inplace_name = match symbol {
@@ -741,6 +1144,27 @@ pub(crate) fn emit_binary_op<'ctx>(
             }
             state.builder.build_unconditional_branch(fallback_bb).map_err(builder_error)?;
             state.builder.position_at_end(fallback_bb);
+        }
+        // `x += y` on a list subclass instance extends its base in place and
+        // stays the instance (`list.__iadd__`).
+        if matches!(symbol, "+=" | "*=") && state.classes.values().any(|info| info.list_base)
+            && known_tag_of(lhs).is_none_or(|t| t == TAG_OBJECT)
+        {
+            let base_tag = state.builder.build_call(state.rt.get("pyib_builtin_base_tag"), &[
+                lhs.runtime.payload().into(), lhs.runtime.tag().into(),
+            ], "iadd_base_tag").map_err(builder_error)?.try_as_basic_value().basic()
+                .ok_or("pyib_builtin_base_tag returned void")?.into_int_value();
+            let is_list = state.builder.build_int_compare(inkwell::IntPredicate::EQ, base_tag,
+                tag_const(state, TAG_LIST), "iadd_list_base").map_err(builder_error)?;
+            let base_bb = state.context.append_basic_block(function, "inplace_list_base");
+            let rest_bb = state.context.append_basic_block(function, "inplace_not_list_base");
+            state.builder.build_conditional_branch(is_list, base_bb, rest_bb).map_err(builder_error)?;
+            state.builder.position_at_end(base_bb);
+            let value = emit_protocol_binary_fallback(state, unit, lhs.runtime, rhs.runtime, symbol)?;
+            state.builder.build_store(payload, value.payload()).map_err(builder_error)?;
+            state.builder.build_store(tag, value.tag()).map_err(builder_error)?;
+            state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
+            state.builder.position_at_end(rest_bb);
         }
         push_value_info(state, unit, lhs)?;
         push_value_info(state, unit, rhs)?;
@@ -1022,7 +1446,15 @@ fn emit_operator_dunder<'ctx>(
         state.builder.position_at_end(hit_bb);
         match forward {
             OperandSide::Dunder(name) => arm(state, unit, name, lhs, rhs)?,
-            _ => emit_operand_refusal(state, symbol, operator_dunders(symbol).map(|(n, _)| n))?,
+            _ if list_base_operand(state, symbol) => {
+                // A list subclass instance concatenates or repeats as its base
+                // list; anything else still raises in the protocol.
+                let value = emit_protocol_binary_fallback(state, unit, lhs.runtime, rhs.runtime, symbol)?;
+                state.builder.build_store(value_ptr, value.payload()).map_err(builder_error)?;
+                state.builder.build_store(tag_ptr, value.tag()).map_err(builder_error)?;
+                state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+            }
+            _ => emit_operand_refusal(state, unit, symbol, lhs.runtime, rhs.runtime)?,
         }
         state.builder.position_at_end(next_bb);
     }
@@ -1045,7 +1477,15 @@ fn emit_operator_dunder<'ctx>(
         state.builder.position_at_end(hit_bb);
         match reflected {
             OperandSide::Dunder(name) => arm(state, unit, name, rhs, lhs)?,
-            _ => emit_operand_refusal(state, symbol, operator_dunders(symbol).map(|(_, n)| n))?,
+            _ if list_base_operand(state, symbol) => {
+                // A list subclass instance concatenates or repeats as its base
+                // list; anything else still raises in the protocol.
+                let value = emit_protocol_binary_fallback(state, unit, lhs.runtime, rhs.runtime, symbol)?;
+                state.builder.build_store(value_ptr, value.payload()).map_err(builder_error)?;
+                state.builder.build_store(tag_ptr, value.tag()).map_err(builder_error)?;
+                state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+            }
+            _ => emit_operand_refusal(state, unit, symbol, lhs.runtime, rhs.runtime)?,
         }
     } else {
         state
@@ -1060,6 +1500,16 @@ fn emit_operator_dunder<'ctx>(
     // included: `-` between two sets is a difference whether or not the program
     // also has a class with a `__sub__`.
     state.builder.position_at_end(plain_bb);
+    // An operand settled as an instance never gets here -- one of the arms
+    // above took it -- and the plain operator would refuse it at compile time
+    // (`'**' needs numbers`) for a branch that cannot run.
+    if known_tag_of(lhs) == Some(TAG_OBJECT) || known_tag_of(rhs) == Some(TAG_OBJECT) {
+        state.builder.build_unreachable().map_err(builder_error)?;
+        state.builder.position_at_end(after_bb);
+        let value = state.builder.build_load(state.f64_type, value_ptr, "op_dunder_result").map_err(builder_error)?.into_float_value();
+        let tag = state.builder.build_load(state.i32_type, tag_ptr, "op_dunder_result_tag").map_err(builder_error)?.into_int_value();
+        return push_value(state, unit, RuntimeValue::new(value, tag));
+    }
     emit_binary_op_or_set(state, unit, instruction, symbol, lhs, rhs)?;
     let plain = pop_value(state, unit)?;
     state
@@ -1091,24 +1541,27 @@ fn emit_operator_dunder<'ctx>(
     push_value(state, unit, RuntimeValue::new(value, tag))
 }
 
-/// An instance reached an operator no class in this program overloads.
-///
-/// CPython raises `TypeError: unsupported operand type(s)`; there is nothing to
-/// raise from here, so it says the same thing and exits. Naming the dunder is
-/// the point: it turns "the answer was 0.0" into "define __rmul__".
+/// An instance reached an operator no class in this program overloads:
+/// CPython's `TypeError: unsupported operand type(s) for +: 'A' and 'B'`,
+/// Whether `a <symbol> b` on an instance with no dunder may be a list
+/// subclass's `+` or `*`, which `pyib_value_binary_fallback` answers.
+fn list_base_operand(state: &CompilerState<'_>, symbol: &str) -> bool {
+    matches!(symbol, "+" | "*") && state.classes.values().any(|info| info.list_base)
+}
+
+/// raised through the protocol, which names both classes.
 fn emit_operand_refusal<'ctx>(
     state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
     symbol: &str,
-    dunder: Option<&'static str>,
+    lhs: RuntimeValue<'ctx>,
+    rhs: RuntimeValue<'ctx>,
 ) -> Result<(), String> {
-    let operator = symbol.trim_end_matches('=');
-    let wanted = dunder.unwrap_or("the operator method");
-    emit_trap(
-        state,
-        &format!(
-            "pyib: unsupported operand type(s) for {operator}: no class here defines {wanted}"
-        ),
-    )
+    emit_protocol_binary_fallback(state, unit, lhs, rhs, symbol)?;
+    if !block_has_terminator(state) {
+        state.builder.build_unreachable().map_err(builder_error)?;
+    }
+    Ok(())
 }
 
 /// Shared by settled and dynamic operands; counts never reach an unchecked
@@ -1163,6 +1616,28 @@ fn emit_tuple_repeat<'ctx>(
     emit_runtime_status_check(state, unit, instruction, status, 3, unsupported,
         "tuple repetition with this index protocol is not supported")?;
     Ok(RuntimeValue::new(value, tag_const(state, TAG_TUPLE)))
+}
+
+/// CPython's TypeError for `@` on two numbers, then a fresh block for the
+/// emitter to finish its (unreachable) result in.
+fn emit_matmul_refusal<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+) -> Result<inkwell::values::FloatValue<'ctx>, String> {
+    if state.uses_exceptions {
+        emit_raise_builtin(state, unit, instruction, EXC_CODE_TYPE, "unsupported operand type(s) for @")?;
+    } else {
+        emit_trap(state, "pyib: unsupported operand type(s) for @")?;
+    }
+    if !block_has_terminator(state) {
+        state.builder.build_unreachable().map_err(builder_error)?;
+    }
+    let function = state.builder.get_insert_block().and_then(|b| b.get_parent())
+        .ok_or("'@' outside a function")?;
+    let after = state.context.append_basic_block(function, "matmul_refused");
+    state.builder.position_at_end(after);
+    Ok(state.f64_type.const_zero())
 }
 
 fn emit_binary_op_settled<'ctx>(
@@ -1287,7 +1762,7 @@ fn emit_binary_op_settled<'ctx>(
     let both_numbers = numeric(lhs).is_some() && numeric(rhs).is_some();
     if both_numbers {
         if is_magnitude_growing_op(symbol) {
-            let out = emit_checked_scalar_arithmetic(state, lhs.runtime, rhs.runtime, symbol)?;
+            let out = emit_checked_scalar_arithmetic(state, Some(&mut *unit), lhs.runtime, rhs.runtime, symbol)?;
             return push_value(state, unit, out);
         }
         let tag = numeric_result_tag(
@@ -1301,42 +1776,8 @@ fn emit_binary_op_settled<'ctx>(
                 .builder
                 .build_float_div(lhs.runtime.payload(), rhs.runtime.payload(), "fdiv")
                 .map_err(builder_error)?,
-            "//" | "//=" => {
-                let div = state
-                    .builder
-                    .build_float_div(lhs.runtime.payload(), rhs.runtime.payload(), "floor_div")
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_call(state.floor_fn, &[div.into()], "floor")
-                    .map_err(builder_error)?
-                    .try_as_basic_value()
-                    .basic()
-                    .ok_or_else(|| "llvm.floor.f64 returned void".to_owned())?
-                    .into_float_value()
-            }
-            "%" | "%=" => {
-                let div = state
-                    .builder
-                    .build_float_div(lhs.runtime.payload(), rhs.runtime.payload(), "mod_div")
-                    .map_err(builder_error)?;
-                let floor = state
-                    .builder
-                    .build_call(state.floor_fn, &[div.into()], "mod_floor")
-                    .map_err(builder_error)?
-                    .try_as_basic_value()
-                    .basic()
-                    .ok_or_else(|| "llvm.floor.f64 returned void".to_owned())?
-                    .into_float_value();
-                let mul = state
-                    .builder
-                    .build_float_mul(floor, rhs.runtime.payload(), "mod_mul")
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_float_sub(lhs.runtime.payload(), mul, "mod")
-                    .map_err(builder_error)?
-            }
+            "//" | "//=" => emit_float_divmod(state, lhs.runtime.payload(), rhs.runtime.payload(), true)?,
+            "%" | "%=" => emit_float_divmod(state, lhs.runtime.payload(), rhs.runtime.payload(), false)?,
             "^" | "^=" | "|" | "|=" | "&" | "&=" => {
                 let i64t = state.context.i64_type();
                 let lhs_i = state
@@ -1369,6 +1810,9 @@ fn emit_binary_op_settled<'ctx>(
             }
             "<<" | "<<=" | ">>" | ">>=" =>
                 emit_shift_value(state, unit, instruction, symbol, lhs.runtime, rhs.runtime)?,
+            // `@` reaches the number path only for an operand that turned out
+            // to be neither an array nor an instance answering it.
+            "@" | "@=" => emit_matmul_refusal(state, unit, instruction)?,
             _ => return Err(format!("binary operator '{symbol}' is not supported")),
         };
         return push_numeric(state, unit, out, tag);
@@ -1386,6 +1830,28 @@ fn emit_binary_op_settled<'ctx>(
         return push_value(state, unit, value);
     }
 
+    // A str with something settled as another kind: CPython's TypeError,
+    // never a concatenation of the other side's payload as a string id.
+    if matches!(symbol, "+" | "+=")
+        && (known_or_const_tag(lhs, TAG_STRING) || known_or_const_tag(rhs, TAG_STRING))
+        && [lhs, rhs].iter().any(|side| {
+            known_tag_of(*side).is_some_and(|tag| {
+                matches!(tag, TAG_INT | TAG_FLOAT | TAG_BOOL | TAG_NONE | TAG_LIST | TAG_TUPLE
+                    | TAG_DICT | TAG_SET | TAG_BYTES | TAG_RANGE | TAG_ARRAY | TAG_COMPLEX | TAG_BIGINT)
+            })
+        })
+    {
+        let value = emit_protocol_binary_fallback(state, unit, lhs.runtime, rhs.runtime, symbol)?;
+        return push_value(state, unit, value);
+    }
+    // A str with something unsettled: the runtime decides.
+    if matches!(symbol, "+" | "+=")
+        && (known_or_const_tag(lhs, TAG_STRING) || known_or_const_tag(rhs, TAG_STRING))
+        && (known_tag_of(lhs).is_none() || known_tag_of(rhs).is_none())
+    {
+        let value = emit_dynamic_add(state, unit, lhs.runtime, rhs.runtime)?;
+        return push_value(state, unit, value);
+    }
     if matches!(symbol, "+" | "+=")
         && (known_or_const_tag(lhs, TAG_STRING) || known_or_const_tag(rhs, TAG_STRING))
     {
@@ -1410,7 +1876,7 @@ fn emit_binary_op_settled<'ctx>(
     if matches!(symbol, "+" | "+=")
         && (known_tag_of(lhs).is_none() || known_tag_of(rhs).is_none())
     {
-        let value = emit_dynamic_add(state, lhs.runtime, rhs.runtime)?;
+        let value = emit_dynamic_add(state, unit, lhs.runtime, rhs.runtime)?;
         return push_value(state, unit, value);
     }
 
@@ -1656,7 +2122,7 @@ fn emit_binary_op_settled<'ctx>(
         // range". The numeric path below this block is unreachable from here --
         // the block returns -- so it cannot be left to fall through to it.
         state.builder.position_at_end(numeric_calc_bb);
-        let product = emit_checked_scalar_arithmetic(state, lhs.runtime, rhs.runtime, symbol)?;
+        let product = emit_checked_scalar_arithmetic(state, Some(&mut *unit), lhs.runtime, rhs.runtime, symbol)?;
         state
             .builder
             .build_store(result_ptr, product.payload())
@@ -1712,7 +2178,7 @@ fn emit_binary_op_settled<'ctx>(
     }
 
     if is_magnitude_growing_op(symbol) {
-        let out = emit_checked_scalar_arithmetic(state, lhs.runtime, rhs.runtime, symbol)?;
+        let out = emit_checked_scalar_arithmetic(state, Some(&mut *unit), lhs.runtime, rhs.runtime, symbol)?;
         return push_value(state, unit, out);
     }
     let out = match symbol {
@@ -1721,42 +2187,8 @@ fn emit_binary_op_settled<'ctx>(
             .builder
             .build_float_div(lhs.runtime.payload(), rhs.runtime.payload(), "fdiv")
             .map_err(builder_error)?,
-        "//" | "//=" => {
-            let div = state
-                .builder
-                .build_float_div(lhs.runtime.payload(), rhs.runtime.payload(), "floor_div")
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_call(state.floor_fn, &[div.into()], "floor")
-                .map_err(builder_error)?
-                .try_as_basic_value()
-                .basic()
-                .ok_or_else(|| "llvm.floor.f64 returned void".to_owned())?
-                .into_float_value()
-        }
-        "%" | "%=" => {
-            let div = state
-                .builder
-                .build_float_div(lhs.runtime.payload(), rhs.runtime.payload(), "mod_div")
-                .map_err(builder_error)?;
-            let floor = state
-                .builder
-                .build_call(state.floor_fn, &[div.into()], "mod_floor")
-                .map_err(builder_error)?
-                .try_as_basic_value()
-                .basic()
-                .ok_or_else(|| "llvm.floor.f64 returned void".to_owned())?
-                .into_float_value();
-            let mul = state
-                .builder
-                .build_float_mul(floor, rhs.runtime.payload(), "mod_mul")
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_float_sub(lhs.runtime.payload(), mul, "mod")
-                .map_err(builder_error)?
-        }
+        "//" | "//=" => emit_float_divmod(state, lhs.runtime.payload(), rhs.runtime.payload(), true)?,
+        "%" | "%=" => emit_float_divmod(state, lhs.runtime.payload(), rhs.runtime.payload(), false)?,
         "^" | "^=" | "|" | "|=" | "&" | "&=" => {
             let i64t = state.context.i64_type();
             let lhs_i = state
@@ -1789,6 +2221,9 @@ fn emit_binary_op_settled<'ctx>(
         }
         "<<" | "<<=" | ">>" | ">>=" =>
             emit_shift_value(state, unit, instruction, symbol, lhs.runtime, rhs.runtime)?,
+        // `@` reaches the number path only for an operand that turned out
+        // to be neither an array nor an instance answering it.
+        "@" | "@=" => emit_matmul_refusal(state, unit, instruction)?,
         _ => return Err(format!("binary operator '{symbol}' is not supported")),
     };
     // The operands' tags never settled, so neither does the result's: `a + b`
@@ -1987,6 +2422,61 @@ pub(crate) fn emit_contains_op<'ctx>(
     let container = pop_value_info(state, unit)?;
     let needle = pop_value(state, unit)?;
 
+    // A class here defines `__contains__`: an instance asks it (a class that
+    // does not falls to the protocol in the dispatch's miss arm).
+    let known = container.known_tag.or_else(|| container.runtime.tag().get_zero_extended_constant());
+    let membership = if !state.member_implementations("__contains__", false).is_empty()
+        && known.is_none_or(|tag| tag == TAG_OBJECT)
+    {
+        let ask = |state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>| -> Result<RuntimeValue<'ctx>, String> {
+            push_value(state, unit, container.runtime)?;
+            let argument = StackValueInfo {
+                runtime: needle, known_tag: needle.tag().get_zero_extended_constant(), known_string_id: None,
+                known_argparser_id: None, known_global_name: None,
+            };
+            emit_method_call(state, unit, instruction, "__contains__", &[argument], None, None)?;
+            let answer = pop_value_info(state, unit)?;
+            emit_propagation_check(state, unit, instruction)?;
+            let bit = emit_truthy(state, unit, answer)?;
+            let value = state.builder.build_unsigned_int_to_float(bit, state.f64_type, "contains_dunder_bit")
+                .map_err(builder_error)?;
+            Ok(RuntimeValue::new(value, tag_const(state, TAG_BOOL)))
+        };
+        let answer = if known == Some(TAG_OBJECT) {
+            ask(state, unit)?
+        } else {
+            let is_object = emit_tag_in(state, container.runtime.tag(), &[TAG_OBJECT])?;
+            emit_branch_value(state, unit, is_object, ask, |state, unit| {
+                let bit = emit_contains_membership(state, unit, instruction, container, needle)?;
+                let value = state.builder.build_unsigned_int_to_float(bit, state.f64_type, "contains_bit")
+                    .map_err(builder_error)?;
+                Ok(RuntimeValue::new(value, tag_const(state, TAG_BOOL)))
+            })?
+        };
+        state.builder.build_float_compare(FloatPredicate::ONE, answer.payload(), state.f64_type.const_zero(), "contains_answer")
+            .map_err(builder_error)?
+    } else {
+        emit_contains_membership(state, unit, instruction, container, needle)?
+    };
+    let result_bit = if negate {
+        state
+            .builder
+            .build_not(membership, "not_in")
+            .map_err(builder_error)?
+    } else {
+        membership
+    };
+    emit_contains_result(state, unit, result_bit)
+}
+
+/// `needle in container` without a class's `__contains__`, as an `i1`.
+fn emit_contains_membership<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    container: StackValueInfo<'ctx>,
+    needle: RuntimeValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
     let membership = match container
         .known_tag
         .or_else(|| container.runtime.tag().get_zero_extended_constant())
@@ -1998,6 +2488,11 @@ pub(crate) fn emit_contains_op<'ctx>(
             emit_dict_contains(state, unit, container.runtime, needle)?
         }
         Some(TAG_LIST) | Some(TAG_TUPLE) | Some(TAG_BYTES) => {
+            if container.known_tag == Some(TAG_BYTES)
+                || container.runtime.tag().get_zero_extended_constant() == Some(TAG_BYTES)
+            {
+                emit_protocol_contains_check(state, unit, container.runtime, needle)?;
+            }
             if !state.uses_list {
                 return Err(error_at(instruction, "'in' on non-sequence value"));
             }
@@ -2008,7 +2503,26 @@ pub(crate) fn emit_contains_op<'ctx>(
         Some(TAG_SET) => emit_set_contains(state, container.runtime, needle)?,
         // `sub in s` is a substring test, not an element test -- the one case
         // where `in` does not mean "is one of the items".
-        Some(TAG_STRING) => emit_string_contains(state, container.runtime, needle)?,
+        Some(TAG_STRING) => {
+            if needle.tag().get_zero_extended_constant() != Some(TAG_STRING) {
+                emit_protocol_contains_check(state, unit, container.runtime, needle)?;
+            }
+            emit_string_contains(state, container.runtime, needle)?
+        }
+        Some(TAG_RANGE) | Some(TAG_ARRAY) => {
+            emit_protocol_contains(state, unit, container.runtime, needle)?
+        }
+        // Not a container at all: the protocol raises CPython's TypeError.
+        // An instance: a dict subclass answers from its base dict; any other
+        // instance is the check's TypeError.
+        Some(TAG_OBJECT) => {
+            emit_protocol_contains_check(state, unit, container.runtime, needle)?;
+            emit_protocol_contains(state, unit, container.runtime, needle)?
+        }
+        Some(TAG_NONE | TAG_INT | TAG_FLOAT | TAG_BOOL | TAG_BIGINT | TAG_COMPLEX) => {
+            emit_protocol_contains_check(state, unit, container.runtime, needle)?;
+            state.context.bool_type().const_zero()
+        }
         Some(other) => {
             return Err(error_at(
                 instruction,
@@ -2017,17 +2531,20 @@ pub(crate) fn emit_contains_op<'ctx>(
                 ),
             ));
         }
-        None => emit_contains_dynamic(state, unit, instruction, container.runtime, needle)?,
+        None => {
+            emit_protocol_contains_check(state, unit, container.runtime, needle)?;
+            emit_contains_dynamic(state, unit, instruction, container.runtime, needle)?
+        }
     };
+    Ok(membership)
+}
 
-    let result_bit = if negate {
-        state
-            .builder
-            .build_not(membership, "not_in")
-            .map_err(builder_error)?
-    } else {
-        membership
-    };
+/// Push the answer of a membership test.
+fn emit_contains_result<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    result_bit: IntValue<'ctx>,
+) -> Result<(), String> {
     let result = state
         .builder
         .build_unsigned_int_to_float(result_bit, state.f64_type, "contains_f64")
@@ -2079,7 +2596,7 @@ pub(crate) fn emit_dict_contains<'ctx>(
 /// runtime dispatch on the tag, mirroring the fallback in `emit_binary_subscr`.
 pub(crate) fn emit_contains_dynamic<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
+    unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
     container: RuntimeValue<'ctx>,
     needle: RuntimeValue<'ctx>,
@@ -2193,7 +2710,7 @@ pub(crate) fn emit_contains_dynamic<'ctx>(
             .map_err(builder_error)?;
 
         state.builder.position_at_end(seq_bb);
-        let seq_bit = emit_sequence_contains(state, unit, container, needle)?;
+        let seq_bit = emit_sequence_or_protocol_contains(state, unit, container, needle)?;
         store_bit(state, seq_bit)?;
         state
             .builder
@@ -2205,7 +2722,7 @@ pub(crate) fn emit_contains_dynamic<'ctx>(
         let dict_bit = emit_dict_contains(state, unit, container, needle)?;
         store_bit(state, dict_bit)?;
     } else if state.uses_list {
-        let seq_bit = emit_sequence_contains(state, unit, container, needle)?;
+        let seq_bit = emit_sequence_or_protocol_contains(state, unit, container, needle)?;
         store_bit(state, seq_bit)?;
     } else {
         // Neither table exists, so the string branch above is the only one a
@@ -2711,6 +3228,7 @@ pub(crate) fn emit_truthy<'ctx>(
                     .build_not(both_zero, "truthy_complex")
                     .map_err(builder_error)
             }
+            TAG_OBJECT if has_builtin_base_classes(state) => emit_object_base_truth(state, value.runtime),
             _ => Ok(bool_type.const_int(1, false)),
         };
     }
@@ -2891,6 +3409,16 @@ pub(crate) fn emit_truthy<'ctx>(
         rest_bb = miss_bb;
     }
 
+    // A dict or list subclass instance is false when its base is empty.
+    if has_builtin_base_classes(state) {
+        state.builder.position_at_end(rest_bb);
+        let (object_bb, miss_bb) = next_check(state, &[TAG_OBJECT], "object_base")?;
+        state.builder.position_at_end(object_bb);
+        let truth = emit_object_base_truth(state, value.runtime)?;
+        store_and_join!(state, truth);
+        rest_bb = miss_bb;
+    }
+
     // Instances, exceptions, slices: no emptiness to test, always true.
     state.builder.position_at_end(rest_bb);
     store_and_join!(state, bool_type.const_int(1, false));
@@ -2903,6 +3431,21 @@ pub(crate) fn emit_truthy<'ctx>(
         .into_int_value())
 }
 
+
+/// Whether some class here subclasses `dict` or `list`, whose instances take
+/// their truth from the base.
+fn has_builtin_base_classes(state: &CompilerState<'_>) -> bool {
+    state.classes.values().any(|info| info.dict_base || info.list_base)
+}
+
+/// An instance's truth: its base's emptiness for a dict or list subclass,
+/// true for any other instance.
+fn emit_object_base_truth<'ctx>(state: &CompilerState<'ctx>, value: RuntimeValue<'ctx>) -> Result<IntValue<'ctx>, String> {
+    let truth = state.builder.build_call(state.rt.get("pyib_object_base_truth"), &[value.payload().into()], "object_base_truth")
+        .map_err(builder_error)?.try_as_basic_value().basic().ok_or("pyib_object_base_truth returned void")?.into_float_value();
+    state.builder.build_float_compare(FloatPredicate::ONE, truth, state.f64_type.const_zero(), "object_base_truthy")
+        .map_err(builder_error)
+}
 
 fn emit_bigint_truthy<'ctx>(state: &CompilerState<'ctx>, value: RuntimeValue<'ctx>) -> Result<IntValue<'ctx>, String> {
     state.builder.build_call(state.rt.get("pyib_bigint_truthy"), &[value.payload().into()], "bigint_truthy")
@@ -2945,4 +3488,16 @@ pub(crate) fn push_numeric<'ctx>(
     tag: u64,
 ) -> Result<(), String> {
     push_value(state, unit, RuntimeValue::new(value, tag_const(state, tag)))
+}
+
+/// The TypeError an ordering raises when an instance's class defines no
+/// method for it. CPython names both types; the message is a fixed string here
+/// because it has to be interned at compile time.
+pub(crate) fn ordering_refusal(symbol: &str) -> &'static str {
+    match symbol {
+        "<" => "'<' not supported between these operands",
+        "<=" => "'<=' not supported between these operands",
+        ">" => "'>' not supported between these operands",
+        _ => "'>=' not supported between these operands",
+    }
 }

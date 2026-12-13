@@ -23,7 +23,21 @@ def body(ir, name):
         # sanitize_ident replaces the ':' with '_', without adding a separator.
         found = re.search(r"^define[^\n]*@py_fn___main___?" + name + r"\([^\n]*\{\n(.*?)^}", ir, re.M | re.S)
     assert found, f"missing emitted function {name}"
-    return found.group(1)
+    # A call the compiler cannot settle goes through a shared per-shape helper
+    # (compiler/outline.rs), so the helpers a function calls are part of it.
+    text = found.group(1)
+    seen = set()
+    pending = re.findall(r"@(pyib_call_shape_\d+)\(", text)
+    while pending:
+        helper = pending.pop()
+        if helper in seen:
+            continue
+        seen.add(helper)
+        shared = re.search(r"^define[^\n]*@" + re.escape(helper) + r"\([^\n]*\{\n(.*?)^}", ir, re.M | re.S)
+        assert shared, f"missing call-shape helper {helper}"
+        text += shared.group(1)
+        pending.extend(re.findall(r"@(pyib_call_shape_\d+)\(", shared.group(1)))
+    return text
 
 def jit_supported(env):
     # Probe the binary rather than the environment: PYIB_SANITIZE controls the
@@ -129,6 +143,44 @@ print(scalar(2), counts(2), mono())
     assert "dispatch_hit" not in body(ir[False], "mono")
     assert "dispatch_hit" in body(ir[True], "mono")
     checks += 6
+    # An attribute set on a function somewhere makes every untyped attribute
+    # access branch on whether the receiver is a function. The attribute name
+    # is a runtime str only that arm needs; built before the branch, it was a
+    # string allocation per instance attribute read and store, which cost
+    # binary_trees and chaos more than half their time.
+    attrs = ARTIFACTS / "attr_names.py"
+    attrs.write_text("""class Node:
+    def __init__(self, left=None, right=None):
+        self.left = left
+        self.right = right
+def make(d):
+    return Node(make(d - 1), make(d - 1)) if d > 0 else Node()
+def count(node):
+    if node.left is None:
+        return 1
+    return 1 + count(node.left) + count(node.right)
+def tagged(fn):
+    fn.marked = True
+    return fn
+@tagged
+def helper():
+    return 1
+print(count(make(3)), helper.marked)
+""")
+    settings = {**env, "PYIB_FRONTEND": "bytecode", "PYIB_NO_OPT": "1", "PYIB_NO_BITCODE": "1"}
+    actual = run_aot(attrs, settings, "attr_names")
+    assert (actual.returncode, actual.stdout) == (0, b"15 True\n"), (actual.stderr, actual.stdout)
+    attr_ir = (ARTIFACTS / "attr_names").with_suffix(".ll").read_text()
+    for function in ("Node___init__", "count"):
+        label, callers = "entry", []
+        for line in body(attr_ir, function).splitlines():
+            found = re.match(r"^([A-Za-z0-9_.]+):", line)
+            if found:
+                label = found.group(1)
+            elif "@pyib_str_new(" in line:
+                callers.append(label)
+        assert callers and all(block.startswith("function_attr_") for block in callers), (function, callers)
+    checks += 1
     chain = ARTIFACTS / "long_chain.py"
     chain.write_text("def f0(n):\n    return n + 1\n" + "".join(
         f"def f{i}(n):\n    return f{i-1}(n)\n" for i in range(1, 100)) + "print(f99(2))\n")
@@ -142,11 +194,11 @@ print(scalar(2), counts(2), mono())
     error_cases = [
         ("uncaught_eq", "class Bomb:\n    def __eq__(self, other):\n        raise ValueError('boom')\nx = Bomb()\ny = Bomb()\nprint(x == y)\nprint('after')\n", b"ValueError"),
 
-        ("unsupported_list", "a=[1]\na *= 2\nprint(a)\n", b"list *= is not supported"),
+        ("unsupported_list", "a=[1]\na -= [1]\nprint(a)\n", b"list -= is not supported"),
     ]
     import importlib.util
     if importlib.util.find_spec("numpy") is not None:
-        error_cases.append(("unsupported_array", "import numpy as np\ndef add(v):\n    v += 1\n    return v\nfunctions = [add]\nprint(functions[0](np.array([1,2])))\nprint('after')\n", b"array += is not supported"))
+        error_cases.append(("unsupported_array", "import numpy as np\ndef add(v):\n    v <<= 2\n    return v\nfunctions = [add]\nprint(functions[0](np.array([1,2])))\nprint('after')\n", b"array <<= is not supported"))
     else:
         print("note: 4 array-refusal checks skipped -- numpy unavailable")
     for name, text, message in error_cases:

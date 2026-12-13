@@ -124,3 +124,8 @@ except ValueError as e:
 
 # A caught failure does not stop the rest.
 print(int("100"))
+
+# An int plus a float is a float.
+whole = 10
+half = 3.5
+print(whole + half)

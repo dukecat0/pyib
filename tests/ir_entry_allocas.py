@@ -49,7 +49,7 @@ PROGRAMS = (
     "benchmark_strings.py",
     "complex_numbers.py",
     "dict_iter.py",
-    "list_methods_sort.py",
+    "list_basics.py",
     "sets.py",
     "string_methods_more.py",
     "string_search_anchored.py",

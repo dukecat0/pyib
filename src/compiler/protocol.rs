@@ -1,0 +1,569 @@
+use super::*;
+
+// Calls into `runtime/protocol.c`, the dynamic value protocol: one runtime
+// entry per operation that handles every tag, raising CPython's TypeError for
+// the kinds an operation does not apply to. The emitters keep their own fast
+// paths for the kinds they know; everything else -- an untyped value, or a
+// settled kind with no fast path -- goes through here, so no emitter needs a
+// fallback guess of its own ("read it as a list").
+
+/// `name(payload, tag, &status, &message)`, raising on a negative status.
+/// The result's payload, whose tag the caller knows from the operation.
+pub(crate) fn emit_protocol_call<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    name: &str,
+    value: RuntimeValue<'ctx>,
+) -> Result<FloatValue<'ctx>, String> {
+    // Iterating a value that may be an instance whose class defines
+    // `__iter__`: what `__iter__()` returns is what is iterated.
+    let mut value = value;
+    if matches!(name, "pyib_value_iter_list" | "pyib_value_iter_copy")
+        && value.tag().get_zero_extended_constant().is_none_or(|tag| tag == TAG_OBJECT)
+    {
+        if let Some(list) = emit_dunder_iter_list(state, unit, value)? {
+            value = list;
+        }
+    }
+    emit_protocol_call_raw(state, unit, name, value)
+}
+
+/// `emit_protocol_call` without the `__iter__` hook.
+fn emit_protocol_call_raw<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    name: &str,
+    value: RuntimeValue<'ctx>,
+) -> Result<FloatValue<'ctx>, String> {
+    let status_slot = entry_alloca(state, state.i32_type, "protocol_status")?;
+    let message_slot = entry_alloca(state, state.f64_type, "protocol_message")?;
+    let result = state
+        .builder
+        .build_call(
+            state.rt.get(name),
+            &[value.payload().into(), value.tag().into(), status_slot.into(), message_slot.into()],
+            "protocol",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| format!("{name} returned void"))?
+        .into_float_value();
+    let status = state
+        .builder
+        .build_load(state.i32_type, status_slot, "protocol_status_value")
+        .map_err(builder_error)?
+        .into_int_value();
+    let instruction = placeholder_instruction("CALL", 0);
+    emit_negative_status_raise(state, unit, &instruction, status, message_slot, "ValueError")?;
+    Ok(result)
+}
+
+/// `name(args..., &out_tag, &status, &message)`: a protocol entry whose result
+/// kind the runtime decides, raising on a negative status.
+pub(crate) fn emit_protocol_tagged<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    name: &str,
+    args: &[inkwell::values::BasicMetadataValueEnum<'ctx>],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let tag_slot = entry_alloca(state, state.i32_type, "protocol_tag")?;
+    let status_slot = entry_alloca(state, state.i32_type, "protocol_status")?;
+    let message_slot = entry_alloca(state, state.f64_type, "protocol_message")?;
+    let mut call_args = args.to_vec();
+    call_args.extend::<[inkwell::values::BasicMetadataValueEnum<'ctx>; 3]>([tag_slot.into(), status_slot.into(), message_slot.into()]);
+    let payload = state
+        .builder
+        .build_call(state.rt.get(name), &call_args, "protocol")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| format!("{name} returned void"))?
+        .into_float_value();
+    let status = state
+        .builder
+        .build_load(state.i32_type, status_slot, "protocol_status_value")
+        .map_err(builder_error)?
+        .into_int_value();
+    let instruction = placeholder_instruction("CALL", 0);
+    emit_negative_status_raise(state, unit, &instruction, status, message_slot, "ValueError")?;
+    let tag = state
+        .builder
+        .build_load(state.i32_type, tag_slot, "protocol_tag_value")
+        .map_err(builder_error)?
+        .into_int_value();
+    Ok(RuntimeValue::new(payload, tag))
+}
+
+/// `v[i]` through `pyib_value_getitem`: a range's element, or the TypeError
+/// of a kind that is not subscriptable.
+pub(crate) fn emit_protocol_getitem<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    container: RuntimeValue<'ctx>,
+    index: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    emit_protocol_tagged(
+        state,
+        unit,
+        "pyib_value_getitem",
+        &[container.payload().into(), container.tag().into(), index.payload().into(), index.tag().into()],
+    )
+}
+
+/// `v[a:b:c]` through `pyib_value_getslice`.
+pub(crate) fn emit_protocol_getslice<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    container: RuntimeValue<'ctx>,
+    operands: SliceOperands<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    emit_protocol_tagged(
+        state,
+        unit,
+        "pyib_value_getslice",
+        &[
+            container.payload().into(),
+            container.tag().into(),
+            operands.start_val.into(),
+            operands.start_none.into(),
+            operands.end_val.into(),
+            operands.end_none.into(),
+            operands.step_val.into(),
+            operands.step_none.into(),
+        ],
+    )
+}
+
+/// Whether `tag` is one of `tags`, as an `i1`.
+pub(crate) fn emit_tag_in<'ctx>(
+    state: &CompilerState<'ctx>,
+    tag: IntValue<'ctx>,
+    tags: &[u64],
+) -> Result<IntValue<'ctx>, String> {
+    let mut any = state.context.bool_type().const_zero();
+    for &candidate in tags {
+        let equal = state
+            .builder
+            .build_int_compare(inkwell::IntPredicate::EQ, tag, tag_const(state, candidate), "tag_in")
+            .map_err(builder_error)?;
+        any = state.builder.build_or(any, equal, "tag_in_any").map_err(builder_error)?;
+    }
+    Ok(any)
+}
+
+/// `then` when `fast`, else `otherwise`, the two values merged through slots:
+/// the shape every "fast path, else the protocol" site shares.
+pub(crate) fn emit_branch_value<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    fast: IntValue<'ctx>,
+    then: impl FnOnce(&mut CompilerState<'ctx>, &mut UnitState<'ctx>) -> Result<RuntimeValue<'ctx>, String>,
+    otherwise: impl FnOnce(&mut CompilerState<'ctx>, &mut UnitState<'ctx>) -> Result<RuntimeValue<'ctx>, String>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or("missing function for protocol branch")?;
+    let fast_bb = state.context.append_basic_block(function, "protocol_fast");
+    let slow_bb = state.context.append_basic_block(function, "protocol_slow");
+    let done_bb = state.context.append_basic_block(function, "protocol_done");
+    let payload = entry_alloca(state, state.f64_type, "protocol_payload")?;
+    let tag = entry_alloca(state, state.i32_type, "protocol_tag_merge")?;
+    state.builder.build_conditional_branch(fast, fast_bb, slow_bb).map_err(builder_error)?;
+    state.builder.position_at_end(fast_bb);
+    let value = then(state, unit)?;
+    state.builder.build_store(payload, value.payload()).map_err(builder_error)?;
+    state.builder.build_store(tag, value.tag()).map_err(builder_error)?;
+    state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
+    state.builder.position_at_end(slow_bb);
+    let value = otherwise(state, unit)?;
+    state.builder.build_store(payload, value.payload()).map_err(builder_error)?;
+    state.builder.build_store(tag, value.tag()).map_err(builder_error)?;
+    state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
+    state.builder.position_at_end(done_bb);
+    let payload = state.builder.build_load(state.f64_type, payload, "protocol_merged").map_err(builder_error)?.into_float_value();
+    let tag = state.builder.build_load(state.i32_type, tag, "protocol_merged_tag").map_err(builder_error)?.into_int_value();
+    Ok(RuntimeValue::new(payload, tag))
+}
+
+/// The TypeErrors of `needle in container` (`pyib_value_contains_check`).
+pub(crate) fn emit_protocol_contains_check<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    container: RuntimeValue<'ctx>,
+    needle: RuntimeValue<'ctx>,
+) -> Result<(), String> {
+    emit_protocol_tagged(
+        state,
+        unit,
+        "pyib_value_contains_check",
+        &[container.payload().into(), container.tag().into(), needle.payload().into(), needle.tag().into()],
+    )?;
+    Ok(())
+}
+
+/// The operator's index in `pyib_value_binary_fallback`'s table, in-place or not.
+pub(crate) fn binary_fallback_operator(symbol: &str) -> u64 {
+    const SYMBOLS: [&str; 13] = ["+", "-", "*", "/", "//", "%", "**", "<<", ">>", "&", "|", "^", "@"];
+    let symbol = symbol.strip_suffix('=').unwrap_or(symbol);
+    SYMBOLS.iter().position(|candidate| *candidate == symbol).unwrap_or(SYMBOLS.len()) as u64
+}
+
+/// `pyib_value_binary_fallback`'s code for `+=` (`PYIB_OP_INPLACE_ADD`).
+const INPLACE_ADD_OPERATOR: u64 = 64;
+
+/// `a <op> b` with bytes on either side (`pyib_value_binary_fallback`).
+pub(crate) fn emit_protocol_binary_fallback<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    lhs: RuntimeValue<'ctx>,
+    rhs: RuntimeValue<'ctx>,
+    symbol: &str,
+) -> Result<RuntimeValue<'ctx>, String> {
+    // `+=` keeps its own code: a list subclass extends in place and stays
+    // itself (`list.__iadd__`), where `+` makes a plain list.
+    let code = if symbol == "+=" && state.classes.values().any(|info| info.list_base) {
+        INPLACE_ADD_OPERATOR
+    } else if symbol == "*=" && state.classes.values().any(|info| info.list_base) {
+        INPLACE_ADD_OPERATOR + 1
+    } else {
+        binary_fallback_operator(symbol)
+    };
+    let op = state.i32_type.const_int(code, false);
+    emit_protocol_tagged(
+        state,
+        unit,
+        "pyib_value_binary_fallback",
+        &[lhs.payload().into(), lhs.tag().into(), rhs.payload().into(), rhs.tag().into(), op.into()],
+    )
+}
+
+/// `needle in container` for a range or an array (`pyib_value_contains`), as
+/// an `i1`.
+pub(crate) fn emit_protocol_contains<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    container: RuntimeValue<'ctx>,
+    needle: RuntimeValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    let found = emit_protocol_tagged(
+        state,
+        unit,
+        "pyib_value_contains",
+        &[container.payload().into(), container.tag().into(), needle.payload().into(), needle.tag().into()],
+    )?;
+    state
+        .builder
+        .build_float_compare(FloatPredicate::ONE, found.payload(), state.f64_type.const_zero(), "protocol_contains")
+        .map_err(builder_error)
+}
+
+/// The list-table membership scan, or the protocol for a range or an array
+/// whose tag is only known at run time: the scan would read their ids as
+/// list rows.
+pub(crate) fn emit_sequence_or_protocol_contains<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    container: RuntimeValue<'ctx>,
+    needle: RuntimeValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    let slow = emit_tag_in(state, container.tag(), &[TAG_RANGE, TAG_ARRAY, TAG_OBJECT])?;
+    let fast = state.builder.build_not(slow, "contains_is_sequence").map_err(builder_error)?;
+    let as_value = |state: &CompilerState<'ctx>, bit: IntValue<'ctx>| -> Result<RuntimeValue<'ctx>, String> {
+        let payload = state
+            .builder
+            .build_unsigned_int_to_float(bit, state.f64_type, "contains_bit")
+            .map_err(builder_error)?;
+        Ok(RuntimeValue::new(payload, tag_const(state, TAG_BOOL)))
+    };
+    let merged = emit_branch_value(
+        state,
+        unit,
+        fast,
+        |state, unit| {
+            let bit = emit_sequence_contains(state, unit, container, needle)?;
+            as_value(state, bit)
+        },
+        |state, unit| {
+            let bit = emit_protocol_contains(state, unit, container, needle)?;
+            as_value(state, bit)
+        },
+    )?;
+    state
+        .builder
+        .build_float_compare(FloatPredicate::ONE, merged.payload(), state.f64_type.const_zero(), "contains_merged")
+        .map_err(builder_error)
+}
+
+/// `name(args..., &status, &message)` for the attribute-by-name entries,
+/// raising on a negative status (AttributeError is -5).
+pub(crate) fn emit_attribute_call<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    name: &str,
+    args: &[inkwell::values::BasicMetadataValueEnum<'ctx>],
+) -> Result<FloatValue<'ctx>, String> {
+    let status_slot = entry_alloca(state, state.i32_type, "attribute_status")?;
+    let message_slot = entry_alloca(state, state.f64_type, "attribute_message")?;
+    let mut call_args = args.to_vec();
+    call_args.extend::<[inkwell::values::BasicMetadataValueEnum<'ctx>; 2]>([status_slot.into(), message_slot.into()]);
+    let result = state
+        .builder
+        .build_call(state.rt.get(name), &call_args, "attribute")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| format!("{name} returned void"))?
+        .into_float_value();
+    let status = state
+        .builder
+        .build_load(state.i32_type, status_slot, "attribute_status_value")
+        .map_err(builder_error)?
+        .into_int_value();
+    let instruction = placeholder_instruction("CALL", 0);
+    emit_negative_status_raise(state, unit, &instruction, status, message_slot, "AttributeError")?;
+    Ok(result)
+}
+
+/// `iter(v)` / `for x in v` when some class defines `__iter__` and `v` may be
+/// an instance: an instance's `__iter__()` result, materialised as a list (a
+/// generator it returns is drained), and any other value unchanged for the
+/// caller's own iteration. `None` when no class defines `__iter__`.
+pub(crate) fn emit_dunder_iter_list<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    value: RuntimeValue<'ctx>,
+) -> Result<Option<RuntimeValue<'ctx>>, String> {
+    let iter_classes: Vec<u64> = state.member_implementations("__iter__", false).into_iter().map(|(c, _)| c).collect();
+    // The old sequence protocol: a class with `__getitem__` and `__len__` but
+    // no `__iter__` iterates as `obj[0], obj[1], ...` up to its length.
+    let getitem_classes: Vec<u64> = if state.member_implementations("__len__", false).is_empty() {
+        Vec::new()
+    } else {
+        state.member_implementations("__getitem__", false).into_iter().map(|(c, _)| c)
+            .filter(|class| !iter_classes.contains(class)).collect()
+    };
+    if iter_classes.is_empty() && getitem_classes.is_empty() {
+        return Ok(None);
+    }
+    let is_object = emit_tag_in(state, value.tag(), &[TAG_OBJECT])?;
+    let other = state.builder.build_not(is_object, "iter_not_object").map_err(builder_error)?;
+    if !getitem_classes.is_empty() {
+        return emit_branch_value(state, unit, other, |_, _| Ok(value), |state, unit| {
+            let class_id = emit_object_class(state, unit, value)?;
+            let mut sequence = state.context.bool_type().const_zero();
+            for class in &getitem_classes {
+                let same = state.builder.build_int_compare(inkwell::IntPredicate::EQ, class_id,
+                    state.i32_type.const_int(*class, false), "sequence_class").map_err(builder_error)?;
+                sequence = state.builder.build_or(sequence, same, "sequence_protocol").map_err(builder_error)?;
+            }
+            let has_iter = !iter_classes.is_empty();
+            emit_branch_value(state, unit, sequence, |state, unit| emit_sequence_protocol_list(state, unit, value),
+                |state, unit| match has_iter {
+                    true => emit_dunder_iter_call(state, unit, value),
+                    // Neither: the protocol answers (a builtin base, or
+                    // CPython's "not iterable").
+                    false => Ok(value),
+                })
+        }).map(Some);
+    }
+    emit_branch_value(
+        state,
+        unit,
+        other,
+        |_, _| Ok(value),
+        |state, unit| emit_dunder_iter_call(state, unit, value),
+    )
+    .map(Some)
+}
+
+/// `[obj[0], obj[1], ..., obj[len(obj) - 1]]` through the class's
+/// `__len__` and `__getitem__`.
+fn emit_sequence_protocol_list<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    value: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let instruction = placeholder_instruction("CALL", 0);
+    push_value(state, unit, value)?;
+    emit_method_call(state, unit, &instruction, "__len__", &[], None, None)?;
+    let length = pop_value(state, unit)?;
+    emit_propagation_check(state, unit, &instruction)?;
+    let count = float_to_i32(state, length.payload(), "sequence_length")?;
+    let list = state.builder.build_call(state.rt.get("pyib_list_new"), &[], "sequence_items")
+        .map_err(builder_error)?.try_as_basic_value().basic()
+        .ok_or("pyib_list_new returned void")?.into_float_value();
+    let list = RuntimeValue::new(list, tag_const(state, TAG_LIST));
+    let index_ptr = entry_alloca(state, state.i32_type, "sequence_index")?;
+    state.builder.build_store(index_ptr, state.i32_type.const_zero()).map_err(builder_error)?;
+    let unit_ref = &mut *unit;
+    emit_counted_loop(state, "sequence_protocol", index_ptr, count, |state| {
+        let index = state.builder.build_load(state.i32_type, index_ptr, "sequence_at")
+            .map_err(builder_error)?.into_int_value();
+        let position = state.builder.build_signed_int_to_float(index, state.f64_type, "sequence_position")
+            .map_err(builder_error)?;
+        push_value(state, unit_ref, value)?;
+        let argument = StackValueInfo {
+            runtime: RuntimeValue::new(position, tag_const(state, TAG_INT)),
+            known_tag: Some(TAG_INT), known_string_id: None, known_argparser_id: None, known_global_name: None,
+        };
+        emit_method_call(state, unit_ref, &instruction, "__getitem__", &[argument], None, None)?;
+        let item = pop_value(state, unit_ref)?;
+        emit_propagation_check(state, unit_ref, &instruction)?;
+        emit_list_append_value(state, unit_ref, list, item)
+    })?;
+    Ok(list)
+}
+
+/// `iter(obj)` through the class's `__iter__`, as the list it yields.
+fn emit_dunder_iter_call<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    value: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    {
+        {
+            let instruction = placeholder_instruction("CALL", 0);
+            push_value(state, unit, value)?;
+            emit_method_call(state, unit, &instruction, "__iter__", &[], None, None)?;
+            let iterator = pop_value(state, unit)?;
+            emit_propagation_check(state, unit, &instruction)?;
+            // A generator is drained; anything else goes through the raw
+            // protocol (no second `__iter__` round).
+            let list = if state.generators.is_empty() {
+                emit_protocol_call_raw(state, unit, "pyib_value_iter_list", iterator)?
+            } else {
+                let is_generator = emit_tag_in(state, iterator.tag(), &[TAG_GENERATOR])?;
+                emit_branch_value(
+                    state,
+                    unit,
+                    is_generator,
+                    |state, unit| emit_drain_generator(state, unit, iterator),
+                    |state, unit| {
+                        let list = emit_protocol_call_raw(state, unit, "pyib_value_iter_list", iterator)?;
+                        Ok(RuntimeValue::new(list, tag_const(state, TAG_LIST)))
+                    },
+                )?
+                .payload()
+            };
+            Ok(RuntimeValue::new(list, tag_const(state, TAG_LIST)))
+        }
+    }
+}
+
+/// `container[index]` for a kind with no emitted subscript: an instance whose
+/// class defines `__getitem__` calls it, and everything else is the
+/// protocol's (`pyib_value_getitem`).
+pub(crate) fn emit_subscript_fallback<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    container: RuntimeValue<'ctx>,
+    index: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    if state.member_implementations("__getitem__", false).is_empty() {
+        return emit_protocol_getitem(state, unit, container, index);
+    }
+    let is_object = emit_tag_in(state, container.tag(), &[TAG_OBJECT])?;
+    emit_branch_value(
+        state,
+        unit,
+        is_object,
+        |state, unit| {
+            let instruction = placeholder_instruction("CALL", 0);
+            push_value(state, unit, container)?;
+            let argument = StackValueInfo {
+                runtime: index,
+                known_tag: None,
+                known_string_id: None,
+                known_argparser_id: None,
+                known_global_name: None,
+            };
+            emit_method_call(state, unit, &instruction, "__getitem__", &[argument], None, None)?;
+            let item = pop_value(state, unit)?;
+            emit_propagation_check(state, unit, &instruction)?;
+            Ok(item)
+        },
+        |state, unit| emit_protocol_getitem(state, unit, container, index),
+    )
+}
+
+/// `container[key] = value` for a kind with no emitted store
+/// (`pyib_value_setitem`): a dict subclass's base dict, or TypeError.
+pub(crate) fn emit_protocol_setitem<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    container: RuntimeValue<'ctx>,
+    key: RuntimeValue<'ctx>,
+    value: RuntimeValue<'ctx>,
+) -> Result<(), String> {
+    emit_attribute_call(state, unit, "pyib_value_setitem", &[
+        container.payload().into(), container.tag().into(), key.payload().into(), key.tag().into(),
+        value.payload().into(), value.tag().into(),
+    ])?;
+    Ok(())
+}
+
+/// `obj.name(args)` answered by a dict or list subclass instance's base: the
+/// base's method, as CPython finds it on `dict` or `list` when the class does
+/// not define `name`. `list` and `dict` say which bases can have it; when both
+/// can (`pop`, `copy`, `clear`), the base's tag picks at run time. A receiver
+/// with no such base raises AttributeError naming `name`.
+pub(crate) fn emit_builtin_base_method<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    receiver: RuntimeValue<'ctx>,
+    name: &str,
+    args: Vec<StackValueInfo<'ctx>>,
+    (list, dict): (bool, bool),
+) -> Result<RuntimeValue<'ctx>, String> {
+    let call = |state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>, as_list: bool,
+                args: Vec<StackValueInfo<'ctx>>| -> Result<RuntimeValue<'ctx>, String> {
+        let text = state.builder.build_global_string_ptr(name, "base_method_name").map_err(builder_error)?;
+        let name_value = state.builder.build_call(state.rt.get("pyib_str_new"), &[
+            text.as_pointer_value().into(), state.i32_type.const_int(name.len() as u64, false).into(),
+        ], "base_method_name_value").map_err(builder_error)?.try_as_basic_value().basic()
+            .ok_or("pyib_str_new returned void")?.into_float_value();
+        let (helper, tag) = if as_list { ("pyib_list_base_for", TAG_LIST) } else { ("pyib_dict_base_for", TAG_DICT) };
+        let base = emit_attribute_call(state, unit, helper, &[
+            receiver.payload().into(), receiver.tag().into(), name_value.into(),
+        ])?;
+        push_value_info(state, unit, StackValueInfo {
+            runtime: RuntimeValue::new(base, tag_const(state, tag)),
+            known_tag: Some(tag),
+            known_string_id: None,
+            known_argparser_id: None,
+            known_global_name: None,
+        })?;
+        if as_list {
+            emit_list_method(state, unit, instruction, name, args)?;
+        } else {
+            emit_dict_method(state, unit, instruction, name, args)?;
+        }
+        pop_value(state, unit)
+    };
+    // `pop()` with no index is only a list's, `pop(k, default)` only a dict's.
+    let (list, dict) = match (name, args.len()) {
+        ("pop", 0) if list => (true, false),
+        ("pop", 2) if dict => (false, true),
+        _ => (list, dict),
+    };
+    match (list, dict) {
+        (true, true) => {
+            let kind = state.builder.build_call(state.rt.get("pyib_builtin_base_tag"), &[
+                receiver.payload().into(), receiver.tag().into(),
+            ], "builtin_base_tag").map_err(builder_error)?.try_as_basic_value().basic()
+                .ok_or("pyib_builtin_base_tag returned void")?.into_int_value();
+            let is_list = state.builder.build_int_compare(inkwell::IntPredicate::EQ, kind,
+                tag_const(state, TAG_LIST), "base_is_list").map_err(builder_error)?;
+            let list_args = args.clone();
+            emit_branch_value(state, unit, is_list,
+                |state, unit| call(state, unit, true, list_args),
+                |state, unit| call(state, unit, false, args))
+        }
+        (true, false) => call(state, unit, true, args),
+        _ => call(state, unit, false, args),
+    }
+}

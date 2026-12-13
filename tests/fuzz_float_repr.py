@@ -42,9 +42,8 @@ from __future__ import annotations
 
 import random
 import struct
-import subprocess
-import sys
-from pathlib import Path
+
+from harness import outputs, report
 
 
 def hand_picked() -> list[float]:
@@ -145,56 +144,9 @@ def build_program(values: list[float]) -> str:
 
 
 def main() -> int:
-    tests_dir = Path(__file__).resolve().parent
-    project_root = tests_dir.parent
-    pyib = project_root / "target" / "release" / "pyib"
-    if not pyib.exists():
-        print(f"compiler not built: {pyib}", file=sys.stderr)
-        return 2
-
-    artifacts = tests_dir / ".pyib_artifacts"
-    artifacts.mkdir(exist_ok=True)
-    source = artifacts / "fuzz_float_repr_generated.py"
-    binary = artifacts / "fuzz_float_repr_generated"
-
     values = hand_picked() + boundary_shapes() + random_values(20000)
-    source.write_text(build_program(values), encoding="utf-8")
-
-    build = subprocess.run(
-        [str(pyib), str(source), str(binary)], capture_output=True, text=True
-    )
-    if build.returncode != 0:
-        print(build.stdout, build.stderr, file=sys.stderr)
-        print(f"pyib failed to compile the {len(values)} numbers")
-        return 1
-
-    native = subprocess.run([str(binary)], capture_output=True, text=True, encoding="utf-8")
-    expected = subprocess.run(
-        [sys.executable, str(source)], capture_output=True, text=True, encoding="utf-8"
-    )
-
-    got_lines = native.stdout.splitlines()
-    want_lines = expected.stdout.splitlines()
-    if len(got_lines) != len(want_lines):
-        print(f"pyib printed {len(got_lines)} lines, CPython {len(want_lines)}")
-        return 1
-
-    mismatches = [
-        (i, g, w) for i, (g, w) in enumerate(zip(got_lines, want_lines)) if g != w
-    ]
-    if mismatches:
-        print(f"{len(mismatches)} of {len(want_lines)} numbers differ from CPython")
-        # Where the first one is, not only how many: consecutive mismatches
-        # starting at a round index mean a bound was reached rather than a
-        # value being rendered wrong.
-        print(f"first mismatch at line {mismatches[0][0]}")
-        for i, got, want in mismatches[:10]:
-            print(f"  line {i}: pyib {got!r} != cpython {want!r}")
-        return 1
-
-    print(f"all {len(want_lines)} numbers match CPython")
-    return 0
-
+    got, want = outputs("fuzz_float_repr", build_program(values))
+    return report(got, want, "numbers")
 
 if __name__ == "__main__":
     raise SystemExit(main())

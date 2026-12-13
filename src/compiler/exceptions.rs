@@ -66,6 +66,9 @@ static BUILTIN_EXCEPTIONS: &[(&str, u64)] = &[
     ("EOFError", EXC_CODE_EXCEPTION),
     ("NotImplementedError", EXC_CODE_RUNTIME),
     ("OSError", EXC_CODE_EXCEPTION),
+    // A local read before any assignment reached it (`LOAD_FAST_CHECK`).
+    // A NameError, so `except NameError` catches it as CPython's does.
+    ("UnboundLocalError", 10),
 ];
 
 /// The names a program can write for a builtin exception class, `BaseException`
@@ -102,6 +105,20 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
         "BigInt/float operator %= is not supported",
         "BigInt/float operator divmod is not supported",
         "ord() expected a character",
+        // A call through a value of unknown type whose `__call__` arm no
+        // class could bind (`emit_call_value`).
+        "__call__() cannot take these arguments",
+        // The operator protocol's refusals (`ops::emit_instance_dunder`).
+        "bad operand type for unary -",
+        "bad operand type for unary ~",
+        "bad operand type for abs()",
+        "object is not subscriptable",
+        "unsupported operand type(s) for @",
+        "object does not support the context manager protocol",
+        "'<' not supported between these operands",
+        "'<=' not supported between these operands",
+        "'>' not supported between these operands",
+        "'>=' not supported between these operands",
         "chr() argument must be an integer",
         "chr() arg not in range(0x110000)",
         "cannot read file",
@@ -113,6 +130,7 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
         "load_file: not a well-formed safetensors file",
         "binary arithmetic on bytes is not supported",
         "tuple repetition requires an integer count",
+        "can't multiply sequence by non-int",
         "tuple repetition exceeds native sequence size",
         "tuple repetition with this index protocol is not supported",
         "'bytes' object does not support item assignment",
@@ -160,6 +178,9 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
         "string method requires a string receiver",
         "str search argument must be str",
         "string method does not accept these keyword arguments",
+        "method does not take these arguments",
+        "min() iterable argument is empty",
+        "max() iterable argument is empty",
         "slice indices must be integers or None or have an __index__ method",
         "str.expandtabs() tabsize must be an integer",
         "Python int too large to convert to C int",
@@ -1084,12 +1105,7 @@ pub(crate) fn emit_raise_builtin<'ctx>(
 ) -> Result<(), String> {
     let code_value = state.i32_type.const_int(code, false);
     let message_id = state.f64_type.const_float(string_id(state, message)? as f64);
-    let args_id = allocate_list(state, unit)?;
-    let args_tuple = RuntimeValue::new(args_id, tag_const(state, TAG_TUPLE));
-    let text = runtime_string_value(state, string_id(state, message)?)?;
-    emit_list_append_value(state, unit, args_tuple, text)?;
-    let instance = emit_new_exception_call(state, code_value, message_id, args_tuple.payload())?;
-    store_raised(state, code_value, instance)?;
+    emit_raise_builtin_in_flight(state, code_value, message_id)?;
     emit_raise_transfer(state, unit, instruction)
 }
 
@@ -1504,7 +1520,7 @@ pub(crate) fn emit_propagation_check<'ctx>(
     unit: &UnitState<'ctx>,
     instruction: &PyInstruction,
 ) -> Result<(), String> {
-    if !state.uses_exceptions {
+    if !state.uses_exceptions || state.defer_propagation {
         return Ok(());
     }
     let function = state

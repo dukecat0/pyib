@@ -95,6 +95,7 @@ static STR: BuiltinType = BuiltinType {
         method("rsplit", Tag::List),
         method("count", Tag::Number),
         method("index", Tag::Number),
+        method("encode", Tag::Bytes),
     ],
     attributes: &[],
 };
@@ -115,6 +116,7 @@ static LIST: BuiltinType = BuiltinType {
         method("remove", Tag::Top),
         method("clear", Tag::Top),
         method("extend", Tag::Top),
+        method("copy", Tag::List),
     ],
     attributes: &[],
 };
@@ -132,6 +134,17 @@ static DICT: BuiltinType = BuiltinType {
         method("keys", Tag::List),
         method("values", Tag::List),
         method("items", Tag::List),
+        method("popitem", Tag::Tuple),
+        method("copy", Tag::Dict),
+        method("clear", Tag::None),
+        // `DICT_MERGE`'s update, which takes only a mapping.
+        method("$merge", Tag::None),
+        // Counter's and OrderedDict's (`collections_builtins.rs`).
+        method("most_common", Tag::List),
+        method("elements", Tag::List),
+        method("total", Tag::Number),
+        method("subtract", Tag::None),
+        method("move_to_end", Tag::None),
     ],
     attributes: &[],
 };
@@ -167,6 +180,7 @@ static PATH: BuiltinType = BuiltinType {
         method("exists", Tag::Bool),
         method("open", Tag::File),
         method("read_bytes", Tag::Bytes),
+        method("read_text", Tag::Str),
     ],
     // `parent` chains: `p.parent.parent` stays a path all the way down, which is
     // what keeps the second read off the instance-attribute path.
@@ -332,12 +346,21 @@ static ARRAY: BuiltinType = BuiltinType {
         method("min", Tag::Array),
         method("max", Tag::Array),
         method("copy", Tag::Array),
+        method("round", Tag::Array),
+        method("tolist", Tag::Top),
         method("astype", Tag::Array),
         method("item", Tag::Number),
         method("reshape", Tag::Array),
         // Boolean reductions retain their NumPy scalar dtype and shape.
         method("any", Tag::Array),
         method("all", Tag::Array),
+        method("argmax", Tag::Array),
+        method("argmin", Tag::Array),
+        method("transpose", Tag::Array),
+        method("swapaxes", Tag::Array),
+        method("squeeze", Tag::Array),
+        method("var", Tag::Array),
+        method("std", Tag::Array),
     ],
     attributes: &[
         ("shape", Tag::Tuple),
@@ -541,8 +564,17 @@ static NUMPY_DTYPE: BuiltinType = BuiltinType {
         ("__name__", Tag::Str), ("__module__", Tag::Str)],
 };
 
+/// `bytes`: what `str.encode`, `bytes(...)` and `Path.read_bytes` give back.
+/// Indexing, iteration and `len` are the list machinery it is stored in;
+/// `decode` is its one method.
+static BYTES: BuiltinType = BuiltinType {
+    tag: Tag::Bytes,
+    methods: &[method("decode", Tag::Str)],
+    attributes: &[],
+};
+
 static TYPES: &[&BuiltinType] = &[
-    &STR, &LIST, &DICT, &SET, &PATH, &FILE, &WFILE, &CSVWRITER, &ARGPARSER, &EXCEPTION, &ARRAY,
+    &BYTES, &STR, &LIST, &DICT, &SET, &PATH, &FILE, &WFILE, &CSVWRITER, &ARGPARSER, &EXCEPTION, &ARRAY,
     &WIDGET, &VAR, &IMAGE, &COMPLEX, &GENERATOR, &PATTERN, &MATCH, &NUMPY_DTYPE,
 ];
 

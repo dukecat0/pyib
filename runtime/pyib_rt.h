@@ -163,6 +163,7 @@ void pyib_dict_release(double packed);
 void pyib_str_release(double packed);
 void pyib_register_exception_state(const int32_t *state);
 bool pyib_exception_pending(void);
+double pyib_list_imul(double list, double count);
 double pyib_list_iadd(double a, double b, int32_t tag);
 double pyib_set_inplace(double lhs, double rhs, int32_t rhs_tag, int32_t op);
 /* Private regex table lifecycle. Trace callbacks visit retained tagged values. */
@@ -330,6 +331,8 @@ double pyib_str_istitle(double subject);
 double pyib_str_isascii(double subject);
 double pyib_str_isprintable(double subject);
 int32_t pyib_next_code_point(const char *s, int32_t length, int32_t at, uint32_t *cp);
+bool pyib_cp_is(uint32_t cp, int32_t which);
+uint32_t pyib_cp_simple_case(uint32_t cp, bool upper);
 bool pyib_code_point_printable(uint32_t cp);
 /* `left`/`right` select strip / lstrip / rstrip. The `_ws` form trims ASCII
  * whitespace; the `_chars` form trims any byte appearing in `chars`. */
@@ -413,6 +416,12 @@ double pyib_str_split(double subject, double separator);
 /* `s.split()` with no separator: runs of whitespace, empty pieces dropped. */
 double pyib_str_split_whitespace(double subject);
 double pyib_str_join(double separator, double items);
+/* `json.loads` (runtime/json.c): the decoded value, its tag in `*out_tag`;
+ * or -1 (ValueError) / -2 (TypeError) there and the message id in `*message`. */
+double pyib_json_loads(double text, int32_t text_tag, int32_t *out_tag, double *message);
+double pyib_json_dumps(double value, int32_t tag, double indent, int32_t indent_tag,
+                       double sort_keys, double ensure_ascii, double separators, int32_t separators_tag,
+                       int32_t *status, double *message);
 
 /* `int(s)` / `float(s)`. Writes the value through `out` and returns whether the
  * whole string was a valid literal; a partial parse is a ValueError in CPython,
@@ -647,6 +656,7 @@ double pyib_tuple_from_iterable(double value, int32_t tag);
  * each `pyib_list_append` would have done, and the caller writes the elements
  * itself and sets the length last. */
 double pyib_list_new_reserved(int32_t room);
+double pyib_tuple_new_reserved(int32_t room);
 double pyib_tuple_subclass(double value, int32_t class_id, double specification);
 int32_t pyib_tuple_type_id(double value);
 const char *pyib_tuple_type_name(double value);
@@ -654,6 +664,79 @@ const char *pyib_tuple_field_name(double value, int32_t field);
 double pyib_tuple_attr_value(double value, double name);
 int32_t pyib_tuple_attr_tag(double value, double name);
 double pyib_dict_new(void);
+double pyib_dict_from(double value, int32_t tag, int32_t *status, double *message);
+double pyib_str_encode_utf8(double text);
+/* The dynamic value protocol (runtime/protocol.c). */
+void pyib_register_class_name(int32_t index, const char *module, const char *qualname);
+const char *pyib_type_name(double value, int32_t tag);
+double pyib_object_default_repr(double value);
+double pyib_value_len(double value, int32_t tag, int32_t *status, double *message);
+double pyib_value_iter_list(double value, int32_t tag, int32_t *status, double *message);
+double pyib_value_iter_copy(double value, int32_t tag, int32_t *status, double *message);
+double pyib_value_sum_check(double items, int32_t tag, int32_t *status, double *message);
+double pyib_value_order_check(double items, int32_t tag, int32_t *status, double *message);
+double pyib_value_min_check(double items, int32_t tag, int32_t *status, double *message);
+double pyib_value_max_check(double items, int32_t tag, int32_t *status, double *message);
+double pyib_value_tuple_of(double value, int32_t tag, int32_t *status, double *message);
+double pyib_value_join_check(double items, int32_t tag, int32_t *status, double *message);
+double pyib_kwargs_copy(double mapping, int32_t tag, double function, int32_t *status, double *message);
+double pyib_kwargs_take(double copy, double key, double function, int32_t mode,
+                        int32_t *out_tag, int32_t *status, double *message);
+double pyib_kwargs_finish(double copy, int32_t tag, double function, int32_t *status, double *message);
+double pyib_dict_merge(double dict, double source, int32_t tag, int32_t *status, double *message);
+void pyib_register_class_slots(int32_t index, int32_t count, const char *const *names,
+                               const int32_t *order);
+double pyib_object_getattr(double value, int32_t tag, double name, int32_t name_tag, int32_t has_default,
+                           double fallback, int32_t fallback_tag, int32_t *out_tag,
+                           int32_t *status, double *message);
+double pyib_object_setattr(double object, int32_t tag, double name, int32_t name_tag, double value,
+                           int32_t value_tag, int32_t *status, double *message);
+double pyib_object_hasattr(double value, int32_t tag, double name, int32_t name_tag);
+double pyib_object_dict(double value, int32_t tag, int32_t *status, double *message);
+void pyib_object_note_slot(double object, int32_t at);
+double pyib_dict_base(double value, int32_t tag);
+double pyib_builtin_base(double value, int32_t tag, int32_t *base_tag);
+void pyib_list_base_init(double object);
+double pyib_object_base_truth(double object);
+int32_t pyib_builtin_base_tag(double value, int32_t tag);
+double pyib_math_isclose(double a, double b, double rel_tol, double abs_tol);
+void pyib_function_attr_set(double function, int32_t tag, double name, double value, int32_t value_tag);
+double pyib_function_attr_get(double function, int32_t tag, double name, int32_t *out_tag, int32_t *status, double *message);
+double pyib_value_round_operand(double value, int32_t tag, int32_t *out_tag, int32_t *status, double *message);
+double pyib_value_delitem(double container, int32_t tag, double key, int32_t key_tag, int32_t *status, double *message);
+double pyib_builtin_base_or_self(double value, int32_t tag, int32_t *out_tag);
+double pyib_list_base_update(double object, double source, int32_t source_tag, int32_t *status, double *message);
+double pyib_list_base_for(double value, int32_t tag, double name, int32_t *status, double *message);
+void pyib_dict_base_init(double object);
+double pyib_dict_base_update(double object, double source, int32_t source_tag, double keywords,
+                             int32_t keywords_tag, int32_t *status, double *message);
+double pyib_value_setitem(double container, int32_t tag, double key, int32_t key_tag, double value,
+                          int32_t value_tag, int32_t *status, double *message);
+double pyib_dict_base_for(double value, int32_t tag, double name, int32_t *status, double *message);
+double pyib_args_take(double tuple, int32_t index, int32_t *out_tag);
+double pyib_args_tuple(double value, int32_t tag, double function, int32_t *status, double *message);
+double pyib_args_rest(double tuple, int32_t from);
+double pyib_args_count_check(double tuple, int32_t room, int32_t limit, int32_t explicit_count,
+                             double function, int32_t *status, double *message);
+double pyib_bind_check(int32_t tuple_tag, int32_t dict_tag, int32_t has_default, int32_t kind,
+                       double function, double key, int32_t *status, double *message);
+double pyib_issubclass(double cls, int32_t tag, double base, int32_t base_tag,
+                       int32_t *status, double *message);
+double pyib_value_contains(double container, int32_t tag, double needle, int32_t needle_tag,
+                           int32_t *out_tag, int32_t *status, double *message);
+double pyib_value_getitem(double value, int32_t tag, double index, int32_t index_tag,
+                          int32_t *out_tag, int32_t *status, double *message);
+double pyib_value_getslice(double value, int32_t tag, double start, int32_t start_none,
+                           double end, int32_t end_none, double step, int32_t step_none,
+                           int32_t *out_tag, int32_t *status, double *message);
+double pyib_value_contains_check(double container, int32_t tag, double needle, int32_t needle_tag,
+                                 int32_t *out_tag, int32_t *status, double *message);
+double pyib_value_binary_fallback(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag,
+                               int32_t op, int32_t *out_tag, int32_t *status, double *message);
+double pyib_bytes_from(double value, int32_t tag, int32_t *status, double *message);
+double pyib_bytes_decode_utf8(double bytes, int32_t mode, int32_t *status, double *message);
+PYIB_COLD _Noreturn void pyib_fail_status(int32_t kind, const char *value_error,
+                                          int32_t value_error_length, double message);
 
 /* Sets -- runtime/sets.c. The columns are the whole slot table, holes included,
  * so walking them 0..mask is what gives iteration its order. `pyib_set_used` is
@@ -694,6 +777,9 @@ void pyib_set_release(double packed);
  * the program, and `pyib_range_new` is the only place a `TAG_RANGE` payload
  * comes from. */
 double pyib_range_new(double start, double end, double step);
+/* A slice object: a three-element list row worn with TAG_SLICE. */
+double pyib_slice_new(double start, int32_t start_tag, double stop, int32_t stop_tag,
+                      double step, int32_t step_tag);
 
 /* `len(r)`: the count of numbers the range would yield, from its row. */
 double pyib_range_length(double id_value);
@@ -814,6 +900,10 @@ void pyib_register_tuple_truth(double (*fn)(double));
 double pyib_tuple_text_of(double tuple);
 double pyib_tuple_truth_of(double tuple);
 void pyib_register_object_hash_check(void (*fn)(double));
+void pyib_register_object_hash(double (*fn)(double));
+double pyib_value_hash(double value, int32_t tag, int32_t *status, double *message);
+/* id(v): equal for two values exactly when `is` holds between them. */
+double pyib_value_id(double value, int32_t tag);
 /* Instance equality receives the other operand with its original tag. */
 void pyib_register_object_eq(bool (*fn)(double, double, int32_t));
 /* The rendered text of an instance, as a string id. Shared by the printer and
@@ -1088,9 +1178,7 @@ double pyib_zip2(double lhs, double rhs);
  * to stdout. The two share one renderer so they cannot disagree about a
  * corner. */
 double pyib_repr_of(double value, int32_t tag);
-/* `str()` of a value through the printer, for the types whose str the printer
- * owns (arrays, complex numbers, bytes) when the tag is only known at runtime. */
-double pyib_printed_str_of(double value, int32_t tag);
+double pyib_print_text_of(double value, int32_t tag);
 
 /* Apply one constant f-string format spec. `conversion` is 0 for the ordinary
  * value, 1 for `!s`, and 2 for `!r`. */
@@ -1108,6 +1196,58 @@ double pyib_class_is(double value, int32_t tag, double class_payload);
 #define PYIB_TYPE_FLOAT (PYIB_BUILTIN_TYPE_BASE + 2)
 #define PYIB_TYPE_BOOL (PYIB_BUILTIN_TYPE_BASE + 3)
 #define PYIB_TYPE_TUPLE (PYIB_BUILTIN_TYPE_BASE + 4)
+/* Identities only: what `type(v)` answers, never constructed through a value. */
+#define PYIB_TYPE_LIST (PYIB_BUILTIN_TYPE_BASE + 5)
+#define PYIB_TYPE_DICT (PYIB_BUILTIN_TYPE_BASE + 6)
+#define PYIB_TYPE_SET (PYIB_BUILTIN_TYPE_BASE + 7)
+#define PYIB_TYPE_FROZENSET (PYIB_BUILTIN_TYPE_BASE + 8)
+#define PYIB_TYPE_BYTES (PYIB_BUILTIN_TYPE_BASE + 9)
+#define PYIB_TYPE_RANGE (PYIB_BUILTIN_TYPE_BASE + 10)
+#define PYIB_TYPE_COMPLEX (PYIB_BUILTIN_TYPE_BASE + 11)
+#define PYIB_TYPE_NONE (PYIB_BUILTIN_TYPE_BASE + 12)
+#define PYIB_TYPE_NDARRAY (PYIB_BUILTIN_TYPE_BASE + 13)
+#define PYIB_TYPE_FUNCTION (PYIB_BUILTIN_TYPE_BASE + 14)
+#define PYIB_TYPE_DEFAULTDICT (PYIB_BUILTIN_TYPE_BASE + 15)
+#define PYIB_TYPE_COUNTER (PYIB_BUILTIN_TYPE_BASE + 16)
+#define PYIB_TYPE_ORDEREDDICT (PYIB_BUILTIN_TYPE_BASE + 17)
+#define PYIB_TYPE_SLICE (PYIB_BUILTIN_TYPE_BASE + 18)
+
+/* runtime/collections.c: defaultdict, Counter and OrderedDict as dict rows
+ * with a kind beside them. */
+int32_t pyib_dict_kind(double dict);
+void pyib_collections_forget(int32_t id);
+double pyib_defaultdict_new(double factory, int32_t factory_tag, double src, int32_t src_tag,
+                            int32_t *status, double *message);
+double pyib_defaultdict_factory(double dict, int32_t *out_tag);
+double pyib_dict_missing(double dict, double key, int32_t key_tag, int32_t *out_tag);
+void pyib_counter_update(double counter, double src, int32_t tag, int32_t sign,
+                         int32_t *status, double *message);
+double pyib_counter_new(double src, int32_t tag, int32_t *status, double *message);
+double pyib_counter_most_common(double counter, double n, int32_t n_tag);
+double pyib_counter_total(double counter, int32_t *out_tag);
+double pyib_counter_elements(double counter);
+double pyib_ordereddict_new(double src, int32_t tag, int32_t *status, double *message);
+void pyib_ordereddict_move_to_end(double dict, double key, int32_t key_tag, double last,
+                                  int32_t *status, double *message);
+double pyib_dict_popitem(double dict, double last, int32_t *status, double *message);
+double pyib_dict_class(double dict);
+double pyib_dict_copy(double dict);
+void pyib_dict_mark_ordered(double dict);
+void pyib_dict_set_kind(double dict, int32_t kind);
+void pyib_defaultdict_set_factory(double dict, double factory, int32_t tag);
+void pyib_kinded_base_init(double object, int32_t kind);
+void pyib_ordered_base_init(double object);
+void pyib_dict_clear(double dict);
+double pyib_dict_fromkeys(double items, double value, int32_t tag);
+int32_t pyib_dict_repr_frame(double dict, const char **open, const char **close,
+                             double *factory, int32_t *factory_tag);
+int32_t *pyib_dict_repr_order(double dict);
+double pyib_counter_binary(double a, int32_t a_tag, double b, int32_t b_tag, int32_t op);
+void pyib_collections_update(double dict, double src, int32_t tag, int32_t sign,
+                             int32_t *status, double *message);
+/* `module.qualname` of a class value for its repr, or NULL for an index no
+ * class registered (runtime/protocol.c). */
+const char *pyib_class_display_name(double class_payload, char *buffer, size_t size);
 const char *pyib_builtin_type_name(double class_payload);
 double pyib_builtin_type_attr(double class_payload, int32_t attribute);
 double pyib_builtin_str(double value, int32_t tag);
@@ -1129,6 +1269,7 @@ double pyib_str_chr(double value);
  * for itself, since it depends on every element. */
 double pyib_list_sum(double id, int32_t *out_tag);
 double pyib_list_min_max(double id, bool want_max, int32_t *out_tag);
+double pyib_list_min_max_by(double items, double keys, bool want_max, int32_t *out_tag);
 double pyib_pair_min_max(double a, int32_t a_tag, double b, int32_t b_tag,
                          bool want_max, int32_t *out_tag);
 
@@ -1239,6 +1380,7 @@ static inline int32_t pyib_complex_index(double id) {
  * the builtins -- so the generated module emits it and this reads it. Code 0 is
  * unused; a code at or past the count renders as "BaseException". */
 extern const char *const pyib_exc_class_names[];
+double pyib_exc_class_name_value(int32_t code);
 extern const int32_t pyib_exc_class_count;
 extern const int32_t pyib_exc_parents[];
 

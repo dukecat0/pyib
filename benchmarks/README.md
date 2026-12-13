@@ -9,9 +9,6 @@ GC-stress testing, rather than a separate unchecked workload corpus.
 | `bench_compare.py` | CPython / pyib / Codon whole-program time, compilation and binary size |
 | `bench_memory.py` | Peak RSS using the same workloads |
 | `bench_jit.py` | JIT launch-inclusive time separately from execution; optional preserved baseline |
-| `bench_goose_memory.py` | RSS-budget capacity and completion with ordinary/packed Rust controls |
-| `bench_goose_snapshot.py` | Real IR-body snapshots: indexed size, validation/loading, reconstruction and opcode traversal |
-| `bench_goose_layouts.py` | Pinned upstream mixed-record/tree workloads, compact Rust controls, per-process RSS |
 | `bench_architecture.py` | Interleaved baseline/current JIT launch and AOT compilation |
 | `bench_frontend.py` | Source versus bytecode startup on the same dictionary-literal input |
 | `bench_pgo.py` | Profile-guided versus ordinary AOT builds |

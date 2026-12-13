@@ -209,8 +209,21 @@ in the heap frame rather than relying on the current-closure call global.
 The normalized `SOURCE_MAKE_GENERATOR` operation builds the existing generator
 IR with these explicit frame arguments. Shared fixes retain an escaping
 iterator's source and captured values returned by closure calls, and materialize
-generators whose types are known only at runtime. Starred calls with keywords,
-`**mapping` calls, and keyword-only parameters remain explicit refusals.
+generators whose types are known only at runtime.
+
+Keyword-only parameters (`def zeros(*size, dtype=None)`) lower the way CPython
+compiles them: the names follow the positional parameters in `varnames`, and
+their defaults become the `MAKE_FUNCTION` keyword-defaults map, so the binder
+sees the same signature from either frontend. A method's keyword-only defaults
+are evaluated in the module body before its class, into
+`$pyib$method_default$N` globals, as the bytecode bridge does; a default that
+reads a name bound in the class body, and keyword-only defaults on nested
+functions, are refused. Starred calls with keywords and `**mapping` calls emit
+`CALL_FUNCTION_EX` over a merged dict (`BUILD_MAP` and `DICT_MERGE`). A star
+call into a static callee whose signature is not a bare `*args` binds through
+the `"*"` and `"**"` markers at run time, so a missing keyword-only argument or
+a value given twice is CPython's TypeError when the call runs. The same
+mistake in a plain call is still a compile-time diagnostic.
 
 Constant tuple repetition expands at most 1,024 scalar elements; empty tuples
 are handled without iterating the repeat count. Runtime tuple repetition keeps
@@ -320,14 +333,11 @@ objects across CFG joins, or materialization of escaping virtual objects.
 ### Source map and future structure
 
 The optional `compact-ir` Cargo feature exposes lowered-body snapshot export
-and compact instruction analysis. `--ir-analyze=goose` validates the envelope,
-releases Rust's temporary validation index, then calls Goose once to load and
-traverse typed compact values. `--ir-analyze=rust` keeps an offset index over
-the same bytes. Neither path rebuilds `Vec<Func>` for analysis. Snapshot export
-uses the compiler's pruned units and symbol tables before Program verification,
-degen and optimization; it refuses incomplete exports. See [the format, CLI and
-limits](docs/goose-snapshot.md). Ordinary AOT and JIT compilation do not use this
-storage backend. Snapshots omit full program metadata and cannot execute alone.
+and compact instruction analysis. `--ir-analyze` validates the envelope and
+keeps an offset index over the snapshot bytes; it does not rebuild `Vec<Func>`.
+Snapshot export uses the compiler's pruned units and symbol tables before
+Program verification, degen and optimization; it refuses incomplete exports.
+Ordinary AOT and JIT compilation do not use this storage backend. Snapshots omit full program metadata and cannot execute alone.
 
 | Concern | Current location |
 | --- | --- |
@@ -344,6 +354,622 @@ a possible organizational target, not the current workspace layout. Several
 older scratch-stack and rescan rules remain. Migrate them incrementally against
 verified contracts; neither NaN boxing nor a general i64 value ABI has landed.
 The [HTML overview](docs/how-it-works.html) is an additional visual introduction.
+
+### Dynamic value protocol
+
+Every builtin operation has two halves. When the lattice settles an operand's
+kind, the emitter specialises: `len(xs)` on a list is a load from
+`pyib_list_lengths`. When it does not, the operation used to grow its own
+runtime tag switch, and each switch ended in a guess ("anything else reads as
+a list"). That guess is how `len(None)` answered 2 and `for x in obj` ran zero
+times without an error.
+
+`runtime/protocol.c` replaces the guesses. It holds one entry per operation,
+and each entry is total over every tag: it handles the kinds the operation
+applies to and raises CPython's TypeError, worded as CPython words it, for the
+rest. Emitters keep their fast paths for the kinds they know and send every
+other kind, untyped or settled-but-unhandled, through the protocol entry
+(`src/compiler/protocol.rs`). A new value kind then needs one case in each
+protocol entry, not a hunt through every emitter.
+
+| Operation | Entry | Notes |
+| --- | --- | --- |
+| `len(v)` | `pyib_value_len` | objects with `__len__` dispatch before reaching it |
+| iteration (`for`, comprehensions, `list`/`tuple`/`set`/`sorted` inputs) | `pyib_value_iter_list`, `pyib_value_iter_copy` | returns the elements as a list |
+| `sum`, `min`, `max`, `sorted` | `pyib_value_sum_check`, `pyib_value_min_check`, `pyib_value_max_check`, `pyib_value_order_check` | type checks over the items; the emitted loop still does the work |
+| `v[i]` | `pyib_value_getitem` | ranges, plus "not subscriptable" for scalars, sets and objects |
+| `v[a:b:c]` | `pyib_value_getslice` | range slices to a range; a dict fails with KeyError |
+| `x in v` | `pyib_value_contains_check`, `pyib_value_contains` | str/bytes operand types, non-containers; ranges arithmetically, arrays as `(a == x).any()` |
+| `+`, `*` and other operators with no emitted arithmetic | `pyib_value_binary_fallback` | bytes concatenation and repetition, Counter `+`/`-`, TypeError for the rest (`None + None`, `"a" + 1`, instances without the dunder) |
+| `tuple(v)` | `pyib_value_tuple_of` | a copy of any iterable, TypeError otherwise |
+| `sep.join(items)` | `pyib_value_join_check` | TypeError naming the first item that is not a str |
+
+Entries share one signature shape: operands as `(payload, tag)` pairs, then
+`int32_t *out_tag` when the result's kind depends on the operands, then
+`int32_t *status, double *message`. A negative status is an exception (-1
+ValueError, -2 TypeError, -3 IndexError, -4 KeyError), raised at the call site
+by `emit_negative_status_raise` like any other runtime failure. The runtime
+knows user class names (`pyib_register_class_name`, called once per class at
+start-up), so messages and the default `repr` name the class:
+`<__main__.Thing object at 0x...>`.
+
+#### Calls with `*sequence` / `**mapping`
+
+`f(*args, **kwargs)` whose sequence or mapping only the run time knows is
+lowered as the ordinary call it is equivalent to, with the two values passed
+last under the keyword names `"*"` and `"**"`. `bind_call_arguments` binds
+them against the callee's signature at run time. For each parameter not bound
+explicitly, it takes the tuple's next element, then the mapping's key, then the
+default. Leftovers go to the callee's `*args`/`**kwargs`. CPython's TypeErrors
+(too many positionals, multiple values, a missing argument, an unexpected
+keyword) are raised from `runtime/protocol.c`. Every callee shape the compiler
+already binds (functions, methods, `super()`, constructors, values) gets this
+for free. `DICT_MERGE` (`{**a}`, and the mapping a `**` call builds) is a dict
+update that raises "'X' object is not a mapping".
+
+#### `iter()`
+
+`iter(x)` is rewritten by both frontends into `(v for v in x)`. A generator
+is pyib's iterator: `next()`, `StopIteration`, loops and every consumer of an
+iterable already work on it, lazily. `x`'s own iterator is still taken at the
+call, so `iter(3)` raises TypeError there, as in CPython. Only the one-argument
+form of an unshadowed `iter` is rewritten.
+
+#### Attributes named at run time
+
+Instances keep their attributes in slots the compiler lays out from
+`STORE_ATTR`. A program that uses `setattr`/`getattr`/`hasattr` or reads
+`__dict__` gives every class two hidden slots:
+- `$dict` holds attributes whose names have no slot.
+- `$order` lists first assignments, so `__dict__` comes out in CPython's
+  insertion order.
+
+Each class's slot names are registered at start-up so a run-time name finds its
+slot. A literal name (`getattr(obj, "x")`) lowers to an ordinary attribute
+access, so properties, methods and class attributes resolve as `obj.x` does. An
+attribute miss raises AttributeError, where it used to exit silently.
+
+#### Attribute protocol: `__setattr__` and `__getattr__`
+
+`obj.x = v` is `type(obj).__setattr__(obj, "x", v)`. pyib keeps that
+definition and makes it cheap with what it knows at compile time, the whole
+class table:
+
+- In a program where no class overrides `__setattr__`, every store is
+  `object.__setattr__`'s raw slot write, the `SetAttr` IR instruction, with
+  the fast path and the store-site type facts it always had.
+- Once some class overrides it, lowering turns each store (and `setattr` with
+  a literal name) into the call `obj.__setattr__("x", v)`
+  (`lower_attribute_store`). Being an ordinary `CallMethod` is the point:
+  escape, effect and tag analysis see user code that may run, as for any
+  method call, without each learning that a store might. Codegen
+  (`emit_attribute_store_protocol`) switches once on the receiver's class id:
+  classes whose MRO resolves an override call it, every other class gets the
+  raw write, and a function receiver still writes its attribute table.
+- `object.__setattr__(obj, name, v)`, and `super().__setattr__(name, v)` in a
+  class none of whose bases overrides it, are the raw store: `SetAttr` for a
+  literal name, `obj.$pyib$object_setattr(name, v)` (the runtime's by-name
+  store) otherwise. `object` is accepted only in that spelling; `object()` and
+  other uses are still refused.
+- A store by a name known only at run time (`setattr(o, name, v)`,
+  `object.__setattr__` or `super().__setattr__` with a variable) can write
+  any attribute with any value, so `attr_seed` drops every store-site attribute
+  fact in such a program. Stores through the protocol drop the facts of the
+  names they write.
+- A method call that finds neither a slot value nor a method (`self.fc(x)`
+  where `__setattr__` filed `fc` in a registry dict) looks the attribute up
+  through `$dict` and `__getattr__` and calls the result, as Python's
+  `getattr(obj, "fc")(x)` does.
+- `getattr`/`hasattr` with a run-time name call `__getattr__` when the
+  runtime's lookup misses on an instance of a class defining it. An
+  AttributeError from the override means "absent" for `hasattr` and for
+  `getattr` with a default; any other exception propagates.
+- `__getattribute__` and `__delattr__` are refused by name.
+
+`tests/cases/setattr_override.py`, `module_attribute_protocol.py` (a
+torch.nn.Module-shaped program) and `runtime_named_attribute_types.py`.
+
+#### Speculative dispatch arms raise, they do not refuse
+
+A call through a value of unknown type emits one arm per kind of callable the
+value could be. An arm the run time may never take must not fail the
+compile: when no class's `__call__` can bind the call's arguments, the
+instance arm raises TypeError, as CPython would if the value turned out to be
+such an instance. A method installed on a class at run time can only be a
+function or closure (the store refuses anything else), so its arm has only
+those two dispatches (`emit_call_function_value`).
+`tests/cases/callable_attribute_dispatch.py`.
+
+#### Operator protocol: unary, orderings, `@`, bitwise and `abs`
+
+An operator whose operand may be an instance asks the instance, as Python
+does, and keeps its old code for every other operand. The question is asked
+of the run-time tag (`ops::emit_instance_dunder`): an operand the lattice
+settled as something else never pays for it, one settled as an instance takes
+only the instance arm, and an unsettled one branches. A program in which no
+class defines the dunder keeps its unsettled operators exactly as they were.
+
+- `-v`, `~v` and `abs(v)` call `__neg__`, `__invert__` and `__abs__`.
+  Before, an instance fell through to the number operation on its row id:
+  `-v` and `abs(v)` gave `v` back.
+- `<`, `<=`, `>`, `>=` call `__lt__` and friends, then the reflected method
+  on the right operand, and the answer is whatever the method returns -- an
+  elementwise array for a tensor wrapper. The lattice types such a result
+  `Top` (`tags.rs`, `Cmp`). Before, `v < 2.5` compared two payloads and
+  answered `True`. The instance arms park their result on the same compare
+  join the untyped-array arm uses (`pending_compare_join`), so the scalar
+  path after them is unchanged.
+- `@`, `&`, `|`, `^`, `<<`, `>>` join `+`'s table of forward and reflected
+  dunders (`operator_dunders`). An operand settled as an instance never
+  reaches the plain operator, which is now unreachable rather than compiled
+  (`'**' needs numbers` used to stop the compile for a branch that cannot
+  run).
+- The instance arm switches on the class id (`emit_instance_dunder_call`):
+  classes that resolve the dunder call it, the rest raise CPython's TypeError,
+  which `except TypeError` catches. The message is a fixed string (CPython
+  names the types).
+- An untyped operand of `-`/`~` in a program with arrays may be an array at
+  run time (`-self.data` inside `__neg__`); it branches to the array kernel
+  instead of negating the array's table id.
+
+`==`/`!=` keep their registered `__eq__` path, which answers a bool, and
+unary `+` is still unsupported. `tests/cases/operator_protocol.py`.
+
+#### Context managers: `__enter__` and `__exit__`
+
+In a program where some class defines `__enter__` or `__exit__`, `with m as
+x:` binds `m.__enter__()`, and `m.__exit__` runs on every way out: with three
+`None`s on a normal exit, `return`, `break` or `continue`, and with
+`(type(e), e, None)` when the body raises, in which case a true answer
+swallows the exception. Lowering emits these as ordinary `CallMethod`s
+(`enter_context`, `exit_context` in `lower.rs`), so analysis sees user code;
+codegen answers them for a file as before (`emit_context_protocol`: a file is
+its own `__enter__`, its exit closes a write handle and suppresses nothing).
+A program with no such class lowers `with` exactly as it did.
+
+The source frontend keeps the manager in a temporary rather than on the
+stack and asks for the halves separately: `BEFORE_WITH 2` enters,
+`BEFORE_WITH 1` is the normal exit, and its exception path is an `except`
+clause whose test is the pseudo-op `WITH_EXCEPT_EXIT` (`with_items` in
+`frontend/stack.rs`). CPython's own `BEFORE_WITH` takes no argument.
+
+Bytecode needed two lowering fixes once the swallowing path became
+reachable (it used to read the constant `False`): a raise hands its handler
+the pending calls beneath the handler's depth (the `with`'s `ContextExit`)
+and only those, and the `POP_TOP` that discards an unused `__exit__` drops
+its pending `ContextExit` too. `tests/cases/context_managers.py`.
+
+#### Slice objects and run-time keys
+
+`t[1:3]` and `t[0, 1:]` on an instance call `__getitem__` with a slice object
+and a tuple holding them, as CPython does. A slice object is a three-element
+list row (start, stop, step, each None when omitted) wearing `TAG_SLICE`,
+built by `pyib_slice_new`; it prints as `slice(1, 3, None)` and the collector
+marks it like a tuple. Codegen builds one only where the receiver may be an
+instance with `__getitem__` (`needs_instance_dunder`), so the `Slice` and
+`IndexTuple` instructions keep their direct paths for everything else, and
+`uses_slice_objects` is false in any program where no class defines
+`__getitem__`.
+
+The other half is a key that arrives in a variable, as in `self.data[key]`
+inside that `__getitem__`. A subscript whose key tag is unknown branches on
+it at run time:
+
+- A slice object on a list, tuple or string reads its three bounds back
+  (`emit_slice_object_operands`) and takes the ordinary slice path.
+- On an untyped container it goes through `emit_untyped_slice`, which also
+  covers arrays.
+- On an ndarray, a slice object, or a tuple holding slice objects or None,
+  goes to `pyib_numpy_scalar_index`. That function hands them to
+  `pyib_array_index_key`, which turns each element into the same index parts
+  `a[1:, 0]` written in place produces.
+- An instance or a dict never takes the slice branch.
+
+To make an omitted step reach `__getitem__` as None rather than 1, the
+lowerer now emits a None for it inside an index tuple. The array indexer reads
+None as "omitted" for every bound. `tests/cases/dynamic_subscript_keys.py`.
+
+The `slice(...)` builtin builds the same row, so a program that calls it uses
+slice objects even with no `__getitem__` (`state.slice_builtin`). The lattice
+has no slice tag; a slice value is `Top`, and `s.start`, `s.stop` and `s.step`
+on a `Top` receiver test for `TAG_SLICE` at run time and read the row
+(`emit_untyped_slice_attribute`), as `untyped_array_attribute` does for
+arrays. `slice` is also a builtin type identity, for `isinstance` and `type`.
+
+`id(v)` is derived from what `is` compares, the tag and the payload
+(`pyib_value_id`). A handle or a small non-negative int gives
+`payload * 64 + tag`, which is exact. A float or other int gives a 52-bit mix
+above that range, which can collide only with another such value.
+`tests/cases/slice_and_id_builtins.py`.
+
+#### Base calls through the class
+
+`Base.method(obj, ...)` is `super()`'s call with a different start. It lowers
+to `CallSuper` with `class: Some(Base)`, and the first argument becomes the
+receiver. Codegen resolves `method` along `Base`'s own MRO, starting at
+`Base`, where `super()` starts at the bases. It then calls that
+implementation directly, so `Base.__init__(self, x)`, `Base.__repr__(self)`
+and a grandparent's method all work. The analyses already treat `CallSuper`
+conservatively: every argument escapes and the result is `Top`.
+
+The rewrite applies when the receiver is a `ClassRef` to a class this program
+defines and at least one positional argument is present. It is skipped for a
+name that something binds differently: a static or class method, a property,
+a decorated, runtime or generator method, or `__setattr__`. Those keep their
+earlier handling. Reading the method as a value (`f = Base.method`) is still
+refused. `tests/cases/explicit_base_calls.py`.
+
+#### Wrapper classes over ndarrays
+
+A class that wraps an ndarray in `self.data` and mirrors its API, as
+`examples/torch_subset` does for tensors, reuses ndarray names on purpose.
+Inside the class `self.data` is untyped, so these points decide at run time:
+
+- **Attributes.** `self.data.shape` where some class also defines `shape`
+  branches on the receiver's tag (`untyped_array_attribute`): an array arm
+  reads the ndarray attribute, the other arm the property or field.
+- **Methods.** `self.data.sum(axis=1)` where a class also defines `sum`
+  (`untyped_array_collision`) emits an array arm through `emit_array_method`
+  and the instance arm through the usual method dispatch, merged through
+  `pending_compare_join`. An arm whose arguments can't bind compiles to a
+  run-time TypeError rather than refusing the program, since only one arm
+  runs. The tag fold starts from the array method's result, so the join is
+  not narrowed to whatever the class method returns.
+- **Rich `==` and `!=`.** `Cmp` with Eq/Ne tries `__eq__`/`__ne__` on an
+  instance operand before the identity fallback. When some definition of
+  that name returns something other than a bool, the result tag is Top, so
+  `mask == 0` can be a bool ndarray that `np.where` then uses.
+- **`@`.** An untyped `@` with no class defining `__matmul__`/`__rmatmul__`
+  still traps; with one, a miss on both sides raises
+  `TypeError: unsupported operand type(s) for @`.
+- **`np.arange` bounds of unknown type** choose int64 or float64 at run time
+  from the argument tags, as NumPy does.
+- **`mod.Class()(x)`.** A method-form load of a module member no longer pops
+  the unresolved-callee marker, so calling the new instance resolves.
+
+Calling through a value whose type the compiler can't see (`self.fc(x)` when
+`__getattr__` or `__setattr__` hides attribute types) dispatches over field
+slots, `__getattr__` and methods installed at run time. Each of those arms
+used to emit its own unknown-callee call. They now store the callable in a
+slot and branch to one shared call block per site
+(`emit_runtime_method_call`), which cut a three-call `forward` from 570,000
+lines of IR to under 50,000 and the torch-subset MLP's JIT compile from 58 s
+to about 10 s. The dispatch itself then moved out of the site altogether;
+see the next section.
+`tests/cases/wrapper_name_collisions.py`, `tests/torch_subset_compare.py`.
+
+#### Call dispatch per call shape
+
+A call whose target the compiler can't settle expands into a switch with an
+arm per possible target, and each arm binds the arguments and calls inline.
+There are two such switches: a method call that several classes define
+(`x.forward(h)`, over the receiver's class id), and a call through a value of
+unknown type (`emit_call_value`, over the callee's tag: classes, functions,
+closures, `__call__` instances, dtypes). Neither depends on anything about
+the site except its shape: the method name, the argument count and the
+keyword names. Yet each was emitted again at every site.
+
+`compiler/outline.rs` emits each shape once, as an internal function
+`pyib_call_shape_N(payload, tag, ...) -> {payload, tag}` cached by a key of
+the shape and the module. A site calls it and checks for an exception, so a
+site is a handful of instructions. The helper's body is the same emitter
+that ran inline, given the helper's parameters as its operands, so outlined
+and inline dispatch can't diverge. The sites lose only compile-time facts
+about the operands (a constant tag, a known string), and the dispatch tests
+those at run time anyway.
+
+- **Exceptions.** The helper has no exception table, so a raise inside it
+  returns with the exception in flight, and the site's propagation check
+  sends it to the handler the inline raise would have jumped to.
+- **The collector.** Only sites inside functions are outlined (the
+  `outline_calls` flag, set per unit in `try_emit_from_ir`). A direct callee
+  of the module body may collect, relying on its caller having preserved its
+  live values, and the helper would be an unknown frame holding the callee
+  and arguments in registers. Below a function frame, a callee is at least
+  two calls deep and never collects, so the helper changes nothing there.
+- **What stays inline.** A method one class defines is a direct call already.
+  A dispatch whose arms are all generators needs the generator tag at the site.
+  A call that names its class (`C.m()`) is static.
+- **Refusals.** An emitter that refuses a shape the caller then falls back
+  from deletes the half-built helper, so the module still verifies.
+
+The error paths got the same treatment. `emit_raise_builtin` (a fixed class
+and message) and a negative runtime status each built the exception inline:
+an args tuple, a `pyib_list_append` the optimiser inlines, the instance, the
+in-flight globals. Repeated at every fallible runtime call, that cold code
+was the largest share of the optimised IR in a numeric program. Both now call
+one internal `cold` function (`pyib_raise_builtin_shared`,
+`pyib_raise_status_shared`) to put the exception in flight; the site keeps
+only the transfer, which depends on where it is.
+
+On the torch-subset examples:
+
+| | Optimised IR (lines) | JIT run | Build executable |
+| --- | ---: | ---: | ---: |
+| MLP before | 303,000 | 8.4 s | 22.2 s |
+| MLP after | 219,000 | 4.6 s | 15.3 s |
+| GPT before | 365,000 | 11.7 s | 26.8 s |
+| GPT after | 231,000 | 4.7 s | 16.3 s |
+
+The executables also run slightly faster. About 88,000 of the remaining
+lines are runtime code linked in as bitcode. The unit test
+`unknown_calls_share_one_dynamic_dispatch` checks that two unknown calls in
+one function share one helper with one dispatch.
+
+#### Executable build time
+
+An executable build used to do three expensive things more than once:
+
+- **Runtime linking.** The runtime's bitcode modules were linked into the program module one at a time. Each link scans the destination module's types, so the scan of the whole program repeated once per runtime module. The runtime modules are now linked into an empty module first, and that module is linked into the program once (`link_runtime_bitcode`).
+- **Optimization, twice.** The module was optimized here at `O1`, printed as text, then parsed by clang and optimized again at `-O2`. Now the pipeline runs once, at `O2` with the host target machine (`module_opt_level`). clang gets bitcode with `-Xclang -disable-llvm-optzns`, so it only generates code and links (`codegen_only` in aot.rs).
+- **Dead runtime code.** The runtime is linked in whole. A `globaldce` before the pipeline drops the functions the program never reaches before the first function passes run over them.
+
+The readable `.ll` is still written. It is printed while clang works on the bitcode.
+
+clang still runs its own pipeline in four cases:
+
+- with `PYIB_PGO=1`, whose instrumentation lives there;
+- in sanitizer builds, for the same reason;
+- with `PYIB_NO_OPT=1`, which keeps its meaning (pyib's pipeline off, clang's on);
+- with an explicit `PYIB_CLANG_OPT`.
+
+The JIT is unchanged: it stays at `O1`.
+
+MLP phases, in seconds:
+
+| Phase | Before | After |
+| --- | ---: | ---: |
+| Runtime linking | 2.2 | 0.6 |
+| Module pipeline | 4.9 (`O1`) | 6.0 (`O2`) |
+| clang | 9.3 | 4.5 |
+| **Whole build** | **17.3** | **12.2** |
+
+Whole build and best-of-nine run time, old pipeline then new. Run times differ by no more than run-to-run noise. `benchmark_n_queens` measured 24.6 against 30.2 ms once, and in alternating reruns the two builds traded places between 27 and 32 ms. Output is identical for every program.
+
+| Program | Build (s) | Run (ms) |
+| --- | --- | --- |
+| `benchmark_dataset` | 4.9 → 3.8 | 891 → 871 |
+| `benchmark_dict` | 3.6 → 2.7 | 11.7 → 10.5 |
+| `benchmark_gc_scan` | 4.0 → 3.1 | 84.6 → 87.5 |
+| `benchmark_generators` | 4.1 → 3.2 | 26.1 → 27.5 |
+| `benchmark_objects` | 3.5 → 2.7 | 11.7 → 11.8 |
+| `benchmark_string_keys` | 4.1 → 3.1 | 481 → 489 |
+| `mlp.py` | 16.9 → 11.9 | 2.7 → 2.6 |
+| `tiny_gpt.py` | 18.1 → 12.3 | 46.0 → 46.3 |
+
+What is left is roughly half optimization and half code generation of a module whose size scales with the program. Cutting it further means emitting less IR per construct, as the call-shape helpers above do.
+
+#### `del c[k]`, `__setitem__` and `list.sort(key=...)`
+
+`del c[k]` lowers to `c.__delitem__(k)` (`DELETE_SUBSCR` in `lower.rs`; the
+source frontend emits the same opcode). A step-less `del c[a:b]` is
+`c[a:b] = []` instead. The emitter sends `__delitem__` to
+`pyib_value_delitem`, which deletes a list element (IndexError), a dict key
+(KeyError), goes through a dict or list subclass's base, or raises CPython's
+TypeError. When a class defines `__delitem__`, an instance calls it instead.
+`c[k] = v` dispatches to a class's `__setitem__` the same way
+(`emit_store_subscr`). The dispatch's miss arm, for a class without the
+dunder, takes the protocol (`pyib_value_setitem`, `pyib_value_delitem`), so a
+dict subclass that overrides `__setitem__` and calls `super().__setitem__`
+works, and a plain object raises "does not support item assignment".
+`tests/cases/del_subscript.py`.
+
+`key=obj.method` (`max(scores, key=scores.get)`, `key=self.score`) becomes
+`key=lambda v: obj.method(v)` in the bytecode frontend (`BoundMethodKeys` in
+`python_bridge.rs`): pyib has no bound-method values, and a lambda is a
+function value it does have. A module or builtin type on the left is left
+alone (`tests/cases/bound_method_key.py`). `round()` of a value whose type is
+unknown checks its operand at run time (`pyib_value_round_operand`): a number
+passes, a NumPy scalar becomes the Python number it holds, and anything else
+raises CPython's TypeError (`tests/cases/round_untyped.py`).
+
+`print(*xs)` and `zip(*rows)` with a sequence known only at run time are
+rewritten in the bytecode frontend (`StarredBuiltinCalls`):
+`print(*xs, sep=s, end=e)` is `print(s.join(map(str, xs)), end=e)` when `sep`
+is absent or a str constant, and `zip(*rows)` calls a transpose helper the
+transform adds to the module, which builds the tuples eagerly
+(`tests/cases/builtin_star_calls.py`).
+
+`enumerate(x, k)` and `enumerate(x, start=k)`, for a constant or a name `k`,
+are `((i + k, v) for i, v in enumerate(x))` (the same transform,
+`tests/cases/enumerate_start.py`).
+
+`hash(x)` is `pyib_value_hash`: an int, bool or integral float hashes to
+itself as in CPython, an instance to its class's `__hash__` (inherited
+through the MRO), lists, dicts, mutable sets and builtin-based instances
+raise "unhashable type", and anything else gets the table hash (CPython's
+own string hashes are randomized, so no program depends on those). A dict or
+set hashing an instance asks the same `__hash__` (`pyib_register_object_hash`,
+`emit_object_hash_function`), so objects with `__eq__`/`__hash__` deduplicate
+(`tests/cases/object_hash.py`). `type(e)` of an exception instance is its
+exception class, and `type(e).__name__` reads the exception table's name list.
+
+A loop over a value whose type is unknown that turns out to be a generator
+(`yield from child.walk()` where `child` came out of a dict) drains it into a
+list first and walks that, where it used to stop. A finite generator reads the
+same; an infinite one in that position no longer terminates
+(`tests/cases/hf_module_tree.py`).
+
+`functools` has no source pyib can compile, so the bridge handles the common
+uses before anything resolves the import (`FunctoolsLite`): `reduce` calls a
+helper added to the module (a builtin passed as the function is wrapped in a
+two-argument lambda), and the `lru_cache`/`cache`/`wraps` decorators are
+removed -- a cache changes how often a pure function runs, not what it
+returns, and `wraps` copies metadata pyib does not model. It applies only when
+every use of the module is one of those and no `cache_info`/`cache_clear` is
+read; the rest of the module leaves the program alone, and its import refuses
+as before (`tests/cases/functools_lite.py`). `partial(f, *bound, **kw)` calls
+a helper returning a closure that merges a call's keywords over the bound
+ones; a bound method as `f` (`partial(tok.encode, ...)`) is wrapped in a
+forwarding lambda, and a builtin as `f` leaves the program alone
+(`tests/cases/functools_partial.py`). A closure whose defaults are
+constants (`def inc(step=1)` inside a function) compiles: the defaults are the
+compile-time ones, so the closure needs no stored tuple
+(`tests/cases/closure_defaults.py`).
+
+`@dataclass(frozen=True)` generates `__hash__` over the compared fields (so
+instances key sets and dicts), and since pyib cannot intercept assignment
+the bridge refuses a module that assigns, anywhere outside the generated
+`__init__`, an attribute named like a frozen field
+(`python_dataclasses.py`). An ABC whose abstract methods (its own, or
+inherited and not overridden) are not all implemented refuses a direct
+`Cls(...)` with CPython's TypeError (`AbstractInstantiation`); construction
+through a class value is not checked (`tests/cases/frozen_and_abstract.py`).
+An instance whose class has `__len__` and `__getitem__` but no `__iter__`
+iterates as `obj[0] .. obj[len(obj) - 1]` (`emit_dunder_iter_list`).
+
+The lowering reads `PUSH_NULL; LOAD_NAME C` as a constructor call, so `C`
+becomes a pending callee. Two shapes that are not that are now told apart:
+`C.registry["x"](...)` (an attribute load with no method bit, so the class is
+a value and the marker goes back), and `Ex(D.norm(t))`, where the method load
+on `D` used to take the *enclosing* `Ex` callee for its receiver. The class
+callee is the receiver only when the instruction just before created it
+(`fresh_class_callee`) (`tests/cases/class_callee_values.py`). The bridge's
+Python is sent to the interpreter on stdin, since as a `-c` argument it had
+outgrown the kernel's 128 KiB single-argument limit.
+
+`math` also has `tan`, `asin`/`acos`/`atan`, `sinh`/`cosh`/`tanh`, `erf`/`erfc`,
+`log1p`/`expm1` (libm by name), `atan2`/`hypot`/`copysign`/`fmod`, `trunc`,
+`degrees`/`radians`, `isnan`/`isinf`/`isfinite` and `isclose(rel_tol=,
+abs_tol=)`. `lgamma` is left out: CPython's own implementation differs from
+glibc's in the last place (`tests/cases/math_more.py`).
+
+`xs.sort(key=f, reverse=r)`, when no class defines `sort`, lowers to
+`xs[:] = sorted(xs, key=f, reverse=r)`: the same stable sort `sorted` uses,
+written back into the same list (`tests/cases/list_sort_key.py`).
+`list.copy()` is `pyib_list_copy`; `dict.copy()` is `pyib_dict_copy`, which
+keeps a defaultdict's, Counter's or OrderedDict's kind and factory, and
+`dict.clear()` empties the row in place (`tests/cases/dict_copy_clear.py`).
+On a value whose type is unknown, `copy()`/`clear()` branch on the tag
+between a list, a set and a dict. `dict.fromkeys(iterable, value=None)` on
+the `dict` class is `pyib_dict_fromkeys`.
+
+#### `dict` subclasses and `__getattr__`
+
+An instance of a `dict` subclass (`class BatchEncoding(dict)`) is an ordinary
+object, so its attributes, methods and `super()` work as for any class. Its
+hidden `$base` slot holds the dict, created empty at construction.
+
+What falls back to `$base` when the class defines no dunder for it:
+- `x[k]` and `x[k] = v`, `in`, `len` and iteration;
+- repr, `json.dumps`, `**x`, `dict(x)` and `{**x}`;
+- the dict methods (`keys`, `get`, `update`, ...);
+- `isinstance(x, dict)`.
+
+`super().__init__(source, **kw)`, and the constructor of a subclass without
+`__init__`, fill `$base`. When some class defines `__getattr__`, an attribute
+miss calls it (after `$dict`, in dynamic programs) instead of raising.
+
+A `list` subclass (`class Stack(list)`) is the same shape, with a list in
+`$base` (`pyib_list_base_init`). Indexing, item assignment and slicing (a
+slice is a plain list), `in`, `len`, truth, iteration, `==`, `+` and `*` (a
+plain list again), repr, `json.dumps`, `isinstance(x, list)` and the list
+methods reach it; `super().__init__(iterable)` and the constructor of a
+subclass without `__init__` fill it, and `super().append(x)`, `super().__repr__()`
+and the other `super()` calls a class can make on `list` or `dict` itself
+(`__getitem__`, `__setitem__`, `__len__`, `__contains__`, the methods) go to
+the base. A method name some class does define still reaches the base for
+the classes that do not: the dispatch's miss arm asks the base before
+stopping. When both a dict and a list subclass exist, a name both have
+(`pop`, `copy`, `clear`) picks by the base's tag at run time
+(`emit_builtin_base_method`). `tests/cases/list_subclass.py`.
+
+A subclass of `collections.OrderedDict` (`class ModelOutput(OrderedDict)`) is
+a dict subclass whose base row is marked ordered (`pyib_ordered_base_init`),
+so `move_to_end` and `popitem(last=)` work and repr is `Name({...})`, or
+`Name()` when empty (`tests/cases/ordered_dict_subclass.py`,
+`tests/cases/hf_model_output.py`).
+
+A class's `__contains__` answers `in` for its instances (`emit_contains_op`).
+The method dispatch's miss arm sends `__getitem__`, `__contains__` and
+`__len__` to the protocol, the same way it does `__setitem__` and
+`__delitem__`, so an instance of a class without the dunder still answers
+from its builtin base or raises CPython's TypeError.
+
+`OrderedDict`, `defaultdict` and `Counter` imported from `collections` and
+read outside call position are their class identities (`ClassRef
+$builtins:...`), so `isinstance(x, OrderedDict)` works, alone or in a tuple,
+and an OrderedDict subclass instance answers from its base row's kind
+(`tests/cases/isinstance_collections.py`).
+
+A class value holding `list`, `set`, `dict` or a `collections` type can be
+called (`for t in (list, set): t(xs)`, `type(x)(items)`,
+`factory = defaultdict; factory(list)`): the dynamic class call's switch has
+an arm per `BuiltinType::CALLABLE` identity, and the containers build a fresh
+list, set or dict from the iterable, draining a generator first
+(`tests/cases/type_values_called.py`). In a function, `type(x)(y)` is
+`PUSH_NULL; LOAD_GLOBAL (NULL + type)`, and the global's own NULL bit no
+longer swallows the outer call's marker.
+
+`Counter` and `defaultdict` bases work the same way (`dict_kind` 3 and 2,
+`pyib_kinded_base_init`): the base row takes the kind, `super().__init__` and
+a constructor without `__init__` count their source (Counter) or set the
+factory (defaultdict), a missing key reads through `pyib_dict_missing` (0, or
+a stored default for a builtin factory; a function factory is refused at run
+time), and repr shows the class name in place of the kind
+(`tests/cases/counter_defaultdict_subclass.py`).
+
+Not yet: the attribute spelling `collections.OrderedDict` as a value,
+and subclasses of `set` or `tuple`. `+=` and `*=` on a list subclass extend or
+repeat its base in place and keep the instance, and `xs *= n` on a plain list
+repeats in place (`pyib_list_imul`, `tests/cases/list_inplace_multiply.py`).
+
+Attributes set on functions (`wrapper.calls = 0`, `fn.is_tagged = True`)
+live in one pinned runtime dict keyed by the function's tag, payload and the
+name (`pyib_function_attr_set`/`_get`). A load or store on a receiver typed
+`Function`/`Closure` goes there directly; on an untyped receiver, for a name
+some code stores as an attribute, the access branches on the tag, and a
+function or closure takes the table while an instance takes its slots. A
+closure's payload is its row, so a dead closure whose row is reused would see
+the old attributes. Reading a name nothing ever stores on an untyped function
+raises AttributeError with the generic instance message
+(`tests/cases/function_attributes.py`).
+
+Every name stored as an attribute (`self.lower = True`) is a runtime method
+name, so that a callable kept in an attribute can be called as a method. A
+call of that name on a value of unknown type (`text.lower()`) used to go to
+instance dispatch and fail on a str; when no class defines it as a method and
+a builtin type has it, the call branches on the tag: an instance takes the
+runtime method path, anything else the builtin method
+(`attribute_shadowed_builtin_kind`, `tests/cases/attribute_named_like_method.py`).
+
+Class-level containers (`SPECIAL_TOKENS = ["bos", "eos"]`) are lifted to rooted
+module globals by the bridge (`python_defaults.py`), like other non-constant
+class data.
+
+The three constructors take keyword entries (`OrderedDict(a=1)`,
+`Counter(x=2)`), stored after the positional source; a stdlib member whose
+keyword list holds `"**"` accepts any keyword
+(`tests/cases/collections_keywords.py`).
+
+`collections.defaultdict`, `Counter` and `OrderedDict` are dict rows with a
+kind beside them (`runtime/collections.c`): table, hashing, iteration and
+every dict method stay the dict's own. In a program that imports
+`collections`, a missing key asks the row's kind before raising KeyError -- a
+Counter reads 0, a defaultdict builds its default (in the runtime for a
+builtin type, by calling the factory for a class or function) and stores it.
+Programs without the import keep the plain miss path unchanged. The kind also
+decides the repr (`Counter({...})` in count order, `defaultdict(<class
+'list'>, {...})`), `type()` and the methods the subclasses add. A factory
+that captures variables is refused: the side column holding it is not traced
+by the collector.
+
+`type(v)` answers the same class identity `v.__class__` reads
+(`pyib_instance_class`): a user class index, or one of the reserved built-in
+identities in `src/ir/builtin_types.rs` (`int`, `str`, `list`, `dict`,
+`NoneType`, `numpy.ndarray`, ...). Names like `list` and `dict` load as those
+identities when used as values, so `type(x) is list` and
+`type(self).__name__` work. Only `str`, `int`, `float`, `bool` and `tuple`
+can be called through a class value. A NumPy scalar's class (`float64`) has no
+identity yet, and `type()` on one stops with a message saying so.
+
+`tests/fuzz_type_matrix.py` checks the protocol. It applies every operation to
+every value kind twice, once with the kind settled and once untyped (taken out
+of a mixed list), and compares the printed result or exception type with
+CPython. Cells pyib refuses to compile count as honest gaps. A cell that prints
+a different result, or raises a different exception, fails the run unless it is
+listed in the harness's `KNOWN` table with a reason. When you add a value kind
+or an operation, add it to the matrix first.
 
 ## Memory
 
@@ -450,8 +1076,14 @@ and header parameters join those roots. Returns and exception paths restore
 the previous root scope and function depth.
 
 Generator steps, deeper calls, unrooted callbacks, certain optimized
-`enumerate`/`zip` frames and headers carrying hidden live SSA state defer
-collection. Native i64 variants also count toward function depth because
+`enumerate`/`zip` loops and headers carrying hidden live SSA state defer
+collection. An `enumerate`/`zip` index loop reads its sources from the call's
+arguments rather than from block parameters, so in a function the loops that
+contain or sit inside one have no safepoint; the function's other loops keep
+theirs, since every other value live across a header is a block parameter.
+Removing all of them had left a training loop after
+`{c: i for i, c in enumerate(cs)}` uncollected (6.4 GB in
+`examples/autograd_gpt`). Native i64 variants also count toward function depth because
 equality can call user code. Remove an exclusion only with its missing proof.
 
 The ordinary threshold is `min(INT32_MAX, max(4096, 2 * live))` allocation units.
@@ -540,6 +1172,7 @@ test, IR lattice variant, builtin methods, codegen tag/method dispatch and
 | Environment | `src/compiler/env_builtins.rs` |
 | Pathlib/files | `src/compiler/pathlib_builtins.rs`, `runtime/files.c` |
 | CSV | `src/compiler/csv_builtins.rs`, `runtime/csv.c` |
+| JSON decoding | `src/compiler/json_builtins.rs`, `runtime/json.c` |
 | Statistics | `src/compiler/stats_builtins.rs`, `runtime/stats.c` |
 | Regular expressions | `src/compiler/re_builtins.rs`, `runtime/regex.c` |
 
@@ -1345,20 +1978,6 @@ int64, float16, float32 and float64. Python numeric sequences infer bool/int64/f
 values retain/promote their stored dtypes and integer bits. Ragged
 and object sequences receive a named refusal.
 
-`for v in a` walks the first axis, the extent `len(a)` answers, and yields what
-`a[i]` does: a dtype-preserving scalar of a 1-D array, a row view of a deeper
-one. Loops, comprehensions and generators share the arm, whether the array's tag
-is known at compile time or only at run time. Iterating a 0-d array stops in the
-runtime naming the axis (NumPy raises `TypeError`); it never looks empty.
-
-`repr(a)`, and an array inside a list, tuple or dict, prints NumPy's repr:
-`array([0, 1])`, wrapped at 75 columns under the `array(` prefix, with
-`shape=` for empty or summarised arrays and `dtype=` where the values do not
-imply it (`runtime/array_format.c`, `pyib_array_format_repr`). `sum()` over a
-list adds array elements with NumPy's `+`, and `str()` of a value whose tag is
-only known at run time renders arrays, complex numbers and bytes through the
-printer.
-
 `np.dtype`, `.dtype`, and callable `np.float16`, `np.float64`, `np.int8`,
 `np.int64`, `np.bool_` values model native dtype metadata. Aliases include
 `half`, `double`, `byte`, `int_`, and `bool`. Scalar constructors accept zero or
@@ -1451,15 +2070,42 @@ array attributes (`.T`, `.shape`, `.dtype`, ...) and methods (`.reshape`,
 path. So does a slice, `x[a:b]`: an array takes the array view, where before
 it reached the list machinery and was sliced as a list row. A method name another builtin also has (`copy` is a set's too) checks the
 tag before using that builtin, so a wrong type stops with a message instead of
-reading another table. Comparisons are the exception: the lattice types an
-untyped comparison as a bool, so one that meets an array at run time stops with
-a message asking for an `np.array(...)` wrap. `tests/cases/untyped_arrays.py`
-covers each path.
+reading another table. Comparisons branch too. The lattice types an
+`==`/`!=`/ordering with an untyped operand `Top` rather than `Bool` in such a
+program, since the answer may be an array of bools, and the emitter tests the
+operand tags: an array goes to `pyib_value_array_compare`, which broadcasts a
+number, list or tuple as `np.equal` would, answers all-False/all-True for `==`/`!=`
+against anything else, and raises NumPy's TypeError for an ordering against a
+string or `None`. The scalar side is the ordinary comparison, and the two join
+after the instruction (`pending_compare_join`). An operand still `Bottom` at
+the fixpoint -- a subscript of an untyped container claims nothing, so
+`values[0][0] >= 3` stays there -- widens the result to `Top` the same way,
+but only once the passes have converged, since during them `Bottom` also
+means "not reached yet" and a loop comparison widened early could not narrow
+again; the passes then run once more. A comparison still typed `Bool` that
+meets an array at run time stops with a message asking for an
+`np.array(...)` wrap. `tests/cases/untyped_arrays.py` and
+`tests/cases/numpy_untyped_compare.py` cover each path. Iteration (`for v in x`, comprehensions, `list`, `sum`) and
+`len` test the tag too in every program with arrays: an array walks its leading
+axis, NumPy scalars or row views, and `sum` adds ndarray elements with `+`.
+Before, the counted loop and `len` read the array id as a list id unless the
+program imported `pyib_capi` (`tests/cases/untyped_array_iteration.py`).
+
+`repr` of an array -- `repr(a)`, `!r`, an element of a printed container --
+is `array([...])` as NumPy writes it: `, ` separators, continuation lines
+hanging under the first element, `,` plus a newline per remaining axis between
+rows, and `shape=`/`dtype=` extras for empty, summarised or non-default-dtype
+arrays (`pyib_array_format_repr`, a port of `_formatArray`). It used to print
+the `str` form. `tests/fuzz_numpy_array_repr.py` compares 16,000 lines against
+NumPy.
 `tests/fuzz_safetensors.py` checks it against a pure-Python reader.
 
 Public names are `negative`, `positive`, `absolute`, `abs`, `sqrt`, `exp`,
-`sin`, `cos`, `tan`, `log`, `log10`, `floor`, `ceil`, `square`, `isfinite`,
-`isnan` and `isinf`. Predicates produce bool. `floor`/`ceil` preserve integer and
+`sin`, `cos`, `tan`, `tanh`, `log`, `log10`, `floor`, `ceil`, `square`,
+`isfinite`, `isnan` and `isinf`. `tanh` computes in double for every dtype,
+float32 included: glibc's `tanhf` is up to 2 ulp from the rounded double
+result, and NumPy's own float32/float64 SIMD `tanh` on x86 is within one ulp
+of it, so the fuzzer holds float32 `tanh` to that bound like `exp` and `tan`. Predicates produce bool. `floor`/`ceil` preserve integer and
 bool dtypes. Real math on bool/int8 produces float16; `square(bool)` produces
 int8. Bool negation/positive remain invalid operations in NumPy. Integer
 arithmetic wraps in its stored width; int64 kernels retain all stored bits.
@@ -1480,10 +2126,24 @@ errors rather than accessing an absent axis.
 A ufunc's 0-D result is a NumPy scalar unless an ndarray is supplied as
 `out`. Scalars share typed 0-D descriptors internally, preserving dtype,
 shape, numeric operations and scalar `str`/`repr`. Integer indexing returns
-a typed scalar for a one-dimensional array and a view for higher ranks. Tuple
+a typed scalar for a one-dimensional array and a view for higher ranks.
+Indexing, slicing or assigning into a NumPy scalar raises what NumPy raises
+(IndexError "invalid index to scalar variable.", or the item-assignment
+TypeError) before the index is read (`tests/cases/numpy_scalar_index.py`). Tuple
 integer indices may select a scalar or a partial view; element assignment accepts
 Python or NumPy scalars. Row, fancy, and boolean-index assignment remain unsupported. Passing an output keeps its ndarray
 identity, including a 0-D output.
+
+`a op= b` with `a` an array writes into `a` through the ufunc's `out`
+(`emit_array_inplace`, `pyib_numpy_binary` with `out=a`): aliases see the
+change and NumPy's same-kind output casting applies (a violation stops
+rather than raising UFuncTypeError). With only the right side an array,
+`x += a` rebinds `x` to `x + a`. `a[rows, cols]` with an integer array (or
+list, or int) for every axis gathers into a 1-D array (`advanced_tuple_index`).
+`a.argmax()`/`a.argmin()` are `np.argmax`/`np.argmin` on the receiver. An int
+operand that may be a bigint (`Tag::Integer`, `step + 1`) is an int to the
+array arithmetic, with a bigint refused at run time
+(`tests/cases/numpy_inplace_indexing.py`, `tests/cases/hf_training_loop.py`).
 
 #### Output buffers and masks
 
@@ -1523,8 +2183,65 @@ NumPy 2.5's warning for `where` without explicit `out` is not emitted by pyib.
 ### Binary ufuncs, axes and views
 
 Public binary names are `add`, `subtract`, `multiply`, `divide`, `true_divide`,
-`floor_divide`, `power`, `equal`, `not_equal`, `less`, `less_equal`, `greater`
-and `greater_equal`. The shared ufunc traversal supplies `out`, `where`,
+`floor_divide`, `power`, `equal`, `not_equal`, `less`, `less_equal`, `greater`,
+`greater_equal`, `maximum`, `minimum`, and `remainder`/`mod` (also the `%`
+operator and `%=`). `remainder` is NumPy's `npy_divmod` modulus, which is
+Python's: `fmod` moved onto the divisor's side when the signs differ, a zero
+result carrying the divisor's sign, NaN for a zero float divisor; an integer
+zero divisor is refused as integer floor division is, and bool operands give
+int8. `bitwise_and`/`bitwise_or`/`bitwise_xor` (`&`, `|`, `^` and their
+in-place forms) take bool and integer arrays (bool stays bool) and refuse
+floats with NumPy's message; `~`/`invert`/`bitwise_not` is logical negation on
+bool and two's complement on integers. `logical_and`/`logical_or`/
+`logical_xor`/`logical_not` combine each operand's truth and always give bool.
+Python's `bool`, `int` and `float` are accepted as dtypes (bool, int64,
+float64). `maximum`/`minimum` propagate NaN
+with NumPy's `(a >= b || isnan(a)) ? a : b` rule, using the quiet comparison so
+no floating-point flag is raised.
+
+`argmax`/`argmin` (`axis`, `keepdims`), three-argument `where`, `tril` (`k`)
+and `var` (`axis`, `ddof`, `keepdims`) are separate entries in
+`runtime/array_bridge.c`. `where` applies the same weak-scalar promotion as the
+binary ufuncs. `var` follows `numpy/_core/_methods.py::_var` step by step -- a
+keepdims sum divided by the count, the deviations, their squares, a second sum,
+a division by `count - ddof` -- in float64 for integer input and float32 for
+float16, so it rounds exactly as NumPy does. `where(cond)` (nonzero),
+`argmax(out=)` and `var(dtype=/out=/where=)` are refused by name.
+`round`/`around` (and `ndarray.round`) are NumPy's `rint(a * 10**d) / 10**d`.
+Indexing with an integer array or list gathers along axis 0, and a boolean mask
+selects (`a[a > 0]`); both are copies, as in NumPy, with its IndexError
+messages. `np.ndarray` is a class value for `isinstance`.
+`triu` (`k`) is `tril`'s mirror. `full(shape, fill_value, dtype=None)` takes
+its dtype from the fill value (bool, int64, float64) as NumPy does for a
+scalar; `full_like`, `zeros_like` and `ones_like` keep the source's shape and,
+unless one is given, its dtype. `std` is `sqrt` of `var`'s result, which is
+NumPy's `_std`; `ndarray.var`/`.std` are the module functions. `transpose(a,
+axes=None)` / `a.transpose(*axes)` and `swapaxes(a, i, j)` / `a.swapaxes` are
+views with the axes permuted (negative axes, NumPy's repeated-axis and
+out-of-bounds messages). `split(a, sections_or_indices, axis=0)` returns a list
+of views along the axis: an integer must divide it evenly, a list of indices
+cuts at each, clipped like a slice. A list operand's view is copied out, since
+the temporary array it reads is released.
+`expand_dims(a, axis)` and `squeeze(a, axis=None)` / `a.squeeze(axis=None)`
+are views too, built by `pyib_array_strided_view`: an inserted axis has stride
+0, as `None` indexing gives it, and `axis` may be an integer or a tuple, with
+NumPy's repeated-axis, out-of-bounds and "size not equal to one" messages.
+`broadcast_to(a, shape)` is the one that differs from NumPy: NumPy returns a
+read-only view with stride-0 axes, and the runtime has no read-only arrays, so
+it returns a copy. Reads agree; a write into the result, which NumPy refuses,
+succeeds and leaves `a` alone. Its two failure messages are NumPy's.
+`isclose(a, b, rtol=1e-05, atol=1e-08, equal_nan=False)` and `allclose` (a
+Python bool) are NumPy's `|x - y| <= atol + rtol * |y| & isfinite(y) | x == y`,
+computed in float32 when every array operand is float32 (a Python number is a
+weak operand and doesn't widen it), float64 otherwise, with contraction off so
+`atol + rtol * |y|` rounds twice as NumPy's does. float16 operands are compared
+in float32, so a value right at the tolerance can differ.
+`argsort` (`axis`, default -1, or `None` to flatten) is a stable merge sort
+with NaN last. Every `kind` sorts stably: NumPy leaves the order of equal
+elements unspecified for its default quicksort, so on ties the two can differ,
+while `kind="stable"` matches exactly. `np.nan`, `np.inf`, `np.pi` and `np.e`
+are float constants. A 0-d integer array used as an index (`a[np.argmax(a)]`)
+is the int it holds. The shared ufunc traversal supplies `out`, `where`,
 broadcasting and overlap protection. Python scalars follow weak promotion:
 float16 arrays with Python numbers retain float16; Python integers outside
 int8 bounds are refused. Strong int64/float16 operands promote to float64.
@@ -1540,6 +2257,16 @@ Float accumulation follows NumPy's contiguous inner chunks and pairwise order;
 float16 sum rounds between chunks, and default float16 mean accumulates in
 float32. Empty sums, any, and all use their identities. Empty min/max are
 refused; empty mean's warning machinery remains unsupported.
+
+A basic index may hold one Ellipsis (`x[..., :2]`, `x[1, ..., 2]`), which
+stands for as many whole slices as the other parts leave axes, and `None`
+(`np.newaxis`) in an integer position, which adds an axis of length one and
+stride zero (`mask[:, None, None, :]`). The bridge hands `...` over tagged; it
+loads as the string `"Ellipsis"`, which is what printing it shows, and the
+lowering remembers which values it is: in an `IndexTuple` an Ellipsis axis is a
+slice whose three parts are the same value, a shape no `BUILD_SLICE` produces.
+A folded constant tuple (`x[..., None]` is one `LOAD_CONST`) is expanded by the
+subscript. `x is Ellipsis` and `...` outside an index are not modelled.
 
 Shapes and element strides cover 64 axes. `.shape`, `.strides` (in bytes),
 `.ndim`, `.size` and `.itemsize` expose their metadata. `.T` reverses every axis
@@ -1971,6 +2698,12 @@ their proof obligations; the historical section holds dated timings.
 | 37 | Native `safetensors.numpy.load_file`: JSON header parsed in C, tensors read straight into arrays. |
 | 38 | Untyped values that are arrays at run time: operators, `@`, array attributes and methods branch on the runtime tag; name-chosen builtin methods confirm the tag first. |
 | 39 | float32 storage with dense single-precision kernels, `cblas_sgemm`, dense reductions and float32-aware printing. |
+| 40 | Small-integer `+`/`-`/`*` on the f64 payloads when operands and result are within `±(2**53-1)`: exact there, and any larger true result rounds to at least 2**53, so one magnitude test replaces fptosi/checked-i64/sitofp on the loop-carried chain. |
+| 41 | Untyped `+ - * / // %` test for two numbers before the array, bytes, string and sequence paths. |
+| 42 | `==` on two values whose tags are only known at run time compares two inline numbers as doubles before calling `pyib_deep_equal` (which inlines to a compare only for constant tags). |
+| 43 | Untyped attribute access in a program that sets function attributes builds the attribute-name str inside the function arm only; before, every instance attribute read and store allocated one. |
+| 44 | A tuple literal reserves exactly its length (`pyib_tuple_new_reserved`) instead of a list's eight slots; a pair's storage went from 96 to 32 bytes of pool blocks. See [object-graph allocation](#object-graph-allocation-2026-12-12). |
+| 45 | An instance's slot values and tags share one pool block, values first, so an attribute read touches one data line rather than two. |
 
 LLVM/codegen tests should prove work was removed in accepted cases and retained
 in invalidating controls. Timing alone can mistake noise, stale artifacts or a
@@ -2195,8 +2928,8 @@ disagreed with CPython in both JIT and executable modes.
 
 | Case | CPython | pyib | Priority |
 | --- | --- | --- | --- |
-| `re.match(b'a', 'a')` | Raises `TypeError` | Returns a value printed as `0.0` | Preserve bytes/string distinction or refuse the domain |
-| `except 42` while handling `ValueError` | Raises `TypeError` | Propagates `ValueError` | Validate exception matcher types |
+| `re.match(b'a', 'a')` | Raises `TypeError` | Returns a value printed as `0.0` | Since refused by name: `re` stops on any bytes operand (`tests/unguarded_errors.py`) |
+| `except 42` while handling `ValueError` | Raises `TypeError` | Propagates `ValueError` | Fixed: raises `TypeError` when reached (`tests/cases/exception_match_types.py`) |
 
 These counts have not been recomputed for every later change. The stored audit records two crashing probes covering huge right shifts and
 negative shift counts. The numeric increment below fixes counts within pyib's
@@ -2310,7 +3043,24 @@ Definition lowering captures decorator expressions before class data/default
 initialization and retains Python's final name store after application.
 `CheckBound` exposes uninitialized binding reads as potentially raising IR,
 preserving exception handlers and preventing pure-load optimizations from
-dropping the check. Runtime class mutation and dynamic inheritance still need
+dropping the check. The same instruction checks locals: the bytecode bridge
+marks each `LOAD_FAST_CHECK` (CPython's own "may be unassigned" verdict), the
+lowerer follows that load with `CheckBound` on `$local:name`, and codegen
+starts exactly those locals' tags at `TAG_UNSET` and raises
+`UnboundLocalError`, a builtin `NameError` subclass. Reads CPython proved
+assigned carry no check and keep their zeroed slots. The source frontend has
+no CPython to ask: its stack lowering runs the same forward "definitely
+assigned" analysis over the instructions it emitted
+(`ir::lower::mark_unbound_checks`), and its HIR path refuses a read it cannot
+prove assigned, which sends the program to the stack lowering. A checked
+local is never promoted to an i64 register by `int_loops`, whose write-back
+would overwrite the unset tag when the loop body did not run. `del x` of a
+local lowers to a checked read of `x` and a store of `UNSET_MARK`, a reserved
+string constant codegen emits as TAG_UNSET (no new IR constant kind, so the
+snapshot schema is unchanged); `except E as e` ends in one for `e`. A
+generator's frame tags are zeroed when it is built, and its checked
+non-parameter locals are set to TAG_UNSET in a block between the resume
+dispatch and resume point 0, the only step that starts the body. Runtime class mutation and dynamic inheritance still need
 their own semantics; they are not implied by decorator application.
 
 Current priorities are consolidated in the [roadmap](#roadmap).
@@ -2395,6 +3145,12 @@ then library breadth and measured performance.
 
 ### Correctness and lifetime
 
+- Keep a module global's tag in step with the untyped values stored to it. At
+  module level, `m = 10`, then `for v in np.array([1, 2]): m = m - v`, then
+  `print(m * 2)` stops with "pyib: unsupported scalar operands for -" where
+  CPython prints 14: the IR types `load global m` as `Integer` although the
+  loop stores an untyped (`Top`) NumPy scalar into it. The same loop inside a
+  function, with float values, or written `m -= v` matches CPython.
 - Register roots for readline completer/startup/pre-input callables, including
   captured closures; test replacement and unregistration.
 - Extend callable retention and argument/result preservation from Tcl variable
@@ -2403,18 +3159,23 @@ then library breadth and measured performance.
   event-loop collection only with all suspended callback state rooted.
 - Investigate real-display Tk growth against matching CPython/Tcl/Tk versions.
   The recorded WSLg 75.6 B/widget is not explained by a passing headless ratchet.
+- `hasattr`/`getattr` with a run-time name answer `False`/miss for the
+  attributes and methods of builtin values: `hasattr(3, "real")` and
+  `getattr("s", "upper", None)` disagree with CPython. `runtime/protocol.c`
+  looks only at instances.
+- Narrow what the `__setattr__` protocol costs: a program with one override
+  routes every attribute store through the class-id switch and gives up the
+  store-site type facts of every name it stores, and one run-time-named store
+  gives up all of them. Receiver class sets (`self` in a method of a class no
+  subclass of which overrides it) would keep both for the plain classes.
 - Resolve attribute/method dispatch when attribute types disagree between
   classes. Builtin/class name collisions must use receiver facts or runtime tags;
   see `tests/cases/attribute_types.py`.
 - Reprobe the audit's comprehension/closure/view and escaping-generator
   exception findings, then retain minimal regressions for actual remaining
-  defects. The invalid exception matcher is fixed (`except 42:` raises
-  TypeError when reached; `tests/cases/exception_match_types.py`). `re` now
-  refuses a real bytes operand by name, but the audit's `re.match(b'a', 'a')`
-  still matches: a `b"..."` literal is lowered as a str (`python_bridge.rs`),
-  so `print(b"ab")` prints `ab`. Giving literals the bytes tag `read_bytes()`
-  already produces is the fix, and `os.getenvb`'s lookups depend on the
-  current spelling.
+  defects. `re` refuses bytes rather than matching them: give it a bytes
+  domain (a bytes pattern over a bytes subject, as CPython allows) and raise
+  CPython's `TypeError` for a bytes/str mix instead of stopping.
 - Investigate the statistics subnormal rounding example in the dated review
   before changing its exact summation/rounding implementation.
 - Extend collector root proofs for nested/dynamic frames, hidden SSA and
@@ -2436,10 +3197,6 @@ then library breadth and measured performance.
 
 ### NumPy breadth
 
-- Let comparisons on an untyped value that is an array at run time return the
-  array of bools. They stop with a message today, because the lattice types an
-  untyped comparison's result as a bool; doing this soundly needs a result tag
-  that admits both. Operators, attributes and methods already dispatch.
 - Extend indexing as a shared family: newaxis/ellipsis, negative steps,
   fancy/boolean selection and row/slice/fancy/boolean assignment as requested.
   Reading tuples of integers and slices is done (`Inst::IndexTuple`).
@@ -2450,7 +3207,7 @@ then library breadth and measured performance.
   methods, dtype/casting overrides and warning/settings behavior deliberately.
 - Adapt `vstack`/`hstack`/`column_stack` to the shared join plan; add requested
   linear algebra, random, FFT and other submodules as separate operation families.
-- Extend requested selection, sorting/argsort, argmin/argmax, cumulative/product,
+- Extend requested selection, sorting (beyond the stable `argsort`), cumulative/product,
   clipping, min/max elementwise, repetition/tiling, unique/diff and comparison
   helpers against the registry's actual coverage. General `dot` is a separate
   contract from the supported vector/matrix `matmul` plan.
@@ -2625,6 +3382,44 @@ take about 6% of the pass, and a 256x256 float64 matmul measures 0.135 ms
 against NumPy's 0.105 ms; neither is attributed further here.
 NumPy's SIMD `max`/`min` order -0.0 below 0.0 on ties while pyib keeps the later
 equal value; the fast path preserves pyib's existing result bit for bit.
+
+### Number-first arithmetic, 2026-11-29
+
+Linux x86-64 (AVX-512), LLVM 22, CPython 3.12. The adapted Codon benchmarks
+(`tests/.codon/*_adapted.py`, bytecode frontend, AOT), best of 5 runs, before
+and after findings 40-43. Every output is unchanged.
+
+| Workload | Before (ms) | 40–41 (ms) | 40–43 (ms) | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| sum | 233.3 | 123.6 | 121.0 | 1.9× |
+| spectral_norm | 175.9 | 56–62 | 58.6 | 3.0× |
+| binary_trees | 26.1 | 27.3 | 11.4 | 2.3× |
+| chaos | 20.0 | 18.8 | 7.9 | 2.5× |
+| float | 12.8 | 12.5 | 5.4 | 2.4× |
+| primes | 49.4 | 49.4 | 44.1 | 1.12× |
+| nbody, fannkuch, mandelbrot, set_partition, word_count, taq | — | — | — | within noise |
+
+Finding 40 keeps an int accumulator a double whose only per-iteration
+dependency is one `fadd`; before, each step converted it to i64 and back.
+In `spectral_norm`, `eval_A(i, j)` is reached through a function value, so its
+parameters are untyped. Every `+` tested for an array, then bytes, then
+strings and sequences, before the number path, which was about 388 instructions
+per call, now about 150 (callgrind). The remainder is a tag test and merge per
+operator, since an untyped result stays untyped; typing the parameters from
+the call sites would remove it.
+
+Finding 42: in `primes`, `n % i` is an `Integer` (a BigInt is possible), so
+`== 0` called `pyib_deep_equal` 12.5 million times, a fifth of the program's
+instructions. Finding 43 was a regression from function attributes: the name
+of `self.left` was built as a str before the branch on the receiver's tag, so
+`binary_trees` spent 36% of its instructions in `pyib_str_new` (273M
+instructions before, 119M after). `architecture_checks.py` now checks that
+those calls sit only in the function-attribute blocks.
+
+The same work found float `//` and `%` computed as `floor(a / b)` and
+`a - floor(a / b) * b`: `1.0 // 0.1` gave 10.0 and `0 % -1.5` gave 0.0 (CPython:
+9.0 and -0.0). Both now follow CPython's `float_divmod` (fmod-based remainder,
+then the quotient from it, with CPython's signed zeros).
 
 ### NumPy performance record
 
@@ -3009,3 +3804,32 @@ a tagged boxed result: the actual runtime bits determine its representation.
 The landed Int/Float distinction retains the f64/i32 pair, and the public
 `RuntimeValue` seam allows later representation experiments without making one
 an assumed roadmap commitment.
+
+### Object-graph allocation, 2026-12-12
+
+`examples/autograd_gpt` builds and drops an autograd graph of tens of thousands
+of `Value` instances per training step, each holding two small tuples. It ran
+at about twice CPython's speed, and a `perf` profile put 40% of its time in
+creating and releasing list rows. Every tuple literal reserved a list's eight
+slots: a pair took a 64-byte value block and a 32-byte tag block to hold 24
+bytes. Measured in one cloud container, 200 steps:
+
+| Build | Time | Peak RSS |
+|---|---:|---:|
+| CPython 3.12 | 29.3 s | 38 MB |
+| Before, source frontend | 14.7 s | 112 MB |
+| Exact-length tuples (record 44) | 4.2 s | 76 MB |
+| And one block per instance's slots (record 45) | 3.7-3.8 s | 76 MB |
+
+Record 45 measured 0.947 s against 1.015 s of CPU time, the means of twelve
+alternating 40-step runs; outputs were identical throughout. The thirteen
+`tests/cases/benchmark_*` programs were unchanged within noise at 25 to 41
+rounds each.
+
+Rejected: keeping each pool class's free blocks on a pointer array instead of
+threading the link through the blocks. The profile blamed the intrusive list's
+dependent cache misses, but eight alternating runs measured 1.040 s against
+0.977 s, slower if anything, and it was reverted. Prefetching the next free
+block, tried earlier, also made no measurable difference. What remains in the
+profile is mostly attribute and tuple reads through the per-table columns
+(generation, pointers, length) on cold rows.

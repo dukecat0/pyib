@@ -20,9 +20,8 @@ from __future__ import annotations
 
 import random
 import statistics
-import subprocess
-import sys
-from pathlib import Path
+
+from harness import outputs, report
 
 
 def datasets() -> list[tuple[str, list]]:
@@ -69,71 +68,44 @@ FUNCS = ["mean", "fmean", "median", "median_low", "median_high",
          "pvariance", "variance", "pstdev", "stdev"]
 
 
+def applicable(data: list) -> list[str]:
+    """The calls CPython completes on `data`; the ones it raises on are left out.
+
+    A raise ends the program -- pyib's statistics errors are traps, which
+    `except` cannot catch -- and it used to end both runs on the first one,
+    `variance` of "single". The comparison of what had printed so far passed,
+    so no dataset after it was ever checked."""
+    kept = []
+    for fn in FUNCS:
+        try:
+            getattr(statistics, fn)(data)
+        except (statistics.StatisticsError, OverflowError, ZeroDivisionError):
+            continue
+        kept.append(fn)
+    return kept
+
+
 def build_program(corpora: list[tuple[str, list]]) -> str:
     lines = ["import statistics"]
     for name, data in corpora:
         literal = "[" + ", ".join(repr(v) for v in data) + "]"
         lines.append(f"# {name}")
         lines.append(f"xs = {literal}")
-        for fn in FUNCS:
+        for fn in applicable(data):
             lines.append(f"print(statistics.{fn}(xs))")
     return "\n".join(lines) + "\n"
 
 
 def main() -> int:
-    tests_dir = Path(__file__).resolve().parent
-    project_root = tests_dir.parent
-    pyib = project_root / "target" / "release" / "pyib"
-    if not pyib.exists():
-        print(f"compiler not built: {pyib}", file=sys.stderr)
-        return 2
-
-    artifacts = tests_dir / ".pyib_artifacts"
-    artifacts.mkdir(exist_ok=True)
-    source = artifacts / "fuzz_statistics_generated.py"
-    binary = artifacts / "fuzz_statistics_generated"
-
     corpora = datasets()
-    source.write_text(build_program(corpora), encoding="utf-8")
-
-    build = subprocess.run(
-        [str(pyib), str(source), str(binary)], capture_output=True, text=True
+    labels = [f"{name}.{fn}" for name, data in corpora for fn in applicable(data)]
+    skipped = len(corpora) * len(FUNCS) - len(labels)
+    print(f"{skipped} calls that raise in CPython left out")
+    got, want = outputs("fuzz_statistics", build_program(corpora))
+    return report(
+        got, want, "statistics results",
+        describe=lambda i: labels[i] if i < len(labels) else f"line {i}",
     )
-    if build.returncode != 0:
-        print(build.stdout, build.stderr, file=sys.stderr)
-        print("pyib failed to compile the generated program")
-        return 1
-
-    native = subprocess.run(
-        [str(binary)], capture_output=True, text=True, encoding="utf-8"
-    )
-    expected = subprocess.run(
-        [sys.executable, str(source)], capture_output=True, text=True,
-        encoding="utf-8",
-    )
-
-    got_lines = native.stdout.splitlines()
-    want_lines = expected.stdout.splitlines()
-    if len(got_lines) != len(want_lines):
-        print(f"pyib printed {len(got_lines)} lines, CPython {len(want_lines)}")
-        return 1
-
-    per_dataset = len(FUNCS)
-    mismatches = []
-    for i, (got, want) in enumerate(zip(got_lines, want_lines)):
-        if got != want:
-            corpus = corpora[i // per_dataset][0]
-            fn = FUNCS[i % per_dataset]
-            mismatches.append((corpus, fn, got, want))
-    if mismatches:
-        print(f"{len(mismatches)} of {len(want_lines)} results differ from CPython")
-        for corpus, fn, got, want in mismatches[:10]:
-            print(f"  {corpus}.{fn}: pyib {got!r} != cpython {want!r}")
-        return 1
-
-    print(f"all {len(want_lines)} statistics results match CPython")
-    return 0
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

@@ -115,8 +115,7 @@ make test-tools                         # corpus/layout and benchmark helper tes
 cargo test                              # Rust and runtime unit tests
 make test                               # full differential suite and harnesses
 python3.12 tests/run_jit.py              # native AOT/JIT/linkage/GC checks
-make test-goose-snapshot                # optional complete IR snapshot conformance
-make test-compact-ir                    # optional snapshot CLI and Goose loader ownership
+make test-compact-ir                    # optional snapshot CLI and analysis
 python3.12 tests/fuzz_capi.py            # C extension source/object linkage vs CPython
 python3.12 tests/fuzz_numpy_capi.py      # NumPy source API and copied mutation outputs
 python3.12 tests/source_frontend.py      # source-only coverage and output checks

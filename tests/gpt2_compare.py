@@ -4,8 +4,9 @@ transformers itself.
 
 With no --checkpoint it builds a small random checkpoint in the Hub's own file
 format (examples/gpt2/make_synthetic.py) twice, once with float64 tensors and
-once with float32, so the whole path -- prepare.py, loading model.safetensors,
-compiled inference -- is checked at both precisions without a download. Point
+once with float32, so the whole path -- reading config.json, tokenizing the
+prompt, loading model.safetensors, compiled inference, decoding -- is checked
+at both precisions without a download. Point
 --checkpoint at a real GPT-2 directory (config.json, model.safetensors,
 vocab.json, merges.txt) to run the 124M model.
 
@@ -23,7 +24,8 @@ float32 in every mode.
 The `hf` mode runs transformers' GPT2LMHeadModel on the original checkpoint in
 float64 -- the most exact answer available, against which float32 runs are
 held to the float32 tolerance. It checks what the other modes cannot: that
-gpt2.py and prepare.py are GPT-2 and not merely self-consistent. It needs
+gpt2.py and its tokenizer are GPT-2 and not merely self-consistent: the
+prompt ids against GPT2TokenizerFast, the logits against GPT2LMHeadModel. It needs
 torch and transformers, and is skipped with a message when they are not
 importable.
 """
@@ -42,7 +44,6 @@ from fuzz_safetensors import REFERENCE as SAFETENSORS_REFERENCE
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "examples" / "gpt2"
 SCRIPT = EXAMPLE / "gpt2.py"
-PREPARE = EXAMPLE / "prepare.py"
 SYNTHETIC = EXAMPLE / "make_synthetic.py"
 PYIB = ROOT / "target" / "release" / "pyib"
 
@@ -140,7 +141,7 @@ def compare(reference, candidate, label, tolerance):
     return (ok, worst)
 
 
-def hf_reference(checkpoint, prepared):
+def hf_reference(checkpoint, prompt):
     """Run transformers' GPT2LMHeadModel in float64, whatever the checkpoint
     stores, and print the same lines as gpt2.py. Returns None when torch or
     transformers is missing."""
@@ -150,22 +151,22 @@ def hf_reference(checkpoint, prepared):
     except ImportError as error:
         print("hf: skipped (" + str(error) + ")")
         return None
-    fields = (prepared / "config.txt").read_text().split()
-    prompt = [int(i) for i in (prepared / "prompt.txt").read_text().split()]
-    if (checkpoint / "vocab.json").exists() and (checkpoint / "merges.txt").exists():
-        from transformers import GPT2TokenizerFast
+    from transformers import GPT2TokenizerFast
 
-        expected = GPT2TokenizerFast.from_pretrained(str(checkpoint))(PROMPT)["input_ids"]
-        if expected != prompt:
-            print("hf: prepare.py tokenized the prompt as " + str(prompt) + ", transformers as " + str(expected))
-            return "tokenizer mismatch\n"
-        print("hf: tokenizer agrees on " + repr(PROMPT))
+    config = json.loads((checkpoint / "config.json").read_text())
+    tokenizer = GPT2TokenizerFast.from_pretrained(str(checkpoint))
+    expected = tokenizer(PROMPT)["input_ids"]
+    if expected != prompt:
+        print("hf: gpt2.py tokenized the prompt as " + str(prompt) + ", transformers as " + str(expected))
+        return "tokenizer mismatch\n"
+    print("hf: tokenizer agrees on " + repr(PROMPT))
     model = GPT2LMHeadModel.from_pretrained(str(checkpoint), torch_dtype=torch.float64)
     model.eval()
-    n_ctx = int(fields[11])
+    n_ctx = config.get("n_positions", config.get("n_ctx", 1024))
     lines = [
-        "config " + fields[3] + "L " + fields[5] + "H n_embd=" + fields[7] + " vocab=" + fields[9],
-        "tensors " + str(4 + int(fields[3]) * 12),
+        "config " + str(config["n_layer"]) + "L " + str(config["n_head"]) + "H n_embd="
+        + str(config["n_embd"]) + " vocab=" + str(config["vocab_size"]),
+        "tensors " + str(4 + config["n_layer"] * 12),
         "prompt " + " ".join(str(i) for i in prompt),
     ]
     with torch.no_grad():
@@ -180,49 +181,16 @@ def hf_reference(checkpoint, prepared):
                 break
             tokens.append(int(torch.argmax(model(torch.tensor([tokens])).logits[0, -1])))
     lines.append("greedy " + " ".join(str(i) for i in tokens[len(prompt):]))
+    lines.append("text " + repr(tokenizer.decode(tokens, clean_up_tokenization_spaces=False)))
     return "\n".join(lines) + "\n"
 
 
-def decode(checkpoint, text):
-    """Render the prompt and greedy ids as text when the checkpoint has a
-    vocabulary; for people reading the log, not part of the comparison."""
-    vocab_path = checkpoint / "vocab.json"
-    if not vocab_path.exists():
-        return
-    inverse = {v: k for k, v in json.loads(vocab_path.read_text(encoding="utf-8")).items()}
-    printable = (list(range(ord("!"), ord("~") + 1)) + list(range(0xA1, 0xAD)) + list(range(0xAE, 0x100)))
-    chars = printable[:]
-    extra = 0
-    for b in range(256):
-        if b not in printable:
-            printable.append(b)
-            chars.append(256 + extra)
-            extra += 1
-    byte_of = {chr(c): b for b, c in zip(printable, chars)}
-    ids = {}
-    for line in text.splitlines():
-        fields = line.split()
-        if fields and fields[0] in ("prompt", "greedy"):
-            ids[fields[0]] = [int(i) for i in fields[1:]]
-
-    def render(seq):
-        return bytes(byte_of[ch] for i in seq for ch in inverse[i]).decode("utf-8", errors="replace")
-
-    print("text: " + repr(render(ids.get("prompt", [])) + render(ids.get("greedy", []))))
-
-
-def check_checkpoint(checkpoint, work, scratch, modes):
-    """Prepare, run every mode on one checkpoint and diff them. Returns the
-    labels that failed."""
+def check_checkpoint(checkpoint, scratch, modes):
+    """Run every mode on one checkpoint and diff them. Returns the labels that
+    failed."""
     dtype = weight_dtype(checkpoint)
     tolerance = TOLERANCES[dtype]
     print("== " + str(checkpoint) + ": " + dtype + " weights, relative tolerance " + repr(tolerance))
-    prepared = work / "prepared"
-    made = run([sys.executable, str(PREPARE), str(checkpoint), str(prepared), "--prompt", PROMPT],
-               "prepare")
-    if made is None:
-        return [dtype + " prepare"]
-    print(made.rstrip())
 
     # The CPython run reads model.safetensors through the pure-Python reader
     # fuzz_safetensors.py holds pyib's load_file to, so it needs NumPy and not
@@ -232,7 +200,7 @@ def check_checkpoint(checkpoint, work, scratch, modes):
     (shim / "__init__.py").write_text("")
     (shim / "numpy.py").write_text(SAFETENSORS_REFERENCE)
     reference_env = dict(os.environ, PYTHONPATH=str(scratch / "shim"))
-    reference_text = run([sys.executable, str(SCRIPT), str(checkpoint), str(prepared)], "cpython",
+    reference_text = run([sys.executable, str(SCRIPT), str(checkpoint), PROMPT], "cpython",
                          env=reference_env)
     if reference_text is None:
         return [dtype + " cpython"]
@@ -240,7 +208,10 @@ def check_checkpoint(checkpoint, work, scratch, modes):
     if reference is None:
         return [dtype + " cpython"]
     print("cpython: " + str(len(reference[1])) + " logits, " + str(len(reference[0])) + " exact lines")
-    decode(checkpoint, reference_text)
+    for line in reference[0]:
+        if line.startswith(("prompt ", "text ")):
+            print("cpython " + line)
+    prompt_ids = [int(i) for i in next(l for l in reference[0] if l.startswith("prompt ")).split()[1:]]
 
     failures = []
 
@@ -255,18 +226,18 @@ def check_checkpoint(checkpoint, work, scratch, modes):
             failures.append(label)
 
     if "hf" in modes:
-        hf_text = hf_reference(checkpoint, prepared)
+        hf_text = hf_reference(checkpoint, prompt_ids)
         if hf_text is not None:
             check("hf", hf_text)
     if "jit" in modes:
-        check("jit", run([str(PYIB), "--jit", str(SCRIPT), str(checkpoint), str(prepared)], "jit"))
+        check("jit", run([str(PYIB), "--jit", str(SCRIPT), str(checkpoint), PROMPT], "jit"))
     if "aot" in modes:
         # One executable serves every checkpoint: the weights are read at run time.
         binary = scratch / "gpt2"
         if not binary.exists() and run([str(PYIB), str(SCRIPT), str(binary)], "aot build") is None:
             failures.append("aot")
         else:
-            check("aot", run([str(binary), str(checkpoint), str(prepared)], "aot"))
+            check("aot", run([str(binary), str(checkpoint), PROMPT], "aot"))
     return [dtype + " " + label for label in failures]
 
 
@@ -277,7 +248,7 @@ def main():
     parser.add_argument("--modes", default="cpython,jit,aot,hf",
                         help="comma-separated subset of cpython,jit,aot,hf (cpython always runs)")
     parser.add_argument("--work", type=Path,
-                        help="keep prepared files here instead of a temporary directory")
+                        help="keep the synthetic checkpoints here instead of a temporary directory")
     args = parser.parse_args()
     modes = [m.strip() for m in args.modes.split(",") if m.strip()]
     if ("jit" in modes or "aot" in modes) and not PYIB.exists():
@@ -289,14 +260,14 @@ def main():
         scratch = Path(scratch_name)
         work = args.work if args.work else scratch
         if args.checkpoint is not None:
-            failures += check_checkpoint(args.checkpoint, work, scratch, modes)
+            failures += check_checkpoint(args.checkpoint, scratch, modes)
         else:
             for dtype in ("F64", "F32"):
                 checkpoint = work / ("synthetic-" + dtype.lower())
                 if run([sys.executable, str(SYNTHETIC), str(checkpoint), "--dtype", dtype],
                        "make_synthetic") is None:
                     return 1
-                failures += check_checkpoint(checkpoint, work / dtype.lower(), scratch, modes)
+                failures += check_checkpoint(checkpoint, scratch, modes)
 
     if failures:
         print("FAIL: " + ", ".join(failures))

@@ -47,10 +47,21 @@ pub fn numpy_fresh(member: &str, positional: usize, kwnames: &[String]) -> bool 
     let limit = match name {
         "array" | "zeros" | "ones" | "arange" | "linspace" | "load" => usize::MAX,
         "negative" | "positive" | "absolute" | "abs" | "sqrt" | "exp" | "sin" | "cos" | "tan"
-        | "log" | "log10" | "floor" | "ceil" | "square" | "isfinite" | "isnan" | "isinf" => 1,
+        | "log" | "log10" | "floor" | "ceil" | "square" | "isfinite" | "isnan" | "isinf"
+        | "tanh" => 1,
         "add" | "subtract" | "multiply" | "divide" | "true_divide" | "floor_divide" | "power"
         | "equal" | "not_equal" | "less" | "less_equal" | "greater" | "greater_equal"
-        | "matmul" => 2,
+        | "maximum" | "minimum" | "remainder" | "mod" | "matmul" | "bitwise_and"
+        | "bitwise_or" | "bitwise_xor" => 2,
+        "logical_and" | "logical_or" | "logical_xor" => 2,
+        "invert" | "bitwise_not" | "logical_not" => 1,
+        "where" => 3,
+        "tril" | "triu" | "argmax" | "argmin" => 2,
+        "full" | "full_like" => 3,
+        "zeros_like" | "ones_like" => 2,
+        "argsort" => 3,
+        "round" | "around" => 2,
+        "var" | "std" => 1,
         // sum(a, axis, dtype, out) but max(a, axis, out).
         "sum" | "mean" => 3,
         "min" | "amin" | "max" | "amax" | "any" | "all" => 2,

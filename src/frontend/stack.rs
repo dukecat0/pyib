@@ -20,11 +20,22 @@ use std::path::Path;
 
 type Result<T> = std::result::Result<T, Diagnostic>;
 
+/// `BEFORE_WITH`'s argument in this frontend's own `with` lowering, which
+/// keeps the manager in a temporary instead of on the stack: one instruction
+/// for entering and one for each exit. CPython's `BEFORE_WITH` takes no
+/// argument, so neither value can be mistaken for it (`ir::lower`).
+pub const WITH_EXIT_ONLY: usize = 1;
+pub const WITH_ENTER_ONLY: usize = 2;
+
 pub fn load(path: &Path) -> Result<Loaded> {
     let mut units = Vec::new();
     let mut visited = HashSet::new();
     let root = path.parent().unwrap_or(Path::new("."));
     visit(path, "__main__", false, root, &mut visited, &mut units)?;
+    // CPython's LOAD_FAST_CHECK, which the bytecode frontend gets for free.
+    for unit in &mut units {
+        crate::ir::lower::mark_unbound_checks(unit);
+    }
     Ok(Loaded {
         units,
         source: Some(super::SourceProgram::default()),
@@ -211,6 +222,9 @@ struct Emitter<'a> {
     cleanups: Vec<Cleanup>,
     regions: Vec<ProtectedRegion>,
     breaks: HashMap<usize, Vec<usize>>,
+    /// In a class body: the module globals holding each method's hoisted
+    /// defaults, by method name and then parameter (see `class_def`).
+    method_defaults: HashMap<String, HashMap<String, String>>,
 }
 impl<'a> Emitter<'a> {
     fn new(
@@ -256,6 +270,7 @@ impl<'a> Emitter<'a> {
             capture_params: HashMap::new(),
             comprehension_scope: false,
             with_loops: Vec::new(),
+            method_defaults: HashMap::new(),
             cleanups: Vec::new(),
             regions: Vec::new(),
             breaks: HashMap::new(),
@@ -783,6 +798,18 @@ impl<'a> Emitter<'a> {
                 }
                 self.with_items(&s.items, 0, &s.body)?;
             }
+            // `del c[k]` and `del c[a:b]`, as CPython compiles them: the
+            // container, the key (a slice builds one), DELETE_SUBSCR.
+            ast::Stmt::Delete(s) => {
+                for target in &s.targets {
+                    let ast::Expr::Subscript(subscript) = target else {
+                        return self.error(target, "source `del` of a name or attribute is unsupported");
+                    };
+                    self.expr(&subscript.value)?;
+                    self.expr(&subscript.slice)?;
+                    self.op("DELETE_SUBSCR");
+                }
+            }
             _ => return self.error(stmt, "this statement is outside the native source subset"),
         }
         Ok(())
@@ -857,9 +884,6 @@ impl<'a> Emitter<'a> {
         if s.is_async {
             return self.error(s, "source async functions are unsupported");
         }
-        if !s.parameters.kwonlyargs.is_empty() {
-            return self.error(s, "source keyword-only parameters are unsupported");
-        }
         let mut params = Vec::new();
         let mut defaults = Vec::new();
         for p in s
@@ -872,6 +896,22 @@ impl<'a> Emitter<'a> {
             if let Some(d) = &p.default {
                 defaults.push(d.as_ref());
             }
+        }
+        // Keyword-only parameters follow the positional ones in `varnames`,
+        // before `*args` and `**kwargs`, and count in `arg_count` but not in
+        // `positional_count` -- CPython's code-object layout, which is what
+        // the call binder reads. Their defaults travel as MAKE_FUNCTION's
+        // 0x02 operand, a name -> value map.
+        let positional = params.len();
+        let mut keyword_defaults = Vec::new();
+        for p in &s.parameters.kwonlyargs {
+            params.push(p.parameter.name.to_string());
+            if let Some(d) = &p.default {
+                keyword_defaults.push((p.parameter.name.to_string(), d.as_ref()));
+            }
+        }
+        if self.function && !keyword_defaults.is_empty() {
+            return self.error(s, "keyword-only defaults on nested source functions are unsupported");
         }
         if self.function
             && defaults
@@ -927,6 +967,13 @@ impl<'a> Emitter<'a> {
             true,
             params,
         );
+        if let Some(mapping) = self.method_defaults.get(s.name.as_str()) {
+            child.unit.method_default_globals = mapping.clone();
+            defaults.clear();
+            keyword_defaults.clear();
+        }
+        child.unit.positional_count = positional;
+        child.unit.posonly_count = s.parameters.posonlyargs.len();
         child.unit.vararg_name = s.parameters.vararg.as_ref().map(|p| p.name.to_string());
         child.unit.kwarg_name = s.parameters.kwarg.as_ref().map(|p| p.name.to_string());
         for name in [
@@ -1022,7 +1069,7 @@ impl<'a> Emitter<'a> {
         } else {
             if let Some(values) = defaults
                 .iter()
-                .map(|d| literal(d))
+                .map(|d| default_literal(d))
                 .collect::<Option<Vec<_>>>()
             {
                 self.constant(Value::Array(values));
@@ -1034,6 +1081,18 @@ impl<'a> Emitter<'a> {
             }
             1
         };
+        if !keyword_defaults.is_empty() {
+            for (_, value) in &keyword_defaults {
+                match literal(value) {
+                    Some(constant) => self.constant(constant),
+                    None => self.expr(value)?,
+                }
+            }
+            let names = keyword_defaults.iter().map(|(name, _)| json!(name)).collect();
+            self.constant(Value::Array(names));
+            self.number("BUILD_CONST_KEY_MAP", keyword_defaults.len());
+            flags |= 2;
+        }
         if !captures.is_empty() {
             for name in &captures {
                 self.load_cell(name);
@@ -1082,6 +1141,47 @@ impl<'a> Emitter<'a> {
                     )
                 }
             }
+        }
+        // A method with keyword-only defaults has its defaults -- all of
+        // them, so they still evaluate in source order -- evaluated in the
+        // module body before the class and kept in module globals, which the
+        // call binder reads (`method_default_globals`). The bytecode
+        // frontend's `lower_method_defaults` does the same: a class body is
+        // never lowered, so a default map built there would go unread.
+        let class_names: HashSet<String> = s.body.iter().flat_map(|stmt| match stmt {
+            ast::Stmt::FunctionDef(f) => vec![f.name.to_string()],
+            ast::Stmt::Assign(a) => a.targets.iter().filter_map(|t| match t {
+                ast::Expr::Name(n) => Some(n.id.to_string()),
+                _ => None,
+            }).collect(),
+            _ => Vec::new(),
+        }).collect();
+        for stmt in &s.body {
+            let ast::Stmt::FunctionDef(method) = stmt else { continue };
+            if method.parameters.kwonlyargs.iter().all(|p| p.default.is_none()) {
+                continue;
+            }
+            let mut mapping = HashMap::new();
+            for p in method.parameters.posonlyargs.iter()
+                .chain(&method.parameters.args)
+                .chain(&method.parameters.kwonlyargs)
+            {
+                let Some(default) = &p.default else { continue };
+                let mut reads = NameReads::default();
+                reads.visit_expr(default);
+                if reads.names.iter().any(|name| class_names.contains(name)) {
+                    return self.error(
+                        &**default,
+                        "a method default reading the class namespace is unsupported",
+                    );
+                }
+                let global = format!("$pyib$method_default${}", self.temp);
+                self.temp += 1;
+                self.expr(default)?;
+                self.store_name(&global);
+                mapping.insert(p.parameter.name.to_string(), global);
+            }
+            child.method_defaults.insert(method.name.to_string(), mapping);
         }
         child.constant(json!(s.name.as_str()));
         child.store_name("__qualname__");
@@ -1592,7 +1692,19 @@ impl<'a> Emitter<'a> {
                 self.number("COPY", 1);
                 self.store(&s.target)?;
             }
-            ast::Expr::Name(n) => self.load_name(n.id.as_str()),
+            ast::Expr::Name(n) => {
+                // A builtin used as a value (`sorted(xs, key=len)`): the
+                // bytecode bridge rewrites it into a lambda, and this frontend
+                // has no lambdas, so it declines and the JIT falls back.
+                let name = n.id.as_str();
+                let local = self.cells.contains(name)
+                    || self.unit.freevars.iter().any(|v| v == name)
+                    || (self.function && self.unit.varnames.iter().any(|v| v == name));
+                if !local && BUILTIN_VALUES.contains(&name) {
+                    return self.error(expr, format!("builtin '{name}' used as a value"));
+                }
+                self.load_name(name)
+            }
             ast::Expr::Attribute(a) => {
                 self.expr(&a.value)?;
                 self.emit("LOAD_ATTR", Some(0), json!(a.attr.as_str()), "");
@@ -1662,6 +1774,48 @@ impl<'a> Emitter<'a> {
                 self.number("BUILD_MAP", s.items.len());
             }
             ast::Expr::Call(s) => {
+                // `iter(x)` as `(v for v in x)`, the bytecode bridge's
+                // rewrite too: a generator is pyib's iterator.
+                if let ast::Expr::Name(callee) = &*s.func {
+                    let name = callee.id.as_str();
+                    let local = self.cells.contains(name)
+                        || self.unit.freevars.iter().any(|v| v == name)
+                        || (self.function && self.unit.varnames.iter().any(|v| v == name));
+                    if name == "iter"
+                        && !local
+                        && s.arguments.args.len() == 1
+                        && s.arguments.keywords.is_empty()
+                        && !matches!(s.arguments.args[0], ast::Expr::Starred(_))
+                    {
+                        let item = ast::Expr::Name(ast::ExprName {
+                            node_index: Default::default(),
+                            range: s.range(),
+                            id: ast::name::Name::new("__pyib_iter_item"),
+                            ctx: ast::ExprContext::Load,
+                        });
+                        let target = ast::Expr::Name(ast::ExprName {
+                            node_index: Default::default(),
+                            range: s.range(),
+                            id: ast::name::Name::new("__pyib_iter_item"),
+                            ctx: ast::ExprContext::Store,
+                        });
+                        let generator = ast::ExprGenerator {
+                            node_index: Default::default(),
+                            range: s.range(),
+                            elt: Box::new(item),
+                            generators: vec![ast::Comprehension {
+                                range: s.range(),
+                                node_index: Default::default(),
+                                target,
+                                iter: s.arguments.args[0].clone(),
+                                ifs: Vec::new(),
+                                is_async: false,
+                            }],
+                            parenthesized: true,
+                        };
+                        return self.generator_expression(&generator);
+                    }
+                }
                 match &*s.func {
                     ast::Expr::Attribute(a) => {
                         let super_call = matches!(&*a.value, ast::Expr::Call(call)
@@ -1692,21 +1846,49 @@ impl<'a> Emitter<'a> {
                             self.emit("LOAD_METHOD", Some(1), json!(a.attr.as_str()), "");
                         }
                     }
+                    // A name as the callee is a call, never a builtin value.
+                    ast::Expr::Name(n) => {
+                        self.op("PUSH_NULL");
+                        self.load_name(n.id.as_str());
+                    }
                     _ => {
                         self.op("PUSH_NULL");
                         self.expr(&s.func)?;
                     }
                 }
-                if s.arguments
-                    .args
-                    .iter()
-                    .any(|a| matches!(a, ast::Expr::Starred(_)))
-                {
-                    if !s.arguments.keywords.is_empty() {
-                        return self.error(s, "source starred calls with keywords are unsupported");
-                    }
+                let starred = s.arguments.args.iter().any(|a| matches!(a, ast::Expr::Starred(_)));
+                let mapping = s.arguments.keywords.iter().any(|k| k.arg.is_none());
+                if starred || mapping {
+                    // CPython's shape: the positionals as one tuple, then the
+                    // keywords as one dict -- a map of the named ones, merged
+                    // with each `**` mapping in source order -- and
+                    // CALL_FUNCTION_EX 1. The lowerer binds both against the
+                    // callee's signature at run time.
                     self.sequence(&s.arguments.args, true)?;
-                    self.number("CALL_FUNCTION_EX", 0);
+                    if s.arguments.keywords.is_empty() {
+                        self.number("CALL_FUNCTION_EX", 0);
+                        return Ok(());
+                    }
+                    let mut keywords = s.arguments.keywords.iter().peekable();
+                    let mut leading = 0;
+                    while let Some(k) = keywords.next_if(|k| k.arg.is_some()) {
+                        self.constant(json!(k.arg.as_ref().map(|name| name.to_string())));
+                        self.expr(&k.value)?;
+                        leading += 1;
+                    }
+                    self.number("BUILD_MAP", leading);
+                    for k in keywords {
+                        match &k.arg {
+                            Some(name) => {
+                                self.constant(json!(name.to_string()));
+                                self.expr(&k.value)?;
+                                self.number("BUILD_MAP", 1);
+                            }
+                            None => self.expr(&k.value)?,
+                        }
+                        self.number("DICT_MERGE", 1);
+                    }
+                    self.number("CALL_FUNCTION_EX", 1);
                     return Ok(());
                 }
                 for a in &s.arguments.args {
@@ -1715,7 +1897,7 @@ impl<'a> Emitter<'a> {
                 let mut names = Vec::new();
                 for k in &s.arguments.keywords {
                     let Some(n) = &k.arg else {
-                        return self.error(s, "source **keyword expansion is unsupported");
+                        unreachable!("a `**` mapping takes the CALL_FUNCTION_EX path above");
                     };
                     names.push(n.to_string());
                     self.expr(&k.value)?;
@@ -1803,9 +1985,13 @@ impl<'a> Emitter<'a> {
         }
         Ok(())
     }
+    /// `manager.__exit__(None, None, None)` on the way out of a `with` block,
+    /// normally or through `return`/`break`. `BEFORE_WITH 1` is this
+    /// frontend's exit-only form: the manager stands in for the bound
+    /// `__exit__`, and the lowering never calls `__enter__` for it.
     fn context_exit(&mut self, manager: &str) {
         self.load_name(manager);
-        self.op("BEFORE_WITH");
+        self.number("BEFORE_WITH", WITH_EXIT_ONLY);
         self.op("POP_TOP");
         for _ in 0..3 {
             self.constant(Value::Null);
@@ -1835,25 +2021,56 @@ impl<'a> Emitter<'a> {
         let manager = self.temporary();
         self.store_name(&manager);
         let depth = self.operand_depth();
+        // `__enter__` runs whether or not anything is bound (`BEFORE_WITH 2`,
+        // the enter-only form; a file is its own).
+        self.load_name(&manager);
+        self.number("BEFORE_WITH", WITH_ENTER_ONLY);
+        match &item.optional_vars {
+            Some(target) => self.store(target)?,
+            None => self.op("POP_TOP"),
+        }
         self.cleanups.push(Cleanup::With(manager.clone()));
         let protected = self.region_start();
         self.op("NOP");
-        if let Some(target) = &item.optional_vars {
-            self.load_name(&manager);
-            self.store(target)?;
-        }
         self.with_loops.push(self.loops.len());
         self.with_items(items, index + 1, body)?;
         self.with_loops.pop();
         self.region_leave(protected);
         self.cleanups.pop();
         self.context_exit(&manager);
-        let done = self.jump("JUMP_FORWARD");
+        let mut exits = vec![self.jump("JUMP_FORWARD")];
+        // The exception path is an `except` clause whose test is
+        // `manager.__exit__(type(e), e, None)`: a true answer swallows the
+        // exception (`POP_EXCEPT` and on past the block), a false one
+        // re-raises it -- the shape `try_stmt` builds, so the handler state
+        // is restored the same way.
         let target = self.unit.instructions.len();
-        self.context_exit(&manager);
-        self.number("RERAISE", 0);
         self.region_finish(protected, target, depth, false);
-        self.patch(done);
+        self.op("PUSH_EXC_INFO");
+        self.handlers += 1;
+        self.cleanups.push(Cleanup::Handler);
+        let handler_region = self.region_start();
+        self.load_name(&manager);
+        self.op("WITH_EXCEPT_EXIT");
+        let reraise = self.jump("POP_JUMP_IF_FALSE");
+        self.op("POP_TOP");
+        self.region_close(handler_region);
+        self.op("POP_EXCEPT");
+        exits.push(self.jump("JUMP_FORWARD"));
+        self.patch(reraise);
+        self.regions[handler_region].start = Some(self.unit.instructions.len());
+        self.number("RERAISE", 0);
+        self.region_leave(handler_region);
+        self.cleanups.pop();
+        self.handlers -= 1;
+        let cleanup = self.unit.instructions.len();
+        self.number("COPY", 3);
+        self.op("POP_EXCEPT");
+        self.number("RERAISE", 1);
+        self.region_finish(handler_region, cleanup, depth + 1, true);
+        for exit in exits {
+            self.patch(exit);
+        }
         Ok(())
     }
 
@@ -2157,6 +2374,17 @@ fn comprehension_names(target: &ast::Expr, names: &mut Vec<String>) {
     }
 }
 
+/// A default's constant value. Beyond `literal`, a tuple of constants
+/// (`children=()`) folds to one constant, as CPython folds it into the
+/// defaults tuple. The call binder then knows the value even where the `def`
+/// stores no defaults table, as for a method in a class body.
+fn default_literal(expr: &ast::Expr) -> Option<Value> {
+    match expr {
+        ast::Expr::Tuple(tuple) => tuple.elts.iter().map(default_literal).collect::<Option<Vec<_>>>().map(Value::Array),
+        _ => literal(expr),
+    }
+}
+
 fn literal(expr: &ast::Expr) -> Option<Value> {
     match expr {
         ast::Expr::NumberLiteral(n) => match &n.value {
@@ -2170,8 +2398,14 @@ fn literal(expr: &ast::Expr) -> Option<Value> {
             _ => None,
         },
         ast::Expr::StringLiteral(s) => Some(json!(s.value.to_str())),
+        // Tagged the way the bridge tags it (`normalize` in python_bridge.rs).
+        ast::Expr::BytesLiteral(s) => {
+            Some(json!({"__pyib_bytes__": s.value.bytes().collect::<Vec<u8>>()}))
+        }
         ast::Expr::BooleanLiteral(s) => Some(json!(s.value)),
         ast::Expr::NoneLiteral(_) => Some(Value::Null),
+        // Tagged the way the bridge tags it (`normalize` in python_bridge.rs).
+        ast::Expr::EllipsisLiteral(_) => Some(json!({"__pyib_ellipsis__": true})),
         ast::Expr::BinOp(s) if s.op == ast::Operator::Mult => {
             let (tuple, count) = match (&*s.left, &*s.right) {
                 (ast::Expr::Tuple(tuple), count) | (count, ast::Expr::Tuple(tuple)) => {
@@ -2339,5 +2573,27 @@ mod tests {
                 .count(),
             1100
         );
+    }
+}
+
+/// Builtins the bytecode bridge turns into lambdas when they are used as
+/// values (`WrapBuiltinValues` in src/python_bridge.rs); kept in step with it.
+const BUILTIN_VALUES: &[&str] = &[
+    "len", "abs", "repr", "ord", "chr", "hex", "sorted", "reversed", "sum", "any", "all", "min",
+    "max", "round",
+];
+
+/// The names an expression reads.
+#[derive(Default)]
+struct NameReads {
+    names: HashSet<String>,
+}
+
+impl<'a> Visitor<'a> for NameReads {
+    fn visit_expr(&mut self, expr: &'a ast::Expr) {
+        if let ast::Expr::Name(name) = expr {
+            self.names.insert(name.id.to_string());
+        }
+        ast::visitor::walk_expr(self, expr);
     }
 }

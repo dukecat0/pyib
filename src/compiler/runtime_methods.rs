@@ -180,6 +180,21 @@ pub(crate) fn emit_runtime_method_call<'ctx>(
     let cases: Vec<_> = classes.iter().map(|(index, _)| (state.i32_type.const_int(*index, false),
         state.context.append_basic_block(function, "runtime_method_class"))).collect();
     state.builder.build_switch(id, missing, &cases).map_err(builder_error)?;
+    // Every arm that finds a callable in a field or through `__getattr__`
+    // stores it here and joins one call through a value. That call is a
+    // dispatch over every constructor, function and `__call__` in the
+    // program; emitted once per class arm it grew a three-line `forward`
+    // to half a million lines of IR.
+    let field_payload = entry_alloca(state, state.f64_type, "method_field_callee")?;
+    let field_tag = entry_alloca(state, state.i32_type, "method_field_callee_tag")?;
+    let field_call = state.context.append_basic_block(function, "method_field_call");
+    let mut field_used = false;
+    // A method installed at run time (`C.m = f`) is called the same way
+    // whichever class holds it, so it too is one shared call.
+    let installed_payload = entry_alloca(state, state.f64_type, "installed_method_callee")?;
+    let installed_tag = entry_alloca(state, state.i32_type, "installed_method_callee_tag")?;
+    let installed_call = state.context.append_basic_block(function, "installed_method_call");
+    let mut installed_used = false;
     for ((index, class), (_, block)) in classes.iter().zip(cases) {
         state.builder.position_at_end(block);
         // Instance fields shadow ordinary function descriptors. Calls through
@@ -198,10 +213,19 @@ pub(crate) fn emit_runtime_method_call<'ctx>(
                 let tag = state.builder.build_load(state.i32_type, tag, "method_shadow_tag").map_err(builder_error)?.into_int_value();
                 let present = state.builder.build_int_compare(inkwell::IntPredicate::NE, tag, tag_const(state, TAG_UNSET), "method_shadow_present")
                     .map_err(builder_error)?;
-                let bad = state.context.append_basic_block(function, "method_shadow_unsupported");
-                state.builder.build_conditional_branch(present, bad, next).map_err(builder_error)?;
-                state.builder.position_at_end(bad);
-                emit_trap(state, "pyib: calls through instance fields shadowing class methods are not supported")?;
+                // The field holds the callable -- `self.fc1(x)` with an
+                // instance (`__call__`), a function or a class in `fc1` --
+                // and is called as a value, not as the class's method.
+                let load = state.context.append_basic_block(function, "method_field_load");
+                state.builder.build_conditional_branch(present, load, next).map_err(builder_error)?;
+                state.builder.position_at_end(load);
+                let value_ptr = emit_slot_value_ptr(state, slots, state.i32_type.const_int(slot as u64, false))?;
+                let payload = state.builder.build_load(state.f64_type, value_ptr, "method_field_value")
+                    .map_err(builder_error)?.into_float_value();
+                state.builder.build_store(field_payload, payload).map_err(builder_error)?;
+                state.builder.build_store(field_tag, tag).map_err(builder_error)?;
+                state.builder.build_unconditional_branch(field_call).map_err(builder_error)?;
+                field_used = true;
                 state.builder.position_at_end(next);
             }
         }
@@ -222,8 +246,10 @@ pub(crate) fn emit_runtime_method_call<'ctx>(
                 state.builder.build_conditional_branch(present, hit, next).map_err(builder_error)?;
                 state.builder.position_at_end(hit);
                 let payload = state.builder.build_load(state.f64_type, payload, "runtime_method_callable").map_err(builder_error)?.into_float_value();
-                emit_method_call_branches(state, unit, instruction, receiver, args, keywords, *index,
-                    MemberBinding::Instance, None, Some(RuntimeValue::new(payload, tag)), result_ptr, tag_ptr, after)?;
+                state.builder.build_store(installed_payload, payload).map_err(builder_error)?;
+                state.builder.build_store(installed_tag, tag).map_err(builder_error)?;
+                state.builder.build_unconditional_branch(installed_call).map_err(builder_error)?;
+                installed_used = true;
                 state.builder.position_at_end(next);
             }
             if let Some(implementation) = info.methods.get(name) {
@@ -239,7 +265,57 @@ pub(crate) fn emit_runtime_method_call<'ctx>(
         if !found { state.builder.build_unconditional_branch(missing).map_err(builder_error)?; }
     }
     state.builder.position_at_end(missing);
+    // No slot value and no method: `obj.m(...)` is still `getattr(obj, "m")(...)`,
+    // and the attribute may live in `$dict` or come from `__getattr__` --
+    // `self.fc(x)` on a torch-style module, whose `__setattr__` put `fc` in a
+    // registry dict and whose `__getattr__` reads it back.
+    let has_getattr = !state.member_implementations("__getattr__", false).is_empty();
+    if super_owner.is_none() && (state.uses_dynamic_attributes || has_getattr) {
+        let instance = state.context.append_basic_block(function, "runtime_method_attribute");
+        let refused = state.context.append_basic_block(function, "runtime_method_refused");
+        let is_object = state.builder.build_int_compare(inkwell::IntPredicate::EQ, receiver.tag(),
+            tag_const(state, TAG_OBJECT), "runtime_method_on_instance").map_err(builder_error)?;
+        state.builder.build_conditional_branch(is_object, instance, refused).map_err(builder_error)?;
+        state.builder.position_at_end(instance);
+        let callee = emit_object_load_attr(state, unit, name, receiver)?;
+        emit_propagation_check(state, unit, instruction)?;
+        if !block_has_terminator(state) {
+            state.builder.build_store(field_payload, callee.payload()).map_err(builder_error)?;
+            state.builder.build_store(field_tag, callee.tag()).map_err(builder_error)?;
+            state.builder.build_unconditional_branch(field_call).map_err(builder_error)?;
+            field_used = true;
+        }
+        state.builder.position_at_end(refused);
+    }
     method_error(state, unit, instruction, EXC_CODE_ATTRIBUTE, "object has no such attribute")?;
+    state.builder.position_at_end(installed_call);
+    if installed_used {
+        let payload = state.builder.build_load(state.f64_type, installed_payload, "installed_method_callee_value")
+            .map_err(builder_error)?.into_float_value();
+        let tag = state.builder.build_load(state.i32_type, installed_tag, "installed_method_callee_value_tag")
+            .map_err(builder_error)?.into_int_value();
+        emit_method_call_branches(state, unit, instruction, receiver, args, keywords, 0,
+            MemberBinding::Instance, None, Some(RuntimeValue::new(payload, tag)), result_ptr, tag_ptr, after)?;
+    } else {
+        state.builder.build_unreachable().map_err(builder_error)?;
+    }
+    state.builder.position_at_end(field_call);
+    if field_used {
+        let payload = state.builder.build_load(state.f64_type, field_payload, "method_field_callee_value")
+            .map_err(builder_error)?.into_float_value();
+        let tag = state.builder.build_load(state.i32_type, field_tag, "method_field_callee_value_tag")
+            .map_err(builder_error)?.into_int_value();
+        let callee = StackValueInfo { runtime: RuntimeValue::new(payload, tag), known_tag: None,
+            known_string_id: None, known_argparser_id: None, known_global_name: None };
+        let result = emit_call_unknown(state, unit, instruction, callee, args, keywords)?;
+        if !block_has_terminator(state) {
+            state.builder.build_store(result_ptr, result.payload()).map_err(builder_error)?;
+            state.builder.build_store(tag_ptr, result.tag()).map_err(builder_error)?;
+            state.builder.build_unconditional_branch(after).map_err(builder_error)?;
+        }
+    } else {
+        state.builder.build_unreachable().map_err(builder_error)?;
+    }
     state.builder.position_at_end(after);
     let payload = state.builder.build_load(state.f64_type, result_ptr, "runtime_method_value").map_err(builder_error)?.into_float_value();
     let tag = state.builder.build_load(state.i32_type, tag_ptr, "runtime_method_value_tag").map_err(builder_error)?.into_int_value();
@@ -271,7 +347,7 @@ fn emit_method_call_branches<'ctx>(
         }
         bound.extend_from_slice(args);
         let result = if let Some(callable) = installed {
-            emit_call_unknown(state, unit, instruction, StackValueInfo { runtime: callable, known_tag: None,
+            emit_call_function_value(state, unit, instruction, StackValueInfo { runtime: callable, known_tag: None,
                 known_string_id: None, known_argparser_id: None, known_global_name: None }, &bound, keywords)?
         } else {
             let original = original.ok_or("method has no implementation")?;

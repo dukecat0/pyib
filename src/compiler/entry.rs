@@ -28,6 +28,10 @@ pub(crate) fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool, bool) {
                 // constructors below.
                 "BUILD_SET" | "SET_ADD" | "SET_UPDATE" => uses_set = true,
                 "LOAD_CONST" if instr.argval.is_array() => uses_list = true,
+                // A bytes constant lives in the list tables.
+                "LOAD_CONST" | "RETURN_CONST" if instr.argval.get("__pyib_bytes__").is_some() => {
+                    uses_list = true
+                }
                 // A stdlib member reached by its bare name: `from os.path
                 // import normpath` then `normpath(p)`. The registry says which
                 // tables it needs, so a name that is also an ordinary local
@@ -42,8 +46,13 @@ pub(crate) fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool, bool) {
                         "sorted" | "enumerate" | "zip" | "any" | "all" | "divmod" => {
                             uses_list = true
                         }
-                        "dict" => uses_dict = true,
+                        // `dict(pairs)` walks its argument as a list.
+                        "dict" => {
+                            uses_dict = true;
+                            uses_list = true
+                        }
                         "set" | "frozenset" => uses_set = true,
+                        "bytes" => uses_list = true,
                         _ => {}
                     }
                     let (lists, dicts) = stdlib_member_needs(name);
@@ -79,7 +88,7 @@ pub(crate) fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool, bool) {
                         // only sequence is a shape gets dummy list tables, and
                         // `a.shape[0]` refuses with "list subscript on non-list
                         // value" -- which is what it did.
-                        "shape" | "read_bytes" => uses_list = true,
+                        "shape" | "read_bytes" | "encode" | "decode" => uses_list = true,
                         _ => {}
                     }
                     // `os.environ` and everything reading it need the dict
@@ -169,8 +178,11 @@ pub(crate) fn compile<'ctx>(
     // bytecode path, where every one of these facts is a scan over opcodes.
     source: Option<&crate::frontend::SourceProgram>,
     runtime: crate::runtime::Linkage,
+    // Building an executable, rather than running in the JIT: the module
+    // pipeline then runs at O2, and clang only generates code (aot.rs).
+    executable: bool,
 ) -> Result<crate::backend::Compiled<'ctx>, String> {
-    let options = CompilerOptions::from_env();
+    let options = CompilerOptions::from_env(executable);
     // A module body that will not lower is not necessarily fatal: the module
     // may only be imported from a branch the program never takes.
     // `platformdirs/android.py` is the case in point -- it decorates with
@@ -319,6 +331,15 @@ fn compile_units_inner<'ctx>(
     assign_attribute_slots(units, &mut classes);
     check_enum_subclassing(&classes)?;
     check_thread_local_classes(&mut classes)?;
+    // The other two attribute hooks are not modelled: a class defining one
+    // would compile with Python's default behaviour in its place.
+    for (name, info) in &classes {
+        for hook in ["__getattribute__", "__delattr__"] {
+            if info.methods.contains_key(hook) {
+                return Err(format!("class '{name}' defines {hook}, which is not supported"));
+            }
+        }
+    }
     check_enum_dynamic_hooks(&classes)?;
     for name in &runtime_class_bindings {
         let info = &classes[name];
@@ -339,8 +360,8 @@ fn compile_units_inner<'ctx>(
             matches!(instr.opname.as_str(), "LOAD_ATTR" | "LOAD_METHOD")
                 && matches!(
                     instr.argrepr.rsplit(' ').next().unwrap_or("").trim(),
-                    // All three read the dict, so all three need it built.
-                    "environ" | "getenv" | "expanduser"
+                    // Each reads the dict, so each needs it built.
+                    "environ" | "environb" | "getenv" | "getenvb" | "expanduser"
                 )
         })
     });
@@ -831,6 +852,33 @@ fn compile_units_inner<'ctx>(
     for name in &runtime_class_bindings {
         let bare = name.rsplit(':').next().unwrap_or(name);
         intern_string(&mut string_ids, &mut string_values, &format!("name '{bare}' is not defined"));
+    }
+    // The UnboundLocalError of each checked local read (`CheckBound` on
+    // `$local:name`) and of each `del` of a local, which checks the same way;
+    // raised with a message interned like the NameError above.
+    for unit in units {
+        for instruction in &unit.instructions {
+            if instruction.argrepr == crate::ir::lower::UNBOUND_CHECK || instruction.opname == "DELETE_FAST" {
+                if let Some(name) = extract_name(instruction) {
+                    let message = crate::ir::lower::unbound_local_message(&name);
+                    intern_string(&mut string_ids, &mut string_values, &message);
+                }
+            }
+        }
+    }
+    // With a `__setattr__` override, `obj.x = v` lowers to the call
+    // `obj.__setattr__("x", v)`, whose name is a string constant the bytecode
+    // never held (`lower_attribute_store`).
+    if classes.values().any(|info| info.methods.contains_key("__setattr__")) {
+        for unit in units {
+            for instruction in &unit.instructions {
+                if instruction.opname == "STORE_ATTR" {
+                    if let Some(name) = extract_name(instruction) {
+                        intern_string(&mut string_ids, &mut string_values, &name);
+                    }
+                }
+            }
+        }
     }
     if !runtime_method_names.is_empty() {
         for message in ["method cannot bind these arguments", "object has no such attribute"] {
@@ -1354,6 +1402,7 @@ fn compile_units_inner<'ctx>(
         gc_allocated_ptr,
         gc_threshold_ptr,
         function_gc: false,
+        slice_builtin: false,
         current_closure_ptr,
         gen_done_ptr,
         gen_sent_value_ptr,
@@ -1365,6 +1414,16 @@ fn compile_units_inner<'ctx>(
         object_class_ptr,
         object_attrs_ptr,
         uses_exceptions,
+        defer_propagation: false,
+        uses_dynamic_attributes: uses_dynamic_attributes(units),
+        pending_compare_join: None,
+        outline_calls: false,
+        outlined_calls: HashMap::new(),
+        uses_collections: units.iter().any(|unit| {
+            unit.instructions.iter().any(|instr| {
+                instr.opname == "IMPORT_NAME" && instr.argval.as_str() == Some("collections")
+            })
+        }),
         exc_type_ptr,
         exc_value_ptr,
         exc_current_ptr,
@@ -1401,6 +1460,7 @@ fn compile_units_inner<'ctx>(
     let tuple_truth_dispatch = emit_tuple_protocol_function(&mut state, "__bool__")?;
     let object_eq_dispatch = emit_object_eq_function(&mut state)?;
     let object_hash_check = emit_object_hash_check_function(&mut state)?;
+    let object_hash = emit_object_hash_function(&mut state)?;
     emit_local_initializers(&mut state)?;
     // pyib_string_eq, pyib_string_cmp, pyib_print_value and pyib_deep_equal
     // used to be emitted here. They are C now (runtime/strings.c, print.c,
@@ -1436,6 +1496,11 @@ fn compile_units_inner<'ctx>(
             if !func.is_module_body && !func.is_generator
                 && crate::compiler::ir_codegen::has_function_safepoints(func, tags))
         });
+    state.slice_builtin = ir_program.units().any(|(_, lowered)| {
+        matches!(lowered, crate::ir::program::Lowered::Ok { func, .. }
+            if func.blocks.iter().flat_map(|block| &block.insts).any(|inst| matches!(inst,
+                crate::ir::Inst::CallBuiltin { builtin: crate::ir::Builtin::Slice, .. })))
+    });
     crate::telemetry::metadata(
         serde_json::json!({"analysis_rounds":ir_program.analysis.rounds,
         "converged":ir_program.analysis.converged, "runtime":format!("{runtime:?}"),
@@ -1753,6 +1818,7 @@ fn compile_units_inner<'ctx>(
         (tuple_truth_dispatch, "pyib_register_tuple_truth"),
         (object_eq_dispatch, "pyib_register_object_eq"),
         (object_hash_check, "pyib_register_object_hash_check"),
+        (object_hash, "pyib_register_object_hash"),
     ] {
         let Some(dispatch) = dispatch else {
             continue;
@@ -1765,6 +1831,74 @@ fn compile_units_inner<'ctx>(
                 "",
             )
             .map_err(builder_error)?;
+    }
+    // Each class's module and name, for the protocol's messages and an
+    // instance's default repr (runtime/protocol.c).
+    let mut class_rows: Vec<(u64, String)> =
+        state.classes.iter().map(|(qual, info)| (info.index, qual.clone())).collect();
+    class_rows.sort();
+    for (index, qual) in class_rows {
+        let (module, name) = qual.split_once(':').unwrap_or(("__main__", qual.as_str()));
+        let module_ptr = state
+            .builder
+            .build_global_string_ptr(module, "class_module_text")
+            .map_err(builder_error)?
+            .as_pointer_value();
+        let name_ptr = state
+            .builder
+            .build_global_string_ptr(name, "class_name_text")
+            .map_err(builder_error)?
+            .as_pointer_value();
+        state
+            .builder
+            .build_call(
+                state.rt.get("pyib_register_class_name"),
+                &[state.i32_type.const_int(index, false).into(), module_ptr.into(), name_ptr.into()],
+                "",
+            )
+            .map_err(builder_error)?;
+    }
+    // Each class's attribute slot names and `__dict__` order, for attributes
+    // named at run time (`getattr`/`setattr`/`hasattr`/`__dict__`).
+    if uses_dynamic_attributes(units) || state.classes.values().any(|info| info.dict_base || info.list_base) {
+        let mut rows: Vec<(u64, String)> =
+            state.classes.iter().map(|(qual, info)| (info.index, qual.clone())).collect();
+        rows.sort();
+        let ptr_type = state.context.ptr_type(inkwell::AddressSpace::default());
+        for (index, qual) in rows {
+            let slots = state.classes[&qual].attr_slots.clone();
+            let mut names = Vec::with_capacity(slots.len());
+            for slot in &slots {
+                names.push(
+                    state.builder.build_global_string_ptr(slot, "slot_name_text").map_err(builder_error)?.as_pointer_value(),
+                );
+            }
+            let order = dict_order(units, &state.classes, &qual, &slots);
+            let names_array = ptr_type.const_array(&names);
+            let names_global = state.module.add_global(names_array.get_type(), None, "pyib_slot_names");
+            names_global.set_linkage(Linkage::Internal);
+            names_global.set_constant(true);
+            names_global.set_initializer(&names_array);
+            let order_values: Vec<_> = order.iter().map(|at| state.i32_type.const_int(*at as u64, false)).collect();
+            let order_array = state.i32_type.const_array(&order_values);
+            let order_global = state.module.add_global(order_array.get_type(), None, "pyib_slot_order");
+            order_global.set_linkage(Linkage::Internal);
+            order_global.set_constant(true);
+            order_global.set_initializer(&order_array);
+            state
+                .builder
+                .build_call(
+                    state.rt.get("pyib_register_class_slots"),
+                    &[
+                        state.i32_type.const_int(index, false).into(),
+                        state.i32_type.const_int(slots.len() as u64, false).into(),
+                        names_global.as_pointer_value().into(),
+                        order_global.as_pointer_value().into(),
+                    ],
+                    "",
+                )
+                .map_err(builder_error)?;
+        }
     }
     // Before any module body runs, so a collection at the first safepoint
     // already sees every root.
@@ -1954,9 +2088,9 @@ fn compile_units_inner<'ctx>(
 /// of* the program. An archive member is opaque to the optimiser: every call
 /// into it is a call, and anything the program does not use survives to the
 /// linker, where `--gc-sections` can drop whole functions but not the arms
-/// inside one. Merged in here, before `default<O1>` and before clang's `-O2`
-/// sees the result, `pyib_deep_equal` on two numbers inlines to a compare and
-/// `pyib_print_value` folds to the single arm the caller's tag selects.
+/// inside one. Merged in here, before the module pipeline sees the result,
+/// `pyib_deep_equal` on two numbers inlines to a compare and `pyib_print_value`
+/// folds to the single arm the caller's tag selects.
 ///
 /// Everything the runtime defines is made internal first. That is what licenses
 /// the dead-stripping: an external definition has to survive in case something
@@ -1980,6 +2114,13 @@ fn link_runtime_bitcode<'ctx>(
     // `pyib_string_ptrs`, both defined in `strings.c`, and an internal symbol is
     // invisible to a later link -- so internalizing as we went left print.bc's
     // declarations permanently unresolved.
+    //
+    // They are gathered into one module of their own first, and that module
+    // is linked into the program once. Each link scans the *destination*
+    // module's types, so linking the runtime's modules one by one into the
+    // program scanned the whole program once per runtime module: 2.2 s of
+    // the MLP example's build, most of it repeated work.
+    let combined = context.create_module("pyib-runtime");
     let mut defined: Vec<String> = Vec::new();
     for (index, bytes) in crate::runtime::bitcode_modules().iter().enumerate() {
         // SAFETY: these bytes are embedded for the process lifetime. Bitcode
@@ -2014,10 +2155,13 @@ fn link_runtime_bitcode<'ctx>(
                 ),
         );
 
-        module
+        combined
             .link_in_module(runtime)
             .map_err(|msg| format!("failed to link embedded runtime module {index}: {msg}"))?;
     }
+    module
+        .link_in_module(combined)
+        .map_err(|msg| format!("failed to link the embedded runtime: {msg}"))?;
 
     // Two things happen to every runtime definition here, and the second is
     // easy to miss.
@@ -2072,21 +2216,24 @@ fn link_runtime_bitcode<'ctx>(
 /// halves of pyib's optimisation (this pipeline, and the `-O` clang links with)
 /// can be moved independently and measured apart. Codon compiles at `-O3`.
 ///
-/// The default is `O1`, and the case for raising it got *weaker* once the
-/// target attributes above came off. **LLVM's `O1` has no loop vectorizer**, so
-/// on its own this pass cannot use the host `TargetMachine` built below -- but
-/// it does not have to, because clang runs `-O2 -march=native` over the same
-/// module afterwards and, with the attributes gone, that second pass now
-/// vectorizes what this one skipped. The two were measured together on the
-/// eleven-program corpus: `O2` here is 1.0065x on wall time for +5.1% on
-/// compile time, one program in fifteen moving more than 2%. Compile time is a
-/// column `bench_compare.py` reports and an axis pyib means to win, so that
-/// trade is not worth taking by default and `PYIB_MODULE_OPT=2` is how to take
-/// it anyway. See DESIGN.md#performance finding 23.
+/// The default is `O2` for an executable and `O1` for the JIT.
+///
+/// An executable used to get `O1` here, then clang ran `-O2 -march=native`
+/// over the same module. That second pass was where vectorization happened,
+/// because LLVM's `O1` has no loop vectorizer. It also re-optimized everything
+/// `O1` had already done, and it parsed the module back from text first. Now
+/// the whole optimization happens here, once, at `O2` with the host target
+/// machine, and clang only generates code (`codegen_only` in aot.rs). The
+/// executables run at the same speed, and the MLP example builds in 12.2 s
+/// instead of 17.3 s. See DESIGN.md#executable-build-time.
+///
+/// The JIT keeps `O1`: it has no second pass, and its launch time is the
+/// point.
 struct CompilerOptions { level: String, no_opt: bool, emit_ir: bool, new_optimizations: bool }
 impl CompilerOptions {
-    fn from_env() -> Self {
-        Self { level: std::env::var("PYIB_MODULE_OPT").unwrap_or_else(|_| "1".into()),
+    fn from_env(executable: bool) -> Self {
+        let default = if executable { "2" } else { "1" };
+        Self { level: std::env::var("PYIB_MODULE_OPT").unwrap_or_else(|_| default.into()),
             no_opt: std::env::var_os("PYIB_NO_OPT").is_some(),
             emit_ir: std::env::var_os("PYIB_EMIT_IR").is_some(),
             new_optimizations: std::env::var_os("PYIB_DISABLE_NEW_OPTIMIZATIONS").is_none() }
@@ -2099,7 +2246,12 @@ fn module_opt_level(level: &str) -> (String, OptimizationLevel) {
         "3" => OptimizationLevel::Aggressive,
         _ => OptimizationLevel::Less,
     };
-    (format!("default<O{level}>"), machine)
+    // `globaldce` first: the runtime is linked in whole and internalized, and
+    // the pipeline's early function passes would otherwise simplify every
+    // runtime function before anything deletes the ones the program never
+    // reaches -- more than half of them for the MLP example, 0.5 s of its
+    // build.
+    (format!("globaldce,default<O{level}>"), machine)
 }
 
 fn optimize_module_with_options(module: &Module<'_>, options: &CompilerOptions) -> Result<(), String> {
@@ -2229,4 +2381,60 @@ pub(crate) fn emit_trap<'ctx>(
         .map_err(builder_error)?;
     state.builder.build_unreachable().map_err(builder_error)?;
     Ok(())
+}
+
+/// The order `__dict__` lists `class`'s slots in: CPython's insertion order as
+/// far as the code shows it -- the attributes the `__init__` chain assigns, in
+/// the order it assigns them, following `super().__init__` into the next class
+/// of the MRO -- then every other slot in layout order.
+fn dict_order(
+    units: &[CodeUnit],
+    classes: &HashMap<String, ClassInfo>,
+    class: &str,
+    slots: &[String],
+) -> Vec<usize> {
+    fn walk(units: &[CodeUnit], classes: &HashMap<String, ClassInfo>, mro: &[String], out: &mut Vec<String>, depth: usize) {
+        if depth > 32 {
+            return;
+        }
+        let Some(position) = mro
+            .iter()
+            .position(|name| classes.get(name).is_some_and(|info| info.methods.contains_key("__init__")))
+        else {
+            return;
+        };
+        let unit_name = format!("{}.__init__", mro[position]);
+        let Some(unit) = units.iter().find(|unit| unit.name == unit_name) else {
+            return;
+        };
+        for instruction in &unit.instructions {
+            let last = instruction.argrepr.rsplit(' ').next().unwrap_or("").trim();
+            match instruction.opname.as_str() {
+                "STORE_ATTR" => {
+                    if let Some(name) = extract_name(instruction) {
+                        if !out.contains(&name) {
+                            out.push(name);
+                        }
+                    }
+                }
+                "LOAD_SUPER_ATTR" | "LOAD_ATTR" | "LOAD_METHOD" if last == "__init__" => {
+                    walk(units, classes, &mro[position + 1..], out, depth + 1);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mro = mro_over(classes, class);
+    let mut assigned = Vec::new();
+    walk(units, classes, &mro, &mut assigned, 0);
+    let mut order: Vec<usize> = assigned
+        .iter()
+        .filter_map(|name| slots.iter().position(|slot| slot == name))
+        .collect();
+    for index in 0..slots.len() {
+        if !order.contains(&index) {
+            order.push(index);
+        }
+    }
+    order
 }

@@ -416,6 +416,17 @@ pub(crate) struct ClassInfo {
     /// A marker-only subclass of str. Its instances use the string table,
     /// with a separate class-id column, rather than the object slot table.
     pub(crate) native_str: bool,
+    /// A subclass of `dict` (directly or through another): its instances are
+    /// ordinary objects whose hidden `$base` slot holds the dict, which every
+    /// dict operation without a dunder of its own falls back to.
+    pub(crate) dict_base: bool,
+    /// A subclass of `list`, the same way: `$base` holds the list.
+    pub(crate) list_base: bool,
+    /// A `dict_base` class whose base is `collections.OrderedDict`.
+    pub(crate) ordered_base: bool,
+    /// The `collections` kind of a dict subclass's base row: 0 a plain dict,
+    /// 1 OrderedDict, 2 defaultdict, 3 Counter.
+    pub(crate) dict_kind: u8,
     /// Immutable field names in tuple element order; instances use TAG_TUPLE.
     pub(crate) native_tuple_fields: Option<Vec<String>>,
     /// Attributes live in the current OS thread's local-storage row.
@@ -614,6 +625,9 @@ pub(crate) struct CompilerState<'ctx> {
     pub(crate) gc_threshold_ptr: PointerValue<'ctx>,
     /// Whether this program contains a function loop that can collect.
     pub(crate) function_gc: bool,
+    /// Whether the program calls the `slice` builtin, which builds slice
+    /// objects whether or not any class defines `__getitem__`.
+    pub(crate) slice_builtin: bool,
     /// The closure a `CallValue` is dispatching through, read by the callee's
     /// `BindClosure`. See the comment where it is created.
     pub(crate) current_closure_ptr: PointerValue<'ctx>,
@@ -764,6 +778,27 @@ pub(crate) struct CompilerState<'ctx> {
     /// Attribute storage id per object id -- a row in `pyib_slot_values`.
     pub(crate) object_attrs_ptr: PointerValue<'ctx>,
     pub(crate) uses_exceptions: bool,
+    /// While set, `emit_propagation_check` emits nothing: the caller inspects
+    /// the exception state itself right after the call it wraps
+    /// (`emit_lookup_with_getattr`, which catches AttributeError).
+    pub(crate) defer_propagation: bool,
+    /// The program imports `collections`: a dict miss asks the row's kind
+    /// (`runtime/collections.c`) before raising KeyError.
+    pub(crate) uses_collections: bool,
+    /// A comparison that branched on whether an operand is an array at run
+    /// time: the array side already stored its answer here and jumps to the
+    /// block, and the instruction loop stores the scalar answer and joins.
+    /// See the `Cmp` arm of `emit_inst`.
+    /// Call sites in the unit being emitted go through `outline`'s shared
+    /// per-shape helpers: true while a function (not a module body) is emitted.
+    pub(crate) outline_calls: bool,
+    /// The helper emitted for each call shape, keyed as `outline` keys them.
+    pub(crate) outlined_calls: HashMap<String, FunctionValue<'ctx>>,
+    pub(crate) pending_compare_join:
+        Option<(inkwell::basic_block::BasicBlock<'ctx>, PointerValue<'ctx>, PointerValue<'ctx>)>,
+    /// The program names attributes at run time or reads `__dict__`: every
+    /// class has a `$dict` slot, and an attribute miss looks there.
+    pub(crate) uses_dynamic_attributes: bool,
     /// Class code of the exception in flight, or 0 when none is.
     pub(crate) exc_type_ptr: PointerValue<'ctx>,
     /// Instance id of the exception in flight. Read by the landing pad, which
@@ -877,6 +912,15 @@ impl<'ctx> CompilerState<'ctx> {
 
     pub(crate) fn uses_objects(&self) -> bool {
         !self.classes.is_empty()
+    }
+
+    /// Whether a slice *object* (`TAG_SLICE`, a three-element row) can exist
+    /// at run time: the `slice` builtin builds one, and otherwise only an
+    /// instance's `__getitem__` is ever handed one, so a program with neither
+    /// never builds one, and every subscript keeps its plain shape.
+    pub(crate) fn uses_slice_objects(&self) -> bool {
+        self.slice_builtin
+            || self.uses_objects() && !self.member_implementations("__getitem__", false).is_empty()
     }
 
     /// Native NumPy and C extension buffers can both produce array values.

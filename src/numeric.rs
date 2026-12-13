@@ -98,6 +98,10 @@ pub(crate) fn validate_json_constants(value: &serde_json::Value) -> Result<(), &
             if bigint_decimal(value).is_some() {
                 return Ok(());
             }
+            // `...`, which `lower_const` loads (see `normalize` in the bridge).
+            if map.len() == 1 && map.get("__pyib_ellipsis__") == Some(&serde_json::Value::Bool(true)) {
+                return Ok(());
+            }
             // Keep complex constants distinct too, and reject objects that mix
             // marker kinds or hide extra fields beside a valid-looking marker.
             let complex = map.get("__pyib_complex__").and_then(|parts| parts.as_array());

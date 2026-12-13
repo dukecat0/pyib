@@ -9,9 +9,13 @@ twice, without and with `PYIB_FAST_MATH=1`, as an executable and through the
 JIT. It prints every element of `np.exp` over dense, strided and transposed
 arrays spanning the softmax/GELU range, the overflow edge, -inf and NaN.
 
-* Without the flag every value must be bit-identical to NumPy: the default
-  must not move.
-* With the flag every value must be within one ulp of NumPy, and on a platform
+* Without the flag every value must be bit-identical to libm's exp: the
+  default must not move. That is NumPy's own float64 exp where NumPy has no
+  SIMD loop of its own; on an AVX-512 x86 machine NumPy dispatches to its own
+  exp, up to one ulp from libm, so the reference here is the program run
+  under CPython with np.exp computed by math.exp, and NumPy's own distance
+  from it is only reported.
+* With the flag every value must be within one ulp of libm, and on a platform
   with a vector exp (Accelerate on macOS) at least one must actually differ --
   otherwise the fast path silently never ran and this check proves nothing.
 * In both modes an input that overflows still stops the program with pyib's
@@ -62,6 +66,27 @@ show("small", np.exp(np.array([0.5])))
 show("empty", np.exp(np.zeros(0)))
 show("overflow", np.exp(np.array([1.0, 710.0])))
 '''
+
+# The reference run: the same program, with np.exp computed element by element
+# by libm (math.exp), which is what pyib's default loop calls. Past exp's
+# overflow bound math.exp raises where the ufunc gives inf; the overflow
+# section is dropped from the comparison anyway.
+LIBM_REFERENCE = r'''
+import math, runpy, sys
+import numpy as np
+def one(v):
+    return float("inf") if v > 709.79 else math.exp(v)
+_vector = np.vectorize(one, otypes=[float])
+np.exp = lambda a: _vector(np.asarray(a, dtype=float))
+script = sys.argv[1]
+sys.argv = sys.argv[1:]
+runpy.run_path(script, run_name="__main__")
+'''
+
+
+def libm_exp(v: float) -> float:
+    return float("inf") if v > 709.79 else math.exp(v)
+
 
 RANDOM = r'''
 import sys
@@ -120,7 +145,8 @@ def main() -> int:
                                                   0.0, -0.0, 1e-300, -1e-300]))
         # NumPy warns on the overflow and keeps going; pyib refuses there, so
         # the reference is everything before the "overflow" line.
-        reference = subprocess.run([sys.executable, "-W", "ignore", str(script), str(directory)],
+        reference = subprocess.run([sys.executable, "-W", "ignore", "-c", LIBM_REFERENCE,
+                                    str(script), str(directory)],
                                    capture_output=True, text=True, timeout=300)
         if reference.returncode:
             print("fuzz_numpy_fast_math: CPython run failed\n" + reference.stderr)
@@ -133,7 +159,8 @@ def main() -> int:
         np.save(directory / "random.npy", sample)
         random_script = directory / "exp_random.py"
         random_script.write_text(RANDOM)
-        random_expected = [float(x) for x in np.exp(sample)]
+        random_expected = [libm_exp(float(x)) for x in sample]
+        numpy_ulps = max(ulps(float(a), b) for a, b in zip(np.exp(sample), random_expected))
 
         differing = 0
         for fast in ("0", "1"):
@@ -144,8 +171,11 @@ def main() -> int:
             if built.returncode:
                 print(f"fuzz_numpy_fast_math: compile failed (fast={fast})\n{built.stderr}")
                 return 1
-            for mode, command in (("aot", [str(binary), str(directory)]),
-                                  ("jit", [str(PYIB), "--jit", str(script), str(directory)])):
+            modes = [("aot", [str(binary), str(directory)])]
+            # A PYIB_SANITIZE=1 build has no JIT (its runtime is not bitcode).
+            if os.environ.get("PYIB_SANITIZE") != "1":
+                modes.append(("jit", [str(PYIB), "--jit", str(script), str(directory)]))
+            for mode, command in modes:
                 run = subprocess.run(command, env=env, capture_output=True, text=True, timeout=300)
                 label = f"fast={fast}/{mode}"
                 if run.returncode == 0 or "floating-point warnings" not in run.stderr:
@@ -190,8 +220,9 @@ def main() -> int:
         for failure in failures:
             print("fuzz_numpy_fast_math: " + failure)
         return 1
-    print(f"fuzz_numpy_fast_math: default bit-identical to numpy {np.__version__}; "
-          f"PYIB_FAST_MATH=1 within 1 ulp ({differing} values took the vector path's "
+    print(f"fuzz_numpy_fast_math: default bit-identical to libm exp (numpy {np.__version__} "
+          f"is within {numpy_ulps} ulp of it here); PYIB_FAST_MATH=1 within 1 ulp "
+          f"({differing} values took the vector path's "
           "1-ulp difference); overflow still refused in both modes")
     return 0
 

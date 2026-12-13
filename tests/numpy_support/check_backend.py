@@ -106,9 +106,10 @@ int main(void) {
     assert(pyib_gc_allocated == 515);
     pyib_array_release(view);
     pyib_array_release(a);
+    /* Debt saturates at the ceiling every writer shares (`gc_debt.h`). */
     pyib_gc_allocated = INT_MAX - 2;
     a = pyib_array_ones(131072);
-    assert(pyib_gc_allocated == INT_MAX - 1);
+    assert(pyib_gc_allocated == INT_MAX);
     pyib_array_release(a);
     pyib_array_free_all();
 }

@@ -49,21 +49,34 @@ mod tests {
             let invoke = function("__main__:invoke", calls).with_params(&["callee"]);
             let context = crate::backend::CompilationContext::new();
             let compiled = compile(&context, &[module, target, invoke], None,
-                crate::runtime::Linkage::Archive).unwrap();
+                crate::runtime::Linkage::Archive, false).unwrap();
             compiled.module().verify().unwrap();
             let invoke = compiled.module().get_function("py_fn___main___invoke")
                 .expect("invoke must be emitted");
-            let dispatches = invoke.get_basic_blocks().iter().filter(|block| {
+            // Inside a function an unknown call goes through the shared helper
+            // for its shape (`outline`): every site calls it, and the dispatch
+            // is emitted once, in the helper, however many sites there are.
+            let helpers: Vec<_> = compiled.module().get_functions()
+                .filter(|function| function.get_name().to_bytes().starts_with(b"pyib_call_shape_"))
+                .collect();
+            assert_eq!(helpers.len(), 1, "one call shape, one helper");
+            let helper = helpers[0];
+            let helper_name = helper.get_name().to_str().unwrap().to_owned();
+            let site_calls = invoke.get_basic_blocks().iter().flat_map(|block| block.get_instructions())
+                .filter(|instruction| instruction.print_to_string().to_string().contains(&format!("@{helper_name}(")))
+                .count();
+            assert_eq!(site_calls, call_count, "each unknown call site calls the shared helper");
+
+            let blocks = helper.get_basic_blocks();
+            let dispatches = blocks.iter().filter(|block| {
                 block.get_name().to_bytes().starts_with(b"func_call_switch")
             }).count();
-
-            assert_eq!(dispatches, call_count,
-                "each unknown call must emit one function-index dispatch, not one per callable tag");
-            let blocks = invoke.get_basic_blocks();
+            assert_eq!(dispatches, 1,
+                "the helper emits one function-index dispatch, not one per callable tag");
             let unknown_calls = blocks.iter().filter(|block| {
                 block.get_name().to_bytes().starts_with(b"value_call_function")
             }).count();
-            assert_eq!(unknown_calls, call_count, "the fixture must reach unknown-call dispatch");
+            assert_eq!(unknown_calls, 1, "the fixture must reach unknown-call dispatch");
             let mut joins = 0;
             let mut closure_stores = 0;
             for block in blocks {
@@ -79,8 +92,8 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(joins, call_count, "each shared dispatch needs a function-index phi");
-            assert_eq!(closure_stores, call_count);
+            assert_eq!(joins, 1, "the shared dispatch needs a function-index phi");
+            assert_eq!(closure_stores, 1);
         }
     }
 }
@@ -201,7 +214,7 @@ pub(crate) fn allocate_object<'ctx>(
               state.i32_type.const_int(count as u64, false).into(), initialize.into()], "local_new")
             .map_err(builder_error)?.try_as_basic_value().basic().ok_or("local_new returned void")?.into_float_value());
     }
-    Ok(state
+    let object = state
         .builder
         .build_call(
             state.rt.get("pyib_object_new"),
@@ -215,7 +228,24 @@ pub(crate) fn allocate_object<'ctx>(
         .try_as_basic_value()
         .basic()
         .ok_or_else(|| "pyib_object_new returned void".to_owned())?
-        .into_float_value())
+        .into_float_value();
+    // A dict subclass's instance starts with an empty base dict.
+    if state.classes.values().any(|info| info.index == class_index && info.dict_base) {
+        state.builder.build_call(state.rt.get("pyib_dict_base_init"), &[object.into()], "")
+            .map_err(builder_error)?;
+    }
+    if let Some(kind) = state.classes.values().find(|info| info.index == class_index && info.dict_kind != 0)
+        .map(|info| info.dict_kind)
+    {
+        state.builder.build_call(state.rt.get("pyib_kinded_base_init"),
+            &[object.into(), state.i32_type.const_int(u64::from(kind), false).into()], "")
+            .map_err(builder_error)?;
+    }
+    if state.classes.values().any(|info| info.index == class_index && info.list_base) {
+        state.builder.build_call(state.rt.get("pyib_list_base_init"), &[object.into()], "")
+            .map_err(builder_error)?;
+    }
+    Ok(object)
 }
 
 pub(crate) fn emit_object_i32_slot<'ctx>(
@@ -428,16 +458,17 @@ pub(crate) fn emit_attr_slot_table<'ctx>(
     Ok(ptr)
 }
 
-/// The slot holding `name` on `object`, trapping when its class has none.
-///
-/// Leaves the builder in the block where the slot is known good, so callers can
-/// go straight on to indexing with it.
-pub(crate) fn emit_attr_slot<'ctx>(
+/// The slot of `name` on `object`'s class -- or, when its class has none,
+/// a branch to `miss` when given (the run-time lookup of a program with
+/// dynamically named attributes) or CPython's AttributeError. Leaves the
+/// builder where the slot is known good.
+pub(crate) fn emit_attr_slot_or<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     name: &str,
     object: RuntimeValue<'ctx>,
     label: &str,
+    miss: Option<inkwell::basic_block::BasicBlock<'ctx>>,
 ) -> Result<IntValue<'ctx>, String> {
     let function = state
         .builder
@@ -483,18 +514,19 @@ pub(crate) fn emit_attr_slot<'ctx>(
         .build_conditional_branch(has_slot, ok_bb, miss_bb)
         .map_err(builder_error)?;
 
-    // CPython raises AttributeError; there is no exception to raise from here,
-    // so exit non-zero -- the same answer the dict miss gave.
+    // CPython's AttributeError -- or the caller's run-time lookup.
     state.builder.position_at_end(miss_bb);
-    state
-        .builder
-        .build_call(
-            state.exit_fn,
-            &[state.i32_type.const_int(1, false).into()],
-            &format!("{label}_slot_miss_exit"),
-        )
-        .map_err(builder_error)?;
-    state.builder.build_unreachable().map_err(builder_error)?;
+    match miss {
+        Some(target) => {
+            state.builder.build_unconditional_branch(target).map_err(builder_error)?;
+        }
+        None => {
+            emit_missing_object_attribute(state, unit)?;
+            if !block_has_terminator(state) {
+                state.builder.build_unreachable().map_err(builder_error)?;
+            }
+        }
+    }
 
     state.builder.position_at_end(ok_bb);
     Ok(slot)
@@ -1401,13 +1433,50 @@ pub(crate) fn emit_instantiate<'ctx>(
             emit_direct_call(state, unit, instruction, &qualname, &call_args, kw_names)?;
             emit_propagation_check(state, unit, instruction)?;
         }
+        // A dict subclass without `__init__` is `dict(source, **kw)`: the
+        // base takes the arguments.
+        None if !args.is_empty() && info.dict_base => {
+            let keywords = kw_names.unwrap_or(&[]);
+            let positional = args.len() - keywords.len();
+            if positional > 1 || keywords.iter().any(|k| k == "*" || k == "**") {
+                return Err(error_at(instruction, format!("dict subclass '{class_name}' with these arguments is not supported")));
+            }
+            let none = none_value(state);
+            let source = if positional == 1 { args[0].runtime } else { none };
+            let mapping = if keywords.is_empty() {
+                none
+            } else {
+                let dict = state.builder.build_call(state.rt.get("pyib_dict_new"), &[], "dict_keywords")
+                    .map_err(builder_error)?.try_as_basic_value().basic()
+                    .ok_or("pyib_dict_new returned void")?.into_float_value();
+                for (keyword, value) in keywords.iter().zip(&args[positional..]) {
+                    let key = runtime_string_value(state, string_id(state, keyword)?)?;
+                    state.builder.build_call(state.rt.get("pyib_dict_store"), &[
+                        dict.into(), key.payload().into(), key.tag().into(),
+                        value.runtime.payload().into(), value.runtime.tag().into(),
+                    ], "").map_err(builder_error)?;
+                }
+                RuntimeValue::new(dict, tag_const(state, TAG_DICT))
+            };
+            emit_attribute_call(state, unit, "pyib_dict_base_update", &[
+                object.payload().into(), source.payload().into(), source.tag().into(),
+                mapping.payload().into(), mapping.tag().into(),
+            ])?;
+        }
+        // A list subclass without `__init__` is `list(iterable)`.
+        None if !args.is_empty() && info.list_base => {
+            if args.len() > 1 || kw_names.is_some_and(|names| !names.is_empty()) {
+                return Err(error_at(instruction, format!("list subclass '{class_name}' takes at most one positional argument")));
+            }
+            emit_attribute_call(state, unit, "pyib_list_base_update", &[
+                object.payload().into(), args[0].runtime.payload().into(), args[0].runtime.tag().into(),
+            ])?;
+        }
+        // No `__init__` anywhere in the MRO: `object.__init__` takes nothing,
+        // and CPython's TypeError names the class.
         None if !args.is_empty() => {
-            return Err(error_at(
-                instruction,
-                format!(
-                    "class '{class_name}' takes no constructor arguments (it defines no __init__)"
-                ),
-            ));
+            let display = class_name.rsplit(':').next().unwrap_or(class_name);
+            emit_call_type_error(state, unit, instruction, &format!("{display}() takes no arguments"))?;
         }
         None => {}
     } }
@@ -1558,7 +1627,7 @@ pub(crate) fn emit_instantiate_dynamic<'ctx>(
         .iter()
         .map(|(index, _, bb)| (state.i32_type.const_int(*index, false), *bb))
         .collect();
-    let builtin_cases: Vec<_> = crate::ir::builtin_types::BuiltinType::ALL.into_iter()
+    let builtin_cases: Vec<_> = crate::ir::builtin_types::BuiltinType::CALLABLE.into_iter()
         .map(|ty| (ty, state.context.append_basic_block(function, "builtin_type_call")))
         .collect();
     switch_cases.extend(builtin_cases.iter().map(|(ty, bb)| (state.i32_type.const_int(ty.index(), false), *bb)));
@@ -1727,13 +1796,20 @@ pub(crate) fn emit_function_call_with_targets<'ctx>(
         // reached when the runtime index names this function.
         let arity_ok = call_binds(state, name, args.len(), kw_names);
         if !arity_ok {
-            emit_trap(
-                state,
-                &format!(
-                    "pyib: function '{name}' cannot take {} argument(s)",
-                    args.len()
-                ),
-            )?;
+            // CPython's TypeError for this function, when the arguments are
+            // all explicit; a `*`/`**` call keeps the trap.
+            let keywords = kw_names.unwrap_or(&[]);
+            let explicit = !keywords.iter().any(|key| key == "*" || key == "**");
+            match call_bind_error(state, name, args.len() - keywords.len(), keywords).filter(|_| explicit) {
+                Some(message) => {
+                    emit_call_type_error(state, unit, instruction, &message)?;
+                    state.builder.build_unreachable().map_err(builder_error)?;
+                }
+                None => emit_trap(
+                    state,
+                    &format!("pyib: function '{name}' cannot take {} argument(s)", args.len()),
+                )?,
+            }
             continue;
         }
         let result = emit_direct_call(state, unit, instruction, name, args, kw_names)?;
@@ -1799,13 +1875,71 @@ pub(crate) fn emit_call_unknown<'ctx>(
     args: &[StackValueInfo<'ctx>],
     kw_names: Option<&[String]>,
 ) -> Result<RuntimeValue<'ctx>, String> {
+    emit_call_value(state, unit, instruction, callee, args, kw_names, false)
+}
+
+/// A call through a value the run time can only have made a function or a
+/// closure: a method installed on a class (`C.m = f`), which the store
+/// refuses for any other value. The class, instance and dtype arms of
+/// `emit_call_unknown` are left out, because they cannot be taken -- and an
+/// instance's `__call__` handed this call's receiver-bound arguments would
+/// otherwise be refused at compile time for a call that never happens.
+pub(crate) fn emit_call_function_value<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    callee: StackValueInfo<'ctx>,
+    args: &[StackValueInfo<'ctx>],
+    kw_names: Option<&[String]>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    emit_call_value(state, unit, instruction, callee, args, kw_names, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_call_value<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    callee: StackValueInfo<'ctx>,
+    args: &[StackValueInfo<'ctx>],
+    kw_names: Option<&[String]>,
+    functions_only: bool,
+) -> Result<RuntimeValue<'ctx>, String> {
+    if !outlines_calls(state) {
+        return emit_call_value_inline(state, unit, instruction, callee, args, kw_names, functions_only);
+    }
+    // The dispatch reads the arity, the keyword names and which arms exist,
+    // so those are the shape; the callee and the arguments are operands.
+    let key = format!("value:{}:{kw_names:?}:{functions_only}", args.len());
+    let mut operands = Vec::with_capacity(args.len() + 1);
+    operands.push(callee);
+    operands.extend_from_slice(args);
+    let keywords = kw_names.map(<[String]>::to_vec);
+    emit_outlined_call(state, unit, instruction, &key, &operands, |state, unit, instruction, operands| {
+        emit_call_value_inline(state, unit, instruction, operands[0], &operands[1..], keywords.as_deref(), functions_only)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_call_value_inline<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    callee: StackValueInfo<'ctx>,
+    args: &[StackValueInfo<'ctx>],
+    kw_names: Option<&[String]>,
+    functions_only: bool,
+) -> Result<RuntimeValue<'ctx>, String> {
     let function = state
         .builder
         .get_insert_block()
         .and_then(|block| block.get_parent())
         .ok_or_else(|| error_at(instruction, "missing function for a call through a value"))?;
 
-    let (constructible, class_errors) = constructible_classes(state, args, kw_names);
+    let (constructible, class_errors) = match functions_only {
+        true => (Vec::new(), Vec::new()),
+        false => constructible_classes(state, args, kw_names),
+    };
     // Class and function values use the same signature binder, including
     // keyword-only parameters, defaults, *args and **kwargs.
     let callable_functions = !state.function_indices.is_empty();
@@ -1813,9 +1947,17 @@ pub(crate) fn emit_call_unknown<'ctx>(
     // an ordinary method call: `spl(t)` is `spl.__call__(t)`. It reaches here
     // rather than having its own path because the callee is a value like any
     // other, and the tag it carries is what says which of the four it is.
-    let callable_objects = !state.member_implementations("__call__", false).is_empty();
-    let callable_numpy = kw_names.is_none() && args.len() <= 1;
-    let callable_builtin_types = kw_names.is_none();
+    let callable_objects = !functions_only && !state.member_implementations("__call__", false).is_empty();
+    let callable_numpy = !functions_only && kw_names.is_none() && args.len() <= 1;
+    let callable_builtin_types = !functions_only && kw_names.is_none();
+    // Nothing a function value could name: the arm is dead, and stays a trap
+    // rather than a compile error for a call that cannot happen.
+    if functions_only && !callable_functions {
+        emit_trap(state, "pyib: value is not callable")?;
+        let dead = state.context.append_basic_block(function, "value_call_dead");
+        state.builder.position_at_end(dead);
+        return Ok(none_value(state));
+    }
     if constructible.is_empty() && !callable_builtin_types && !callable_functions && !callable_objects && !callable_numpy {
         return Err(error_at(
             instruction,
@@ -1968,10 +2110,23 @@ pub(crate) fn emit_call_unknown<'ctx>(
         // leaves its result there, the same way an ordinary `obj.m()` does --
         // so the callee goes on and the result comes off. Which class's
         // `__call__` runs is its own dispatch, over the object's class id.
-        push_value(state, unit, callee.runtime)?;
-        emit_method_call(state, unit, instruction, "__call__", args, kw_names, None)?;
-        let result = pop_value(state, unit)?;
-        store_call_result(state, value_ptr, tag_ptr, result)?;
+        // The arm is a guess about a value of unknown type, so a `__call__`
+        // no class could bind with these arguments is CPython's TypeError if
+        // the guess comes true, not a reason to refuse the whole program.
+        let binding = state.member_binding("__call__").map_err(|msg| error_at(instruction, msg))?;
+        let argc = args.len() + usize::from(binding != MemberBinding::Static);
+        let binds = state.member_implementations("__call__", false).iter().any(|(_, qualname)|
+            arm_takes_call(state, qualname, argc, kw_names));
+        if binds {
+            push_value(state, unit, callee.runtime)?;
+            emit_method_call(state, unit, instruction, "__call__", args, kw_names, None)?;
+            let result = pop_value(state, unit)?;
+            store_call_result(state, value_ptr, tag_ptr, result)?;
+        } else if state.uses_exceptions {
+            emit_raise_builtin(state, unit, instruction, EXC_CODE_TYPE, "__call__() cannot take these arguments")?;
+        } else {
+            emit_trap(state, "pyib: __call__() cannot take these arguments")?;
+        }
         if !block_has_terminator(state) {
             state
                 .builder
@@ -2020,7 +2175,7 @@ fn store_call_result<'ctx>(
 /// normal call does. Returns the `{payload, tag}` pair.
 pub(crate) fn emit_direct_call<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
+    unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
     qualname: &str,
     args: &[StackValueInfo<'ctx>],
@@ -2299,6 +2454,11 @@ pub(crate) fn emit_object_load_attr<'ctx>(
     name: &str,
     object: RuntimeValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
+    // `obj.__dict__`: a fresh dict of the instance's attributes.
+    if name == "__dict__" {
+        let dict = emit_attribute_call(state, unit, "pyib_object_dict", &[object.payload().into(), object.tag().into()])?;
+        return Ok(RuntimeValue::new(dict, tag_const(state, TAG_DICT)));
+    }
     // The receiver's tag is usually unknown here, so this path can be reached
     // with something that is not an instance at all -- a Path returned from a
     // function, say. Indexing the object tables with that payload reads far out
@@ -2472,7 +2632,12 @@ pub(crate) fn emit_object_load_attr<'ctx>(
         // through `pyib_deep_equal`, making one attribute read cost a string compare
         // per attribute the instance had. `emit_attr_slot` traps when the receiver's
         // class has no such attribute.
-        let index = emit_attr_slot(state, unit, name, object, "attr")?;
+        // A miss looks further when attributes can be named at run time
+        // (`$dict`) or some class defines `__getattr__`.
+        let has_getattr = !state.member_implementations("__getattr__", false).is_empty() && name != "__getattr__";
+        let dynamic_bb = (state.uses_dynamic_attributes || has_getattr)
+            .then(|| state.context.append_basic_block(function, "attr_dynamic"));
+        let index = emit_attr_slot_or(state, unit, name, object, "attr", dynamic_bb)?;
         let value_ptr = emit_slot_value_ptr(state, slots_id, index)?;
         let tag_ptr = emit_slot_tag_ptr(state, slots_id, index)?;
         let tag = state
@@ -2502,6 +2667,69 @@ pub(crate) fn emit_object_load_attr<'ctx>(
             .map_err(builder_error)?;
 
         state.builder.position_at_end(missing_bb);
+        if let Some(dynamic_bb) = dynamic_bb {
+            // Not in a slot: perhaps set by name (`setattr`), in `$dict`.
+            state.builder.build_unconditional_branch(dynamic_bb).map_err(builder_error)?;
+            let after_bb = state.context.append_basic_block(function, "attr_after");
+            let value_slot = entry_alloca(state, state.f64_type, "attr_dynamic_value")?;
+            let tag_slot = entry_alloca(state, state.i32_type, "attr_dynamic_tag")?;
+            state.builder.position_at_end(found_bb);
+            let found = state.builder.build_load(state.f64_type, value_ptr, "attr_value").map_err(builder_error)?;
+            state.builder.build_store(value_slot, found).map_err(builder_error)?;
+            state.builder.build_store(tag_slot, tag).map_err(builder_error)?;
+            state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+            state.builder.position_at_end(dynamic_bb);
+            let text = state.builder.build_global_string_ptr(name, "attr_name_text").map_err(builder_error)?;
+            let name_value = state.builder.build_call(state.rt.get("pyib_str_new"), &[
+                text.as_pointer_value().into(), state.i32_type.const_int(name.len() as u64, false).into(),
+            ], "attr_name").map_err(builder_error)?.try_as_basic_value().basic()
+                .ok_or("pyib_str_new returned void")?.into_float_value();
+            let out_tag = entry_alloca(state, state.i32_type, "attr_dynamic_out_tag")?;
+            // The `$dict` first (with `__getattr__` to come, a miss there is
+            // the sentinel tag UNSET rather than AttributeError).
+            let unset = RuntimeValue::new(state.f64_type.const_zero(), tag_const(state, TAG_UNSET));
+            let (payload, dynamic_tag) = if state.uses_dynamic_attributes {
+                let payload = emit_attribute_call(state, unit, "pyib_object_getattr", &[
+                    object.payload().into(), object.tag().into(), name_value.into(), tag_const(state, TAG_STRING).into(),
+                    state.i32_type.const_int(u64::from(has_getattr), false).into(),
+                    unset.payload().into(), unset.tag().into(), out_tag.into(),
+                ])?;
+                let tag = state.builder.build_load(state.i32_type, out_tag, "attr_dynamic_tag_value")
+                    .map_err(builder_error)?.into_int_value();
+                (payload, tag)
+            } else {
+                (unset.payload(), unset.tag())
+            };
+            state.builder.build_store(value_slot, payload).map_err(builder_error)?;
+            state.builder.build_store(tag_slot, dynamic_tag).map_err(builder_error)?;
+            if has_getattr {
+                // `obj.__getattr__(name)`.
+                let missed = state.builder.build_int_compare(inkwell::IntPredicate::EQ, dynamic_tag,
+                    tag_const(state, TAG_UNSET), "attr_missed").map_err(builder_error)?;
+                let hook_bb = state.context.append_basic_block(function, "attr_getattr_hook");
+                state.builder.build_conditional_branch(missed, hook_bb, after_bb).map_err(builder_error)?;
+                state.builder.position_at_end(hook_bb);
+                let instruction = placeholder_instruction("CALL", 0);
+                push_value(state, unit, object)?;
+                let argument = StackValueInfo {
+                    runtime: RuntimeValue::new(name_value, tag_const(state, TAG_STRING)),
+                    known_tag: Some(TAG_STRING),
+                    known_string_id: None,
+                    known_argparser_id: None,
+                    known_global_name: None,
+                };
+                emit_method_call(state, unit, &instruction, "__getattr__", &[argument], None, None)?;
+                let hooked = pop_value(state, unit)?;
+                emit_propagation_check(state, unit, &instruction)?;
+                state.builder.build_store(value_slot, hooked.payload()).map_err(builder_error)?;
+                state.builder.build_store(tag_slot, hooked.tag()).map_err(builder_error)?;
+            }
+            state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+            state.builder.position_at_end(after_bb);
+            let payload = state.builder.build_load(state.f64_type, value_slot, "attr_result").map_err(builder_error)?.into_float_value();
+            let tag = state.builder.build_load(state.i32_type, tag_slot, "attr_result_tag").map_err(builder_error)?.into_int_value();
+            return Ok(RuntimeValue::new(payload, tag));
+        }
         if state.runtime_method_names.contains(name) {
             let class = emit_object_class(state, unit, object)?;
             emit_refuse_runtime_method_value(state, class, name)?;
@@ -2739,9 +2967,32 @@ fn emit_store_plain_attr<'ctx>(
     // probe-then-append `emit_dict_store_key` does.
     let slots_payload = emit_object_slots(state, unit, object.runtime)?;
     let slots_id = emit_id_index(state, slots_payload, "slots_id")?;
-    let index = emit_attr_slot(state, unit, &name, object.runtime, "attr_store")?;
+    // A class with no slot for `name`, in a program with dynamically named
+    // attributes: the store goes to the instance's `$dict` by name.
+    let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
+        .ok_or("missing function for attribute assignment")?;
+    let dynamic_bb = state
+        .uses_dynamic_attributes
+        .then(|| state.context.append_basic_block(function, "attr_store_dynamic"));
+    let index = emit_attr_slot_or(state, unit, &name, object.runtime, "attr_store", dynamic_bb)?;
     let value_ptr = emit_slot_value_ptr(state, slots_id, index)?;
     let tag_ptr = emit_slot_tag_ptr(state, slots_id, index)?;
+    if state.uses_dynamic_attributes {
+        // A first assignment goes on the instance's `$order`, which is what
+        // `__dict__` lists in (CPython's insertion order).
+        let old = state.builder.build_load(state.i32_type, tag_ptr, "attr_store_old_tag")
+            .map_err(builder_error)?.into_int_value();
+        let first = state.builder.build_int_compare(inkwell::IntPredicate::EQ, old,
+            tag_const(state, TAG_UNSET), "attr_store_first").map_err(builder_error)?;
+        let note_bb = state.context.append_basic_block(function, "attr_store_note");
+        let write_bb = state.context.append_basic_block(function, "attr_store_write");
+        state.builder.build_conditional_branch(first, note_bb, write_bb).map_err(builder_error)?;
+        state.builder.position_at_end(note_bb);
+        state.builder.build_call(state.rt.get("pyib_object_note_slot"),
+            &[object.runtime.payload().into(), index.into()], "").map_err(builder_error)?;
+        state.builder.build_unconditional_branch(write_bb).map_err(builder_error)?;
+        state.builder.position_at_end(write_bb);
+    }
     state
         .builder
         .build_store(value_ptr, value.payload())
@@ -2750,6 +3001,22 @@ fn emit_store_plain_attr<'ctx>(
         .builder
         .build_store(tag_ptr, value.tag())
         .map_err(builder_error)?;
+    if let Some(dynamic_bb) = dynamic_bb {
+        let after_bb = state.context.append_basic_block(function, "attr_store_after");
+        state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+        state.builder.position_at_end(dynamic_bb);
+        let text = state.builder.build_global_string_ptr(&name, "attr_name_text").map_err(builder_error)?;
+        let name_value = state.builder.build_call(state.rt.get("pyib_str_new"), &[
+            text.as_pointer_value().into(), state.i32_type.const_int(name.len() as u64, false).into(),
+        ], "attr_name").map_err(builder_error)?.try_as_basic_value().basic()
+            .ok_or("pyib_str_new returned void")?.into_float_value();
+        emit_attribute_call(state, unit, "pyib_object_setattr", &[
+            object.runtime.payload().into(), object.runtime.tag().into(), name_value.into(),
+            tag_const(state, TAG_STRING).into(), value.payload().into(), value.tag().into(),
+        ])?;
+        state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+        state.builder.position_at_end(after_bb);
+    }
     Ok(())
 }
 
@@ -2830,6 +3097,32 @@ pub(crate) fn emit_property_modify<'ctx>(
 /// `obj.m(args...)`. The receiver's class is only known at runtime, so this
 /// emits a chain of class-id comparisons over exactly those classes that define
 /// `m`. A receiver whose class defines no such method falls through to a trap.
+/// Whether some class's `name` can bind a call with `argc` positional
+/// arguments and these keyword names -- the filter `emit_method_call` applies
+/// before it dispatches, asked ahead of time.
+pub(crate) fn any_class_binds(state: &CompilerState<'_>, name: &str, argc: usize, kw_names: &[String]) -> bool {
+    let Ok(binding) = state.member_binding(name) else { return true };
+    let argc = argc + usize::from(binding != MemberBinding::Static);
+    let kw_names = (!kw_names.is_empty()).then_some(kw_names);
+    state.member_implementations(name, false).iter().any(|(_, qualname)| arm_takes_call(state, qualname, argc, kw_names))
+}
+
+/// Whether a dispatch arm for method `qualname` is worth emitting for a call
+/// of `argc` arguments (the receiver included) and these keywords.
+///
+/// One that binds, or a decorated one, which binds its own way. One that
+/// cannot bind still gets its arm when every argument is explicit: there
+/// `bind_call_arguments` raises CPython's TypeError, naming this method, when
+/// a receiver of this class takes the arm. A `*`/`**` call and a generator
+/// are left out, as they were before.
+pub(crate) fn arm_takes_call(state: &CompilerState<'_>, qualname: &str, argc: usize, kw_names: Option<&[String]>) -> bool {
+    if state.function_method_decorators.contains_key(qualname) || call_binds(state, qualname, argc, kw_names) {
+        return true;
+    }
+    let explicit = !kw_names.unwrap_or(&[]).iter().any(|key| key == "*" || key == "**");
+    explicit && state.function_params.contains_key(qualname) && !state.generators.contains_key(qualname)
+}
+
 pub(crate) fn emit_method_call<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
@@ -2838,6 +3131,47 @@ pub(crate) fn emit_method_call<'ctx>(
     args: &[StackValueInfo<'ctx>],
     kw_names: Option<&[String]>,
     // The class the call *named*, for `C.m()`. `None` for an ordinary receiver.
+    receiver_class: Option<&str>,
+) -> Result<(), String> {
+    if receiver_class.is_none() && outlines_calls(state) && method_dispatch_is_shared(state, name) {
+        let receiver = pop_value(state, unit)?;
+        let key = format!("method:{name}:{}:{kw_names:?}", args.len());
+        let mut operands = Vec::with_capacity(args.len() + 1);
+        operands.push(StackValueInfo { runtime: receiver, known_string_id: None, known_tag: None,
+            known_argparser_id: None, known_global_name: None });
+        operands.extend_from_slice(args);
+        let keywords = kw_names.map(<[String]>::to_vec);
+        let result = emit_outlined_call(state, unit, instruction, &key, &operands, |state, unit, instruction, operands| {
+            push_value_info(state, unit, operands[0])?;
+            emit_method_call_inline(state, unit, instruction, name, &operands[1..], keywords.as_deref(), None)?;
+            pop_value(state, unit)
+        })?;
+        return push_value(state, unit, result);
+    }
+    emit_method_call_inline(state, unit, instruction, name, args, kw_names, receiver_class)
+}
+
+/// Whether `obj.name(...)` dispatches over enough to be worth a shared helper:
+/// a method installed at run time, or two or more classes defining it. A
+/// dispatch whose every arm is a generator stays inline, since the site needs
+/// the generator tag at compile time to drive it.
+fn method_dispatch_is_shared(state: &CompilerState<'_>, name: &str) -> bool {
+    if state.runtime_method_names.contains(name) {
+        return true;
+    }
+    let implementations = state.member_implementations(name, false);
+    implementations.len() >= 2
+        && !implementations.iter().all(|(_, qualname)| state.generators.contains_key(qualname)
+            && !state.function_method_decorators.contains_key(qualname))
+}
+
+fn emit_method_call_inline<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    name: &str,
+    args: &[StackValueInfo<'ctx>],
+    kw_names: Option<&[String]>,
     receiver_class: Option<&str>,
 ) -> Result<(), String> {
     let receiver = pop_value(state, unit)?;
@@ -2894,8 +3228,7 @@ pub(crate) fn emit_method_call<'ctx>(
         let argc = args.len() + usize::from(binding != MemberBinding::Static);
         let bindable: Vec<(u64, String)> = candidates
             .iter()
-            .filter(|(_, qualname)| state.function_method_decorators.contains_key(qualname)
-                || call_binds(state, qualname, argc, kw_names))
+            .filter(|(_, qualname)| arm_takes_call(state, qualname, argc, kw_names))
             .cloned()
             .collect();
         if bindable.is_empty() {
@@ -3087,10 +3420,68 @@ pub(crate) fn emit_method_call<'ctx>(
     // to go on, which is the failure mode the whole list is ordered against: a
     // message naming the member costs a line of rodata and is the difference
     // between a diagnosis and a guess.
-    emit_trap(
-        state,
-        &format!("pyib: this object has no '{name}' taking these arguments"),
-    )?;
+    // A list or dict subclass whose class does not define the method: the
+    // method of its base, as in CPython (`pyib_list_base_for` raises
+    // AttributeError for an instance with no such base).
+    let base_kinds = if binding == MemberBinding::Instance && kw_names.is_none_or(|names| names.is_empty()) {
+        builtin_base_method_kinds(state, name)
+    } else {
+        None
+    };
+    // `obj[k] = v` / `del obj[k]` on an instance whose class has no such
+    // dunder: the runtime protocol, which takes a dict or list base or raises
+    // CPython's TypeError.
+    // The reads: `obj[k]`, `k in obj` and `len(obj)` go to the protocol too,
+    // which answers from a builtin base or raises CPython's TypeError.
+    let read_protocol = match (name, args.len()) {
+        ("__getitem__", 1) => Some("getitem"),
+        ("__contains__", 1) => Some("contains"),
+        ("__len__", 0) => Some("len"),
+        _ => None,
+    };
+    if let Some(kind) = read_protocol {
+        let result = match kind {
+            "getitem" => emit_protocol_getitem(state, unit, receiver, args[0].runtime)?,
+            "contains" => {
+                emit_protocol_contains_check(state, unit, receiver, args[0].runtime)?;
+                let found = emit_protocol_contains(state, unit, receiver, args[0].runtime)?;
+                let value = state.builder.build_unsigned_int_to_float(found, state.f64_type, "miss_contains")
+                    .map_err(builder_error)?;
+                RuntimeValue::new(value, tag_const(state, TAG_BOOL))
+            }
+            _ => {
+                let length = emit_protocol_call(state, unit, "pyib_value_len", receiver)?;
+                RuntimeValue::new(length, tag_const(state, TAG_INT))
+            }
+        };
+        state.builder.build_store(result_ptr, result.payload()).map_err(builder_error)?;
+        state.builder.build_store(result_tag_ptr, result.tag()).map_err(builder_error)?;
+        state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+    } else if matches!(name, "__setitem__" | "__delitem__") && args.len() == 2 - usize::from(name == "__delitem__") {
+        let helper = if name == "__setitem__" { "pyib_value_setitem" } else { "pyib_value_delitem" };
+        let mut call_args: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> = vec![
+            receiver.payload().into(), receiver.tag().into(),
+        ];
+        for arg in args {
+            call_args.push(arg.runtime.payload().into());
+            call_args.push(arg.runtime.tag().into());
+        }
+        emit_attribute_call(state, unit, helper, &call_args)?;
+        let none = none_value(state);
+        state.builder.build_store(result_ptr, none.payload()).map_err(builder_error)?;
+        state.builder.build_store(result_tag_ptr, none.tag()).map_err(builder_error)?;
+        state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+    } else if let Some(kinds) = base_kinds {
+        let result = emit_builtin_base_method(state, unit, instruction, receiver, name, args.to_vec(), kinds)?;
+        state.builder.build_store(result_ptr, result.payload()).map_err(builder_error)?;
+        state.builder.build_store(result_tag_ptr, result.tag()).map_err(builder_error)?;
+        state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+    } else {
+        emit_trap(
+            state,
+            &format!("pyib: this object has no '{name}' taking these arguments"),
+        )?;
+    }
 
     state.builder.position_at_end(after_bb);
     let value = state

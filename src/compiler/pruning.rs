@@ -369,19 +369,21 @@ pub(crate) fn prune_dead_code(
             }
         }
 
-        // An exception entry protecting only dead code goes with it. Its
-        // handler is reachable only through the range it covers -- that is how
-        // `reachable_indices` decides -- so the handler is NOPs as well, and
-        // the entry would name a target no lowering can find a block for.
-        // `if FLAG: xs = [f(x) for x in xs]` with `FLAG = False` was refused
-        // with "an exception handler target is not a block leader": 3.12
-        // inlines the comprehension under a cleanup handler of its own.
-        let live_offsets: Vec<usize> = reachable
+        // An entry whose handler is unreachable covers only dead code: the
+        // walk above makes a handler reachable as soon as anything it covers
+        // is. Its handler is about to become `NOP`s, which no block starts at,
+        // so keeping the entry made lowering refuse the whole unit ("an
+        // exception handler target is not a block leader") -- 3.12's inlined
+        // comprehension in a pruned `if FLAG:` arm, whose cleanup handler sits
+        // after the function's return.
+        let target_index: HashMap<usize, usize> = unit
+            .instructions
             .iter()
-            .map(|index| unit.instructions[*index].offset)
+            .enumerate()
+            .map(|(index, instruction)| (instruction.offset, index))
             .collect();
         unit.exception_table.retain(|entry| {
-            live_offsets.iter().any(|offset| *offset >= entry.start && *offset < entry.end)
+            target_index.get(&entry.target).is_none_or(|index| reachable.contains(index))
         });
 
         for (index, instruction) in unit.instructions.iter_mut().enumerate() {

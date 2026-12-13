@@ -51,7 +51,7 @@ COMPARE = [EQ, NE, LT, LE, GT, GE]
 
 
 def numpy_uses_simd_math(np) -> bool:
-    """Whether NumPy computes exp, log, log10, tan and pow with its own vector
+    """Whether NumPy computes exp, log, log10, tan, tanh and pow with its own vector
     kernels here rather than the C library's functions, which pyib calls.
 
     On x86 with AVX2 or AVX-512, NumPy dispatches these to its SIMD loops (its
@@ -74,7 +74,7 @@ def single_ulp_names(np) -> tuple:
     """float32 unary ufuncs compared within one ulp rather than exactly."""
     names = ("sin", "cos")
     if numpy_uses_simd_math(np):
-        names += ("exp", "log", "log10", "tan")
+        names += ("exp", "log", "log10", "tan", "tanh")
     return names
 
 

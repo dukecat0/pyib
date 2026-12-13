@@ -180,13 +180,10 @@ static void print_sequence(pyib_render *r, double id_value, bool as_tuple) {
  * and lives in runtime/array_format.c. Sized with one call and filled with a
  * second, because that text is far larger than anything else here and a fixed
  * buffer would either waste or truncate. */
-/* `repr` is what a container asks for: `[array([0, 1])]` where `print(a)` is
- * `[0 1]`. A scalar has its own repr (`np.float64(2.0)`). */
 static void print_array(pyib_render *r, double id, bool repr) {
     bool scalar = pyib_array_ndim(id) == 0;
     int32_t needed = scalar ? pyib_array_scalar_text(id, repr, NULL, 0)
-                     : repr ? pyib_array_repr_text(id, NULL, 0)
-                            : pyib_array_text(id, NULL, 0);
+                   : repr ? pyib_array_repr_text(id, NULL, 0) : pyib_array_text(id, NULL, 0);
     char *text = malloc((size_t)needed + 1);
     if (text == NULL) {
         render_text(r, "<array>");
@@ -239,24 +236,44 @@ static void print_set(pyib_render *r, double id_value) {
 
 static void print_dict(pyib_render *r, double id_value) {
     int32_t id = pyib_dict_index(id_value);
+    /* A collections kind wraps the braces: `Counter({...})`,
+     * `defaultdict(<class 'list'>, {...})`, and an empty Counter or
+     * OrderedDict prints as just `Counter()`. A Counter lists by count. */
+    const char *open, *close;
+    double factory = 0;
+    int32_t factory_tag = PYIB_TAG_NONE;
+    int32_t kind = pyib_dict_repr_frame(id_value, &open, &close, &factory, &factory_tag);
+    if (*open) render_text(r, open);
+    if (kind == 2) {
+        print_element(r, factory, factory_tag);
+        render_text(r, ", ");
+    } else if (kind != 0 && pyib_dict_lengths[id] == 0) {
+        render_text(r, close);
+        return;
+    }
+    int32_t *order = pyib_dict_repr_order(id_value);
 
     render_text(r, "{");
     for (int32_t i = 0; i < pyib_dict_lengths[id]; i++) {
         // A representation can clear or resize the dictionary. Capture this
         // pair before invoking either protocol, then reread the table on the
         // next step, as Python's dictionary repr iteration does.
-        double key = pyib_dict_key_values[id][i], value = pyib_dict_values[id][i];
-        int32_t key_tag = pyib_dict_key_tags[id][i], value_tag = pyib_dict_value_tags[id][i];
+        int32_t at = order ? order[i] : i;
+        double key = pyib_dict_key_values[id][at], value = pyib_dict_values[id][at];
+        int32_t key_tag = pyib_dict_key_tags[id][at], value_tag = pyib_dict_value_tags[id][at];
         if (i > 0) {
             render_text(r, ", ");
         }
         print_element(r, key, key_tag);
-        if (pyib_exception_pending()) return;
+        if (pyib_exception_pending()) break;
         render_text(r, ": ");
         print_element(r, value, value_tag);
-        if (pyib_exception_pending()) return;
+        if (pyib_exception_pending()) break;
     }
+    free(order);
+    if (pyib_exception_pending()) return;
     render_text(r, "}");
+    if (*close) render_text(r, close);
 }
 
 /* The class name for a code. Code 0 is unused and anything past the table is a
@@ -268,6 +285,13 @@ static void print_exception_name(pyib_render *r, int32_t code) {
         name = pyib_exc_class_names[code];
     }
     render_text(r, name);
+}
+
+/* `type(e).__name__` for an exception class code, as a str id. */
+double pyib_exc_class_name_value(int32_t code) {
+    const char *name = "BaseException";
+    if (code > 0 && code < pyib_exc_class_count) name = pyib_exc_class_names[code];
+    return pyib_str_new(name, (int32_t)strlen(name));
 }
 
 /* str() shows the message CPython would -- nothing for no arguments, the single
@@ -570,7 +594,7 @@ double pyib_object_text_of(double object, int32_t repr) {
     if (pyib_object_text != NULL) {
         return pyib_object_text(object, repr);
     }
-    return pyib_str_new("<object>", 8);
+    return pyib_object_default_repr(object);
 }
 
 static void render_value_inner(pyib_render *r, double value, int32_t tag, int32_t repr) {
@@ -583,7 +607,8 @@ static void render_value_inner(pyib_render *r, double value, int32_t tag, int32_
             double text = pyib_object_text(value, repr);
             if (!pyib_exception_pending()) print_string_id(r, text, 0);
         } else {
-            render_text(r, "<object>");
+            double text = pyib_object_default_repr(value);
+            render_bytes(r, pyib_str_buffer(text), pyib_str_length(text));
         }
         return;
 
@@ -658,6 +683,19 @@ static void render_value_inner(pyib_render *r, double value, int32_t tag, int32_
         print_sequence(r, value, true);
         return;
 
+    /* `slice(1, 3, None)`: start, stop and step, each as its repr. */
+    case PYIB_TAG_SLICE: {
+        render_text(r, "slice(");
+        for (int32_t part = 0; part < 3; part++) {
+            int32_t row = pyib_list_index(value);
+            if (part > 0) render_text(r, ", ");
+            print_element(r, pyib_list_value_ptrs[row][part], pyib_list_tag_ptrs[row][part]);
+            if (pyib_exception_pending()) return;
+        }
+        render_text(r, ")");
+        return;
+    }
+
     case PYIB_TAG_DICT:
         print_dict(r, value);
         return;
@@ -717,17 +755,10 @@ static void render_value_inner(pyib_render *r, double value, int32_t tag, int32_
         return;
 
     case PYIB_TAG_CLASS: {
-        const char *name = pyib_builtin_type_name(value);
-        if (name) {
-            render_text(r, "<class '");
-            render_text(r, name);
-            render_text(r, "'>");
-            return;
-        }
-        /* User-class rendering remains on the existing path below. */
-        char buffer[PYIB_NUMBER_BUFFER];
-        pyib_format_number(buffer, value);
-        render_text(r, buffer);
+        char buffer[256];
+        render_text(r, "<class '");
+        render_text(r, pyib_class_display_name(value, buffer, sizeof buffer));
+        render_text(r, "'>");
         return;
     }
     /* Generators, files: no rendering of their own,
@@ -789,6 +820,9 @@ typedef struct {
 
 static void repr_write(const char *data, int32_t len, void *ctx) {
     repr_buffer *buffer = (repr_buffer *)ctx;
+    /* Nothing to copy -- and with no buffer yet, `memcpy` from NULL + 0 is
+     * undefined even for zero bytes. */
+    if (len <= 0) return;
     if (buffer->len + len > buffer->cap) {
         int32_t cap = buffer->cap == 0 ? 64 : buffer->cap * 2;
         while (cap < buffer->len + len) {
@@ -838,10 +872,13 @@ double pyib_repr_of(double value, int32_t tag) {
     return id;
 }
 
-double pyib_printed_str_of(double value, int32_t tag) {
+/* `str(v)` as `print(v)` renders it: what bytes, arrays and complex values
+ * show for str(), where it differs from repr() or has no text of its own. */
+double pyib_print_text_of(double value, int32_t tag) {
     repr_buffer buffer = {NULL, 0, 0};
     pyib_render render = {repr_write, &buffer, NULL};
     render_value(&render, value, tag, 0);
+    if (pyib_exception_pending()) { free(buffer.data); return 0; }
     static const char empty = '\0';
     double id = pyib_str_new(buffer.len > 0 ? buffer.data : &empty, buffer.len);
     free(buffer.data);
