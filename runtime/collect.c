@@ -203,6 +203,16 @@ void pyib_gc_register_generators(double ***values, int32_t ***tags, int32_t **ki
     pyib_gc_gen_free_head = free_head;
 }
 
+/* A generator's kind -- which generator function it runs -- or -1 for an id
+ * that names no live generator (or a program with none). protocol.c names it
+ * in a repr. */
+int32_t pyib_gen_kind_of(double id) {
+    if (pyib_gc_gen_kinds == NULL || pyib_gc_gen_next_id == NULL || *pyib_gc_gen_kinds == NULL) return -1;
+    int32_t index = (int32_t)pyib_id_index_of(id);
+    if (index < 0 || index >= *pyib_gc_gen_next_id) return -1;
+    return (*pyib_gc_gen_kinds)[index];
+}
+
 /* Native libraries can retain Python values beyond a compiled frame. Slots
  * are reused on release, so churn costs space proportional to live callbacks. */
 typedef struct { double value; int32_t tag, next; bool live; } PyibPinnedRoot;

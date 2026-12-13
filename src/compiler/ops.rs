@@ -2181,6 +2181,7 @@ fn emit_binary_op_settled<'ctx>(
         let out = emit_checked_scalar_arithmetic(state, Some(&mut *unit), lhs.runtime, rhs.runtime, symbol)?;
         return push_value(state, unit, out);
     }
+    let numbers = |state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>| -> Result<RuntimeValue<'ctx>, String> {
     let out = match symbol {
 
         "/" | "/=" => state
@@ -2230,7 +2231,28 @@ fn emit_binary_op_settled<'ctx>(
     // is an int when both are and a float as soon as one is not. Decided here
     // rather than assumed, which is what a single number tag let it be.
     let tag = emit_numeric_result_tag(state, symbol, lhs.runtime, rhs.runtime)?;
-    push_value(state, unit, RuntimeValue::new(out, tag))
+    Ok(RuntimeValue::new(out, tag))
+    };
+    // The arms above take numbers only. A settled operand of another kind --
+    // `[1] / 2`, `None % 3` -- is CPython's TypeError from the protocol, and
+    // an unsettled one is checked at run time. These arms used to divide or
+    // mask any two payloads.
+    const NUMBERS: [u64; 4] = [TAG_INT, TAG_FLOAT, TAG_BOOL, TAG_BIGINT];
+    let settled = |info: StackValueInfo<'ctx>| info.known_tag.or_else(|| info.runtime.tag().get_zero_extended_constant());
+    let (lhs_tag, rhs_tag) = (settled(lhs), settled(rhs));
+    let out = if lhs_tag.is_some_and(|tag| NUMBERS.contains(&tag)) && rhs_tag.is_some_and(|tag| NUMBERS.contains(&tag)) {
+        numbers(state, unit)?
+    } else if [lhs_tag, rhs_tag].iter().any(|tag| tag.is_some_and(|tag| !NUMBERS.contains(&tag))) {
+        emit_protocol_binary_fallback(state, unit, lhs.runtime, rhs.runtime, symbol)?
+    } else {
+        let lhs_number = emit_tag_in(state, lhs.runtime.tag(), &NUMBERS)?;
+        let rhs_number = emit_tag_in(state, rhs.runtime.tag(), &NUMBERS)?;
+        let both = state.builder.build_and(lhs_number, rhs_number, "binary_numbers").map_err(builder_error)?;
+        emit_branch_value(state, unit, both, numbers, |state, unit| {
+            emit_protocol_binary_fallback(state, unit, lhs.runtime, rhs.runtime, symbol)
+        })?
+    };
+    push_value(state, unit, out)
 }
 
 /// Compare operands with the numeric fact supplied by the caller.
@@ -2683,60 +2705,35 @@ pub(crate) fn emit_contains_dynamic<'ctx>(
 
     state.builder.position_at_end(non_set_bb);
 
-    if state.uses_dict && state.uses_list {
-        let dict_bb = state.context.append_basic_block(function, "contains_dict");
-        let seq_bb = state.context.append_basic_block(function, "contains_seq");
-        let after_bb = state.context.append_basic_block(function, "contains_after");
-        let is_dict = state
-            .builder
-            .build_int_compare(
-                inkwell::IntPredicate::EQ,
-                container.tag(),
-                tag_const(state, TAG_DICT),
-                "contains_is_dict",
-            )
+    // A dict probes its keys, a list, tuple or bytes scans its row, and every
+    // other kind is the protocol's: each table is read only on its own tag.
+    let rest = |state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>| -> Result<RuntimeValue<'ctx>, String> {
+        let bit = if state.uses_list {
+            emit_sequence_or_protocol_contains(state, unit, container, needle)?
+        } else {
+            emit_protocol_contains(state, unit, container, needle)?
+        };
+        let payload = state.builder.build_unsigned_int_to_float(bit, state.f64_type, "contains_rest_bit")
             .map_err(builder_error)?;
-        state
-            .builder
-            .build_conditional_branch(is_dict, dict_bb, seq_bb)
-            .map_err(builder_error)?;
-
-        state.builder.position_at_end(dict_bb);
-        let dict_bit = emit_dict_contains(state, unit, container, needle)?;
-        store_bit(state, dict_bit)?;
-        state
-            .builder
-            .build_unconditional_branch(after_bb)
-            .map_err(builder_error)?;
-
-        state.builder.position_at_end(seq_bb);
-        let seq_bit = emit_sequence_or_protocol_contains(state, unit, container, needle)?;
-        store_bit(state, seq_bit)?;
-        state
-            .builder
-            .build_unconditional_branch(after_bb)
-            .map_err(builder_error)?;
-
-        state.builder.position_at_end(after_bb);
-    } else if state.uses_dict {
-        let dict_bit = emit_dict_contains(state, unit, container, needle)?;
-        store_bit(state, dict_bit)?;
-    } else if state.uses_list {
-        let seq_bit = emit_sequence_or_protocol_contains(state, unit, container, needle)?;
-        store_bit(state, seq_bit)?;
+        Ok(RuntimeValue::new(payload, tag_const(state, TAG_BOOL)))
+    };
+    let found = if state.uses_dict {
+        let is_dict = emit_tag_in(state, container.tag(), &[TAG_DICT])?;
+        emit_branch_value(state, unit, is_dict,
+            |state, unit| {
+                let bit = emit_dict_contains(state, unit, container, needle)?;
+                let payload = state.builder.build_unsigned_int_to_float(bit, state.f64_type, "contains_dict_bit")
+                    .map_err(builder_error)?;
+                Ok(RuntimeValue::new(payload, tag_const(state, TAG_BOOL)))
+            },
+            rest)?
     } else {
-        // Neither table exists, so the string branch above is the only one a
-        // real container can take. Trap rather than read a dummy table.
-        state
-            .builder
-            .build_call(
-                state.exit_fn,
-                &[state.i32_type.const_int(1, false).into()],
-                "contains_not_a_container",
-            )
-            .map_err(builder_error)?;
-        state.builder.build_unreachable().map_err(builder_error)?;
-    }
+        rest(state, unit)?
+    };
+    let found_bit = state.builder
+        .build_float_compare(FloatPredicate::ONE, found.payload(), state.f64_type.const_zero(), "contains_found")
+        .map_err(builder_error)?;
+    store_bit(state, found_bit)?;
 
     if !block_has_terminator(state) {
         state

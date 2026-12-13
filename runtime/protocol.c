@@ -81,7 +81,15 @@ const char *pyib_type_name(double value, int32_t tag) {
     case PYIB_TAG_ARRAY: return pyib_array_is_scalar(value) ? numpy_scalar_name(value) : "numpy.ndarray";
     case PYIB_TAG_GENERATOR: return "generator";
     case PYIB_TAG_FUNCTION: case PYIB_TAG_CLOSURE: return "function";
-    case PYIB_TAG_CLASS: return "type";
+    case PYIB_TAG_CLASS: case PYIB_TAG_EXC_CLASS: return "type";
+    case PYIB_TAG_SLICE: return "slice";
+    case PYIB_TAG_FILE: case PYIB_TAG_WFILE: return "_io.TextIOWrapper";
+    case PYIB_TAG_PATTERN: return "re.Pattern";
+    case PYIB_TAG_MATCH: return "re.Match";
+    case PYIB_TAG_EXCEPTION: {
+        int32_t code = pyib_exc_codes[pyib_exc_index(value)];
+        return code > 0 && code < pyib_exc_class_count ? pyib_exc_class_names[code] : "BaseException";
+    }
     case PYIB_TAG_COMPLEX: return "complex";
     case PYIB_TAG_OBJECT: {
         int32_t index = object_class(value);
@@ -144,6 +152,77 @@ double pyib_object_default_repr(double value) {
         snprintf(text, sizeof text, "<object object at 0x%llx>", address);
     }
     return pyib_str_new(text, (int32_t)strlen(text));
+}
+
+/* ------------------------------------------------------- callable names */
+
+/* The qualified names of functions (by the compile-time index a function or
+ * closure value carries), of generator functions (by the generator `kind`),
+ * and of user exception classes (by class code), registered at start-up like
+ * the class names above. A value of these kinds has no text of its own, and
+ * without the names `repr` had nothing to print but the payload as a number. */
+typedef struct { const char **names; int32_t capacity; } name_table;
+static name_table callable_tables[3];
+
+void pyib_register_callable_name(int32_t table, int32_t index, const char *qualname) {
+    if (table < 0 || table > 2 || index < 0) return;
+    name_table *names = &callable_tables[table];
+    if (index >= names->capacity) {
+        int32_t capacity = names->capacity ? names->capacity : 16;
+        while (capacity <= index) capacity *= 2;
+        const char **grown = realloc(names->names, (size_t)capacity * sizeof *grown);
+        if (!grown) { fprintf(stderr, "pyib: out of memory registering names\n"); exit(1); }
+        for (int32_t i = names->capacity; i < capacity; i++) grown[i] = NULL;
+        names->names = grown;
+        names->capacity = capacity;
+    }
+    names->names[index] = qualname;
+}
+
+static const char *callable_name(int32_t table, int32_t index) {
+    const name_table *names = &callable_tables[table];
+    return index >= 0 && index < names->capacity ? names->names[index] : NULL;
+}
+
+int32_t pyib_gen_kind_of(double id);
+
+/* What `<class '...'>` names for an exception class code: a builtin by its
+ * name, a user class by its module and qualified name. */
+static const char *exception_class_display(int32_t code) {
+    const char *user = callable_name(2, code);
+    if (user) return user;
+    return code > 0 && code < pyib_exc_class_count ? pyib_exc_class_names[code] : "BaseException";
+}
+
+/* The text of a value with no rendering of its own, as CPython's repr spells
+ * it: `<function f at 0x...>`, `<generator object g at 0x...>`,
+ * `<class 'KeyError'>`, and `<T object at 0x...>` for the rest. The address
+ * is made from the payload, unique while the value lives. Writes into `out`. */
+const char *pyib_opaque_repr(double value, int32_t tag, char *out, size_t size) {
+    unsigned long long address = 0x7f0000000000ULL + (unsigned long long)fabs(value) * 16ULL;
+    switch (tag) {
+    case PYIB_TAG_EXC_CLASS:
+        snprintf(out, size, "<class '%s'>", exception_class_display((int32_t)value));
+        return out;
+    case PYIB_TAG_FUNCTION: case PYIB_TAG_CLOSURE: {
+        int32_t index = (int32_t)value;
+        if (tag == PYIB_TAG_CLOSURE) {
+            int32_t row = pyib_list_index(value);
+            index = pyib_list_lengths[row] > 0 ? (int32_t)pyib_list_value_ptrs[row][0] : -1;
+        }
+        const char *name = callable_name(0, index);
+        snprintf(out, size, "<function %s at 0x%llx>", name ? name : "<unknown>", address);
+        return out;
+    }
+    case PYIB_TAG_GENERATOR: {
+        const char *name = callable_name(1, pyib_gen_kind_of(value));
+        snprintf(out, size, "<generator object %s at 0x%llx>", name ? name : "<unknown>", address);
+        return out;
+    }
+    default:
+        snprintf(out, size, "<%s object at 0x%llx>", pyib_type_name(value, tag), address);
+        return out;
+    }
 }
 
 /* ---------------------------------------------------------------- errors */
@@ -213,8 +292,14 @@ double pyib_value_iter_list(double value, int32_t tag, int32_t *status, double *
     case PYIB_TAG_TUPLE: case PYIB_TAG_BYTES: case PYIB_TAG_SET:
     case PYIB_TAG_RANGE: case PYIB_TAG_DICT: case PYIB_TAG_STRING: case PYIB_TAG_ENUM:
         return pyib_iterable_to_list(value, tag);
-    case PYIB_TAG_CLASS:
-        return pyib_iterable_to_list(value, tag);
+    /* An enum class iterates its members; any other class is CPython's
+     * TypeError, where pyib_iterable_to_list would trap. */
+    case PYIB_TAG_CLASS: {
+        double members = pyib_enum_class_members(value);
+        if (members >= 0) return members;
+        fail_type(status, message, "'%s' object is not iterable", value, tag);
+        return pyib_list_new();
+    }
     case PYIB_TAG_ARRAY:
         if (pyib_array_ndim(value) == 0) {
             fail(status, message, -2, "iteration over a 0-d array");
@@ -235,6 +320,119 @@ double pyib_value_iter_copy(double value, int32_t tag, int32_t *status, double *
         return pyib_iterable_to_list(value, tag);
     }
     return pyib_value_iter_list(value, tag, status, message);
+}
+
+/* `for x in v` when v's kind is unknown at compile time: the value the
+ * counted loop walks, its tag (`*out_tag`), and the bounds the loop counts
+ * between. The kinds the loop walks natively stay where they lie -- a list,
+ * tuple or bytes by index, a str by character, a dict by key (its size-change
+ * check needs the dict itself), a range between its own bounds; every other
+ * iterable becomes the list `pyib_value_iter_list` makes, and what is not
+ * iterable is its TypeError. One call per loop, so the loop's per-element
+ * dispatch (`pyib_value_iter_item`) only ever sees those six tags. */
+double pyib_value_iter_begin(double value, int32_t tag, double *start, double *end, double *step,
+                             int32_t *out_tag, int32_t *status, double *message) {
+    *status = 0;
+    *start = 0;
+    *step = 1;
+    *out_tag = tag;
+    switch (tag) {
+    case PYIB_TAG_LIST: case PYIB_TAG_TUPLE: case PYIB_TAG_BYTES:
+        *end = (double)pyib_list_lengths[pyib_list_index(value)];
+        return value;
+    case PYIB_TAG_DICT:
+        *end = (double)pyib_dict_lengths[pyib_dict_index(value)];
+        return value;
+    case PYIB_TAG_STRING:
+        *end = (double)pyib_str_char_count(value);
+        return value;
+    case PYIB_TAG_RANGE: {
+        int32_t id = pyib_range_index(value);
+        *start = pyib_range_starts[id];
+        *end = pyib_range_ends[id];
+        *step = pyib_range_steps[id];
+        return value;
+    }
+    default: {
+        double list = pyib_value_iter_list(value, tag, status, message);
+        *out_tag = PYIB_TAG_LIST;
+        *end = *status == 0 ? (double)pyib_list_lengths[pyib_list_index(list)] : 0;
+        return list;
+    }
+    }
+}
+
+/* The element at the counted loop's position `at`, for an iterable
+ * `pyib_value_iter_begin` handed back: a str's character, a dict's key, a
+ * sequence's element, and for a range the position itself, which is already
+ * the number. Any other tag never left `iter_begin`, and is the TypeError it
+ * would have raised rather than a read of the wrong table. */
+double pyib_value_iter_item(double value, int32_t tag, double at, int32_t *out_tag, int32_t *status,
+                            double *message) {
+    *status = 0;
+    int32_t index = (int32_t)at;
+    switch (tag) {
+    case PYIB_TAG_LIST: case PYIB_TAG_TUPLE: case PYIB_TAG_BYTES: {
+        int32_t row = pyib_list_index(value);
+        *out_tag = pyib_list_tag_ptrs[row][index];
+        return pyib_list_value_ptrs[row][index];
+    }
+    case PYIB_TAG_STRING:
+        *out_tag = PYIB_TAG_STRING;
+        return pyib_str_char_at(value, index);
+    case PYIB_TAG_DICT: {
+        int32_t row = pyib_dict_index(value);
+        *out_tag = pyib_dict_key_tags[row][index];
+        return pyib_dict_key_values[row][index];
+    }
+    case PYIB_TAG_RANGE:
+        *out_tag = PYIB_TAG_INT;
+        return at;
+    default:
+        *out_tag = PYIB_TAG_NONE;
+        fail_type(status, message, "'%s' object is not iterable", value, tag);
+        return 0;
+    }
+}
+
+/* ------------------------------------------------------ exception matching */
+
+/* Whether the exception instance `exc` is caught by `except cls:`, for a
+ * `cls` of any kind. A class matches along the exception's parent chain; a
+ * tuple matches when any element does, and every element must be a class
+ * (CPython checks them all before matching, so `(KeyError, 42)` is the
+ * TypeError even for a KeyError); anything else -- `except 42`, a list, a
+ * class that is not an exception -- is CPython's TypeError, raised in place of
+ * the exception being handled. */
+double pyib_value_exc_match(double exc, double cls, int32_t cls_tag, int32_t *status, double *message) {
+    *status = 0;
+    static const char *const not_class = "catching classes that do not inherit from BaseException is not allowed";
+    int32_t code = pyib_exc_codes[pyib_exc_index(exc)];
+    if (cls_tag == PYIB_TAG_EXC_CLASS) {
+        for (int32_t at = code; at > 0 && at < pyib_exc_class_count; at = pyib_exc_parents[at]) {
+            if (at == (int32_t)cls) return 1;
+        }
+        return 0;
+    }
+    if (cls_tag == PYIB_TAG_TUPLE) {
+        int32_t row = pyib_list_index(cls);
+        int32_t length = pyib_list_lengths[row];
+        for (int32_t i = 0; i < length; i++) {
+            if (pyib_list_tag_ptrs[row][i] != PYIB_TAG_EXC_CLASS) {
+                fail(status, message, -2, not_class);
+                return 0;
+            }
+        }
+        for (int32_t i = 0; i < length; i++) {
+            int32_t want = (int32_t)pyib_list_value_ptrs[row][i];
+            for (int32_t at = code; at > 0 && at < pyib_exc_class_count; at = pyib_exc_parents[at]) {
+                if (at == want) return 1;
+            }
+        }
+        return 0;
+    }
+    fail(status, message, -2, not_class);
+    return 0;
 }
 
 /* ------------------------------------------------------------------- sum */
@@ -543,6 +741,48 @@ double pyib_value_contains_check(double container, int32_t tag, double needle, i
     }
 }
 
+/* ---------------------------------------------------------------- unary */
+
+/* `-v` (op 0) and `~v` (op 1) on a value whose kind the compiler could not
+ * settle: an int (inline or BigInt) or a bool negates or inverts as an int, a
+ * float, complex or ndarray negates, and everything else is CPython's
+ * TypeError. The emitted fallback used to negate any payload as a number. */
+double pyib_value_unary(double value, int32_t tag, int32_t op, int32_t *out_tag, int32_t *status,
+                        double *message) {
+    *status = 0;
+    switch (tag) {
+    case PYIB_TAG_INT: case PYIB_TAG_BOOL: case PYIB_TAG_BIGINT: {
+        double negated = pyib_int_binary(0.0, PYIB_TAG_INT, value, tag, 1, out_tag);
+        if (op == 0) return negated;
+        int32_t negated_tag = *out_tag;
+        double inverted = pyib_int_binary(negated, negated_tag, 1.0, PYIB_TAG_INT, 1, out_tag);
+        if (negated_tag == PYIB_TAG_BIGINT) pyib_bigint_release(negated);
+        return inverted;
+    }
+    case PYIB_TAG_FLOAT:
+        if (op == 0) { *out_tag = PYIB_TAG_FLOAT; return -value; }
+        break;
+    case PYIB_TAG_COMPLEX:
+        if (op == 0) { *out_tag = PYIB_TAG_COMPLEX; return pyib_complex_neg(value); }
+        break;
+    case PYIB_TAG_ARRAY:
+        if (op == 0) { *out_tag = PYIB_TAG_ARRAY; return pyib_array_unary(value, 0); }
+        break;
+    case PYIB_TAG_DICT:
+        if (op == 0) {
+            double negated = pyib_counter_negate(value, tag);
+            if (negated >= 0) { *out_tag = PYIB_TAG_DICT; return negated; }
+        }
+        break;
+    default:
+        break;
+    }
+    *out_tag = PYIB_TAG_NONE;
+    fail_type(status, message, op == 0 ? "bad operand type for unary -: '%s'" : "bad operand type for unary ~: '%s'",
+              value, tag);
+    return 0;
+}
+
 /* ------------------------------------------------------- bytes arithmetic */
 
 static const char *const operator_symbols[] = {
@@ -594,6 +834,31 @@ double pyib_value_binary_fallback(double lhs, int32_t lhs_tag, double rhs, int32
             }
             *out_tag = PYIB_TAG_OBJECT;
             return lhs;
+        }
+    }
+    /* Complex arithmetic on a value the compiler could not settle: the
+     * emitted complex ops need both kinds known, so an untyped `z + z` or
+     * `z * 2` arrives here. An int, bool or float operand joins as a real. */
+    if ((lhs_tag == PYIB_TAG_COMPLEX || rhs_tag == PYIB_TAG_COMPLEX) && op >= 0 && op <= 3) {
+        double re[2] = {0, 0}, im[2] = {0, 0};
+        int real_parts = 1;
+        for (int side = 0; side < 2; side++) {
+            double value = side ? rhs : lhs;
+            int32_t tag = side ? rhs_tag : lhs_tag;
+            if (tag == PYIB_TAG_COMPLEX) { re[side] = pyib_complex_real(value); im[side] = pyib_complex_imag(value); }
+            else if (tag == PYIB_TAG_INT || tag == PYIB_TAG_BOOL || tag == PYIB_TAG_FLOAT) { re[side] = value; im[side] = 0; }
+            else real_parts = 0;
+        }
+        double divisor = re[1] * re[1] + im[1] * im[1];
+        if (real_parts && !(op == 3 && divisor == 0)) {
+            *out_tag = PYIB_TAG_COMPLEX;
+            switch (op) {
+            case 0: return pyib_complex_new(re[0] + re[1], im[0] + im[1]);
+            case 1: return pyib_complex_new(re[0] - re[1], im[0] - im[1]);
+            case 2: return pyib_complex_new(re[0] * re[1] - im[0] * im[1], re[0] * im[1] + im[0] * re[1]);
+            default: return pyib_complex_new((re[0] * re[1] + im[0] * im[1]) / divisor,
+                                             (im[0] * re[1] - re[0] * im[1]) / divisor);
+            }
         }
     }
     /* A list subclass instance concatenates and repeats as its base list, and

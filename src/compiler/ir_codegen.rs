@@ -6856,12 +6856,8 @@ fn emit_inst<'ctx>(
                     let negate = *op == ir::UnOp::Neg;
                     if !negate { refuse_bigint(state, operand, "bitwise inversion")?; }
                     let fallback = |state: &mut CompilerState<'ctx>, scratch: &mut UnitState<'ctx>| {
-                            let scalar = |state: &mut CompilerState<'ctx>, _: &mut UnitState<'ctx>| {
-                                if negate { return emit_scalar_neg(state, operand); }
-                                let negated = state.builder.build_float_neg(operand.payload(), "ir_invert_neg").map_err(builder_error)?;
-                                let result = state.builder.build_float_sub(negated, state.f64_type.const_float(1.0), "ir_invert")
-                                    .map_err(builder_error)?;
-                                Ok(RuntimeValue::new(result, tag_const(state, TAG_INT)))
+                            let scalar = |state: &mut CompilerState<'ctx>, scratch: &mut UnitState<'ctx>| {
+                                emit_unary_number(state, scratch, operand, negate)
                             };
                             if !arrays { return scalar(state, scratch); }
                             // An untyped operand in a program with arrays may be
@@ -6955,24 +6951,8 @@ fn emit_inst<'ctx>(
                     );
                     return Ok(());
                 }
-                // `~n` on a number is `-n - 1`, exactly representable in the
-                // same double.
-                let negated = state
-                    .builder
-                    .build_float_neg(operand.payload(), "ir_invert_neg")
-                    .map_err(builder_error)?;
-                let result = state
-                    .builder
-                    .build_float_sub(
-                        negated,
-                        state.f64_type.const_float(1.0),
-                        "ir_invert",
-                    )
-                    .map_err(builder_error)?;
-                values.insert(
-                    *dst,
-                    RuntimeValue::new(result, tag_const(state, TAG_INT)),
-                );
+                let result = emit_unary_number(state, scratch, operand, false)?;
+                values.insert(*dst, result);
                 return Ok(());
             }
             let result = match op {
@@ -6980,7 +6960,7 @@ fn emit_inst<'ctx>(
                 // operand shape it can see.
                 ir::UnOp::Invert => unreachable!("invert handled above"),
                 // `-x` keeps its operand's type, so `-1` stays an int.
-                ir::UnOp::Neg => emit_scalar_neg(state, operand)?,
+                ir::UnOp::Neg => emit_unary_number(state, scratch, operand, true)?,
                 ir::UnOp::Not => {
                     // Through the emitter's truthiness, so `not x` and `if x:`
                     // cannot disagree about what is falsy.
@@ -7442,17 +7422,17 @@ fn emit_inst<'ctx>(
                     |state, unit| emit_drain_generator(state, unit, original),
                     |_, _| Ok(original))?;
             }
-            // An unsettled iterable that is an ndarray at run time -- a
-            // parameter called with an array -- walks its leading axis. The
-            // counted loop below sizes and indexes by tag, and had no array
-            // arm: it read the array id as a list id. So the array becomes the
-            // list of its NumPy scalars or rows first, once per loop.
-            //
-            // More generally: any iterable whose kind has no counted-loop arm
-            // -- untyped, or settled as something that is not iterable (None,
-            // a number, an instance) -- becomes the protocol's list, which is
-            // the value itself for a list and CPython's TypeError for what
-            // cannot be iterated.
+            // The counted loop below walks six kinds natively: a list, tuple
+            // or bytes by index, a str by character, a dict by key, a range
+            // between its bounds. A kind settled as one of them keeps it, with
+            // the tag made a constant so the per-element read specialises. A
+            // kind settled as anything else -- an ndarray walks its leading
+            // axis, a set or generator its elements, None or a number is not
+            // iterable -- becomes the protocol's list or its TypeError. And an
+            // iterable whose kind is only known at run time goes through
+            // `pyib_value_iter_begin` below, which does both in one call and
+            // hands back the bounds: the loop never guesses a kind, so an
+            // array or a function can no longer be read as a list row.
             const COUNTED: [u64; 6] = [TAG_LIST, TAG_TUPLE, TAG_STRING, TAG_DICT, TAG_RANGE, TAG_BYTES];
             let settled = value
                 .tag()
@@ -7462,25 +7442,11 @@ fn emit_inst<'ctx>(
                 || tags.tag(*iterable) == ir::tags::Tag::Range
                 || ranges.contains_key(iterable)
                 || enumerate_sources.contains_key(iterable);
-            if !counted && settled.is_some() {
+            if let (true, Some(tag)) = (counted, settled) {
+                value = RuntimeValue::new(value.payload(), tag_const(state, tag));
+            } else if !counted && settled.is_some() {
                 let list = emit_protocol_call(state, scratch, "pyib_value_iter_list", value)?;
                 value = RuntimeValue::new(list, tag_const(state, TAG_LIST));
-            } else if !counted {
-                // Untyped: a kind the counted loop walks natively stays
-                // itself -- a dict keeps its size-change check -- and every
-                // other kind becomes the protocol's list.
-                let native = emit_tag_in(state, value.tag(), &COUNTED)?;
-                let original = value;
-                value = emit_branch_value(
-                    state,
-                    scratch,
-                    native,
-                    |_, _| Ok(original),
-                    |state, unit| {
-                        let list = emit_protocol_call(state, unit, "pyib_value_iter_list", original)?;
-                        Ok(RuntimeValue::new(list, tag_const(state, TAG_LIST)))
-                    },
-                )?;
             }
             // A loop in a generator keeps its place in the frame. An alloca is
             // fresh on every resume, so a loop spanning a `yield` would start
@@ -7512,7 +7478,20 @@ fn emit_inst<'ctx>(
                 None if tags.tag(*iterable) == ir::tags::Tag::Range => {
                     emit_range_bounds(state, value)?
                 }
-                None => emit_untyped_iter_bounds(state, scratch, value)?,
+                None if value.tag().get_zero_extended_constant() == Some(TAG_RANGE) => {
+                    emit_range_bounds(state, value)?
+                }
+                // Settled (and so a constant tag by now): counted from zero
+                // to its length.
+                None if value.tag().get_zero_extended_constant().is_some() => {
+                    let end = emit_runtime_iter_end(state, scratch, value)?;
+                    (state.f64_type.const_float(0.0), end, state.f64_type.const_float(1.0))
+                }
+                None => {
+                    let (walked, bounds) = emit_protocol_iter_begin(state, scratch, value)?;
+                    value = walked;
+                    bounds
+                }
             };
             // An index-loop `zip(xs, ys)` iterates to the *shorter* source,
             // which is what `pyib_zip2` would have built. The first source
@@ -8625,12 +8604,24 @@ fn emit_inst<'ctx>(
                     if sorted_key.is_some() => "pyib_value_iter_copy",
                 _ => "pyib_value_iter_list",
             };
+            // Which arguments are walked: `map`'s after the function, every
+            // one of `zip`'s, and otherwise only the first -- `sum`'s start
+            // and `enumerate`'s are numbers, not iterables.
+            let walked_position = |position: usize| match builtin {
+                ir::Builtin::Map => position >= 1,
+                ir::Builtin::Zip => true,
+                _ => position == 0,
+            };
             let bound = match walks {
                 false => bound,
                 true => args
                     .iter()
                     .zip(bound.into_iter())
-                    .map(|(arg_id, arg)| {
+                    .enumerate()
+                    .map(|(position, (arg_id, arg))| {
+                        if !walked_position(position) {
+                            return Ok(arg);
+                        }
                         // Only *unsettled* converts: `Top`/`Bottom` mean the
                         // lattice has no answer, and the value could be any
                         // iterable. An abstract `Number` also has no known
@@ -8768,7 +8759,20 @@ fn emit_inst<'ctx>(
                                     ..arg
                                 })
                             }
-                            (_, false) => Ok(arg),
+                            // A list or tuple is walked where it lies.
+                            (Some(TAG_LIST | TAG_TUPLE), false) => Ok(arg),
+                            // Settled as any other kind -- a function, a
+                            // class, an exception, a path, a complex: the
+                            // protocol's list, or its TypeError. Passing it
+                            // through read its payload as a list row.
+                            (_, false) => {
+                                let list = emit_protocol_call(state, scratch, materialiser, arg.runtime)?;
+                                Ok(StackValueInfo {
+                                    runtime: RuntimeValue::new(list, tag_const(state, TAG_LIST)),
+                                    known_tag: Some(TAG_LIST),
+                                    ..arg
+                                })
+                            }
                         }
                     })
                     .collect::<Result<Vec<_>, String>>()?,
@@ -10429,43 +10433,6 @@ fn emit_range_bounds<'ctx>(
     ))
 }
 
-/// The bounds of an iterable whose tag is only known at runtime: a range's own
-/// start, end and step out of its table row, and for everything else 0, the
-/// length `emit_runtime_iter_end` works out, and 1.
-///
-/// The start and step used to be 0 and 1 whatever the value was, so a range
-/// reaching a loop untyped -- a parameter some caller passes an unknown value
-/// to, a list element -- counted from 0 by 1 up to its stop: `range(5, 8)`
-/// summed to 28 rather than 18. A branch rather than a select, because reading
-/// the range table with a list's or a string's id reads a row that is not one.
-fn emit_untyped_iter_bounds<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    unit: &mut UnitState<'ctx>,
-    value: RuntimeValue<'ctx>,
-) -> Result<(FloatValue<'ctx>, FloatValue<'ctx>, FloatValue<'ctx>), String> {
-    let end = emit_runtime_iter_end(state, unit, value)?;
-    let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
-        .ok_or("no function while starting a loop")?;
-    let range_bb = state.context.append_basic_block(function, "untyped_iter_range");
-    let other_bb = state.context.append_basic_block(function, "untyped_iter_other");
-    let after_bb = state.context.append_basic_block(function, "untyped_iter_bounds");
-    let is_range = state.builder.build_int_compare(inkwell::IntPredicate::EQ, value.tag(),
-        tag_const(state, TAG_RANGE), "untyped_iter_is_range").map_err(builder_error)?;
-    state.builder.build_conditional_branch(is_range, range_bb, other_bb).map_err(builder_error)?;
-    state.builder.position_at_end(range_bb);
-    let (range_start, _, range_step) = emit_range_bounds(state, value)?;
-    let range_end = state.builder.get_insert_block().ok_or("no block after range bounds")?;
-    state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
-    state.builder.position_at_end(other_bb);
-    state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
-    state.builder.position_at_end(after_bb);
-    let start = state.builder.build_phi(state.f64_type, "untyped_iter_start").map_err(builder_error)?;
-    start.add_incoming(&[(&range_start, range_end), (&state.f64_type.const_float(0.0), other_bb)]);
-    let step = state.builder.build_phi(state.f64_type, "untyped_iter_step").map_err(builder_error)?;
-    step.add_incoming(&[(&range_step, range_end), (&state.f64_type.const_float(1.0), other_bb)]);
-    Ok((start.as_basic_value().into_float_value(), end, step.as_basic_value().into_float_value()))
-}
-
 /// Call a complex runtime function taking two packed rows and returning one.
 fn emit_complex_call<'ctx>(
     state: &mut CompilerState<'ctx>,
@@ -10884,6 +10851,43 @@ fn emit_complex_binary<'ctx>(
 
 /// Unimplemented integer consumers must never reinterpret a heap id as a
 /// numeric payload. Keep this runtime guard for values whose tag is unsettled.
+/// `-v` (`negate`) or `~v` on a scalar. An int, bool or float (and a BigInt,
+/// for `-`) stays inline; any other kind -- a complex, None, a container --
+/// goes to `pyib_value_unary` (runtime/protocol.c), which negates what can be
+/// negated and raises CPython's TypeError for the rest. The inline arms alone
+/// negated any payload as a number, so `-x` on an untyped list printed the
+/// list and on a tuple read list row -1.
+fn emit_unary_number<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    scratch: &mut UnitState<'ctx>,
+    operand: RuntimeValue<'ctx>,
+    negate: bool,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let numbers: &[u64] = if negate { &[TAG_INT, TAG_BOOL, TAG_FLOAT, TAG_BIGINT] } else { &[TAG_INT, TAG_BOOL] };
+    let inline = |state: &mut CompilerState<'ctx>, _: &mut UnitState<'ctx>| {
+        if negate {
+            return emit_scalar_neg(state, operand);
+        }
+        // `~n` on an int is `-n - 1`, exactly representable in the same double.
+        let negated = state.builder.build_float_neg(operand.payload(), "ir_invert_neg").map_err(builder_error)?;
+        let result = state
+            .builder
+            .build_float_sub(negated, state.f64_type.const_float(1.0), "ir_invert")
+            .map_err(builder_error)?;
+        Ok(RuntimeValue::new(result, tag_const(state, TAG_INT)))
+    };
+    match operand.tag().get_zero_extended_constant() {
+        Some(tag) if numbers.contains(&tag) => inline(state, scratch),
+        Some(_) => super::protocol::emit_protocol_unary(state, scratch, operand, negate),
+        None => {
+            let fast = emit_tag_in(state, operand.tag(), numbers)?;
+            emit_branch_value(state, scratch, fast, inline, |state, scratch| {
+                super::protocol::emit_protocol_unary(state, scratch, operand, negate)
+            })
+        }
+    }
+}
+
 fn emit_scalar_neg<'ctx>(state: &mut CompilerState<'ctx>, operand: RuntimeValue<'ctx>) -> Result<RuntimeValue<'ctx>, String> {
     let function = state.builder.get_insert_block().and_then(|b| b.get_parent())
         .ok_or_else(|| "missing function for integer negation".to_owned())?;

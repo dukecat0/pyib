@@ -174,8 +174,16 @@ pub(crate) fn emit_list_copy<'ctx>(
 }
 
 
-/// The element an iterator at position `current` produces, dispatched on the
-/// marker's tag -- at compile time when it is known, at runtime otherwise.
+/// The element an iterator at position `current` produces.
+///
+/// A kind settled at compile time (the loop made its tag a constant) reads
+/// inline: a str's character, a dict's key, a range's number -- the position
+/// itself -- and a sequence's element out of the list tables. A kind known
+/// only at run time is whatever `pyib_value_iter_begin` handed the loop, and
+/// keeps an inline arm for the hot shapes -- a list, tuple or bytes by index,
+/// a str by character, a range by its counter -- with every other tag going through
+/// `pyib_value_iter_item`, which answers each of them or raises. There is no
+/// "anything else is a list" arm.
 ///
 /// Kept separate from the push because `SEND` cannot push here: its two edges
 /// leave different values on the stack and the compile-time shadow stacks only
@@ -186,287 +194,85 @@ pub(crate) fn emit_iter_item<'ctx>(
     iter_marker: StackValueInfo<'ctx>,
     current: FloatValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
-    // A string yields one-character strings cut out of its buffer, and its
-    // payload is an id into the *string* table -- so it is dispatched before
-    // the sequence/dict dispatch below, which would read the same id out of the
-    // list or dict tables. A known tag settles it here; otherwise the check has
-    // to be a branch rather than a select, since taking the character means
-    // allocating one.
+    let iterable = iter_marker.runtime;
     let known_tag = iter_marker
         .known_tag
-        .or_else(|| iter_marker.runtime.tag().get_zero_extended_constant());
-    if known_tag == Some(TAG_STRING) {
-        let index = float_to_i32(state, current, "string_iter_index")?;
-        return emit_string_char_at(state, iter_marker.runtime, index);
-    }
-    if known_tag.is_none() {
-        return emit_maybe_string_iter_item(state, unit, iter_marker.runtime, current);
-    }
-    emit_sequence_iter_item(state, unit, iter_marker.runtime, current)
-}
-
-/// The element of an iterable whose tag is only known at runtime: a string if
-/// it turns out to be one, and whatever `emit_sequence_iter_item` makes of it
-/// otherwise.
-fn emit_maybe_string_iter_item<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    unit: &mut UnitState<'ctx>,
-    iter_marker: RuntimeValue<'ctx>,
-    current: FloatValue<'ctx>,
-) -> Result<RuntimeValue<'ctx>, String> {
-    let function = state
-        .builder
-        .get_insert_block()
-        .and_then(|block| block.get_parent())
-        .ok_or_else(|| "missing function while yielding iterator item".to_owned())?;
-    let string_bb = state
-        .context
-        .append_basic_block(function, "iter_yield_string");
-    let other_bb = state
-        .context
-        .append_basic_block(function, "iter_yield_not_string");
-    let joined_bb = state
-        .context
-        .append_basic_block(function, "iter_yield_joined");
-    let value_ptr = entry_alloca(state, state.f64_type, "iter_string_item_value")?;
-    let tag_ptr = entry_alloca(state, state.i32_type, "iter_string_item_tag")?;
-    let is_string = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::EQ,
-            iter_marker.tag(),
-            tag_const(state, TAG_STRING),
-            "iter_marker_is_string",
-        )
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_conditional_branch(is_string, string_bb, other_bb)
-        .map_err(builder_error)?;
-
-    let store_and_join = |state: &mut CompilerState<'ctx>,
-                          item: RuntimeValue<'ctx>|
-     -> Result<(), String> {
-        state
-            .builder
-            .build_store(value_ptr, item.payload())
-            .map_err(builder_error)?;
-        state
-            .builder
-            .build_store(tag_ptr, item.tag())
-            .map_err(builder_error)?;
-        state
-            .builder
-            .build_unconditional_branch(joined_bb)
-            .map_err(builder_error)?;
-        Ok(())
-    };
-
-    state.builder.position_at_end(string_bb);
-    let index = float_to_i32(state, current, "string_iter_index")?;
-    let character = emit_string_char_at(state, iter_marker, index)?;
-    store_and_join(state, character)?;
-
-    state.builder.position_at_end(other_bb);
-    let item = emit_sequence_iter_item(state, unit, iter_marker, current)?;
-    store_and_join(state, item)?;
-
-    state.builder.position_at_end(joined_bb);
-    let value = state
-        .builder
-        .build_load(state.f64_type, value_ptr, "iter_string_item_value_load")
-        .map_err(builder_error)?
-        .into_float_value();
-    let tag = state
-        .builder
-        .build_load(state.i32_type, tag_ptr, "iter_string_item_tag_load")
-        .map_err(builder_error)?
-        .into_int_value();
-    Ok(RuntimeValue::new(value, tag))
-}
-
-/// The element of a range, list, tuple, or dict at position `current`.
-fn emit_sequence_iter_item<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    unit: &mut UnitState<'ctx>,
-    iter_marker: RuntimeValue<'ctx>,
-    current: FloatValue<'ctx>,
-) -> Result<RuntimeValue<'ctx>, String> {
-    if !state.uses_list && !state.uses_dict {
-        // Nothing else can be iterated here, so this is a range counter: an int.
-        return Ok(RuntimeValue::new(current, tag_const(state, TAG_INT)));
-    }
-
-    let current_block = state
-        .builder
-        .get_insert_block()
-        .ok_or_else(|| "missing current block while yielding iterator item".to_owned())?;
-    let function = current_block
-        .get_parent()
-        .ok_or_else(|| "missing function while yielding iterator item".to_owned())?;
-    let range_bb = state
-        .context
-        .append_basic_block(function, "iter_yield_range");
-    let after_bb = state
-        .context
-        .append_basic_block(function, "iter_yield_after");
-    let value_ptr = entry_alloca(state, state.f64_type, "iter_item_value")?;
-    let tag_ptr = entry_alloca(state, state.i32_type, "iter_item_tag")?;
-    // Lists and tuples share the same storage; a dict's keys live in a
-    // separate table entirely, so the wrong one is read at the same index --
-    // hence the explicit tag check rather than falling through. Only ranges
-    // yield the raw counter.
-    let is_range = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::EQ,
-            iter_marker.tag(),
-            tag_const(state, TAG_RANGE),
-            "iter_marker_is_range",
-        )
-        .map_err(builder_error)?;
-
-    if state.uses_dict {
-        let dict_bb = state
-            .context
-            .append_basic_block(function, "iter_yield_dict");
-        if state.uses_list {
-            let list_bb = state
-                .context
-                .append_basic_block(function, "iter_yield_list");
-            let check_dict_bb = state
-                .context
-                .append_basic_block(function, "iter_yield_check_dict");
-            let is_dict = state
-                .builder
-                .build_int_compare(
-                    inkwell::IntPredicate::EQ,
-                    iter_marker.tag(),
-                    tag_const(state, TAG_DICT),
-                    "iter_marker_is_dict",
-                )
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_conditional_branch(is_range, range_bb, check_dict_bb)
-                .map_err(builder_error)?;
-
-            state.builder.position_at_end(check_dict_bb);
-            state
-                .builder
-                .build_conditional_branch(is_dict, dict_bb, list_bb)
-                .map_err(builder_error)?;
-
-            state.builder.position_at_end(list_bb);
-            let index = float_to_i32(state, current, "list_iter_index")?;
-            let item = emit_list_load_index(state, unit, iter_marker, index)?;
-            state
-                .builder
-                .build_store(value_ptr, item.payload())
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_store(tag_ptr, item.tag())
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_unconditional_branch(after_bb)
-                .map_err(builder_error)?;
-        } else {
-            state
-                .builder
-                .build_conditional_branch(is_range, range_bb, dict_bb)
-                .map_err(builder_error)?;
+        .or_else(|| iterable.tag().get_zero_extended_constant());
+    match known_tag {
+        Some(TAG_STRING) => {
+            let index = float_to_i32(state, current, "string_iter_index")?;
+            emit_string_char_at(state, iterable, index)
         }
-
-        state.builder.position_at_end(dict_bb);
-        let index = float_to_i32(state, current, "dict_iter_index")?;
-        // dict table id
-        let dict_id = emit_id_index(state, iter_marker.payload(), "dict_iter_id")?;
-        let key_value = state
-            .builder
-            .build_load(
-                state.f64_type,
-                emit_dict_key_value_ptr(state, unit, dict_id, index)?,
-                "dict_iter_key_value",
+        Some(TAG_RANGE) => Ok(RuntimeValue::new(current, tag_const(state, TAG_INT))),
+        Some(TAG_DICT) => emit_dict_iter_key(state, unit, iterable, current),
+        Some(TAG_LIST | TAG_TUPLE | TAG_BYTES) => {
+            let index = float_to_i32(state, current, "list_iter_index")?;
+            emit_list_load_index(state, unit, iterable, index)
+        }
+        Some(_) => emit_protocol_iter_item(state, unit, iterable, current),
+        // The hot shapes first -- a list, tuple or bytes by index, a str by
+        // character, a range by its counter -- then the protocol for the rest.
+        None => {
+            let other = |state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>| {
+                let is_string = emit_tag_in(state, iterable.tag(), &[TAG_STRING])?;
+                emit_branch_value(
+                    state,
+                    unit,
+                    is_string,
+                    |state, _| {
+                        let index = float_to_i32(state, current, "string_iter_index")?;
+                        emit_string_char_at(state, iterable, index)
+                    },
+                    |state, unit| {
+                        let is_range = emit_tag_in(state, iterable.tag(), &[TAG_RANGE])?;
+                        emit_branch_value(
+                            state,
+                            unit,
+                            is_range,
+                            |state, _| Ok(RuntimeValue::new(current, tag_const(state, TAG_INT))),
+                            |state, unit| emit_protocol_iter_item(state, unit, iterable, current),
+                        )
+                    },
+                )
+            };
+            if !state.uses_list {
+                return other(state, unit);
+            }
+            let is_sequence = emit_tag_in(state, iterable.tag(), &[TAG_LIST, TAG_TUPLE, TAG_BYTES])?;
+            emit_branch_value(
+                state,
+                unit,
+                is_sequence,
+                |state, unit| {
+                    let index = float_to_i32(state, current, "list_iter_index")?;
+                    emit_list_load_index(state, unit, iterable, index)
+                },
+                other,
             )
-            .map_err(builder_error)?
-            .into_float_value();
-        let key_tag = state
-            .builder
-            .build_load(
-                state.i32_type,
-                emit_dict_key_tag_ptr(state, unit, dict_id, index)?,
-                "dict_iter_key_tag",
-            )
-            .map_err(builder_error)?
-            .into_int_value();
-        state
-            .builder
-            .build_store(value_ptr, key_value)
-            .map_err(builder_error)?;
-        state
-            .builder
-            .build_store(tag_ptr, key_tag)
-            .map_err(builder_error)?;
-        state
-            .builder
-            .build_unconditional_branch(after_bb)
-            .map_err(builder_error)?;
-    } else {
-        // state.uses_dict is false here, so state.uses_list must be true (the
-        // combined early-return above covers the case where neither is set).
-        let list_bb = state
-            .context
-            .append_basic_block(function, "iter_yield_list");
-        state
-            .builder
-            .build_conditional_branch(is_range, range_bb, list_bb)
-            .map_err(builder_error)?;
-
-        state.builder.position_at_end(list_bb);
-        let index = float_to_i32(state, current, "list_iter_index")?;
-        let item = emit_list_load_index(state, unit, iter_marker, index)?;
-        state
-            .builder
-            .build_store(value_ptr, item.payload())
-            .map_err(builder_error)?;
-        state
-            .builder
-            .build_store(tag_ptr, item.tag())
-            .map_err(builder_error)?;
-        state
-            .builder
-            .build_unconditional_branch(after_bb)
-            .map_err(builder_error)?;
+        }
     }
+}
 
-    state.builder.position_at_end(range_bb);
-    state
+/// The key at position `current` of a dict being iterated.
+fn emit_dict_iter_key<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    dict: RuntimeValue<'ctx>,
+    current: FloatValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let index = float_to_i32(state, current, "dict_iter_index")?;
+    let dict_id = emit_id_index(state, dict.payload(), "dict_iter_id")?;
+    let key_value = state
         .builder
-        .build_store(value_ptr, current)
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(tag_ptr, tag_const(state, TAG_INT))
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_unconditional_branch(after_bb)
-        .map_err(builder_error)?;
-
-    state.builder.position_at_end(after_bb);
-    let value = state
-        .builder
-        .build_load(state.f64_type, value_ptr, "iter_item_value_load")
+        .build_load(state.f64_type, emit_dict_key_value_ptr(state, unit, dict_id, index)?, "dict_iter_key_value")
         .map_err(builder_error)?
         .into_float_value();
-    let tag = state
+    let key_tag = state
         .builder
-        .build_load(state.i32_type, tag_ptr, "iter_item_tag_load")
+        .build_load(state.i32_type, emit_dict_key_tag_ptr(state, unit, dict_id, index)?, "dict_iter_key_tag")
         .map_err(builder_error)?
         .into_int_value();
-    Ok(RuntimeValue::new(value, tag))
+    Ok(RuntimeValue::new(key_value, key_tag))
 }
 
 pub(crate) fn emit_list_append_value<'ctx>(
@@ -1303,12 +1109,12 @@ pub(crate) fn emit_list_slice<'ctx>(
     emit_list_slice_operands(state, unit, instruction, list, operands)
 }
 
-/// Kinds no emitted slice handles: `pyib_value_getslice` slices a range,
-/// fails a dict's key lookup, and raises "not subscriptable" for the rest.
-const PROTOCOL_SLICE_TAGS: [u64; 10] = [
-    TAG_NONE, TAG_INT, TAG_FLOAT, TAG_BOOL, TAG_SET, TAG_OBJECT, TAG_RANGE, TAG_BIGINT, TAG_COMPLEX,
-    TAG_DICT,
-];
+/// The kinds an emitted slice handles: a str through `pyib_str_slice`, a
+/// list, tuple or bytes through the list tables, an array as a view. Every
+/// other kind is `pyib_value_getslice`'s -- a range slices to a range, a dict
+/// fails its key lookup, the rest are not subscriptable -- so a kind nobody
+/// listed is never sliced as a list row.
+const SLICED_INLINE_TAGS: [u64; 5] = [TAG_STRING, TAG_LIST, TAG_TUPLE, TAG_BYTES, TAG_ARRAY];
 
 pub(crate) fn emit_list_slice_operands<'ctx>(
     state: &mut CompilerState<'ctx>,
@@ -1324,7 +1130,7 @@ pub(crate) fn emit_list_slice_operands<'ctx>(
     // unsettled value that turns out to be a string still gets a string.
     match list.tag().get_zero_extended_constant() {
         Some(TAG_STRING) => return emit_str_slice_operands(state, list, operands),
-        Some(tag) if PROTOCOL_SLICE_TAGS.contains(&tag) => {
+        Some(tag) if !SLICED_INLINE_TAGS.contains(&tag) => {
             return emit_protocol_getslice(state, unit, list, operands)
         }
         Some(_) => return emit_sequence_slice_operands(state, unit, instruction, list, operands),
@@ -1346,14 +1152,28 @@ pub(crate) fn emit_list_slice_operands<'ctx>(
     state.builder.build_store(tag, string.tag()).map_err(builder_error)?;
     state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
     state.builder.position_at_end(other_bb);
-    let slow = emit_tag_in(state, list.tag(), &PROTOCOL_SLICE_TAGS)?;
-    let fast = state.builder.build_not(slow, "slice_is_sequence").map_err(builder_error)?;
+    let is_sequence = emit_tag_in(state, list.tag(), &[TAG_LIST, TAG_TUPLE, TAG_BYTES])?;
     let other = emit_branch_value(
         state,
         unit,
-        fast,
-        |state, unit| emit_sequence_slice_operands(state, unit, instruction, list, operands),
-        |state, unit| emit_protocol_getslice(state, unit, list, operands),
+        is_sequence,
+        |state, unit| emit_plain_list_slice_operands(state, unit, instruction, list, operands),
+        |state, unit| {
+            if !state.uses_arrays() {
+                return emit_protocol_getslice(state, unit, list, operands);
+            }
+            let is_array = emit_tag_in(state, list.tag(), &[TAG_ARRAY])?;
+            emit_branch_value(
+                state,
+                unit,
+                is_array,
+                |state, unit| {
+                    let array = RuntimeValue::new(list.payload(), tag_const(state, TAG_ARRAY));
+                    emit_array_slice(state, unit, instruction, array, operands)
+                },
+                |state, unit| emit_protocol_getslice(state, unit, list, operands),
+            )
+        },
     )?;
     state.builder.build_store(payload, other.payload()).map_err(builder_error)?;
     state.builder.build_store(tag, other.tag()).map_err(builder_error)?;

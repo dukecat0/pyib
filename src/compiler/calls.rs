@@ -934,11 +934,12 @@ pub(crate) fn emit_build_sequence<'ctx>(
 
 
 
-/// Kinds no emitted subscript handles: `pyib_value_getitem` indexes a range
-/// and raises CPython's "not subscriptable" for the rest.
-const PROTOCOL_SUBSCRIPT_TAGS: [u64; 9] = [
-    TAG_NONE, TAG_INT, TAG_FLOAT, TAG_BOOL, TAG_SET, TAG_OBJECT, TAG_RANGE, TAG_BIGINT, TAG_COMPLEX,
-];
+/// The kinds whose elements live in the list tables, which the emitted
+/// subscripts read and write directly. Every other kind a subscript meets
+/// goes to the protocol (`pyib_value_getitem`, `pyib_value_setitem`), which
+/// answers or raises CPython's TypeError -- named this way round, so a kind
+/// nobody listed is the protocol's and never a list row.
+const LIST_TABLE_TAGS: [u64; 3] = [TAG_LIST, TAG_TUPLE, TAG_BYTES];
 
 /// `v[i]` on an untyped value that is not a str, array or dict: the list
 /// tables for a list, tuple or bytes, the protocol for every other kind.
@@ -949,8 +950,7 @@ fn emit_untyped_list_subscript<'ctx>(
     container: RuntimeValue<'ctx>,
     index: RuntimeValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let slow = emit_tag_in(state, container.tag(), &PROTOCOL_SUBSCRIPT_TAGS)?;
-    let fast = state.builder.build_not(slow, "subscr_is_sequence").map_err(builder_error)?;
+    let fast = emit_tag_in(state, container.tag(), &LIST_TABLE_TAGS)?;
     emit_branch_value(
         state,
         unit,
@@ -1046,7 +1046,9 @@ pub(crate) fn emit_binary_subscr<'ctx>(
                 emit_array_subscript(state, unit, instruction, container.runtime, index_info)?;
             push_value(state, unit, value)
         }
-        Some(tag) if PROTOCOL_SUBSCRIPT_TAGS.contains(&tag) => {
+        // Not a list-table kind: a range's element, an instance's
+        // `__getitem__`, or CPython's "not subscriptable".
+        Some(tag) if !LIST_TABLE_TAGS.contains(&tag) => {
             let value = emit_subscript_fallback(state, unit, container.runtime, index)?;
             push_value(state, unit, value)
         }
@@ -1231,103 +1233,30 @@ pub(crate) fn emit_binary_subscr<'ctx>(
 
             state.builder.position_at_end(other_bb);
 
-            if state.uses_dict && state.uses_list {
-                let dict_bb = state.context.append_basic_block(function, "subscr_dict");
-                let list_bb = state.context.append_basic_block(function, "subscr_list");
-                let is_dict = state
-                    .builder
-                    .build_int_compare(
-                        inkwell::IntPredicate::EQ,
-                        container.runtime.tag(),
-                        tag_const(state, TAG_DICT),
-                        "subscr_is_dict",
-                    )
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_conditional_branch(is_dict, dict_bb, list_bb)
-                    .map_err(builder_error)?;
-
-                state.builder.position_at_end(dict_bb);
-                let dict_value = emit_dict_load_key(state, unit, container.runtime, index, Some(instruction))
-                    .map_err(|msg| error_at(instruction, msg))?;
-                state
-                    .builder
-                    .build_store(value_ptr, dict_value.payload())
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_store(tag_ptr, dict_value.tag())
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_unconditional_branch(after_bb)
-                    .map_err(builder_error)?;
-
-                state.builder.position_at_end(list_bb);
-                let list_value =
-                    emit_untyped_list_subscript(state, unit, instruction, container.runtime, index)?;
-                state
-                    .builder
-                    .build_store(value_ptr, list_value.payload())
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_store(tag_ptr, list_value.tag())
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_unconditional_branch(after_bb)
-                    .map_err(builder_error)?;
-            } else if state.uses_dict {
-                let dict_value = emit_dict_load_key(state, unit, container.runtime, index, Some(instruction))
-                    .map_err(|msg| error_at(instruction, msg))?;
-                state
-                    .builder
-                    .build_store(value_ptr, dict_value.payload())
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_store(tag_ptr, dict_value.tag())
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_unconditional_branch(after_bb)
-                    .map_err(builder_error)?;
-            } else if state.uses_list {
-                let list_value =
-                    emit_untyped_list_subscript(state, unit, instruction, container.runtime, index)?;
-                state
-                    .builder
-                    .build_store(value_ptr, list_value.payload())
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_store(tag_ptr, list_value.tag())
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_unconditional_branch(after_bb)
-                    .map_err(builder_error)?;
+            // A dict looks its key up, a list, tuple or bytes reads its row,
+            // and every other kind is the protocol's -- a range's element, an
+            // instance's `__getitem__`, or "not subscriptable". Each table is
+            // read only on its own tag.
+            let rest = |state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>| -> Result<RuntimeValue<'ctx>, String> {
+                if state.uses_list {
+                    emit_untyped_list_subscript(state, unit, instruction, container.runtime, index)
+                } else {
+                    emit_subscript_fallback(state, unit, container.runtime, index)
+                }
+            };
+            let other_value = if state.uses_dict {
+                let is_dict = emit_tag_in(state, container.runtime.tag(), &[TAG_DICT])?;
+                emit_branch_value(state, unit, is_dict,
+                    |state, unit| emit_dict_load_key(state, unit, container.runtime, index, Some(instruction))
+                        .map_err(|msg| error_at(instruction, msg)),
+                    rest)?
             } else {
-                // Neither table exists in this program, so the string branch
-                // above is the only one a real value can take. Trap rather than
-                // read a dummy table, the way the slice branch does.
-                state
-                    .builder
-                    .build_call(
-                        state.exit_fn,
-                        &[state.i32_type.const_int(1, false).into()],
-                        "subscr_not_a_container",
-                    )
-                    .map_err(builder_error)?;
-                state.builder.build_unreachable().map_err(builder_error)?;
-            }
-
-            if state.uses_dict && state.uses_list {
-                let _ = slice_bb;
-                let _ = index_bb;
-            }
+                rest(state, unit)?
+            };
+            state.builder.build_store(value_ptr, other_value.payload()).map_err(builder_error)?;
+            state.builder.build_store(tag_ptr, other_value.tag()).map_err(builder_error)?;
+            state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+            let _ = (slice_bb, index_bb);
 
             state.builder.position_at_end(after_bb);
             let value = state
@@ -1426,8 +1355,10 @@ fn emit_plain_store_subscr<'ctx>(
         Some(TAG_ARRAY) => {
             emit_array_store(state, unit, instruction, container.runtime, index_info, value)
         }
-        // Not a sequence: a dict subclass instance's base dict, or TypeError.
-        Some(tag) if PROTOCOL_SUBSCRIPT_TAGS.contains(&tag) => {
+        // Not a list: a dict subclass instance's base dict, or TypeError --
+        // a tuple, a str and a range included, which this once wrote as
+        // list rows.
+        Some(tag) if tag != TAG_LIST => {
             emit_protocol_setitem(state, unit, container.runtime, index, value)
         }
         Some(_) => {
@@ -1490,11 +1421,12 @@ fn emit_plain_store_subscr<'ctx>(
 
             state.builder.position_at_end(index_bb);
 
-            // Not a sequence or a dict at all: the protocol's store.
+            // A list, an array or a dict is stored inline below; every other
+            // kind is the protocol's store, or its TypeError.
             let protocol_bb = state.context.append_basic_block(function, "store_subscr_protocol");
             let ordinary_bb = state.context.append_basic_block(function, "store_subscr_ordinary");
-            let non_sequence = emit_tag_in(state, container.runtime.tag(), &PROTOCOL_SUBSCRIPT_TAGS)?;
-            state.builder.build_conditional_branch(non_sequence, protocol_bb, ordinary_bb).map_err(builder_error)?;
+            let stored_inline = emit_tag_in(state, container.runtime.tag(), &[TAG_LIST, TAG_ARRAY, TAG_DICT])?;
+            state.builder.build_conditional_branch(stored_inline, ordinary_bb, protocol_bb).map_err(builder_error)?;
             state.builder.position_at_end(protocol_bb);
             emit_protocol_setitem(state, unit, container.runtime, index, value)?;
             state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
@@ -2058,327 +1990,50 @@ pub(crate) fn emit_shared_method<'ctx>(
     push_int(state, unit, result)
 }
 
+/// `len(x)` for a value whose kind is settled at compile time, read straight
+/// from that kind's table. Any other value -- an untyped one, or a kind with
+/// no inline length -- asks `pyib_value_len` (runtime/protocol.c), which
+/// answers every tag or raises CPython's TypeError. This used to carry its own
+/// runtime tag chain whose last arm read any unlisted kind as a list id.
 pub(crate) fn emit_len_value<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
+    unit: &mut UnitState<'ctx>,
     value: StackValueInfo<'ctx>,
 ) -> Result<FloatValue<'ctx>, String> {
     super::ir_codegen::refuse_bigint(state, value.runtime, "len()")?;
-    // An untyped value may be an ndarray at run time in any program that has
-    // arrays -- a parameter called with one, a `load_file` value -- not only
-    // one that imports `pyib_capi`. Without this check `len` read the array id
-    // as a list id: right by accident in a small program, 0 or 1 once the list
-    // table held other rows.
-    if value.known_tag.or_else(|| value.runtime.tag().get_zero_extended_constant()).is_none()
-        && state.uses_arrays()
-    {
-        let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
-            .ok_or("missing function for extension array length")?;
-        let array_bb = state.context.append_basic_block(function, "len_extension_array");
-        let other_bb = state.context.append_basic_block(function, "len_extension_other");
-        let done_bb = state.context.append_basic_block(function, "len_extension_done");
-        let slot = entry_alloca(state, state.f64_type, "extension_length")?;
-        let is_array = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
-            value.runtime.tag(), tag_const(state, TAG_ARRAY), "len_extension_is_array").map_err(builder_error)?;
-        state.builder.build_conditional_branch(is_array, array_bb, other_bb).map_err(builder_error)?;
-        state.builder.position_at_end(array_bb);
-        let length = emit_shape_at(state, value.runtime.payload(), 0)?.payload();
-        state.builder.build_store(slot, length).map_err(builder_error)?;
-        state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
-        state.builder.position_at_end(other_bb);
-        let length = emit_len_nonarray(state, unit, value)?;
-        state.builder.build_store(slot, length).map_err(builder_error)?;
-        state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
-        state.builder.position_at_end(done_bb);
-        return state.builder.build_load(state.f64_type, slot, "extension_length_result")
-            .map_err(builder_error).map(|value| value.into_float_value());
-    }
-    emit_len_nonarray(state, unit, value)
-}
-
-fn emit_len_nonarray<'ctx>(
-    state: &mut CompilerState<'ctx>, unit: &UnitState<'ctx>, value: StackValueInfo<'ctx>,
-) -> Result<FloatValue<'ctx>, String> {
-    if known_or_const_tag(value, TAG_STRING) {
-        if let Some(id) = value
-            .known_string_id
-            .or_else(|| const_string_id(state, value.runtime.payload()))
-        {
-            return Ok(state
-                .f64_type
-                .const_float(state.string_values[id].chars().count() as f64));
-        }
-        // Runtime string: read its length from the heap table.
-        let length = emit_string_char_count(state, value.runtime.payload())?;
-        return state
-            .builder
-            .build_unsigned_int_to_float(length, state.f64_type, "len_string_f64")
-            .map_err(builder_error);
-    }
-    // `len(a)` on an array is its *first axis*, not its element count: the two
-    // differ for a 2-D array, where numpy answers 2 for a 2x3 and `a.size`
-    // answers 6. Returned here rather than joining the match below, because an
-    // extent arrives as a double already where every other length is an `i32`
-    // the tail converts.
-    if known_or_const_tag(value, TAG_ARRAY) {
-        return Ok(emit_shape_at(state, value.runtime.payload(), 0)?.payload());
-    }
-    // `len(r)` of a range counts the numbers its bounds yield -- CPython's
-    // formula, computed from the row `MakeRange` minted. Before this arm it
-    // fell into the list tail below and read the range's row id out of the
-    // *list* table: a trap in a program with no lists yet, a stranger's length
-    // once one existed.
-    if known_or_const_tag(value, TAG_RANGE) {
-        let len = state
-            .builder
-            .build_call(
-                state.rt.get("pyib_range_length"),
-                &[value.runtime.payload().into()],
-                "range_len",
-            )
-            .map_err(builder_error)?
-            .try_as_basic_value()
-            .basic()
-            .ok_or_else(|| "pyib_range_length returned void".to_owned())?
-            .into_float_value();
-        return Ok(len);
-    }
-    let len = match value
-        .known_tag
-        .or_else(|| value.runtime.tag().get_zero_extended_constant())
-    {
-        Some(TAG_DICT) => {
-            if !state.uses_dict {
-                return Err("len on non-dict value without dict support".to_owned());
+    let tag = value.known_tag.or_else(|| value.runtime.tag().get_zero_extended_constant());
+    let len = match tag {
+        Some(TAG_STRING) => {
+            if let Some(id) = value
+                .known_string_id
+                .or_else(|| const_string_id(state, value.runtime.payload()))
+            {
+                return Ok(state
+                    .f64_type
+                    .const_float(state.string_values[id].chars().count() as f64));
             }
-            emit_dict_length(state, unit, value.runtime)?
+            emit_string_char_count(state, value.runtime.payload())?
         }
-        // A set's length is its live count, which is not its table size -- the
-        // holes and the tombstones are exactly the difference.
-        Some(TAG_SET) => emit_set_length(state, value.runtime)?,
-        Some(_) => {
-            if !state.uses_list {
-                return Err("len on non-list value without list support".to_owned());
-            }
-            emit_list_length(state, unit, value.runtime)?
-        }
-        None => {
-            let current_block = state
+        // `len(r)` of a range counts the numbers its bounds yield -- CPython's
+        // formula, computed from the row `MakeRange` minted.
+        Some(TAG_RANGE) => {
+            return state
                 .builder
-                .get_insert_block()
-                .ok_or_else(|| "missing current block for len".to_owned())?;
-            let function = current_block
-                .get_parent()
-                .ok_or_else(|| "missing current function for len".to_owned())?;
-            let after_bb = state.context.append_basic_block(function, "len_after");
-            let len_ptr = entry_alloca(state, state.i32_type, "len_result")?;
-
-            // A string's length lives in the string table, not in the list or
-            // dict tables. Without this branch `len(x)` on a value whose tag is
-            // only known at runtime -- an environment lookup, or a function
-            // returning a string on some paths -- took the list path and
-            // evaluated to 0.
-            //
-            // A range read out of a container is the same shape: its payload
-            // is a *range*-table row, so falling through to the list tail
-            // answered whatever that row id named in the wrong table -- which
-            // is how `for r in xs: len(r)` came out 0 while `len(xs[i])`,
-            // whose lattice knew more, was right. `pyib_range_length` reads
-            // the bounds from the row.
-            let range_bb = state.context.append_basic_block(function, "len_range_dyn");
-            let non_range_bb = state
-                .context
-                .append_basic_block(function, "len_non_range");
-            let is_range = state
-                .builder
-                .build_int_compare(
-                    inkwell::IntPredicate::EQ,
-                    value.runtime.tag(),
-                    tag_const(state, TAG_RANGE),
-                    "len_is_range",
-                )
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_conditional_branch(is_range, range_bb, non_range_bb)
-                .map_err(builder_error)?;
-
-            state.builder.position_at_end(range_bb);
-            let range_len = state
-                .builder
-                .build_call(
-                    state.rt.get("pyib_range_length"),
-                    &[value.runtime.payload().into()],
-                    "len_range_payload",
-                )
+                .build_call(state.rt.get("pyib_range_length"), &[value.runtime.payload().into()], "range_len")
                 .map_err(builder_error)?
                 .try_as_basic_value()
                 .basic()
-                .ok_or_else(|| "pyib_range_length returned void".to_owned())?
-                .into_float_value();
-            let range_len_int = state
-                .builder
-                .build_float_to_signed_int(range_len, state.i32_type, "len_range_int")
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_store(len_ptr, range_len_int)
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_unconditional_branch(after_bb)
-                .map_err(builder_error)?;
-
-            state.builder.position_at_end(non_range_bb);
-            let string_bb = state.context.append_basic_block(function, "len_string_dyn");
-            let non_string_bb = state
-                .context
-                .append_basic_block(function, "len_non_string");
-            let is_string = state
-                .builder
-                .build_int_compare(
-                    inkwell::IntPredicate::EQ,
-                    value.runtime.tag(),
-                    tag_const(state, TAG_STRING),
-                    "len_is_string",
-                )
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_conditional_branch(is_string, string_bb, non_string_bb)
-                .map_err(builder_error)?;
-
-            state.builder.position_at_end(string_bb);
-            let dyn_len = emit_string_char_count(state, value.runtime.payload())?;
-            state
-                .builder
-                .build_store(len_ptr, dyn_len)
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_unconditional_branch(after_bb)
-                .map_err(builder_error)?;
-
-            state.builder.position_at_end(non_string_bb);
-            // A set's length, before the dict/list tail below can read its row
-            // id out of the wrong table. The same hole the range arm above was
-            // added to close, and the same symptom: `len(s)` on a set the
-            // lattice could not settle -- one held in an attribute is the
-            // ordinary way that happens -- answered with a *list's* length at
-            // that id, which is 0 in a program whose lists have not reached it
-            // and a stranger's count in one where they have.
-            //
-            // Unconditional, unlike dict and list below: a program with no
-            // set in it cannot reach a `TAG_SET` value, so the arm costs a
-            // compare that is never taken, and gating it on a `uses_sets` flag
-            // that does not exist would be the cheaper half of the same
-            // reasoning.
-            let set_bb = state.context.append_basic_block(function, "len_set_dyn");
-            let non_set_bb = state.context.append_basic_block(function, "len_not_set_dyn");
-            let is_set = state
-                .builder
-                .build_int_compare(
-                    inkwell::IntPredicate::EQ,
-                    value.runtime.tag(),
-                    tag_const(state, TAG_SET),
-                    "len_is_set",
-                )
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_conditional_branch(is_set, set_bb, non_set_bb)
-                .map_err(builder_error)?;
-
-            state.builder.position_at_end(set_bb);
-            let set_len = emit_set_length(state, value.runtime)?;
-            state
-                .builder
-                .build_store(len_ptr, set_len)
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_unconditional_branch(after_bb)
-                .map_err(builder_error)?;
-
-            state.builder.position_at_end(non_set_bb);
-            if state.uses_dict && state.uses_list {
-                let dict_bb = state.context.append_basic_block(function, "len_dict");
-                let list_bb = state.context.append_basic_block(function, "len_list");
-                let is_dict = state
-                    .builder
-                    .build_int_compare(
-                        inkwell::IntPredicate::EQ,
-                        value.runtime.tag(),
-                        tag_const(state, TAG_DICT),
-                        "len_is_dict",
-                    )
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_conditional_branch(is_dict, dict_bb, list_bb)
-                    .map_err(builder_error)?;
-
-                state.builder.position_at_end(dict_bb);
-                let dict_len = emit_dict_length(state, unit, value.runtime)?;
-                state
-                    .builder
-                    .build_store(len_ptr, dict_len)
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_unconditional_branch(after_bb)
-                    .map_err(builder_error)?;
-
-                state.builder.position_at_end(list_bb);
-                let list_len = emit_list_length(state, unit, value.runtime)?;
-                state
-                    .builder
-                    .build_store(len_ptr, list_len)
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_unconditional_branch(after_bb)
-                    .map_err(builder_error)?;
-            } else if state.uses_dict {
-                let dict_len = emit_dict_length(state, unit, value.runtime)?;
-                state
-                    .builder
-                    .build_store(len_ptr, dict_len)
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_unconditional_branch(after_bb)
-                    .map_err(builder_error)?;
-            } else if state.uses_list {
-                let list_len = emit_list_length(state, unit, value.runtime)?;
-                state
-                    .builder
-                    .build_store(len_ptr, list_len)
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_unconditional_branch(after_bb)
-                    .map_err(builder_error)?;
-            } else {
-                // Only strings are possible here, and the string branch above
-                // already handled them; this path is unreachable at runtime.
-                state
-                    .builder
-                    .build_store(len_ptr, state.i32_type.const_zero())
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_unconditional_branch(after_bb)
-                    .map_err(builder_error)?;
-            }
-
-            state.builder.position_at_end(after_bb);
-            state
-                .builder
-                .build_load(state.i32_type, len_ptr, "len_result_load")
-                .map_err(builder_error)?
-                .into_int_value()
+                .ok_or_else(|| "pyib_range_length returned void".to_owned())
+                .map(|length| length.into_float_value());
         }
+        Some(TAG_DICT) if state.uses_dict => emit_dict_length(state, unit, value.runtime)?,
+        // A set's length is its live count, which is not its table size -- the
+        // holes and the tombstones are exactly the difference.
+        Some(TAG_SET) => emit_set_length(state, value.runtime)?,
+        Some(TAG_LIST | TAG_TUPLE | TAG_BYTES) if state.uses_list => {
+            emit_list_length(state, unit, value.runtime)?
+        }
+        _ => return super::protocol::emit_protocol_call(state, unit, "pyib_value_len", value.runtime),
     };
     state
         .builder

@@ -2065,7 +2065,16 @@ pub(crate) fn emit_exc_match_value<'ctx>(
 }
 
 
-/// Whether `exc` is caught by a handler for `cls`, where `cls` may be a tuple.
+/// Whether `exc` is caught by `except cls:`.
+///
+/// The ordinary `except ValueError:` names a class the compiler can see, and
+/// walks the class chain inline. Every other `cls` -- a tuple, or a value
+/// whose kind is only known at run time -- goes to `pyib_value_exc_match`,
+/// which is total: a class matches along the chain, a tuple of classes
+/// matches any, and anything else (`except 42`, a list, a tuple holding a
+/// non-class) is CPython's TypeError, raised in place of the exception being
+/// handled. A tuple's id was once read here as a class code when its kind
+/// was not settled.
 ///
 /// The stack-shuffling half of `CHECK_EXC_MATCH` lives in the caller, because
 /// the IR path has the two values already and no stack to take them off.
@@ -2075,85 +2084,11 @@ pub(crate) fn emit_exc_match_info<'ctx>(
     exc: StackValueInfo<'ctx>,
     cls: StackValueInfo<'ctx>,
 ) -> Result<IntValue<'ctx>, String> {
-    // Both values were loaded from the runtime stack, so the match is computed
-    // at runtime. `Exception` (code 1) catches everything we model; the base
-    // classes ArithmeticError/LookupError additionally catch their subclasses.
-    let is_tuple = cls.known_tag == Some(TAG_TUPLE) || cls.known_tag == Some(TAG_LIST);
-    // `except 42:` is a TypeError when it is reached, not a clause that never
-    // matches: CPython raises "catching classes that do not inherit from
-    // BaseException is not allowed" in place of the exception being handled,
-    // and the handler around the `try` sees that instead. Every exception
-    // class value carries `TAG_EXC_CLASS`, so the check is on the tag -- and
-    // folds away for the ordinary `except ValueError:`, whose tag is a
-    // constant. A value the lattice could not settle that turns out to be a
-    // tuple keeps the path it had.
-    let not_class = |state: &mut CompilerState<'ctx>, tag: IntValue<'ctx>, allow_sequence: bool|
-     -> Result<IntValue<'ctx>, String> {
-        let mut bad = state
-            .builder
-            .build_int_compare(inkwell::IntPredicate::NE, tag, tag_const(state, TAG_EXC_CLASS), "exc_cls_not_class")
-            .map_err(builder_error)?;
-        if allow_sequence {
-            for sequence in [TAG_TUPLE, TAG_LIST] {
-                let other = state
-                    .builder
-                    .build_int_compare(inkwell::IntPredicate::NE, tag, tag_const(state, sequence), "exc_cls_not_seq")
-                    .map_err(builder_error)?;
-                bad = state.builder.build_and(bad, other, "exc_cls_bad").map_err(builder_error)?;
-            }
-        }
-        Ok(bad)
-    };
-    let bad_class_message = "catching classes that do not inherit from BaseException is not allowed";
-    if !is_tuple {
-        let bad = not_class(state, cls.runtime.tag(), cls.known_tag.is_none())?;
-        emit_condition_error_check(state, unit, &placeholder_instruction("CHECK_EXC_MATCH", 0), bad,
-            EXC_CODE_TYPE, bad_class_message)?;
+    let known = cls.known_tag.or_else(|| cls.runtime.tag().get_zero_extended_constant());
+    if known == Some(TAG_EXC_CLASS) {
+        return emit_exc_match_value(state, exc.runtime.payload(), cls.runtime.payload());
     }
-    let matched = if is_tuple {
-        // `except (A, B):` matches when the exception matches any tuple element.
-        let acc_ptr = entry_alloca(state, state.context.bool_type(), "exc_tuple_match")?;
-        state
-            .builder
-            .build_store(acc_ptr, state.context.bool_type().const_zero())
-            .map_err(builder_error)?;
-        let index_ptr = entry_alloca(state, state.i32_type, "exc_tuple_i")?;
-        state
-            .builder
-            .build_store(index_ptr, state.i32_type.const_zero())
-            .map_err(builder_error)?;
-        let len = emit_list_length(state, unit, cls.runtime)?;
-        let exc_value = exc.runtime.payload();
-        let cls_runtime = cls.runtime;
-        emit_counted_loop(state, "exc_tuple", index_ptr, len, |state| {
-            let index = state
-                .builder
-                .build_load(state.i32_type, index_ptr, "exc_tuple_idx")
-                .map_err(builder_error)?
-                .into_int_value();
-            let elem = emit_list_load_index(state, unit, cls_runtime, index)?;
-            let bad = not_class(state, elem.tag(), false)?;
-            emit_condition_error_check(state, unit, &placeholder_instruction("CHECK_EXC_MATCH", 0), bad,
-                EXC_CODE_TYPE, bad_class_message)?;
-            let m = emit_exc_match_value(state, exc_value, elem.payload())?;
-            let cur = state
-                .builder
-                .build_load(state.context.bool_type(), acc_ptr, "exc_tuple_acc")
-                .map_err(builder_error)?
-                .into_int_value();
-            let next = state.builder.build_or(cur, m, "exc_tuple_or").map_err(builder_error)?;
-            state.builder.build_store(acc_ptr, next).map_err(builder_error)?;
-            Ok(())
-        })?;
-        state
-            .builder
-            .build_load(state.context.bool_type(), acc_ptr, "exc_tuple_result")
-            .map_err(builder_error)?
-            .into_int_value()
-    } else {
-        emit_exc_match_value(state, exc.runtime.payload(), cls.runtime.payload())?
-    };
-    Ok(matched)
+    emit_protocol_exc_match(state, unit, exc.runtime.payload(), cls.runtime)
 }
 
 

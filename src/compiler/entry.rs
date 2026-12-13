@@ -1858,6 +1858,43 @@ fn compile_units_inner<'ctx>(
             )
             .map_err(builder_error)?;
     }
+    // Each function's, generator's and user exception class's name, for the
+    // repr of a value whose kind has no text of its own (`<function f at
+    // 0x...>`; `pyib_opaque_repr` in runtime/protocol.c). Table 0 is keyed by
+    // function index, 1 by generator kind, 2 by exception class code.
+    let mut callable_rows: Vec<(u64, u64, String)> = Vec::new();
+    for (unit_name, index) in &state.function_indices {
+        let qual = unit_name.split_once(':').map_or(unit_name.as_str(), |(_, qual)| qual);
+        callable_rows.push((0, *index, display_qualname(qual)));
+    }
+    for (unit_name, info) in &state.generators {
+        let qual = unit_name.split_once(':').map_or(unit_name.as_str(), |(_, qual)| qual);
+        callable_rows.push((1, info.index, display_qualname(qual)));
+    }
+    for (name, code) in &state.exc_classes.custom {
+        let (module, qual) = name.split_once(':').unwrap_or(("__main__", name.as_str()));
+        callable_rows.push((2, *code, format!("{module}.{qual}")));
+    }
+    callable_rows.sort();
+    for (table, index, text) in callable_rows {
+        let text_ptr = state
+            .builder
+            .build_global_string_ptr(&text, "callable_name_text")
+            .map_err(builder_error)?
+            .as_pointer_value();
+        state
+            .builder
+            .build_call(
+                state.rt.get("pyib_register_callable_name"),
+                &[
+                    state.i32_type.const_int(table, false).into(),
+                    state.i32_type.const_int(index, false).into(),
+                    text_ptr.into(),
+                ],
+                "",
+            )
+            .map_err(builder_error)?;
+    }
     // Each class's attribute slot names and `__dict__` order, for attributes
     // named at run time (`getattr`/`setattr`/`hasattr`/`__dict__`).
     if uses_dynamic_attributes(units) || state.classes.values().any(|info| info.dict_base || info.list_base) {
@@ -2437,4 +2474,27 @@ fn dict_order(
         }
     }
     order
+}
+
+/// A unit's qualified name as CPython's `__qualname__` shows it. Units for
+/// anonymous code carry a suffix that keeps them apart -- `<genexpr>.2` from
+/// the bytecode frontend, `<genexpr2>` from the source one -- which CPython's
+/// repr has not.
+fn display_qualname(qual: &str) -> String {
+    let mut text = qual.to_owned();
+    if let Some((head, tail)) = text.rsplit_once('.') {
+        if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) && head.ends_with('>') {
+            text = head.to_owned();
+        }
+    }
+    if text.ends_with('>') {
+        if let Some(open) = text.rfind('<') {
+            let inner = &text[open + 1..text.len() - 1];
+            let trimmed = inner.trim_end_matches(|c: char| c.is_ascii_digit());
+            if trimmed.len() < inner.len() && !trimmed.is_empty() {
+                text = format!("{}<{}>", &text[..open], trimmed);
+            }
+        }
+    }
+    text
 }

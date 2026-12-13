@@ -256,6 +256,32 @@ pub(crate) fn emit_path_truediv<'ctx>(
     left: RuntimeValue<'ctx>,
     right: RuntimeValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
+    // Only a str or another Path joins. Any other right side -- `p / 2` --
+    // is CPython's TypeError from the protocol, never its payload read as a
+    // string id.
+    let joinable = [TAG_STRING, TAG_PATH];
+    if let Some(tag) = right.tag().get_zero_extended_constant() {
+        if !joinable.contains(&tag) {
+            return super::protocol::emit_protocol_binary_fallback(state, unit, left, right, "/");
+        }
+        return emit_path_join(state, unit, left, right);
+    }
+    let is_text = super::protocol::emit_tag_in(state, right.tag(), &joinable)?;
+    super::protocol::emit_branch_value(
+        state,
+        unit,
+        is_text,
+        |state, unit| emit_path_join(state, unit, left, right),
+        |state, unit| super::protocol::emit_protocol_binary_fallback(state, unit, left, right, "/"),
+    )
+}
+
+fn emit_path_join<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    left: RuntimeValue<'ctx>,
+    right: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
     let head = path_as_string(state, left);
     let tail = path_as_string(state, right);
     let joined = emit_path_join_step(state, head, tail)?;
@@ -316,18 +342,35 @@ pub(crate) fn emit_dynamic_truediv<'ctx>(
         .build_unconditional_branch(after_bb)
         .map_err(builder_error)?;
 
+    // Two plain numbers divide inline. Anything else -- a complex, None, a
+    // container -- asks the protocol, which divides a complex and raises
+    // CPython's TypeError for the rest. This arm used to divide any two
+    // payloads, so `z / 2` on an untyped complex divided its table id.
     state.builder.position_at_end(numeric_bb);
-    let quotient = state
+    const NUMBERS: [u64; 3] = [TAG_INT, TAG_FLOAT, TAG_BOOL];
+    let lhs_number = super::protocol::emit_tag_in(state, lhs.tag(), &NUMBERS)?;
+    let rhs_number = super::protocol::emit_tag_in(state, rhs.tag(), &NUMBERS)?;
+    let numbers = state.builder.build_and(lhs_number, rhs_number, "div_numbers").map_err(builder_error)?;
+    let quotient = super::protocol::emit_branch_value(
+        state,
+        unit,
+        numbers,
+        |state, _| {
+            let quotient = state
+                .builder
+                .build_float_div(lhs.payload(), rhs.payload(), "div_numeric_result")
+                .map_err(builder_error)?;
+            Ok(RuntimeValue::new(quotient, tag_const(state, TAG_FLOAT)))
+        },
+        |state, unit| super::protocol::emit_protocol_binary_fallback(state, unit, lhs, rhs, "/"),
+    )?;
+    state
         .builder
-        .build_float_div(lhs.payload(), rhs.payload(), "div_numeric_result")
+        .build_store(result_ptr, quotient.payload())
         .map_err(builder_error)?;
     state
         .builder
-        .build_store(result_ptr, quotient)
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(tag_ptr, tag_const(state, TAG_FLOAT))
+        .build_store(tag_ptr, quotient.tag())
         .map_err(builder_error)?;
     state
         .builder

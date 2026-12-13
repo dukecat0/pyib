@@ -761,13 +761,19 @@ static void render_value_inner(pyib_render *r, double value, int32_t tag, int32_
         render_text(r, "'>");
         return;
     }
-    /* Generators, files: no rendering of their own,
-     * so they fall through to the number format on their payload. Inherited
-     * from the emitted printer, which had no arm for them either. */
-    default: {
+    case PYIB_TAG_FLOAT: {
         char buffer[PYIB_NUMBER_BUFFER];
         pyib_format_number(buffer, value);
         render_text(r, buffer);
+        return;
+    }
+    /* Every other kind -- a function, a generator, an exception class, a
+     * file -- has no text of its own, and renders as CPython's repr of it
+     * (`<function f at 0x...>`). This arm used to print the payload as a
+     * number, so `repr(f)` of an untyped function showed its index. */
+    default: {
+        char buffer[512];
+        render_text(r, pyib_opaque_repr(value, tag, buffer, sizeof buffer));
         return;
     }
     }
