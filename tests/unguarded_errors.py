@@ -48,6 +48,23 @@ SHAPES = [
         "def f(x):\n    return 1 + x\nfor x in [[1, 2], 3]:\n    print(f(x))\n",
         "cannot add a sequence and a non-sequence",
     ),
+    # `re` matches str only. A bytes operand whose tag is settled is refused at
+    # compile time; one that is only known at run time stops here instead of
+    # being read as a string id. The bytes come from `read_bytes()`, pyib's one
+    # source of a real bytes value -- a `b"..."` literal is lowered as a str.
+    # `{source}` is the program's own path, filled in below.
+    (
+        "re_bytes_pattern_untyped",
+        "import re\nfrom pathlib import Path\n"
+        "for p in [Path('{source}').read_bytes(), 'a']:\n    print(re.match(p, 'a'))\n",
+        "re: a bytes pattern is not supported",
+    ),
+    (
+        "re_bytes_subject_untyped",
+        "import re\nfrom pathlib import Path\n"
+        "for s in [Path('{source}').read_bytes(), 'a']:\n    print(re.search('a', s))\n",
+        "re: a bytes subject is not supported",
+    ),
     (
         "reraise_without_handler",
         "raise\n",
@@ -188,7 +205,7 @@ def main() -> int:
     for name, program, expected in SHAPES:
         source = artifacts / f"unguarded_{name}.py"
         binary = artifacts / f"unguarded_{name}"
-        source.write_text(program, encoding="utf-8")
+        source.write_text(program.replace("{source}", source.as_posix()), encoding="utf-8")
 
         build = subprocess.run(
             [str(pyib), str(source), str(binary)], capture_output=True, text=True

@@ -64,6 +64,54 @@ fn flags_of<'ctx>(
     }
 }
 
+/// A text operand of a `re` call -- a pattern source, a subject or a
+/// replacement -- as the string id the engine reads.
+///
+/// The engine matches `str` only, so a `bytes` operand is refused by name: at
+/// compile time when the tag says so, and at run time when the tag is unknown.
+/// It used to go through as if its list id were a string id, which is how
+/// `re.match(b'a', 'a')` printed `0.0` where CPython raises TypeError. Mixing
+/// the two is a TypeError in CPython, and matching bytes against bytes is a
+/// domain pyib does not have; both stop here rather than answer.
+fn text_operand<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    instruction: &PyInstruction,
+    value: &StackValueInfo<'ctx>,
+    role: &str,
+) -> Result<FloatValue<'ctx>, String> {
+    let message = format!("re: a bytes {role} is not supported; pyib's re matches str only");
+    match value.known_tag {
+        Some(TAG_BYTES) => return Err(error_at(instruction, &message)),
+        None => {
+            let function = state
+                .builder
+                .get_insert_block()
+                .and_then(|block| block.get_parent())
+                .ok_or_else(|| error_at(instruction, "no function for a re call"))?;
+            let is_bytes = state
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::EQ,
+                    value.runtime.tag(),
+                    tag_const(state, TAG_BYTES),
+                    "re_operand_is_bytes",
+                )
+                .map_err(builder_error)?;
+            let bytes_bb = state.context.append_basic_block(function, "re_operand_bytes");
+            let ok_bb = state.context.append_basic_block(function, "re_operand_text");
+            state
+                .builder
+                .build_conditional_branch(is_bytes, bytes_bb, ok_bb)
+                .map_err(builder_error)?;
+            state.builder.position_at_end(bytes_bb);
+            emit_trap(state, &format!("pyib: {message}"))?;
+            state.builder.position_at_end(ok_bb);
+        }
+        Some(_) => {}
+    }
+    Ok(value.runtime.payload())
+}
+
 /// A pattern operand, as a compiled pattern row.
 ///
 /// Already-compiled patterns pass straight through; a string is compiled here.
@@ -77,12 +125,10 @@ fn pattern_of<'ctx>(
 ) -> Result<FloatValue<'ctx>, String> {
     match value.known_tag {
         Some(TAG_PATTERN) => Ok(value.runtime.payload()),
-        Some(TAG_STRING) | None => call_re(
-            state,
-            "pyib_re_compile",
-            &[value.runtime.payload().into(), flags.into()],
-            "re_compile",
-        ),
+        Some(TAG_STRING) | Some(TAG_BYTES) | None => {
+            let source = text_operand(state, instruction, value, "pattern")?;
+            call_re(state, "pyib_re_compile", &[source.into(), flags.into()], "re_compile")
+        }
         Some(_) => Err(error_at(
             instruction,
             "re: the pattern must be a string or a compiled pattern",
@@ -131,17 +177,12 @@ fn match_or_none<'ctx>(
 pub(crate) fn emit_re_compile<'ctx>(
     state: &mut CompilerState<'ctx>,
     _unit: &mut UnitState<'ctx>,
-    _instruction: &PyInstruction,
+    instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
     _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
     let flags = flags_of(state, args, 1)?;
-    let id = call_re(
-        state,
-        "pyib_re_compile",
-        &[args[0].runtime.payload().into(), flags.into()],
-        "re_compile",
-    )?;
+    let id = pattern_of(state, instruction, &args[0], flags)?;
     Ok(RuntimeValue::new(id, tag_const(state, TAG_PATTERN)))
 }
 
@@ -155,12 +196,8 @@ fn emit_re_find<'ctx>(
 ) -> Result<RuntimeValue<'ctx>, String> {
     let flags = flags_of(state, args, 2)?;
     let pattern = pattern_of(state, instruction, &args[0], flags)?;
-    let id = call_re(
-        state,
-        func,
-        &[pattern.into(), args[1].runtime.payload().into()],
-        "re_find",
-    )?;
+    let subject = text_operand(state, instruction, &args[1], "subject")?;
+    let id = call_re(state, func, &[pattern.into(), subject.into()], "re_find")?;
     match_or_none(state, id)
 }
 
@@ -204,12 +241,8 @@ pub(crate) fn emit_re_findall<'ctx>(
 ) -> Result<RuntimeValue<'ctx>, String> {
     let flags = flags_of(state, args, 2)?;
     let pattern = pattern_of(state, instruction, &args[0], flags)?;
-    let id = call_re(
-        state,
-        "pyib_re_findall",
-        &[pattern.into(), args[1].runtime.payload().into()],
-        "re_findall",
-    )?;
+    let subject = text_operand(state, instruction, &args[1], "subject")?;
+    let id = call_re(state, "pyib_re_findall", &[pattern.into(), subject.into()], "re_findall")?;
     Ok(RuntimeValue::new(id, tag_const(state, TAG_LIST)))
 }
 
@@ -250,15 +283,12 @@ pub(crate) fn emit_re_sub<'ctx>(
     let flags = state.i32_type.const_zero();
     let pattern = pattern_of(state, instruction, &args[0], flags)?;
     let count = count_of(state, args, 3)?;
+    let repl = text_operand(state, instruction, &args[1], "replacement")?;
+    let subject = text_operand(state, instruction, &args[2], "subject")?;
     let id = call_re(
         state,
         "pyib_re_sub",
-        &[
-            pattern.into(),
-            args[1].runtime.payload().into(),
-            args[2].runtime.payload().into(),
-            count.into(),
-        ],
+        &[pattern.into(), repl.into(), subject.into(), count.into()],
         "re_sub",
     )?;
     Ok(RuntimeValue::new(id, tag_const(state, TAG_STRING)))
@@ -275,15 +305,12 @@ pub(crate) fn emit_re_subn<'ctx>(
     let flags = state.i32_type.const_zero();
     let pattern = pattern_of(state, instruction, &args[0], flags)?;
     let count = count_of(state, args, 3)?;
+    let repl = text_operand(state, instruction, &args[1], "replacement")?;
+    let subject = text_operand(state, instruction, &args[2], "subject")?;
     let id = call_re(
         state,
         "pyib_re_subn",
-        &[
-            pattern.into(),
-            args[1].runtime.payload().into(),
-            args[2].runtime.payload().into(),
-            count.into(),
-        ],
+        &[pattern.into(), repl.into(), subject.into(), count.into()],
         "re_subn",
     )?;
     Ok(RuntimeValue::new(id, tag_const(state, TAG_TUPLE)))
@@ -300,14 +327,11 @@ pub(crate) fn emit_re_split<'ctx>(
     let flags = state.i32_type.const_zero();
     let pattern = pattern_of(state, instruction, &args[0], flags)?;
     let maxsplit = count_of(state, args, 2)?;
+    let subject = text_operand(state, instruction, &args[1], "subject")?;
     let id = call_re(
         state,
         "pyib_re_split",
-        &[
-            pattern.into(),
-            args[1].runtime.payload().into(),
-            maxsplit.into(),
-        ],
+        &[pattern.into(), subject.into(), maxsplit.into()],
         "re_split",
     )?;
     Ok(RuntimeValue::new(id, tag_const(state, TAG_LIST)))
@@ -317,14 +341,15 @@ pub(crate) fn emit_re_split<'ctx>(
 pub(crate) fn emit_re_escape<'ctx>(
     state: &mut CompilerState<'ctx>,
     _unit: &mut UnitState<'ctx>,
-    _instruction: &PyInstruction,
+    instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
     _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
+    let text = text_operand(state, instruction, &args[0], "argument")?;
     let id = call_re(
         state,
         "pyib_re_escape",
-        &[args[0].runtime.payload().into()],
+        &[text.into()],
         "re_escape",
     )?;
     Ok(RuntimeValue::new(id, tag_const(state, TAG_STRING)))
@@ -465,21 +490,13 @@ pub(crate) fn emit_pattern_method<'ctx>(
                 "match" => "pyib_re_match",
                 _ => "pyib_re_fullmatch",
             };
-            let id = call_re(
-                state,
-                func,
-                &[pattern.into(), args[0].runtime.payload().into()],
-                "re_find",
-            )?;
+            let subject = text_operand(state, instruction, &args[0], "subject")?;
+            let id = call_re(state, func, &[pattern.into(), subject.into()], "re_find")?;
             match_or_none(state, id)
         }
         "findall" => {
-            let id = call_re(
-                state,
-                "pyib_re_findall",
-                &[pattern.into(), args[0].runtime.payload().into()],
-                "re_findall",
-            )?;
+            let subject = text_operand(state, instruction, &args[0], "subject")?;
+            let id = call_re(state, "pyib_re_findall", &[pattern.into(), subject.into()], "re_findall")?;
             Ok(RuntimeValue::new(id, tag_const(state, TAG_LIST)))
         }
         "sub" | "subn" => {
@@ -489,15 +506,12 @@ pub(crate) fn emit_pattern_method<'ctx>(
             } else {
                 "pyib_re_subn"
             };
+            let repl = text_operand(state, instruction, &args[0], "replacement")?;
+            let subject = text_operand(state, instruction, &args[1], "subject")?;
             let id = call_re(
                 state,
                 func,
-                &[
-                    pattern.into(),
-                    args[0].runtime.payload().into(),
-                    args[1].runtime.payload().into(),
-                    count.into(),
-                ],
+                &[pattern.into(), repl.into(), subject.into(), count.into()],
                 "re_sub",
             )?;
             let tag = if name == "sub" { TAG_STRING } else { TAG_TUPLE };
@@ -505,14 +519,11 @@ pub(crate) fn emit_pattern_method<'ctx>(
         }
         "split" => {
             let maxsplit = count_of(state, args, 1)?;
+            let subject = text_operand(state, instruction, &args[0], "subject")?;
             let id = call_re(
                 state,
                 "pyib_re_split",
-                &[
-                    pattern.into(),
-                    args[0].runtime.payload().into(),
-                    maxsplit.into(),
-                ],
+                &[pattern.into(), subject.into(), maxsplit.into()],
                 "re_split",
             )?;
             Ok(RuntimeValue::new(id, tag_const(state, TAG_LIST)))

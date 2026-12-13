@@ -87,6 +87,8 @@ double pyib_array_new_shape(int32_t dtype, int32_t ndim, const int64_t *shape);
 double pyib_array_reshape_shape(double id, int32_t ndim, const int64_t *shape);
 double pyib_array_index_tuple(double id, int32_t count, const int64_t *indices);
 size_t pyib_array_format_ndim(int32_t dtype, const void *values, int32_t ndim, const int64_t *shape, char *out, size_t cap);
+size_t pyib_array_format_repr(int32_t dtype, const void *values, int32_t ndim, const int64_t *shape,
+                              size_t prefix_len, char *out, size_t cap);
 double pyib_array_zeros(double count);
 double pyib_array_ones(double count);
 double pyib_array_arange(double start, double stop, double step, int32_t dtype);
@@ -129,6 +131,8 @@ double pyib_numpy_index_parts(double id, int32_t id_tag, int32_t count, const ui
 void pyib_numpy_scalar_set(double id, double index, int32_t tag, double value, int32_t value_tag);
 double pyib_numpy_binop_scalar(double array, double value, int32_t tag, int32_t op, bool left);
 int32_t pyib_array_scalar_text(double id, bool repr, char *out, int32_t cap);
+/* `repr()` of an array with one or more dimensions: `array([0, 1])`. */
+int32_t pyib_array_repr_text(double id, char *out, int32_t cap);
 bool pyib_array_is_scalar(double id);
 
 /* Views. Each shares the base's buffer, so a write through one is visible

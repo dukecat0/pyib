@@ -190,10 +190,86 @@ pub(crate) fn emit_iter_item<'ctx>(
         let index = float_to_i32(state, current, "string_iter_index")?;
         return emit_string_char_at(state, iter_marker.runtime, index);
     }
+    // An array's payload is a descriptor id, so like a string it has to be
+    // dispatched before the sequence arms would read it out of the list table.
+    // The element is what `a[i]` gives: a scalar of a 1-D array, a row view of
+    // a deeper one.
+    if known_tag == Some(TAG_ARRAY) {
+        return super::numpy_builtins::emit_array_at_position(
+            state,
+            iter_marker.runtime.payload(),
+            current,
+        );
+    }
     if known_tag.is_none() {
+        if state.uses_arrays() {
+            return emit_maybe_array_iter_item(state, unit, iter_marker.runtime, current);
+        }
         return emit_maybe_string_iter_item(state, unit, iter_marker.runtime, current);
     }
     emit_sequence_iter_item(state, unit, iter_marker.runtime, current)
+}
+
+/// The element of an iterable whose tag is only known at runtime, in a program
+/// that can build arrays: the array element if it is one, and otherwise
+/// whatever `emit_maybe_string_iter_item` makes of it. A branch, not a select,
+/// for the reason that function gives -- each arm reads a different table.
+fn emit_maybe_array_iter_item<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    iter_marker: RuntimeValue<'ctx>,
+    current: FloatValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| "missing function while yielding iterator item".to_owned())?;
+    let array_bb = state.context.append_basic_block(function, "iter_yield_array");
+    let other_bb = state.context.append_basic_block(function, "iter_yield_not_array");
+    let joined_bb = state.context.append_basic_block(function, "iter_yield_array_joined");
+    let value_ptr = entry_alloca(state, state.f64_type, "iter_array_item_value")?;
+    let tag_ptr = entry_alloca(state, state.i32_type, "iter_array_item_tag")?;
+    let is_array = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            iter_marker.tag(),
+            tag_const(state, TAG_ARRAY),
+            "iter_marker_is_array",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(is_array, array_bb, other_bb)
+        .map_err(builder_error)?;
+
+    let arms: [(inkwell::basic_block::BasicBlock<'ctx>, bool); 2] =
+        [(array_bb, true), (other_bb, false)];
+    for (block, array) in arms {
+        state.builder.position_at_end(block);
+        let item = if array {
+            super::numpy_builtins::emit_array_at_position(state, iter_marker.payload(), current)?
+        } else {
+            emit_maybe_string_iter_item(state, unit, iter_marker, current)?
+        };
+        state.builder.build_store(value_ptr, item.payload()).map_err(builder_error)?;
+        state.builder.build_store(tag_ptr, item.tag()).map_err(builder_error)?;
+        state.builder.build_unconditional_branch(joined_bb).map_err(builder_error)?;
+    }
+
+    state.builder.position_at_end(joined_bb);
+    let value = state
+        .builder
+        .build_load(state.f64_type, value_ptr, "iter_array_item_value_load")
+        .map_err(builder_error)?
+        .into_float_value();
+    let tag = state
+        .builder
+        .build_load(state.i32_type, tag_ptr, "iter_array_item_tag_load")
+        .map_err(builder_error)?
+        .into_int_value();
+    Ok(RuntimeValue::new(value, tag))
 }
 
 /// The element of an iterable whose tag is only known at runtime: a string if

@@ -845,12 +845,23 @@ pub(crate) fn emit_array_subscript<'ctx>(
         .builder
         .build_signed_int_to_float(position, state.f64_type, "array_index_f64")
         .map_err(builder_error)?;
+    emit_array_at_position(state, id, position_f64).map_err(|message| error_at(instruction, message))
+}
 
+/// What `a[position]` is once `position` has been normalised and checked: an
+/// independent scalar of a 1-D array, a row view of a deeper one. Shared by
+/// the subscript above and by a loop over an array, whose counter is in range
+/// by construction and so needs neither the check nor a negative index.
+pub(crate) fn emit_array_at_position<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    id: FloatValue<'ctx>,
+    position_f64: FloatValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
     let function = state
         .builder
         .get_insert_block()
         .and_then(|block| block.get_parent())
-        .ok_or_else(|| error_at(instruction, "no current function for an array subscript"))?;
+        .ok_or("no current function for an array subscript")?;
     let row_bb = state
         .context
         .append_basic_block(function, "array_index_row");
@@ -892,7 +903,7 @@ pub(crate) fn emit_array_subscript<'ctx>(
     let row_end = state
         .builder
         .get_insert_block()
-        .ok_or_else(|| error_at(instruction, "no block after an array row"))?;
+        .ok_or("no block after an array row")?;
 
     state.builder.position_at_end(element_bb);
     let element = call_number(
@@ -908,7 +919,7 @@ pub(crate) fn emit_array_subscript<'ctx>(
     let element_end = state
         .builder
         .get_insert_block()
-        .ok_or_else(|| error_at(instruction, "no block after an array element"))?;
+        .ok_or("no block after an array element")?;
 
     state.builder.position_at_end(join_bb);
     let payload = state

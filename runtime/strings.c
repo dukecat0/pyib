@@ -2709,6 +2709,14 @@ double pyib_str_of(double value, int32_t tag) {
     case PYIB_TAG_CLASS:
         return pyib_repr_of(value, tag);
 
+    /* The printer's types: each payload is a row id, which the number arm
+     * below rendered as a number -- `str(v)` on an untyped array printed
+     * `4294967300.0`. */
+    case PYIB_TAG_ARRAY:
+    case PYIB_TAG_COMPLEX:
+    case PYIB_TAG_BYTES:
+        return pyib_printed_str_of(value, tag);
+
     /* Numbers, and anything without a rendering of its own. */
     default:
         return pyib_str_from_number(value);

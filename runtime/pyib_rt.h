@@ -1088,6 +1088,9 @@ double pyib_zip2(double lhs, double rhs);
  * to stdout. The two share one renderer so they cannot disagree about a
  * corner. */
 double pyib_repr_of(double value, int32_t tag);
+/* `str()` of a value through the printer, for the types whose str the printer
+ * owns (arrays, complex numbers, bytes) when the tag is only known at runtime. */
+double pyib_printed_str_of(double value, int32_t tag);
 
 /* Apply one constant f-string format spec. `conversion` is 0 for the ordinary
  * value, 1 for `!s`, and 2 for `!r`. */

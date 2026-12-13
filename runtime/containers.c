@@ -1273,6 +1273,31 @@ double pyib_list_sum(double id_value, int32_t *out_tag) {
      * integer 0, as it does there. */
     int32_t total_tag = PYIB_TAG_INT;
     for (int32_t i = 0; i < length; i++) {
+        /* An array element -- a NumPy scalar like `a[0]` or a row -- adds
+         * through NumPy's `+`, so `sum([a[0], a[1]])` is `np.float64(...)`
+         * and a sum of rows is a row. The payload is a descriptor id, which
+         * the float arm below used to add as a number. Each partial total is
+         * a fresh array nothing else holds, so it is released once replaced;
+         * the elements themselves are borrowed from the list. */
+        if (tags[i] == PYIB_TAG_ARRAY || total_tag == PYIB_TAG_ARRAY) {
+            if (tags[i] == PYIB_TAG_BIGINT || total_tag == PYIB_TAG_BIGINT)
+                pyib_trap_math("BigInt mixed-array sum is not supported yet");
+            if (tags[i] != PYIB_TAG_ARRAY && tags[i] != PYIB_TAG_INT && tags[i] != PYIB_TAG_BOOL &&
+                tags[i] != PYIB_TAG_FLOAT)
+                pyib_trap_math("sum: unsupported operand type for + with an array");
+            double previous = total;
+            bool previous_owned = total_tag == PYIB_TAG_ARRAY;
+            total = pyib_numpy_binary(total, total_tag, values[i], tags[i], 0,
+                                      0.0, PYIB_TAG_NONE, 1.0, PYIB_TAG_BOOL);
+            total_tag = PYIB_TAG_ARRAY;
+            if (previous_owned) pyib_array_release(previous);
+            continue;
+        }
+        /* Anything else that is not a number would add its table id: a string,
+         * a list, None. CPython raises TypeError for all of them. */
+        if (tags[i] != PYIB_TAG_INT && tags[i] != PYIB_TAG_BOOL && tags[i] != PYIB_TAG_BIGINT &&
+            tags[i] != PYIB_TAG_FLOAT)
+            pyib_trap_math("sum: unsupported operand type(s) for +");
         bool integer = tags[i] == PYIB_TAG_INT || tags[i] == PYIB_TAG_BOOL || tags[i] == PYIB_TAG_BIGINT;
         if (total_tag != PYIB_TAG_FLOAT && integer) {
             if (total_tag != PYIB_TAG_BIGINT && tags[i] != PYIB_TAG_BIGINT &&

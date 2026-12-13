@@ -1673,6 +1673,13 @@ pub fn infer_tags_full_with_symbols(
                         if let Some(element) = list_elems.get(iterable).copied() {
                             list_elems.insert(*dst, element);
                         }
+                        // An array yields what `a[i]` does -- a scalar or row
+                        // descriptor, `Array` either way (see the `Subscript`
+                        // arm) -- so `v > 1.0` in the body compares an array
+                        // rather than stopping on an untyped one.
+                        if values.get(iterable).copied() == Some(Tag::Array) {
+                            list_elems.insert(*dst, Tag::Array);
+                        }
                     }
                     Inst::MakeRange { dst, .. } => changed |= widen(&mut values, *dst, Tag::Range),
                     Inst::BuildSeq { dst, tuple, items, .. } => {

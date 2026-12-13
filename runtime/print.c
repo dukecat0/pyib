@@ -180,15 +180,20 @@ static void print_sequence(pyib_render *r, double id_value, bool as_tuple) {
  * and lives in runtime/array_format.c. Sized with one call and filled with a
  * second, because that text is far larger than anything else here and a fixed
  * buffer would either waste or truncate. */
+/* `repr` is what a container asks for: `[array([0, 1])]` where `print(a)` is
+ * `[0 1]`. A scalar has its own repr (`np.float64(2.0)`). */
 static void print_array(pyib_render *r, double id, bool repr) {
     bool scalar = pyib_array_ndim(id) == 0;
-    int32_t needed = scalar ? pyib_array_scalar_text(id, repr, NULL, 0) : pyib_array_text(id, NULL, 0);
+    int32_t needed = scalar ? pyib_array_scalar_text(id, repr, NULL, 0)
+                     : repr ? pyib_array_repr_text(id, NULL, 0)
+                            : pyib_array_text(id, NULL, 0);
     char *text = malloc((size_t)needed + 1);
     if (text == NULL) {
         render_text(r, "<array>");
         return;
     }
     if (scalar) pyib_array_scalar_text(id, repr, text, needed + 1);
+    else if (repr) pyib_array_repr_text(id, text, needed + 1);
     else pyib_array_text(id, text, needed + 1);
     r->write(text, needed, r->ctx);
     free(text);
@@ -827,6 +832,16 @@ double pyib_repr_of(double value, int32_t tag) {
     pyib_render render = {repr_write, &buffer, NULL};
     render_value(&render, value, tag, 1);
     if (pyib_exception_pending()) { free(buffer.data); return 0; }
+    static const char empty = '\0';
+    double id = pyib_str_new(buffer.len > 0 ? buffer.data : &empty, buffer.len);
+    free(buffer.data);
+    return id;
+}
+
+double pyib_printed_str_of(double value, int32_t tag) {
+    repr_buffer buffer = {NULL, 0, 0};
+    pyib_render render = {repr_write, &buffer, NULL};
+    render_value(&render, value, tag, 0);
     static const char empty = '\0';
     double id = pyib_str_new(buffer.len > 0 ? buffer.data : &empty, buffer.len);
     free(buffer.data);

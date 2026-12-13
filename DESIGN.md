@@ -1345,6 +1345,20 @@ int64, float16, float32 and float64. Python numeric sequences infer bool/int64/f
 values retain/promote their stored dtypes and integer bits. Ragged
 and object sequences receive a named refusal.
 
+`for v in a` walks the first axis, the extent `len(a)` answers, and yields what
+`a[i]` does: a dtype-preserving scalar of a 1-D array, a row view of a deeper
+one. Loops, comprehensions and generators share the arm, whether the array's tag
+is known at compile time or only at run time. Iterating a 0-d array stops in the
+runtime naming the axis (NumPy raises `TypeError`); it never looks empty.
+
+`repr(a)`, and an array inside a list, tuple or dict, prints NumPy's repr:
+`array([0, 1])`, wrapped at 75 columns under the `array(` prefix, with
+`shape=` for empty or summarised arrays and `dtype=` where the values do not
+imply it (`runtime/array_format.c`, `pyib_array_format_repr`). `sum()` over a
+list adds array elements with NumPy's `+`, and `str()` of a value whose tag is
+only known at run time renders arrays, complex numbers and bytes through the
+printer.
+
 `np.dtype`, `.dtype`, and callable `np.float16`, `np.float64`, `np.int8`,
 `np.int64`, `np.bool_` values model native dtype metadata. Aliases include
 `half`, `double`, `byte`, `int_`, and `bool`. Scalar constructors accept zero or
@@ -2381,11 +2395,6 @@ then library breadth and measured performance.
 
 ### Correctness and lifetime
 
-- Reprobe direct ndarray iteration before treating the old NumPy plan as fully
-  superseded. Its `for v in np.array([1.0, 2.0]): print(v)` reproduction silently
-  executed zero iterations, and the generic iterator still lacks an array tag
-  arm. Implement the iterator or refuse it by name; never let an unsupported
-  iterable look empty. Keep this distinct from the now-supported broadcasting.
 - Register roots for readline completer/startup/pre-input callables, including
   captured closures; test replacement and unregistration.
 - Extend callable retention and argument/result preservation from Tcl variable
@@ -2397,9 +2406,15 @@ then library breadth and measured performance.
 - Resolve attribute/method dispatch when attribute types disagree between
   classes. Builtin/class name collisions must use receiver facts or runtime tags;
   see `tests/cases/attribute_types.py`.
-- Reprobe the audit's regex bytes/str mismatch, invalid exception matcher,
-  comprehension/closure/view and escaping-generator exception findings, then
-  retain minimal regressions for actual remaining defects.
+- Reprobe the audit's comprehension/closure/view and escaping-generator
+  exception findings, then retain minimal regressions for actual remaining
+  defects. The invalid exception matcher is fixed (`except 42:` raises
+  TypeError when reached; `tests/cases/exception_match_types.py`). `re` now
+  refuses a real bytes operand by name, but the audit's `re.match(b'a', 'a')`
+  still matches: a `b"..."` literal is lowered as a str (`python_bridge.rs`),
+  so `print(b"ab")` prints `ab`. Giving literals the bytes tag `read_bytes()`
+  already produces is the fix, and `os.getenvb`'s lookups depend on the
+  current spelling.
 - Investigate the statistics subnormal rounding example in the dated review
   before changing its exact summation/rounding implementation.
 - Extend collector root proofs for nested/dynamic frames, hidden SSA and
@@ -2421,21 +2436,10 @@ then library breadth and measured performance.
 
 ### NumPy breadth
 
-- Fix the bytecode frontend's dead-branch pruning around comprehensions:
-  `if FLAG: xs = [f(x) for x in xs]` with a module-level `FLAG = False` fails
-  with "an exception handler target is not a block leader" (the inlined
-  comprehension's exception-table entry survives its pruned block). The
-  source frontend and `FLAG = True` are unaffected.
 - Let comparisons on an untyped value that is an array at run time return the
   array of bools. They stop with a message today, because the lattice types an
   untyped comparison's result as a bool; doing this soundly needs a result tag
   that admits both. Operators, attributes and methods already dispatch.
-- Make `np.linspace` reproduce NumPy's values exactly. `np.linspace(-30.0,
-  30.0, 4001)` differs from NumPy in 2,126 of 4,001 elements (for example
-  -27.99 where NumPy gives -27.990000000000002, and values near zero), which
-  any comparison built on it inherits. Found while writing
-  `tests/fuzz_numpy_fast_math.py`, which therefore takes its inputs from
-  `.npy` files instead.
 - Extend indexing as a shared family: newaxis/ellipsis, negative steps,
   fancy/boolean selection and row/slice/fancy/boolean assignment as requested.
   Reading tuples of integers and slices is done (`Inst::IndexTuple`).

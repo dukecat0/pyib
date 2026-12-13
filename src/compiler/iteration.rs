@@ -184,6 +184,25 @@ pub(crate) fn emit_runtime_iter_end<'ctx>(
                 .into_float_value())
         },
     )?;
+    // An array loops over its first axis, the same extent `len(a)` answers:
+    // elements of a 1-D array, rows of a deeper one. Without this arm its
+    // payload -- a descriptor id -- fell through as a stop bound, so the loop
+    // ran id-many times reading the *list* table; `for v in np.array([1.0,
+    // 2.0])` printed one denormal. A 0-d array stops in the runtime naming the
+    // axis, where numpy raises TypeError; it never looks empty.
+    if state.uses_arrays() {
+        end = emit_tagged_iter_end(
+            state,
+            unit,
+            iterable,
+            end,
+            &[TAG_ARRAY],
+            "array",
+            |state, _| {
+                Ok(super::numpy_builtins::emit_shape_at(state, iterable.payload(), 0)?.payload())
+            },
+        )?;
+    }
     emit_tagged_iter_end(
         state,
         unit,

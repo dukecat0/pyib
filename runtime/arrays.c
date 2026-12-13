@@ -521,7 +521,21 @@ static int32_t array_arange_at(double start, double stop, double step, int32_t d
  * `stop` rather than computed, so `linspace(0, 1, 5)[4]` is exactly 1.0 and not
  * whatever four additions of 0.25 produce. numpy does the same and a
  * differential test sees the difference. */
+/* numpy's `linspace`: `y = arange(num) * step`, then `y += start`, as two
+ * separately rounded operations, and the last element set to `stop`. Without
+ * the pragma, clang contracts `start + i * step` into one fused multiply-add
+ * wherever the target has FMA -- which the executable's `-march=native` does
+ * and the JIT's generic target does not -- so `np.linspace(-30.0, 30.0, 4001)`
+ * gave `-1.1102230246251565e-15` at the midpoint in an executable and `0.0`
+ * (numpy's answer) under `--jit`. A step that underflows to zero takes numpy's
+ * denormal branch, `i / div * delta`. */
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
 static int32_t array_linspace_at(double start, double stop, int64_t count) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
     int32_t id = array_new_at(PYIB_DTYPE_F64, 1, count, 0);
     double *data = array_data[id];
     if (count == 0) {
@@ -531,9 +545,12 @@ static int32_t array_linspace_at(double start, double stop, int64_t count) {
         data[0] = start;
         return id;
     }
-    double step = (stop - start) / (double)(count - 1);
+    double div = (double)(count - 1);
+    double delta = stop - start;
+    double step = delta / div;
     for (int64_t i = 0; i < count; i++) {
-        data[i] = start + (double)i * step;
+        double scaled = step == 0.0 ? ((double)i / div) * delta : (double)i * step;
+        data[i] = scaled + start;
     }
     data[count - 1] = stop;
     return id;
@@ -2095,19 +2112,14 @@ static void array_shape_text_at(int32_t id, char *out, size_t cap) {
  * would have to understand strides to work in place. Copying `n` doubles to
  * print them is the cheaper mistake.
  */
-static size_t array_format_at(int32_t id, char *out, size_t cap) {
+/* Every element in flat C order, widened the way the formatters read them:
+ * doubles for the float dtypes, int64 for the integers, bytes for bool. */
+static void *array_gather_for_format(int32_t id) {
     int64_t size = array_size_at(id);
     int32_t dtype = array_dtypes[id];
-    int64_t rows = array_shapes[id][0];
-    int64_t columns = array_ndims[id] == 1 ? 0 : array_shapes[id][1];
-
-    if (array_ndims[id] == 0) return (size_t)pyib_array_scalar_text(array_id_of(id), false, out, (int32_t)cap);
-    if (!size) return (size_t)snprintf(out, cap, "[]");
-    int32_t format_dtype = dtype == PYIB_DTYPE_I8 ? PYIB_DTYPE_I64 : dtype;
     void *values = array_alloc((size_t)(size == 0 ? 1 : size)
                                * (dtype == PYIB_DTYPE_BOOL ? 1 : 8));
-    void *scratch = array_alloc(pyib_array_format_scratch((size_t)size) + 1);
-    if (values == NULL || scratch == NULL) {
+    if (values == NULL) {
         array_fail("array: out of memory while printing");
     }
     for (int64_t i = 0; i < size; i++) {
@@ -2126,11 +2138,101 @@ static size_t array_format_at(int32_t id, char *out, size_t cap) {
             break;
         }
     }
+    return values;
+}
+
+static size_t array_format_at(int32_t id, char *out, size_t cap) {
+    int64_t size = array_size_at(id);
+    int32_t dtype = array_dtypes[id];
+    int64_t rows = array_shapes[id][0];
+    int64_t columns = array_ndims[id] == 1 ? 0 : array_shapes[id][1];
+
+    if (array_ndims[id] == 0) return (size_t)pyib_array_scalar_text(array_id_of(id), false, out, (int32_t)cap);
+    if (!size) return (size_t)snprintf(out, cap, "[]");
+    int32_t format_dtype = dtype == PYIB_DTYPE_I8 ? PYIB_DTYPE_I64 : dtype;
+    void *values = array_gather_for_format(id);
+    void *scratch = array_alloc(pyib_array_format_scratch((size_t)size) + 1);
+    if (scratch == NULL) {
+        array_fail("array: out of memory while printing");
+    }
     size_t needed = array_ndims[id] > 2 ? pyib_array_format_ndim(format_dtype, values, array_ndims[id], array_shapes[id], out, cap) :
                     pyib_array_format_shaped(format_dtype, values, rows, columns, scratch, out, cap);
     array_free(values);
     array_free(scratch);
     return needed;
+}
+
+/* `repr(a)` for an array of one or more dimensions -- what a list, a tuple or
+ * a dict shows for an array it holds: `array([0, 1])` where `print(a)` shows
+ * `[0 1]`. numpy's `_array_repr_implementation`: the body from the shared
+ * cells, then `shape=` when the size is zero but the shape is not `(0,)` or the
+ * array is summarised, and `dtype=` when the dtype is not one its values imply
+ * (int64, float64 and bool are) or the array is empty. The extras move to a
+ * line of their own when they would pass the line width. */
+static size_t array_repr_at(int32_t id, char *out, size_t cap) {
+    int64_t size = array_size_at(id);
+    int32_t dtype = array_dtypes[id];
+    int32_t ndim = array_ndims[id];
+    static const char prefix[] = "array(";
+    size_t prefix_len = sizeof prefix - 1;
+
+    size_t body_len;
+    char *body;
+    if (size == 0) {
+        body = array_alloc(3);
+        if (body == NULL) array_fail("array: out of memory while printing");
+        body_len = (size_t)snprintf(body, 3, "[]");
+    } else {
+        int32_t format_dtype = dtype == PYIB_DTYPE_I8 ? PYIB_DTYPE_I64 : dtype;
+        void *values = array_gather_for_format(id);
+        body_len = pyib_array_format_repr(format_dtype, values, ndim, array_shapes[id], prefix_len, NULL, 0);
+        body = array_alloc(body_len + 1);
+        if (body == NULL) array_fail("array: out of memory while printing");
+        pyib_array_format_repr(format_dtype, values, ndim, array_shapes[id], prefix_len, body, body_len + 1);
+        array_free(values);
+    }
+
+    char extras[160] = "";
+    size_t extras_len = 0;
+    bool shape_extra = (size == 0 && !(ndim == 1 && array_shapes[id][0] == 0)) || size > 1000;
+    if (shape_extra) {
+        extras_len += (size_t)snprintf(extras + extras_len, sizeof extras - extras_len, "shape=(");
+        for (int32_t axis = 0; axis < ndim && extras_len < sizeof extras; axis++)
+            extras_len += (size_t)snprintf(extras + extras_len, sizeof extras - extras_len,
+                                           axis ? ", %lld" : "%lld", (long long)array_shapes[id][axis]);
+        if (extras_len < sizeof extras)
+            extras_len += (size_t)snprintf(extras + extras_len, sizeof extras - extras_len,
+                                           ndim == 1 ? ",)" : ")");
+    }
+    bool implied = dtype == PYIB_DTYPE_F64 || dtype == PYIB_DTYPE_I64 || dtype == PYIB_DTYPE_BOOL;
+    if (!implied || size == 0) {
+        const char *name = dtype == PYIB_DTYPE_F64 ? "float64" : dtype == PYIB_DTYPE_F16 ? "float16" :
+                           dtype == PYIB_DTYPE_F32 ? "float32" : dtype == PYIB_DTYPE_I64 ? "int64" :
+                           dtype == PYIB_DTYPE_I8 ? "int8" : "bool";
+        if (extras_len < sizeof extras)
+            extras_len += (size_t)snprintf(extras + extras_len, sizeof extras - extras_len,
+                                           "%sdtype=%s", extras_len ? ", " : "", name);
+    }
+    if (extras_len >= sizeof extras) extras_len = sizeof extras - 1;
+
+    size_t needed;
+    if (extras_len == 0) {
+        needed = (size_t)snprintf(out, cap, "%s%s)", prefix, body);
+    } else {
+        /* `arr_str` is `array(` + body + `,`; its last line decides the spacer. */
+        const char *last_newline = strrchr(body, '\n');
+        size_t last_line = last_newline ? body_len - (size_t)(last_newline + 1 - body) + 1
+                                        : prefix_len + body_len + 1;
+        bool own_line = last_line + extras_len + 1 + 1 > 75;
+        needed = (size_t)snprintf(out, cap, "%s%s,%s%*s%s)", prefix, body, own_line ? "\n" : " ",
+                                  own_line ? (int)prefix_len : 0, "", extras);
+    }
+    array_free(body);
+    return needed;
+}
+
+int32_t pyib_array_repr_text(double packed, char *out, int32_t cap) {
+    return (int32_t)array_repr_at(array_index(packed), out, (size_t)(cap < 0 ? 0 : cap));
 }
 
 /* ------------------------------------------------------- the value boundary */
