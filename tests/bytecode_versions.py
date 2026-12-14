@@ -123,11 +123,43 @@ except ValueError as e:
 finally:
     print('done')
 ''',
+    # 3.13 moved NULL above the callable. A computed callee (`xs[0](...)`,
+    # `f(a)(b)`) and `super().f(*args, **kw)` keep the marker after it.
+    'null_after_callee': '''
+class Base:
+    def __init__(self, *args, **kwargs):
+        self.args = args
+        self.kwargs = kwargs
+class Child(Base):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+c = Child(1, 2, flag=True)
+print(c.args, c.kwargs)
+def double(value): return value * 2
+def increase(value): return value + 1
+def pair(callback, value): return callback(value)
+table = [pair, double]
+print(table[0](double, 6), table[1](5))
+print({'f': increase}['f'](4))
+def make(n):
+    def add(x): return x + n
+    return add
+print(make(2)(make(3)(1)))
+class Holder:
+    def __init__(self): self.fns = [increase, double]
+h = Holder()
+print(h.fns[1](h.fns[0](3)))
+print(getattr(h, 'fns')[0](9))
+''',
 }
 
 
 CASES['numeric_edges'] = (ROOT / 'tests/cases/numeric_edges.py').read_text(encoding='utf-8')
 CASES['dict_iteration_edges'] = (ROOT / 'tests/cases/dict_iteration_edges.py').read_text(encoding='utf-8')
+CASES['function_target_dispatch'] = (ROOT / 'tests/cases/function_target_dispatch.py').read_text(encoding='utf-8')
+CASES['kwargs_unpacking'] = (ROOT / 'tests/cases/kwargs_unpacking.py').read_text(encoding='utf-8')
+CASES['del_globals'] = (ROOT / 'tests/cases/del_globals.py').read_text(encoding='utf-8')
+CASES['base_exception'] = (ROOT / 'tests/cases/base_exception.py').read_text(encoding='utf-8')
 
 
 class BytecodeVersionTests(unittest.TestCase):

@@ -22,6 +22,33 @@ def bytecode_offset(offset):
     return offset * OFFSET_STRIDE
 
 
+def computed_callee_start(raw, index):
+    """Where the straight-line callee expression below `raw[index]` begins.
+
+    3.13 pushes NULL *after* a computed callee (`xs[0](...)`, `f(a)(b)`);
+    3.12 pushed it before. Walking back to the shortest run of instructions
+    that leaves exactly one value finds the expression's first instruction.
+    Branches and jump targets inside the run make it ambiguous: None.
+    """
+    net = 0
+    for position in range(index - 1, -1, -1):
+        instruction = raw[position]
+        if instruction.opcode in dis.hasjrel or instruction.opcode in dis.hasjabs:
+            return None
+        if position < index - 1 and raw[position + 1].is_jump_target:
+            return None
+        try:
+            arg = instruction.arg if instruction.opcode >= dis.HAVE_ARGUMENT else None
+            net += dis.stack_effect(instruction.opcode, arg, jump=False)
+        except ValueError:
+            return None
+        if net == 1:
+            return position
+        if net > 1:
+            return None
+    return None
+
+
 def normalized_instructions(code, convert):
     raw = list(dis.get_instructions(code))
     if sys.version_info < (3, 13):
@@ -140,6 +167,12 @@ def normalized_instructions(code, convert):
         elif op == "PUSH_NULL" and result and result[-1]["opname"] == "LOAD_ATTR":
             result[-1]["arg"] |= 1
             emit("NOP")
+        elif (op == "PUSH_NULL" and len(result) >= 4 and result[-1]["opname"] == "LOAD_SUPER_ATTR"
+              and result[-4]["opname"] == "LOAD_GLOBAL" and result[-4]["argval"] == "super"):
+            # 3.13 `super().f(*args)` pushes NULL after the attribute; 3.12
+            # folded it into the `super` load, below the callable.
+            result[-4]["arg"] |= 1
+            emit("NOP")
         elif op == "PUSH_NULL" and result and result[-1]["opname"] in {"LOAD_NAME", "LOAD_FAST", "LOAD_BUILD_CLASS"}:
             # 3.13 moved NULL above the callable. Simple loads can be reordered
             # without evaluating anything twice; computed callees retain their
@@ -147,6 +180,17 @@ def normalized_instructions(code, convert):
             previous = result.pop()
             item["offset"], previous["offset"] = previous["offset"], item["offset"]
             result.extend((item, previous))
+        elif op == "PUSH_NULL" and (start := computed_callee_start(raw, index)) is not None:
+            # Move the marker in front of the callee expression, rotating the
+            # offsets so they stay sorted and a jump to the expression's start
+            # still lands on its first instruction.
+            first = bytecode_offset(raw[start].offset)
+            split = next(i for i, entry in enumerate(result) if entry["offset"] >= first)
+            moved = [item] + result[split:]
+            offsets = [entry["offset"] for entry in result[split:]] + [item["offset"]]
+            for entry, offset in zip(moved, offsets):
+                entry["offset"] = offset
+            result[split:] = moved
         elif op == "BINARY_OP" and instruction.argrepr == "[]":
             item["opname"] = "BINARY_SUBSCR"
             result.append(item)

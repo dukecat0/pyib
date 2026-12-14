@@ -612,7 +612,7 @@ fn emit_percent_arity_raise<'ctx>(
         )
         .map_err(builder_error)?
         .into_float_value();
-    let code = state.i32_type.const_int(EXC_CODE_EXCEPTION, false);
+    let code = state.i32_type.const_int(EXC_CODE_TYPE, false);
     let instance = emit_construct_exception(
         state,
         unit,

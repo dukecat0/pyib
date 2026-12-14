@@ -918,6 +918,7 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "UNARY_NOT"
             | "POP_TOP"
             | "DELETE_NAME"
+            | "DELETE_GLOBAL"
             | "DELETE_FAST"
             | "YIELD_VALUE"
             | "CLEANUP_THROW"
@@ -1180,6 +1181,21 @@ pub fn class_names(units: &[CodeUnit]) -> HashSet<String> {
 
 /// Decorated class bindings are runtime values even though the original class
 /// still has a statically described layout and compiled methods.
+/// Module globals some `del` unbinds, qualified: each `DELETE_NAME` in a module
+/// body and each `DELETE_GLOBAL`. Their storage starts unset and every read is
+/// checked, so a read before the first store or after the `del` raises
+/// NameError as CPython's does; other globals keep unchecked reads.
+pub fn deleted_globals(units: &[CodeUnit]) -> HashSet<String> {
+    units.iter().flat_map(|unit| unit.instructions.iter()
+        .filter(|instruction| match instruction.opname.as_str() {
+            "DELETE_NAME" => unit.is_module_body,
+            "DELETE_GLOBAL" => true,
+            _ => false,
+        })
+        .filter_map(|instruction| extract_name(instruction))
+        .map(|name| format!("{}:{name}", unit.module))).collect()
+}
+
 pub fn runtime_class_bindings(units: &[CodeUnit]) -> HashSet<String> {
     units.iter().flat_map(|unit| unit.runtime_class_bindings.iter()
         .map(|name| format!("{}:{name}", unit.module))).collect()
@@ -2834,7 +2850,7 @@ fn lower_inst(
                     .block_mut(block)
                     .insts
                     .push(Inst::LoadGlobal { dst, name });
-                if lowering.symbols.is_class(&resolved) {
+                if lowering.symbols.is_class(&resolved) || lowering.symbols.is_deleted_global(&resolved) {
                     lowering.func.block_mut(block).insts.push(Inst::CheckBound { val: dst, name: resolved });
                 }
                 lowering.push(dst);
@@ -3276,15 +3292,26 @@ fn lower_inst(
             insts.push(Inst::Const { dst: unset, value: Const::Str(UNSET_MARK.to_owned()) });
             insts.push(Inst::StoreLocal { local, val: unset });
         }
-        // Nothing for a module-level name, which is exactly what the
-        // emitter's arm does: a global keeps what it held, and reading a
-        // deleted one reads what was there.
-        //
-        // Worth having despite being empty: `except E as e` at module level
-        // compiles to a `DELETE_NAME e` in an implicit `finally`, so this is a
-        // blocker on units that have no other one (DESIGN.md, *Exceptions in
-        // the IR*).
-        "DELETE_NAME" => {}
+        // `del x` of a module global: NameError if it is already unbound,
+        // then the unset marker, which every read of a deleted global checks
+        // for (`deleted_globals`). `except E as e` at module level ends in
+        // exactly this for `e`. A name that is not a global variable -- a
+        // `def` or a class -- keeps its binding, as it always did.
+        "DELETE_NAME" | "DELETE_GLOBAL" => {
+            let name = extract_name(instruction)
+                .ok_or_else(|| lowering.refuse(Some(instruction), "delete without a name"))?;
+            let resolved = lowering.symbols.resolve(&lowering.unit.module, &name);
+            let global = instruction.opname == "DELETE_GLOBAL" || lowering.unit.is_module_body;
+            if global && lowering.symbols.is_deleted_global(&resolved) && lowering.symbols.is_module_global(&resolved) {
+                let current = lowering.func.new_value();
+                let unset = lowering.func.new_value();
+                let insts = &mut lowering.func.block_mut(block).insts;
+                insts.push(Inst::LoadGlobal { dst: current, name: resolved.clone() });
+                insts.push(Inst::CheckBound { val: current, name: resolved.clone() });
+                insts.push(Inst::Const { dst: unset, value: Const::Str(UNSET_MARK.to_owned()) });
+                insts.push(Inst::StoreGlobal { name: resolved, val: unset });
+            }
+        }
         // Both are pure stack shape, and in SSA that is all they are: a value
         // is immutable, so duplicating its id is a duplicate of the value.
         // The emitter has to move the runtime slots around (`emit_copy`,

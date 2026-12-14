@@ -95,8 +95,14 @@ and [backend setup](../DESIGN.md#numpy).
   with nested handler state restored on exit. A read of a local that no
   assignment reached raises `UnboundLocalError` (a `NameError`) where CPython
   checks it, in both frontends and in generators. `del` of a local unbinds it,
-  so a later read or a second `del` raises the same way; `del` of a module
-  global does not unbind it yet. `issubclass` accepts exception classes,
+  so a later read or a second `del` raises the same way. `del` of a module
+  global (or of a `global` name in a function) unbinds it too: every read of a
+  name some `del` names is checked and raises `NameError`. A global that is
+  never deleted still reads unchecked, so reading one before any assignment
+  ran does not raise. `except E as e` unbinds `e` when the handler ends.
+  `BaseException` is the root above `Exception`, so `issubclass(BaseException,
+  Exception)` is False and a class deriving from `BaseException` directly is
+  not caught by `except Exception`. `issubclass` accepts exception classes,
   including `type(e)` of a caught exception.
 - **Imports**: local and installed pure-Python modules and packages compiled
   into one binary, with aliases, transitive imports, and namespace packages.

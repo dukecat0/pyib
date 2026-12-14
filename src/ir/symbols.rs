@@ -41,6 +41,8 @@ pub struct Symbols {
     class_names: HashSet<String>,
     /// Qualified names of every module-level variable.
     module_globals: HashSet<String>,
+    /// Qualified module globals some `del` unbinds (`lower::deleted_globals`).
+    deleted_globals: HashSet<String>,
     /// Qualified names of every generator function.
     generators: HashSet<String>,
     /// Bare method names whose *every* implementation is a generator.
@@ -109,6 +111,7 @@ impl Symbols {
             generators,
             emitted_units,
             generator_methods: HashSet::new(),
+            deleted_globals: HashSet::new(),
             module_refs: HashMap::new(),
             known_modules: HashSet::new(),
             builtin_members: HashMap::new(),
@@ -187,6 +190,15 @@ impl Symbols {
     /// Whether `qualname` names a module-level variable with storage.
     pub fn is_module_global(&self, qualname: &str) -> bool {
         self.module_globals.contains(qualname)
+    }
+
+    pub fn with_deleted_globals(mut self, names: HashSet<String>) -> Self {
+        self.deleted_globals = names;
+        self
+    }
+
+    pub fn is_deleted_global(&self, qualname: &str) -> bool {
+        self.deleted_globals.contains(qualname)
     }
 
     pub fn is_class(&self, qualname: &str) -> bool {
