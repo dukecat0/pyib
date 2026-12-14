@@ -62,7 +62,10 @@ fall back, with the original evaluated tagged operands, to the vendored
 LibTomMath backend. Results within `±(2**53-1)` are inline; other results
 promote. Potentially promoting SSA/return facts are `Integer` -- an int of
 either representation, joined from `Int` and `BigInt` -- never raw-f64-safe
-`Number`, and unbounded i64-only function/loop shortcuts are excluded.
+`Number`. Whole-function i64 variants still exclude `Bin`; a native i64 *loop*
+region (`int_loops`) admits `+`, `-` and `*` because it can replay: an
+out-of-range result sets a flag, and the loop's exit runs the whole loop again
+on the tagged path, which promotes (finding 46).
 `Integer` rules out every non-integer runtime tag, so chained arithmetic keeps
 the checked scalar lowering instead of the generic sequence/float dispatch;
 consumers still read the runtime tag, and escape analysis treats each such
@@ -2704,6 +2707,7 @@ their proof obligations; the historical section holds dated timings.
 | 43 | Untyped attribute access in a program that sets function attributes builds the attribute-name str inside the function arm only; before, every instance attribute read and store allocated one. |
 | 44 | A tuple literal reserves exactly its length (`pyib_tuple_new_reserved`) instead of a list's eight slots; a pair's storage went from 96 to 32 bytes of pool blocks. See [object-graph allocation](#object-graph-allocation-2026-12-12). |
 | 45 | An instance's slot values and tags share one pool block, values first, so an attribute read touches one data line rather than two. |
+| 46 | Native i64 loop regions admit `+`/`-`/`*` and `Integer` slots. Each entry from outside the loop is guarded (every seed a small int, else the tagged loop); arithmetic leaving ±(2**53-1) sets a flag, and the exit replays the loop on the tagged path, which nothing observable separates from the first run. A pre-header bound proof (seeds + trips × per-iteration growth < 2**52) selects a second copy of the region without the flag, which scalar evolution can close: `sum` no longer runs its loop. The region is the natural loop, so a `break` no longer disqualifies it. |
 
 LLVM/codegen tests should prove work was removed in accepted cases and retained
 in invalidating controls. Timing alone can mistake noise, stale artifacts or a
@@ -3299,9 +3303,10 @@ then library breadth and measured performance.
 
 ### Measured performance candidates
 
-- Extend mixed native/tagged SSA and loop-local integer operations beyond the
-  implemented whole-function specialization. Preserve checked indices, negative
-  adjustment, integer overflow and generic fallbacks.
+- Extend native i64 loop regions (finding 46) to `//` and `%` with a bound
+  proof for the divisor (`primes`' `n % i`), to nested loops, and to subscripts
+  of typed lists. Preserve checked indices, negative adjustment, zero-divisor
+  raises and generic fallbacks.
 - Scalarize suitable objects/fields across loop phis; extend complex block
   parameter carriers and controlled boxed materialization with ownership proofs.
 - Propagate container facts before escape or through safe interprocedural
@@ -3327,6 +3332,28 @@ multiple current roadmaps. Local artifacts are not guaranteed to exist in a
 fresh clone; rerun the recorded harness or use Git history for full trial logs.
 Do not compare numbers across machines, builds or workload rewrites as if they
 were one before/after experiment.
+
+### Native i64 loops with replay, 2026-12-14
+
+Intel Xeon @ 2.10 GHz (AVX-512, 4 cores), Linux, LLVM 22.1.8,
+CPython 3.15, Codon 0.19.6. `tests/codon_compare.py`, median of 5 serial runs
+of the AOT executables; every output matched CPython. Finding 46 changes `sum`
+only: its loop ran on doubles with a safepoint each iteration (160 ms), then
+in i64 with the overflow flag (about 30 ms), and with the bound proof LLVM
+replaces it by its closed form.
+
+| program | CPython | pyib | Codon |
+| --- | ---: | ---: | ---: |
+| sum | 2.87 s | 1.4 ms | 7.0 ms |
+| spectral_norm | 481.0 ms | 72.6 ms | 15.3 ms |
+| primes | 277.9 ms | 53.7 ms | 29.4 ms |
+| mandelbrot | 200.2 ms | 16.1 ms | 18.8 ms |
+| fannkuch | 29.0 ms | 4.3 ms | 8.0 ms |
+| nbody | 18.9 ms | 2.5 ms | 8.9 ms |
+
+Codon's times include roughly 7 ms of process startup. `spectral_norm` and
+`primes` are the remaining gaps: parameters reached only through function
+values are untyped, and `%` stays out of the i64 region.
 
 ### Inline small-integer division, 2026-11-24
 
