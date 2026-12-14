@@ -3007,6 +3007,12 @@ these differences, each now handled in the bytecode bridge
   iterable", and a non-iterable `dict()` element is "object is not
   iterable". Unicode tables are regenerated from 3.15 (Unicode 17.0).
 
+The C API harnesses (`tests/fuzz_capi*.py`) stay on 3.12, because pyib's
+`Python.h` models CPython 3.12 and keeps private APIs that 3.13 removed
+(`_PyTime_*`, `_PyLong_AsInt`, ...). Under any other interpreter
+`tests/fuzz_capi.py` re-executes the harness with `PYIB_CAPI_PYTHON` when it is
+set, or skips it; CI installs 3.12 next to 3.15 and sets that variable.
+
 The warning cleanup removes unused compiler paths and metadata, updates LLVM
 opaque pointer declarations, and limits test-only ABI helpers to test builds.
 Release compilation succeeds with C `-Werror` and Rust `-D warnings`; CI enforces
