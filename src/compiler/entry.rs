@@ -849,7 +849,7 @@ fn compile_units_inner<'ctx>(
     for module in &module_names {
         intern_string(&mut string_ids, &mut string_values, module);
     }
-    for name in &runtime_class_bindings {
+    for name in runtime_class_bindings.iter().chain(&crate::ir::lower::deleted_globals(units)) {
         let bare = name.rsplit(':').next().unwrap_or(name);
         intern_string(&mut string_ids, &mut string_values, &format!("name '{bare}' is not defined"));
     }
@@ -1125,7 +1125,9 @@ fn compile_units_inner<'ctx>(
     let fn_defaults_ptr = fn_defaults_global.as_pointer_value();
 
     // Module-level variables live in globals so functions can read them; see
-    // `collect_module_globals`.
+    // `collect_module_globals`. A class bound at run time, or a name some
+    // `del` unbinds, starts unset: its reads check for that.
+    let deleted_globals = crate::ir::lower::deleted_globals(units);
     let module_globals: HashMap<String, (PointerValue, PointerValue)> =
         declarations.globals.iter().cloned()
             // `collect_module_globals` reads `STORE_NAME` and `STORE_GLOBAL`,
@@ -1135,7 +1137,7 @@ fn compile_units_inner<'ctx>(
                 let ident = sanitize_ident(&name);
                 let value = internal_global!(&module, f64_type, &format!("pyib_g_{ident}"));
                 let tag = internal_global!(&module, i32_type, &format!("pyib_g_{ident}_tag"));
-                if runtime_class_bindings.contains(&name) {
+                if runtime_class_bindings.contains(&name) || deleted_globals.contains(&name) {
                     module.get_global(&format!("pyib_g_{ident}_tag")).unwrap()
                         .set_initializer(&i32_type.const_int(TAG_UNSET, false));
                 }
@@ -1204,6 +1206,7 @@ fn compile_units_inner<'ctx>(
         functions.keys().cloned().collect(),
     )
     .with_enum_members(enum_members)
+    .with_deleted_globals(deleted_globals.clone())
     .with_opaque_methods(units.iter().filter(|u| u.method_decorator_global.is_some())
         .filter_map(|u| u.name.rsplit_once('.').map(|(_, name)| name.to_owned()))
         .chain(runtime_method_names.iter().cloned()).collect())

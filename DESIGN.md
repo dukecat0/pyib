@@ -3058,6 +3058,13 @@ would overwrite the unset tag when the loop body did not run. `del x` of a
 local lowers to a checked read of `x` and a store of `UNSET_MARK`, a reserved
 string constant codegen emits as TAG_UNSET (no new IR constant kind, so the
 snapshot schema is unchanged); `except E as e` ends in one for `e`. A
+module global some `del` names (`DELETE_NAME` in a module body, or
+`DELETE_GLOBAL`; `ir::lower::deleted_globals`) gets the same treatment: its
+tag starts at TAG_UNSET, every `LoadGlobal` of it is followed by `CheckBound`
+(raising `NameError`), and the delete is a checked read and a store of
+`UNSET_MARK`. Other globals keep unchecked reads. The source frontend emits
+the same three delete opcodes and the implicit `e = None; del e` at the end
+of a handler. A
 generator's frame tags are zeroed when it is built, and its checked
 non-parameter locals are set to TAG_UNSET in a block between the resume
 dispatch and resume point 0, the only step that starts the body. Runtime class mutation and dynamic inheritance still need

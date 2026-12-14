@@ -44,12 +44,17 @@ pub(crate) const EXC_CODE_OVERFLOW: u64 = 9;
 pub(crate) const EXC_NO_CAUSE: u64 = u32::MAX as u64;
 pub(crate) const INITIAL_EXC_TABLE_CAPACITY: u64 = 64;
 
+/// `BaseException`, the root. Appended last, after the codes other code
+/// already names, with `Exception` re-parented under it: every builtin class
+/// pyib raises derives from `Exception`, so `except Exception` and `except
+/// BaseException` catch the same builtins, while `issubclass(BaseException,
+/// Exception)` is False and a class deriving from `BaseException` directly
+/// escapes `except Exception`, as in CPython.
+pub(crate) const EXC_CODE_BASE_EXCEPTION: u64 = 19;
+
 /// The builtin classes, in code order starting at 1: `(name, parent code)`.
-/// `BaseException` and `Exception` share code 1 -- nothing pyib models sits
-/// between them -- so `except Exception` catches everything, as it did before
-/// the hierarchy became a real parent chain.
 static BUILTIN_EXCEPTIONS: &[(&str, u64)] = &[
-    ("Exception", 0),
+    ("Exception", EXC_CODE_BASE_EXCEPTION),
     ("ZeroDivisionError", EXC_CODE_ARITHMETIC),
     ("ValueError", EXC_CODE_EXCEPTION),
     ("TypeError", EXC_CODE_EXCEPTION),
@@ -69,19 +74,15 @@ static BUILTIN_EXCEPTIONS: &[(&str, u64)] = &[
     // A local read before any assignment reached it (`LOAD_FAST_CHECK`).
     // A NameError, so `except NameError` catches it as CPython's does.
     ("UnboundLocalError", 10),
+    ("BaseException", 0),
 ];
 
-/// The names a program can write for a builtin exception class, `BaseException`
-/// included -- which has no row of its own because it shares `Exception`'s code.
+/// The names a program can write for a builtin exception class.
 ///
 /// For `Symbols`, so the lowerer can tell `except ValueError` from a global
 /// load without knowing what a class code is.
 pub(crate) fn builtin_exception_names() -> HashSet<String> {
-    BUILTIN_EXCEPTIONS
-        .iter()
-        .map(|(name, _)| (*name).to_owned())
-        .chain(std::iter::once("BaseException".to_owned()))
-        .collect()
+    BUILTIN_EXCEPTIONS.iter().map(|(name, _)| (*name).to_owned()).collect()
 }
 
 /// Fixed strings the exception machinery needs interned before unit
@@ -222,9 +223,6 @@ pub(crate) struct ExceptionClasses {
 impl ExceptionClasses {
     /// Code for a builtin class named directly in the source.
     pub(crate) fn builtin_code(&self, name: &str) -> Option<u64> {
-        if name == "BaseException" {
-            return Some(EXC_CODE_EXCEPTION);
-        }
         BUILTIN_EXCEPTIONS
             .iter()
             .position(|(candidate, _)| *candidate == name)
@@ -2289,4 +2287,27 @@ pub(crate) fn emit_runtime_status_check<'ctx>(
     }
     state.builder.position_at_end(ok);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_codes_match_their_constants() {
+        let table = collect_exception_classes(&HashMap::new()).expect("builtins only");
+        for (name, code) in [
+            ("Exception", EXC_CODE_EXCEPTION),
+            ("ZeroDivisionError", EXC_CODE_ZERO_DIVISION),
+            ("ArithmeticError", EXC_CODE_ARITHMETIC),
+            ("LookupError", EXC_CODE_LOOKUP),
+            ("EOFError", EXC_CODE_EOF),
+            ("BaseException", EXC_CODE_BASE_EXCEPTION),
+        ] {
+            assert_eq!(table.builtin_code(name), Some(code), "{name}");
+            assert_eq!(table.name(code), name);
+        }
+        assert_eq!(table.parents[EXC_CODE_EXCEPTION as usize], EXC_CODE_BASE_EXCEPTION);
+        assert_eq!(table.parents[EXC_CODE_BASE_EXCEPTION as usize], 0);
+    }
 }

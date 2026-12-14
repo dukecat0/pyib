@@ -386,6 +386,35 @@ impl<'a> Emitter<'a> {
             name,
         );
     }
+    /// `del name`, as CPython's DELETE_FAST/NAME/GLOBAL. False, emitting
+    /// nothing, for a cell or a class-body name, which are not modeled.
+    fn delete_name(&mut self, name: &str) -> bool {
+        let Some(opname) = self.delete_op(name) else { return false };
+        let name = self.scoped_name(name);
+        self.local(&name);
+        self.emit(opname, None, json!(name), &name);
+        true
+    }
+    fn can_delete_name(&self, name: &str) -> bool {
+        self.delete_op(name).is_some()
+    }
+    fn delete_op(&self, name: &str) -> Option<&'static str> {
+        let name = self.scoped_name(name);
+        if self.capture_params.contains_key(&name)
+            || self.cells.contains(&name)
+            || self.unit.freevars.iter().any(|free| *free == name)
+        {
+            None
+        } else if self.globals.contains(&name) {
+            Some("DELETE_GLOBAL")
+        } else if self.function {
+            Some("DELETE_FAST")
+        } else if self.unit.is_module_body {
+            Some("DELETE_NAME")
+        } else {
+            None
+        }
+    }
     fn temporary(&mut self) -> String {
         let name = format!(".source{}", self.temp);
         self.temp += 1;
@@ -802,8 +831,14 @@ impl<'a> Emitter<'a> {
             // container, the key (a slice builds one), DELETE_SUBSCR.
             ast::Stmt::Delete(s) => {
                 for target in &s.targets {
+                    if let ast::Expr::Name(n) = target {
+                        if !self.delete_name(n.id.as_str()) {
+                            return self.error(target, "source `del` of a captured or class-body name is unsupported");
+                        }
+                        continue;
+                    }
                     let ast::Expr::Subscript(subscript) = target else {
-                        return self.error(target, "source `del` of a name or attribute is unsupported");
+                        return self.error(target, "source `del` of an attribute is unsupported");
                     };
                     self.expr(&subscript.value)?;
                     self.expr(&subscript.slice)?;
@@ -2153,6 +2188,15 @@ impl<'a> Emitter<'a> {
                 self.op("POP_TOP");
             }
             self.body(&h.body)?;
+            // CPython unbinds the handler's name when the handler ends
+            // (`name = None; del name`). Only on the fall-through path here.
+            if let Some(n) = &h.name {
+                if self.can_delete_name(n.as_str()) {
+                    self.constant(json!(null));
+                    self.store_name(n.as_str());
+                    self.delete_name(n.as_str());
+                }
+            }
             self.region_close(handler_region);
             self.op("POP_EXCEPT");
             exits.push(self.jump("JUMP_FORWARD"));
