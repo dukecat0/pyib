@@ -92,7 +92,6 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
     &[
         "",
         "'",
-        "integer division or modulo by zero",
         // Checked division emits these guards even when an integer path is
         // selected later. Catchable errors require pre-interned messages.
         "unsupported numeric operands for //",
@@ -135,7 +134,6 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
         "tuple repetition exceeds native sequence size",
         "tuple repetition with this index protocol is not supported",
         "'bytes' object does not support item assignment",
-        "integer modulo by zero",
         "division by zero",
         "negative shift count",
         "shift operands must be integers",
@@ -173,7 +171,7 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
         "empty separator",
         "str.replace arguments must be str",
         "list.count() takes exactly one argument",
-        " is not in list",
+        "list.index(x): x not in list",
         "tuple.index(x): x not in tuple",
         "sequence method requires a list or tuple receiver",
         "string method requires a string receiver",
@@ -1443,14 +1441,10 @@ pub(crate) fn emit_zero_division_trap<'ctx>(
     Ok(())
 }
 
-/// CPython words the message by operator, and all pyib numbers are f64, so this
-/// follows the integer wording -- which is what the operands print as.
-pub(crate) fn zero_division_message(symbol: &str) -> &'static str {
-    match symbol {
-        "%" | "%=" => "integer modulo by zero",
-        "/" | "/=" => "division by zero",
-        _ => "integer division or modulo by zero",
-    }
+/// CPython 3.14 and later word every operator's zero division the same way
+/// (3.12 said "integer modulo by zero" and so on); pyib follows the newest.
+pub(crate) fn zero_division_message(_symbol: &str) -> &'static str {
+    "division by zero"
 }
 
 

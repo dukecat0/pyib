@@ -199,7 +199,7 @@ bounds and return original sequence positions. A missing item raises
 `ValueError`; the scan stops at the first match and supports user equality
 methods, including exceptions and list mutation during comparison.
 
-String Unicode tables follow CPython 3.12 / Unicode 15.0. `isidentifier()`
+String Unicode tables follow CPython 3.15 / Unicode 17.0. `isidentifier()`
 checks XID rules, including underscore; Python keywords also return true, as
 in CPython. String search bounds accept integers, booleans and `None`.
 Sequence index bounds and split/replacement limits accept integers and

@@ -2282,7 +2282,7 @@ double pyib_complex_div(double a, double b) {
     int32_t ib = pyib_complex_index(b);
     double br = pyib_complex_res[ib], bi = pyib_complex_ims[ib];
     if (br == 0.0 && bi == 0.0) {
-        fprintf(stderr, "pyib: complex division by zero\n");
+        fprintf(stderr, "pyib: division by zero\n");
         exit(1);
     }
     double ar = pyib_complex_res[ia], ai = pyib_complex_ims[ia];

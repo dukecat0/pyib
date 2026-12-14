@@ -114,11 +114,11 @@ GC-stress coverage.
 make test-tools                         # corpus/layout and benchmark helper tests
 cargo test                              # Rust and runtime unit tests
 make test                               # full differential suite and harnesses
-python3.12 tests/run_jit.py              # native AOT/JIT/linkage/GC checks
+python3.15 tests/run_jit.py              # native AOT/JIT/linkage/GC checks
 make test-compact-ir                    # optional snapshot CLI and analysis
-python3.12 tests/fuzz_capi.py            # C extension source/object linkage vs CPython
-python3.12 tests/fuzz_numpy_capi.py      # NumPy source API and copied mutation outputs
-python3.12 tests/source_frontend.py      # source-only coverage and output checks
+python3.15 tests/fuzz_capi.py            # C extension source/object linkage vs CPython
+python3.15 tests/fuzz_numpy_capi.py      # NumPy source API and copied mutation outputs
+python3.15 tests/source_frontend.py      # source-only coverage and output checks
 make python-compat PYTHON=python3.14
 make cpython-audit                       # pinned upstream corpus; downloads data
 ```
@@ -137,9 +137,9 @@ orchestration. Programs must have distinct artifact keys: `function.py` uses
 `function`; `imports/main.py` uses `imports`.
 
 ```sh
-python3.12 tests/suite_selection.py             # absolute source paths
-python3.12 tests/suite_selection.py --records   # ID, source, artifact key (TSV)
-python3.12 tests/suite_selection.py --benchmarks
+python3.15 tests/suite_selection.py             # absolute source paths
+python3.15 tests/suite_selection.py --records   # ID, source, artifact key (TSV)
+python3.15 tests/suite_selection.py --benchmarks
 ```
 
 Source coverage and benchmark `--all` now use the same intended native corpus
@@ -153,10 +153,10 @@ regression cannot silently reduce coverage.
 The direct driver below requires Linux/WSL.
 
 ```sh
-CC=clang-22 CXX=clang++-22 python3.12 tests/fuzz_sort_simd.py
-CC=clang-22 CXX=clang++-22 PYIB_SANITIZE=1 python3.12 tests/fuzz_sort_simd.py
+CC=clang-22 CXX=clang++-22 python3.15 tests/fuzz_sort_simd.py
+CC=clang-22 CXX=clang++-22 PYIB_SANITIZE=1 python3.15 tests/fuzz_sort_simd.py
 # Separately, using a compiler built with PYIB_SANITIZE=1 (not the normal one):
-python3.12 tests/sort_simd/check_production.py --pyib /path/to/sanitized/pyib
+python3.15 tests/sort_simd/check_production.py --pyib /path/to/sanitized/pyib
 ```
 
 The direct driver exercises guarded native buffers and the real list-sort API,
@@ -176,14 +176,14 @@ CPython only as an external expected-output oracle.
 
 ```sh
 cargo build --release --locked --jobs 1
-python3.12 tests/check_bigint.py --phase literals
-python3.12 tests/check_bigint.py --phase divmod
-python3.12 tests/check_bigint.py --phase all
-python3.12 tests/bigint/check_refusals.py
-python3.12 tests/bigint/check_refusals.py --matrix
-python3.12 tests/bigint/check_promotion_memory.py
-python3.12 tests/bigint/check_promotion_memory.py --operation divmod
-python3.12 tests/bigint/check_emitted_debt.py
+python3.15 tests/check_bigint.py --phase literals
+python3.15 tests/check_bigint.py --phase divmod
+python3.15 tests/check_bigint.py --phase all
+python3.15 tests/bigint/check_refusals.py
+python3.15 tests/bigint/check_refusals.py --matrix
+python3.15 tests/bigint/check_promotion_memory.py
+python3.15 tests/bigint/check_promotion_memory.py --operation divmod
+python3.15 tests/bigint/check_emitted_debt.py
 CC=clang-22 python3.12 tests/bigint/check_runtime.py --sanitize
 CC=clang-22 python3.12 tests/fuzz_bigint.py --stage 3 --linkage archive
 CC=clang-22 PYIB_SANITIZE=1 python3.12 tests/fuzz_bigint.py --stage 3 --linkage archive

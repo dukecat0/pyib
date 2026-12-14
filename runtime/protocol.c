@@ -730,11 +730,11 @@ double pyib_value_contains_check(double container, int32_t tag, double needle, i
             int32_t base_tag = 0;
             if (!isnan(pyib_builtin_base(container, tag, &base_tag))) return 0;
         }
-        fail_type(status, message, "argument of type '%s' is not iterable", container, tag);
+        fail_type(status, message, "argument of type '%s' is not a container or iterable", container, tag);
         return 0;
     case PYIB_TAG_NONE: case PYIB_TAG_INT: case PYIB_TAG_FLOAT: case PYIB_TAG_BOOL:
     case PYIB_TAG_BIGINT: case PYIB_TAG_COMPLEX:
-        fail_type(status, message, "argument of type '%s' is not iterable", container, tag);
+        fail_type(status, message, "argument of type '%s' is not a container or iterable", container, tag);
         return 0;
     default:
         return 0;
@@ -987,7 +987,7 @@ double pyib_value_contains(double container, int32_t tag, double needle, int32_t
     if (tag == PYIB_TAG_ARRAY) {
         if (pyib_array_is_scalar(container)) {
             char text[128];
-            snprintf(text, sizeof text, "argument of type '%s' is not iterable", numpy_scalar_name(container));
+            snprintf(text, sizeof text, "argument of type '%s' is not a container or iterable", numpy_scalar_name(container));
             fail(status, message, -2, text);
             return 0;
         }
@@ -998,7 +998,7 @@ double pyib_value_contains(double container, int32_t tag, double needle, int32_t
         }
         return 0;
     }
-    fail_type(status, message, "argument of type '%s' is not iterable", container, tag);
+    fail_type(status, message, "argument of type '%s' is not a container or iterable", container, tag);
     return 0;
 }
 

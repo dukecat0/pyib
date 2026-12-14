@@ -98,7 +98,7 @@ SHAPES = [
     (
         "division_by_zero",
         "print(1 // 0)\n",
-        "pyib: integer division or modulo by zero",
+        "pyib: division by zero",
     ),
     (
         "negative_shift",

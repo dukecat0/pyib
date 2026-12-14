@@ -261,7 +261,7 @@ double pyib_pow_value(double a, int32_t a_tag, double b, int32_t b_tag,
 
     *out_tag = PYIB_TAG_FLOAT;
     if (a == 0.0 && b < 0.0) {
-        pyib_trap_math("0.0 cannot be raised to a negative power");
+        pyib_trap_math("zero to a negative power");
     }
     /* A negative base with a *fractional* exponent is a complex number in
      * CPython; a negative base with an integral float exponent is a real one
@@ -296,7 +296,7 @@ double pyib_divmod_value(double a, int32_t a_tag, double b, int32_t b_tag) {
     if (!(a_integer || a_tag == PYIB_TAG_FLOAT) || !(b_integer || b_tag == PYIB_TAG_FLOAT))
         pyib_trap_math("divmod requires numeric operands");
     if (b == 0.0) {
-        pyib_trap_math("divmod: division by zero");
+        pyib_trap_math("division by zero");
     }
     double q = floor(a / b);
     double r = a - q * b;
@@ -465,8 +465,8 @@ double pyib_dict_from(double value, int32_t tag, int32_t *status, double *messag
             val = pyib_str_char_at(item, 1);
             key_tag = val_tag = PYIB_TAG_STRING;
         } else {
-            snprintf(text, sizeof text,
-                     "cannot convert dictionary update sequence element #%d to a sequence", i);
+            /* 3.14 and later report the element's failed iteration. */
+            snprintf(text, sizeof text, "object is not iterable");
             *status = -2;
             *message = pyib_str_new(text, (int32_t)strlen(text));
             return out;

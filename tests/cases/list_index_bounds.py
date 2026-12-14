@@ -86,7 +86,8 @@ except ValueError as error:
 class BrokenRepr:
     def __repr__(self):
         raise RuntimeError("repr failed")
+# 3.12 built the message from repr(); 3.15 no longer calls it.
 try:
     print([].index(BrokenRepr()))
-except RuntimeError as error:
+except (RuntimeError, ValueError) as error:
     print(error)
