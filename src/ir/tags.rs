@@ -2602,6 +2602,28 @@ pub fn infer_tags_full_with_symbols(
                 }
             }
         }
+        // The same at the fixpoint for a loop variable over an iterator that is
+        // reached but holds nothing the pass tracks -- an array, a generator, an
+        // untyped value. Its element stays `Bottom` during the passes (see the
+        // `ForIter` seeding above), and `Bottom` claims nothing: a store built
+        // from it never reaches a global's join. At module scope that left
+        // `m = 10; for v in arr: m = m - v` reading `m` as an int after the loop
+        // although it holds a NumPy scalar. An iterator whose element type is
+        // only pending (`Some(Bottom)`, a global list not yet joined) is left
+        // alone, so a later round can still settle it.
+        if !changed {
+            for block in &func.blocks {
+                if let Terminator::ForIter { iter, element, .. } = &block.term {
+                    let reached = !matches!(values.get(iter).copied(), None | Some(Tag::Bottom) | Some(Tag::Range));
+                    if reached
+                        && list_elems.get(iter).is_none()
+                        && values.get(element).copied().unwrap_or(Tag::Bottom) == Tag::Bottom
+                    {
+                        changed |= widen(&mut values, *element, Tag::Top);
+                    }
+                }
+            }
+        }
         if !changed {
             converged = true;
             break;
