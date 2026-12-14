@@ -228,6 +228,20 @@ fn raw_super_setattr(state: &CompilerState<'_>, func: &ir::Func, name: &str, arg
     !info.bases.iter().any(|base| state.resolve_member(base, "__setattr__", false).is_some())
 }
 
+/// The ids of the classes whose own body or bases define `member` as a method,
+/// property or class attribute -- what `hasattr(obj, "member")` finds on the
+/// class rather than on the instance.
+fn classes_defining(state: &CompilerState<'_>, member: &str) -> Vec<u64> {
+    let mut found: Vec<u64> = state.classes.iter().filter(|(class, _)| {
+        state.mro(class).iter().any(|name| state.classes.get(name).is_some_and(|info| {
+            info.methods.contains_key(member) || info.properties.contains_key(member)
+                || info.class_consts.contains_key(member) || info.class_globals.contains_key(member)
+        }))
+    }).map(|(_, info)| info.index).collect();
+    found.sort_unstable();
+    found
+}
+
 /// The string constant `value` was defined as, if it was one.
 fn const_str_of(func: &ir::Func, value: ir::ValueId) -> Option<String> {
     func.blocks.iter().flat_map(|block| &block.insts).find_map(|inst| match inst {
@@ -9794,14 +9808,40 @@ fn emit_inst<'ctx>(
                         return Err(format!("hasattr takes two arguments, got {}", bound.len()));
                     }
                     let (object, name) = (bound[0].runtime, bound[1].runtime);
-                    if has_getattr_override(state) {
-                        emit_lookup_with_getattr(state, scratch, object, name, AttributeMiss::False)?
+                    // The runtime answers an instance's own attributes and a
+                    // builtin value's type; a method, property or class
+                    // attribute named by a literal is the class's, so the
+                    // classes that define one answer `True` by class id.
+                    let classes = const_str_of(func, args[1])
+                        .map(|literal| classes_defining(state, &literal))
+                        .unwrap_or_default();
+                    let override_getattr = has_getattr_override(state);
+                    let fallback = |state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>| -> Result<RuntimeValue<'ctx>, String> {
+                        if override_getattr {
+                            return emit_lookup_with_getattr(state, unit, object, name, AttributeMiss::False);
+                        }
+                        let found = state.builder.build_call(state.rt.get("pyib_object_hasattr"), &[
+                            object.payload().into(), object.tag().into(), name.payload().into(), name.tag().into(),
+                        ], "hasattr").map_err(builder_error)?.try_as_basic_value().basic()
+                            .ok_or("pyib_object_hasattr returned void")?.into_float_value();
+                        Ok(RuntimeValue::new(found, tag_const(state, TAG_BOOL)))
+                    };
+                    if classes.is_empty() {
+                        fallback(state, scratch)?
                     } else {
-                    let found = state.builder.build_call(state.rt.get("pyib_object_hasattr"), &[
-                        object.payload().into(), object.tag().into(), name.payload().into(), name.tag().into(),
-                    ], "hasattr").map_err(builder_error)?.try_as_basic_value().basic()
-                        .ok_or("pyib_object_hasattr returned void")?.into_float_value();
-                    RuntimeValue::new(found, tag_const(state, TAG_BOOL))
+                        let is_object = emit_tag_in(state, object.tag(), &[TAG_OBJECT])?;
+                        emit_branch_value(state, scratch, is_object, |state, unit| {
+                            let class_id = super::objects::emit_object_class(state, unit, object)?;
+                            let mut defines = state.context.bool_type().const_zero();
+                            for class in &classes {
+                                let same = state.builder.build_int_compare(inkwell::IntPredicate::EQ, class_id,
+                                    state.i32_type.const_int(*class, false), "hasattr_class").map_err(builder_error)?;
+                                defines = state.builder.build_or(defines, same, "hasattr_defines").map_err(builder_error)?;
+                            }
+                            emit_branch_value(state, unit, defines,
+                                |state, _| Ok(RuntimeValue::new(state.f64_type.const_float(1.0), tag_const(state, TAG_BOOL))),
+                                fallback)
+                        }, fallback)?
                     }
                 }
                 ir::Builtin::Iter => {

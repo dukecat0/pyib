@@ -3019,6 +3019,35 @@ Release compilation succeeds with C `-Werror` and Rust `-D warnings`; CI enforce
 both flags. All 216 Rust tests, 20 JIT integration tests and 23 named-error
 checks pass after this cleanup.
 
+### Loop variables over untracked iterators
+
+A `for` loop's variable over an iterator whose element type the tag pass does
+not track (an ndarray, a generator, an untyped value) used to stay `Bottom`
+after the fixpoint. `Bottom` claims nothing, so a store built from it never
+reached a module global's whole-program join: `m = 10; for v in arr: m = m - v`
+left `m` typed `int`, and `m * 2` after the loop took the small-integer path
+and stopped with "unsupported scalar operands" on the NumPy scalar. At the
+fixpoint such an element is now widened to `Top` and the passes rerun, as the
+elementwise comparisons already were. An iterator whose element type is only
+pending (a global list whose join has not run yet) is left alone, so a later
+round can still settle it. `tests/cases/untyped_module_globals.py` covers
+arrays, floats, `-=`, a generator and 2-D rows.
+
+### hasattr and getattr on builtin values
+
+`runtime/protocol.c` answered `hasattr`/`getattr` with a run-time name from an
+instance's slots and `$dict` only, so `hasattr(3, "real")` was False and
+`getattr("s", "upper", None)` gave the default. A builtin value now answers from
+its type's attribute table, `runtime/builtin_attrs.h`, which
+`runtime/gen_builtin_attrs.py` generates from `dir()` of each type under the
+reference CPython (keyed by `type(v).__name__`, binary-searched). A number's
+data attributes (`real`, `imag`, `numerator`, `denominator`) have values; any
+other attribute it has would be a bound method, so `getattr` stops by name
+rather than answer the default. `hasattr` with a literal name a class defines
+used to fold to `True` for every receiver; codegen now answers it by the
+receiver's class id and sends everything else, a number included, to the
+runtime. `tests/cases/builtin_hasattr.py` covers both.
+
 ### Dictionary iteration support after the audit
 
 Direct dictionary loops now compare their original key count with the live
@@ -3182,12 +3211,6 @@ then library breadth and measured performance.
 
 ### Correctness and lifetime
 
-- Keep a module global's tag in step with the untyped values stored to it. At
-  module level, `m = 10`, then `for v in np.array([1, 2]): m = m - v`, then
-  `print(m * 2)` stops with "pyib: unsupported scalar operands for -" where
-  CPython prints 14: the IR types `load global m` as `Integer` although the
-  loop stores an untyped (`Top`) NumPy scalar into it. The same loop inside a
-  function, with float values, or written `m -= v` matches CPython.
 - Register roots for readline completer/startup/pre-input callables, including
   captured closures; test replacement and unregistration.
 - Extend callable retention and argument/result preservation from Tcl variable
@@ -3196,10 +3219,10 @@ then library breadth and measured performance.
   event-loop collection only with all suspended callback state rooted.
 - Investigate real-display Tk growth against matching CPython/Tcl/Tk versions.
   The recorded WSLg 75.6 B/widget is not explained by a passing headless ratchet.
-- `hasattr`/`getattr` with a run-time name answer `False`/miss for the
-  attributes and methods of builtin values: `hasattr(3, "real")` and
-  `getattr("s", "upper", None)` disagree with CPython. `runtime/protocol.c`
-  looks only at instances.
+- `getattr` of a builtin value's method by a run-time name stops with
+  "not supported": a bound builtin method has no value form. `x.real`/`x.imag`
+  by a literal name on an int or float is refused at compile time (only
+  `complex` has them); the run-time-name path answers them.
 - Narrow what the `__setattr__` protocol costs: a program with one override
   routes every attribute store through the class-id switch and gives up the
   store-site type facts of every name it stores, and one run-time-named store
