@@ -661,44 +661,15 @@ pub(crate) fn emit_list_index_value<'ctx>(
             EXC_CODE_VALUE,
             "tuple.index(x): x not in tuple",
         )?;
+        // 3.15 names neither the value nor its repr (3.12 did both).
         state.builder.position_at_end(list_error);
-        let repr = state
-            .builder
-            .build_call(
-                state.rt.get("pyib_repr_of"),
-                &[needle.payload().into(), needle.tag().into()],
-                "index_needle_repr",
-            )
-            .map_err(builder_error)?
-            .try_as_basic_value()
-            .basic()
-            .ok_or_else(|| "pyib_repr_of returned void".to_owned())?
-            .into_float_value();
-        emit_propagation_check(state, unit, instruction)?;
-        let suffix = runtime_string_value(state, string_id(state, " is not in list")?)?;
-        let message = state
-            .builder
-            .build_call(
-                state.rt.get("pyib_str_concat"),
-                &[repr.into(), suffix.payload().into()],
-                "index_error_message",
-            )
-            .map_err(builder_error)?
-            .try_as_basic_value()
-            .basic()
-            .ok_or_else(|| "pyib_str_concat returned void".to_owned())?
-            .into_float_value();
-        let code = state.i32_type.const_int(EXC_CODE_VALUE, false);
-        let args_id = allocate_list(state, unit)?;
-        emit_list_append_value(
+        emit_raise_builtin(
             state,
             unit,
-            RuntimeValue::new(args_id, tag_const(state, TAG_TUPLE)),
-            RuntimeValue::new(message, tag_const(state, TAG_STRING)),
+            instruction,
+            EXC_CODE_VALUE,
+            "list.index(x): x not in list",
         )?;
-        let instance = emit_new_exception_call(state, code, message, args_id)?;
-        store_raised(state, code, instance)?;
-        emit_raise_transfer(state, unit, instruction)?;
     } else {
         emit_trap(state, "list.index(): value is not in list")?;
     }

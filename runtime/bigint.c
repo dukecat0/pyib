@@ -194,7 +194,7 @@ static double finish_integer(mp_int *value, int32_t *out_tag) {
  * store() can move the row table containing borrowed operands. */
 static void floor_pair(const mp_int *left, const mp_int *right,
                        mp_int *quotient, mp_int *remainder) {
-    if (right->used == 0) pyib_trap_math("integer division or modulo by zero");
+    if (right->used == 0) pyib_trap_math("division by zero");
     check(mp_init_multi(quotient, remainder, NULL));
     check(mp_div(left, right, quotient, remainder));
     if (remainder->used && remainder->sign != right->sign) {

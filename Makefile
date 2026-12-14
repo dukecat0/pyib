@@ -1,7 +1,7 @@
 .PHONY: test-compact-ir test test-tools bench bench-jit bench-numpy compare compare-all compare-mem compare-mem-all bench-runtime cpython-audit python-compat
 
 # Override with e.g. make python-compat PYTHON=python3.14.
-PYTHON ?= python3.12
+PYTHON ?= python3.15
 
 # Where `bench` collects hyperfine's JSON exports for the summary table.
 BENCH_EXPORTS := tests/.bench/hyperfine

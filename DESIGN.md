@@ -2983,6 +2983,30 @@ arithmetic in executable, JIT and GC stress modes. Dynamic list repetition now
 reaches its list branch, and sequence/scalar addition reaches its named refusal;
 two extra named-error cases cover both operand orders.
 
+CPython 3.15 is the reference version as of 2026-12: CI runs the full corpus
+(`run_compare.py`), the sanitizer job and the benchmarks on 3.15, and
+`tests/bytecode_versions.py` on 3.12–3.15. Moving the corpus off 3.12 found
+these differences, each now handled in the bytecode bridge
+(`src/python_bytecode.py`) or followed in the runtime:
+
+* 3.13+ pushes NULL *after* the callable. A computed callee (`xs[0](...)`,
+  `f(a)(b)`) and a non-method `super().f(*a, **k)` keep the marker after the
+  expression; the bridge walks back by stack effect to the expression's start
+  and moves the marker there, as 3.12 placed it.
+* 3.14 folds constant index tuples (`a[:, 1]`) into one constant holding
+  slices; the bridge rebuilds them with `BUILD_SLICE`/`BUILD_TUPLE`.
+* 3.14's `with` prologue keeps `__exit__` and its receiver, one slot more
+  than 3.12, so `WITH_EXCEPT_START` carries the manager's depth (5).
+* 3.15's genexpr takes its iterator inside the generator, before
+  `RETURN_GENERATOR`; the bridge takes it at the call site instead, so
+  `(x for x in 5)` and `iter(5)` raise TypeError eagerly. Its yield-from
+  `END_SEND` also drops the extra iterator slot.
+* Messages follow 3.14+/3.15: every zero division is "division by zero",
+  `0.0 ** -1` is "zero to a negative power", `list.index` misses say
+  `list.index(x): x not in list`, a failed `in` is "is not a container or
+  iterable", and a non-iterable `dict()` element is "object is not
+  iterable". Unicode tables are regenerated from 3.15 (Unicode 17.0).
+
 The warning cleanup removes unused compiler paths and metadata, updates LLVM
 opaque pointer declarations, and limits test-only ABI helpers to test builds.
 Release compilation succeeds with C `-Werror` and Rust `-D warnings`; CI enforces

@@ -72,7 +72,7 @@ proof that the package compiles.
 VM and object-file runner, supervisor/interrupt support, an assembler,
 disassembler, debugger, terminal adapter, a small guest OS and regression checks.
 The VM and batch runner also compile in source-only mode.
-Run `python3.12 examples/lc3/main.py` or, after building,
+Run `python3.15 examples/lc3/main.py` or, after building,
 `./target/release/pyib --jit examples/lc3/main.py`.
 
 ## Build
@@ -98,7 +98,7 @@ wsl -e bash -lc "cd /mnt/c/path/to/pyib && cargo build --release"
 
 Two things to know about that arrangement, both of which have cost time:
 
-* The Python the test harnesses shell out to is **WSL's** `python3.12`, not the
+* The Python the test harnesses shell out to is **WSL's** `python3.15`, not the
   Windows one. `tests/run_compare.py` compares against the interpreter it runs
   under, so running it from Windows would compare pyib's output against a
   different CPython than the one the binaries were built beside.
@@ -115,7 +115,7 @@ instrumented copy — so an out-of-bounds table index or a use-after-free inside
 `runtime/` aborts the program that provoked it, with a stack:
 
 ```bash
-PYIB_SANITIZE=1 ASAN_OPTIONS=detect_leaks=0 python3.12 tests/run_compare.py
+PYIB_SANITIZE=1 ASAN_OPTIONS=detect_leaks=0 python3.15 tests/run_compare.py
 ```
 
 The harness builds the compiler itself, so that one command is the whole
@@ -167,7 +167,7 @@ checks. `PYIB_CLANG_OPT` and `PYIB_PGO` apply only to executable mode, while
 `PYIB_MODULE_OPT` and `PYIB_NO_OPT` also apply to JIT compilation.
 
 Run the JIT regression checks after building with
-`python3.12 tests/run_jit.py` (also included in `tests/run_compare.py`).
+`python3.15 tests/run_jit.py` (also included in `tests/run_compare.py`).
 
 An optional compact IR backend exports lowered-body snapshots and analyzes
 their instruction mix in packed Rust, without rebuilding native Rust IR.
@@ -187,11 +187,11 @@ Benchmark JIT against CPython and executable mode with `make bench-jit`.
 separately, checks output, and saves repeated samples as JSON. For example:
 
 ```bash
-python3.12 benchmarks/bench_jit.py --runs 7 --modes cpython,aot,jit,jit-bitcode
+python3.15 benchmarks/bench_jit.py --runs 7 --modes cpython,aot,jit,jit-bitcode
 # Compare with Codon, including recursion, sorting, GC and fresh string keys:
-python3.12 benchmarks/bench_jit.py --all-benchmarks --runs 7 --modes jit,jit-o2,jit-bitcode,jit-bitcode-o2,aot,codon
+python3.15 benchmarks/bench_jit.py --all-benchmarks --runs 7 --modes jit,jit-o2,jit-bitcode,jit-bitcode-o2,aot,codon
 # Interleave a preserved baseline binary with the current JIT:
-python3.12 benchmarks/bench_jit.py --compare-pyib /path/to/previous/pyib --modes jit,jit-bitcode
+python3.15 benchmarks/bench_jit.py --compare-pyib /path/to/previous/pyib --modes jit,jit-bitcode
 ```
 
 ## Requirements
@@ -234,8 +234,8 @@ Bytecode is normalized to pyib's internal instruction dialect before analysis
 and lowering. This supports the existing Python subset on newer interpreters;
 new language features such as template strings and lazy imports remain outside
 that subset. Native stdlib implementations and diagnostics still follow the
-project's CPython 3.12 baseline, so interpreter compatibility does not imply
-complete parity with every newer stdlib behavior.
+project's CPython 3.15 baseline, so an older interpreter's stdlib may print
+or word an error differently from the compiled program.
 
 Check native executable and JIT parity with a specific interpreter:
 
@@ -245,9 +245,10 @@ make python-compat PYTHON=python3.15
 ```
 
 `tests/run_compare.py` uses its running interpreter (or `PYIB_PYTHON`) for both
-bytecode extraction and the reference output. The complete corpus and upstream
-compatibility audit retain their CPython 3.12 baseline; CI additionally runs the
-native compatibility cases on 3.13, 3.14 and 3.15.
+bytecode extraction and the reference output. CI runs the complete corpus on
+CPython 3.15, and the native compatibility cases (`tests/bytecode_versions.py`)
+on 3.12, 3.13, 3.14 and 3.15. The upstream compatibility audit keeps its pinned
+CPython 3.12.3 test corpus.
 
 
 ## Example Script

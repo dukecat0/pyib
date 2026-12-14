@@ -723,9 +723,12 @@ fn build_registry() -> Vec<StdlibModule> {
                 untagged_function("fullmatch", Arity::Between(2, 3), emit_re_fullmatch),
                 function("findall", Arity::Between(2, 3), TAG_LIST, emit_re_findall)
                     .with_lists(),
-                function("sub", Arity::Between(3, 4), TAG_STRING, emit_re_sub),
-                function("subn", Arity::Between(3, 4), TAG_TUPLE, emit_re_subn).with_lists(),
-                function("split", Arity::Between(2, 3), TAG_LIST, emit_re_split).with_lists(),
+                // The limit by position or keyword (3.13 deprecates position).
+                // A keyword value lands in the same `args` slot a positional
+                // one would, so the emitters read it unchanged.
+                function("sub", Arity::Between(3, 4), TAG_STRING, emit_re_sub).keywords(&["count"]),
+                function("subn", Arity::Between(3, 4), TAG_TUPLE, emit_re_subn).with_lists().keywords(&["count"]),
+                function("split", Arity::Between(2, 3), TAG_LIST, emit_re_split).with_lists().keywords(&["maxsplit"]),
                 function("escape", Arity::Exactly(1), TAG_STRING, emit_re_escape),
             ],
         ),

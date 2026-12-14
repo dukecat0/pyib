@@ -3250,11 +3250,13 @@ fn lower_inst(
         // class's instance it is `manager.__exit__(type(e), e, None)`, whose
         // truth the following `POP_JUMP_IF_TRUE` reads to swallow the
         // exception; the manager is the value `BEFORE_WITH` left, four slots
-        // down beneath the lasti slot, the previous exception and `e`.
+        // down beneath the lasti slot, the previous exception and `e`. From
+        // 3.14 the bridge passes 5: the prologue keeps one more slot.
         "WITH_EXCEPT_START" => {
             let depth = lowering.stack.len();
-            let dst = if lowering.symbols.has_context_managers() && depth >= 4 {
-                let (manager, exc) = (lowering.stack[depth - 4], lowering.stack[depth - 1]);
+            let below = instruction.arg.filter(|&arg| arg > 0).map_or(4, |arg| arg as usize);
+            let dst = if lowering.symbols.has_context_managers() && depth >= below {
+                let (manager, exc) = (lowering.stack[depth - below], lowering.stack[depth - 1]);
                 exit_context(lowering, block, manager, exc)
             } else {
                 let dst = lowering.func.new_value();

@@ -73,11 +73,11 @@ jobs:
       # setup-python's interpreter is not PEP 668 externally managed, so a plain
       # pip install works.
       - name: Install numpy
-        if: matrix.python == '3.12'
+        if: matrix.python == '3.15'
         run: python3 -m pip install numpy
 
       - name: Set up Codon
-        if: matrix.python == '3.12'
+        if: matrix.python == '3.15'
         uses: ./.github/actions/setup-codon
 
       - name: Verify toolchain versions
@@ -117,13 +117,14 @@ jobs:
       # fuzz harnesses and `memory_growth.py`, whose per-allocation ceilings it
       # folds into this exit code. See the harness's own comments.
       - name: Run differential tests, GC stress and the allocation ratchet
-        # The full corpus pins stdlib output and diagnostics to 3.12. The
-        # matrix above checks native AOT/JIT compatibility on newer CPython.
-        if: matrix.python == '3.12'
+        # The full corpus diffs against the newest CPython, whose stdlib
+        # output and diagnostics it follows. The matrix above checks native
+        # AOT/JIT bytecode parity on every supported version, 3.12 included.
+        if: matrix.python == '3.15'
         run: python3 tests/run_compare.py
 
   sanitized:
-    name: ASan + UBSan (Linux, LLVM 22, Python 3.12)
+    name: ASan + UBSan (Linux, LLVM 22, Python 3.15)
     runs-on: ubuntu-24.04
 
     env:
@@ -154,10 +155,10 @@ jobs:
           echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
           echo "LD_LIBRARY_PATH=/usr/lib/llvm-22/lib:${LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
 
-      - name: Set up Python 3.12
+      - name: Set up Python 3.15
         uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: '3.15'
 
       - name: Install Tcl/Tk dev headers (for tkinter, build.rs HAVE_TCL probe)
         run: |
@@ -212,10 +213,10 @@ jobs:
           echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
           echo "LD_LIBRARY_PATH=/usr/lib/llvm-22/lib:${LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
 
-      - name: Set up Python 3.12
+      - name: Set up Python 3.15
         uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: '3.15'
 
       - name: Install Tcl/Tk dev headers (for tkinter, build.rs HAVE_TCL probe)
         run: |
