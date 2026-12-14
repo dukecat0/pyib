@@ -4956,8 +4956,11 @@ fn lower_inst(
                 {
                     // A literal attribute name is an ordinary attribute access:
                     // properties, methods and class attributes resolve the way
-                    // `obj.name` does. `getattr` with a default and `hasattr`
-                    // keep the run-time path unless a class defines the name.
+                    // `obj.name` does. `getattr` with a default keeps the
+                    // run-time path unless a class defines the name; `hasattr`
+                    // always does, and codegen answers a class-defined name by
+                    // the receiver's class id -- `True` for every receiver was
+                    // wrong for `hasattr(3, "size")` beside a class with `size`.
                     let name = const_str_value(lowering, args[1]).expect("checked above");
                     let member = lowering.symbols.is_class_member(&name);
                     match (builtin, args.len()) {
@@ -4967,7 +4970,6 @@ fn lower_inst(
                             lower_attribute_store(lowering, instruction, block, args[0], name, args[2])?;
                             Inst::Const { dst, value: Const::None }
                         }
-                        (Builtin::HasAttr, 2) if member => Inst::Const { dst, value: Const::Bool(true) },
                         _ => Inst::CallBuiltin { dst, builtin, args, key: None, reverse: None, sep: None, end: None },
                     }
                 }

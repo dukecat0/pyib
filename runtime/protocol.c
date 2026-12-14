@@ -17,6 +17,7 @@
 
 #include "pyib_rt.h"
 #include "arrays.h"
+#include "builtin_attrs.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1207,6 +1208,52 @@ void pyib_object_note_slot(double object, int32_t at) {
     if (slots >= 0) note_assignment(slots, class_index, at, PYIB_TAG_INT);
 }
 
+/* Whether a builtin value's type has the attribute `name` (`dir()` of the
+ * type, generated from CPython by runtime/gen_builtin_attrs.py): 1 or 0, or -1
+ * when the value is not one of the builtin types the table covers. */
+static int builtin_has_attribute(double value, int32_t tag, const char *name, int32_t length) {
+    if (tag == PYIB_TAG_OBJECT) return -1;
+    const char *type = pyib_type_name(value, tag);
+    for (size_t t = 0; t < sizeof pyib_builtin_attrs / sizeof *pyib_builtin_attrs; t++) {
+        if (strcmp(pyib_builtin_attrs[t].type, type) != 0) continue;
+        const char *const *names = pyib_builtin_attrs[t].names;
+        int low = 0, high = pyib_builtin_attrs[t].count - 1;
+        while (low <= high) {
+            int mid = low + (high - low) / 2;
+            int order = strncmp(names[mid], name, (size_t)length);
+            if (order == 0) order = names[mid][length] == '\0' ? 0 : 1;
+            if (order == 0) return 1;
+            if (order < 0) low = mid + 1; else high = mid - 1;
+        }
+        return 0;
+    }
+    return -1;
+}
+
+/* The value of a builtin number's data attribute (`real`, `imag`,
+ * `numerator`, `denominator`); false when `name` is not one pyib can produce. */
+static bool number_attribute(double value, int32_t tag, const char *name, int32_t length,
+                             double *out, int32_t *out_tag) {
+    bool integral = tag == PYIB_TAG_INT || tag == PYIB_TAG_BIGINT || tag == PYIB_TAG_BOOL;
+    if (!integral && tag != PYIB_TAG_FLOAT) return false;
+    bool real = length == 4 && memcmp(name, "real", 4) == 0;
+    bool imag = length == 4 && memcmp(name, "imag", 4) == 0;
+    bool numerator = integral && length == 9 && memcmp(name, "numerator", 9) == 0;
+    bool denominator = integral && length == 11 && memcmp(name, "denominator", 11) == 0;
+    if (real || numerator) {
+        /* `True.real` is the int 1. */
+        *out = value;
+        *out_tag = tag == PYIB_TAG_BOOL ? PYIB_TAG_INT : tag;
+        return true;
+    }
+    if (imag || denominator) {
+        *out = denominator ? 1 : 0;
+        *out_tag = tag == PYIB_TAG_FLOAT ? PYIB_TAG_FLOAT : PYIB_TAG_INT;
+        return true;
+    }
+    return false;
+}
+
 static void attribute_error(int32_t *status, double *message, double value, int32_t tag, double name) {
     char text[256], nbuf[160];
     snprintf(text, sizeof text, "'%s' object has no attribute '%s'", pyib_type_name(value, tag),
@@ -1217,7 +1264,9 @@ static void attribute_error(int32_t *status, double *message, double value, int3
 /* `getattr(obj, name[, default])` for an instance attribute named at run
  * time: its slot, then its `$dict`, then the default or AttributeError.
  * (Class attributes, methods and properties by a run-time name are not
- * found here; a literal name never reaches this.) */
+ * found here; a literal name never reaches this.) A builtin value answers
+ * from its type's attribute table: a number's data attributes have values,
+ * and any other attribute it has stops by name. */
 double pyib_object_getattr(double value, int32_t tag, double name, int32_t name_tag, int32_t has_default,
                            double fallback, int32_t fallback_tag, int32_t *out_tag,
                            int32_t *status, double *message) {
@@ -1244,6 +1293,18 @@ double pyib_object_getattr(double value, int32_t tag, double name, int32_t name_
                 return pyib_dict_values[id][found];
             }
         }
+    }
+    const char *text = pyib_str_buffer(name);
+    int32_t length = pyib_str_length(name);
+    if (builtin_has_attribute(value, tag, text, length) == 1) {
+        double out;
+        if (number_attribute(value, tag, text, length, &out, out_tag)) return out;
+        /* A method of a builtin value by a run-time name would be a bound
+         * method, which has no value form here. Answering the default instead
+         * would be a wrong answer, so stop by name. */
+        fprintf(stderr, "pyib: getattr of '%s' attribute '%.*s' by a run-time name is not supported\n",
+                pyib_type_name(value, tag), (int)length, text);
+        exit(1);
     }
     if (has_default) {
         *out_tag = fallback_tag;
@@ -1289,6 +1350,10 @@ double pyib_object_setattr(double object, int32_t tag, double name, int32_t name
 
 /* `hasattr(obj, name)` with a run-time name. */
 double pyib_object_hasattr(double value, int32_t tag, double name, int32_t name_tag) {
+    if (name_tag == PYIB_TAG_STRING) {
+        int found = builtin_has_attribute(value, tag, pyib_str_buffer(name), pyib_str_length(name));
+        if (found >= 0) return found;
+    }
     int32_t out_tag, status = 0;
     double message = 0;
     pyib_object_getattr(value, tag, name, name_tag, 0, 0, PYIB_TAG_NONE, &out_tag, &status, &message);
