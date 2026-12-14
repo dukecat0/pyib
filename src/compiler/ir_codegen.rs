@@ -3613,13 +3613,13 @@ pub(crate) fn emit_func_from_ir<'ctx>(
             int_loops::build_slots(state, func, region, &int_iterators)?,
         );
     }
-    // Every block a region covers *except* its header, which stays a tagged
-    // block: it becomes the region's pre-header, so it keeps its phis and every
-    // edge from outside still lands on it unchanged.
-    let int_interior: BTreeSet<ir::BlockId> = int_regions
-        .values()
-        .flat_map(|region| region.blocks.iter().copied())
-        .filter(|id| !int_regions.contains_key(id))
+    // Which region each block belongs to, by its header. A region's blocks are
+    // emitted twice: tagged, here, as any other block, and as `i64` by
+    // `int_loops::emit` -- the tagged loop runs whenever the native one cannot
+    // be entered or has to be replayed.
+    let int_region_of: HashMap<ir::BlockId, ir::BlockId> = int_regions
+        .iter()
+        .flat_map(|(header, region)| region.blocks.iter().map(move |id| (*id, *header)))
         .collect();
 
     // An iterator's state is three allocas, exactly as the emitter keeps it.
@@ -3745,14 +3745,11 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     // must also be the first instructions in their block, and building them all
     // now is what guarantees it: `position_at_end` below appends after them.
     let mut phis: Vec<Vec<(PhiValue<'ctx>, PhiValue<'ctx>)>> = Vec::with_capacity(blocks.len());
+    let mut int_entered: HashMap<ir::BlockId, PhiValue<'ctx>> = HashMap::new();
     for (index, block) in func.blocks.iter().enumerate() {
         state.builder.position_at_end(blocks[index]);
         let mut block_phis = Vec::with_capacity(block.params.len());
-        // A region's interior block has no predecessor outside the region, and
-        // inside it an edge writes a parameter's alloca rather than an incoming
-        // value -- so a phi here would be one with no incomings at all.
-        let carried = !int_interior.contains(&ir::BlockId(index as u32));
-        for param in block.params.iter().filter(|_| carried) {
+        for param in &block.params {
             let value = state
                 .builder
                 .build_phi(state.f64_type, &format!("ir_p{}_value", param.0))
@@ -3764,6 +3761,16 @@ pub(crate) fn emit_func_from_ir<'ctx>(
             block_phis.push((value, tag));
         }
         phis.push(block_phis);
+        // A native loop's header also asks whether this entry came from
+        // outside the loop. Its incomings are filled once every block is
+        // emitted, from the header's predecessors (see below).
+        if int_regions.contains_key(&ir::BlockId(index as u32)) {
+            let entered = state
+                .builder
+                .build_phi(state.context.bool_type(), &format!("ir_bb{index}_entered"))
+                .map_err(builder_error)?;
+            int_entered.insert(ir::BlockId(index as u32), entered);
+        }
     }
 
     // One landing pad per block that has a handler -- not per raise site and not
@@ -3785,16 +3792,63 @@ pub(crate) fn emit_func_from_ir<'ctx>(
         })
         .collect();
 
+    // The LLVM blocks the *tagged* emission of each native loop produced, by
+    // header: an edge into the header from one of them is a back edge, and
+    // every other edge is an entry. Blocks are only ever appended, so what one
+    // IR block added is everything after the last block seen before it.
+    let mut int_tagged_blocks: HashMap<ir::BlockId, HashSet<BasicBlock<'ctx>>> = int_regions
+        .iter()
+        .map(|(header, region)| {
+            (
+                *header,
+                region
+                    .blocks
+                    .iter()
+                    .map(|id| blocks[id.0 as usize])
+                    .collect(),
+            )
+        })
+        .collect();
+    let mut int_replays: HashSet<BasicBlock<'ctx>> = HashSet::new();
+    let mut last_seen = function.get_last_basic_block();
+    let mut open_region: Option<ir::BlockId> = None;
+    let absorb = |last_seen: &mut Option<BasicBlock<'ctx>>,
+                  into: Option<&mut HashSet<BasicBlock<'ctx>>>| {
+        let mut next = match last_seen {
+            Some(block) => block.get_next_basic_block(),
+            None => function.get_first_basic_block(),
+        };
+        let mut into = into;
+        while let Some(block) = next {
+            if let Some(set) = into.as_mut() {
+                set.insert(block);
+            }
+            *last_seen = Some(block);
+            next = block.get_next_basic_block();
+        }
+    };
+
     for (index, block) in func.blocks.iter().enumerate() {
-        // A native-integer loop is emitted whole, from its header: the header's
-        // block becomes the pre-header that seeds it, and the rest of the region
-        // is filled in there rather than here.
         let id = ir::BlockId(index as u32);
+        if !int_regions.is_empty() {
+            absorb(
+                &mut last_seen,
+                open_region.and_then(|header| int_tagged_blocks.get_mut(&header)),
+            );
+            open_region = int_region_of.get(&id).copied();
+        }
+        // A native-integer loop's `i64` copy is emitted from its header: the
+        // header's block dispatches between it and the tagged loop, whose header
+        // continues in a block of its own.
+        let mut start = blocks[index];
         if let Some(region) = int_regions.get(&id) {
             let region_slots = int_slots
                 .get_mut(&id)
                 .ok_or_else(|| format!("{}: {id} has no i64 loop slots", func.name))?;
-            int_loops::emit(
+            let entered = *int_entered
+                .get(&id)
+                .ok_or_else(|| format!("{}: {id} has no entry phi", func.name))?;
+            let entry = int_loops::emit(
                 state,
                 &scratch,
                 func,
@@ -3808,13 +3862,18 @@ pub(crate) fn emit_func_from_ir<'ctx>(
                 &origins,
                 &iters,
                 function,
+                entered,
             )?;
-            continue;
+            // The `i64` copy is not the tagged loop: none of its blocks is a
+            // back edge, and its replays are marked as such below.
+            absorb(&mut last_seen, None);
+            int_replays.extend(entry.replays);
+            if let Some(set) = int_tagged_blocks.get_mut(&id) {
+                set.insert(entry.tagged);
+            }
+            start = entry.tagged;
         }
-        if int_interior.contains(&id) {
-            continue;
-        }
-        state.builder.position_at_end(blocks[index]);
+        state.builder.position_at_end(start);
         // The emitter's raise machinery finds its landing pad through the unit's
         // exception table, so this block's pad is installed as a table of one
         // covering every offset. Every propagation check and every transfer the
@@ -4061,6 +4120,35 @@ pub(crate) fn emit_func_from_ir<'ctx>(
                 .builder
                 .build_unconditional_branch(blocks[handler.block.0 as usize])
                 .map_err(builder_error)?;
+        }
+    }
+
+    if !int_regions.is_empty() {
+        absorb(
+            &mut last_seen,
+            open_region.and_then(|header| int_tagged_blocks.get_mut(&header)),
+        );
+    }
+    // Each native loop's `entered` phi: true on an edge from outside the loop,
+    // false on the tagged loop's back edges and on a replay. Read off the
+    // header's uses, which are exactly its predecessors' branches -- one per
+    // edge, as a phi wants.
+    for (header, entered) in &int_entered {
+        let inside = &int_tagged_blocks[header];
+        let mut next = blocks[header.0 as usize].get_first_use();
+        while let Some(edge) = next {
+            next = edge.get_next_use();
+            let inkwell::values::AnyValueEnum::InstructionValue(branch) = edge.get_user() else {
+                continue;
+            };
+            let Some(from) = branch.get_parent() else {
+                continue;
+            };
+            let outside = !inside.contains(&from) && !int_replays.contains(&from);
+            entered.add_incoming(&[(
+                &state.context.bool_type().const_int(outside as u64, false),
+                from,
+            )]);
         }
     }
 
