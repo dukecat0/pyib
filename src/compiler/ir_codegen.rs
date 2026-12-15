@@ -92,6 +92,10 @@ fn scratch_unit<'ctx>(
 pub(crate) struct Slot<'ctx> {
     pub(crate) value: PointerValue<'ctx>,
     pub(crate) tag: PointerValue<'ctx>,
+    /// Whether a load may take its tag from the lattice instead of the slot:
+    /// not a generator's frame slot, and not a local a `CheckBound` reads,
+    /// whose stored tag is the only way to see `TAG_UNSET`.
+    pub(crate) tag_from_lattice: bool,
 }
 
 /// The first keyword naming no parameter of `qualname`, if there is one.
@@ -3470,6 +3474,7 @@ pub(crate) fn emit_func_from_ir<'ctx>(
                     index,
                     &format!("{ident}_tag_slot"),
                 )?,
+                tag_from_lattice: false,
             });
             continue;
         }
@@ -3497,7 +3502,7 @@ pub(crate) fn emit_func_from_ir<'ctx>(
             .builder
             .build_store(tag, state.i32_type.const_int(initial, false))
             .map_err(builder_error)?;
-        slots.push(Slot { value, tag });
+        slots.push(Slot { value, tag, tag_from_lattice: !checked_locals.contains(name.as_str()) });
     }
 
     // Parameters arrive as one `(value, tag)` pair each, in declaration order --
@@ -5222,11 +5227,19 @@ fn emit_inst<'ctx>(
                 .build_load(state.f64_type, slot.value, "ir_load")
                 .map_err(builder_error)?
                 .into_float_value();
-            let tag = state
-                .builder
-                .build_load(state.i32_type, slot.tag, "ir_load_tag")
-                .map_err(builder_error)?
-                .into_int_value();
+            // A tag the lattice proved is a constant, so every tag test on
+            // the value folds: `i + j` on two `Int` parameters is the small-int
+            // arithmetic alone, not a dispatch that first asks whether they are
+            // ints. The slot still holds the same tag; this only says so.
+            let proven = slot.tag_from_lattice.then(|| proven_runtime_tag(tags.tag(*dst))).flatten();
+            let tag = match proven {
+                Some(known) => tag_const(state, known),
+                None => state
+                    .builder
+                    .build_load(state.i32_type, slot.tag, "ir_load_tag")
+                    .map_err(builder_error)?
+                    .into_int_value(),
+            };
             values.insert(*dst, RuntimeValue::new(value, tag));
         }
         ir::Inst::LoadGlobal { dst, name } => {
@@ -5891,6 +5904,24 @@ fn emit_inst<'ctx>(
             let integer = |tag| matches!(tag, ir::tags::Tag::Int | ir::tags::Tag::Bool
                 | ir::tags::Tag::BigInt | ir::tags::Tag::Integer);
             let (lhs_tag, rhs_tag) = (tags.tag(lhs_id), tags.tag(rhs_id));
+            // A proven float against a float, a small int or a bool is one
+            // floating-point instruction: every one of those payloads is the
+            // double `float(x)` is, and the result is a float whatever the
+            // other side was. Without this a `Float * Float` went through the
+            // runtime-tag dispatch above, asking first whether both were ints.
+            let floating = (lhs_tag == ir::tags::Tag::Float && machine(rhs_tag))
+                || (rhs_tag == ir::tags::Tag::Float && machine(lhs_tag));
+            if state.new_optimizations && floating
+                && matches!(op.base(), ir::types::BinOp::Add | ir::types::BinOp::Sub | ir::types::BinOp::Mul)
+            {
+                let l = lookup(values, lhs_id, &func.name)?.payload();
+                let r = lookup(values, rhs_id, &func.name)?.payload();
+                let out = emit_float_arithmetic(state, op.base(), l, r)?;
+                let result = RuntimeValue::new(out, tag_const(state, TAG_FLOAT));
+                region.track(state, *dst, result)?;
+                values.insert(*dst, result);
+                return Ok(());
+            }
             if state.new_optimizations && matches!(op.base(), ir::types::BinOp::Add | ir::types::BinOp::Sub | ir::types::BinOp::Mul)
                 && ((machine(lhs_tag) && machine(rhs_tag)) || (integer(lhs_tag) && integer(rhs_tag)))
             {
@@ -9917,19 +9948,7 @@ fn emit_inst<'ctx>(
                     if classes.is_empty() {
                         fallback(state, scratch)?
                     } else {
-                        let is_object = emit_tag_in(state, object.tag(), &[TAG_OBJECT])?;
-                        emit_branch_value(state, scratch, is_object, |state, unit| {
-                            let class_id = super::objects::emit_object_class(state, unit, object)?;
-                            let mut defines = state.context.bool_type().const_zero();
-                            for class in &classes {
-                                let same = state.builder.build_int_compare(inkwell::IntPredicate::EQ, class_id,
-                                    state.i32_type.const_int(*class, false), "hasattr_class").map_err(builder_error)?;
-                                defines = state.builder.build_or(defines, same, "hasattr_defines").map_err(builder_error)?;
-                            }
-                            emit_branch_value(state, unit, defines,
-                                |state, _| Ok(RuntimeValue::new(state.f64_type.const_float(1.0), tag_const(state, TAG_BOOL))),
-                                fallback)
-                        }, fallback)?
+                        emit_hasattr_by_class(state, scratch, object, &classes, fallback)?
                     }
                 }
                 ir::Builtin::Iter => {
@@ -11539,4 +11558,31 @@ fn emit_untyped_number_arm<'ctx>(
     state.builder.build_unconditional_branch(merge_bb).map_err(builder_error)?;
     state.builder.position_at_end(rest_bb);
     Ok((number, number_bb, merge_bb))
+}
+
+/// The runtime tag a lattice tag pins down, when it pins one down: a value the
+/// lattice proved `Int`, `Float` or `Bool` carries exactly that tag.
+fn proven_runtime_tag(tag: ir::tags::Tag) -> Option<u64> {
+    match tag {
+        ir::tags::Tag::Int => Some(TAG_INT),
+        ir::tags::Tag::Float => Some(TAG_FLOAT),
+        ir::tags::Tag::Bool => Some(TAG_BOOL),
+        _ => None,
+    }
+}
+
+/// `+`, `-` or `*` on two doubles. The caller admits only those three, so
+/// anything that is neither `+` nor `-` is the multiply.
+fn emit_float_arithmetic<'ctx>(
+    state: &CompilerState<'ctx>,
+    op: ir::types::BinOp,
+    l: FloatValue<'ctx>,
+    r: FloatValue<'ctx>,
+) -> Result<FloatValue<'ctx>, String> {
+    match op {
+        ir::types::BinOp::Add => state.builder.build_float_add(l, r, "float_add"),
+        ir::types::BinOp::Sub => state.builder.build_float_sub(l, r, "float_sub"),
+        _ => state.builder.build_float_mul(l, r, "float_mul"),
+    }
+    .map_err(builder_error)
 }

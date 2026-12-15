@@ -1262,6 +1262,10 @@ fn infer_return_tags(
     // handled, so a function returning a list of strings on one path and a list
     // of numbers on another simply drops out.
     let mut return_elems = seed_elems.clone();
+    // Read off the final pass only, the one that changed nothing. An earlier
+    // pass may have seen an element before its inputs settled -- a call
+    // through a parameter whose functions were not known yet answers `Top` --
+    // and agreement across passes would keep that disagreement forever.
     let mut elem_seen: HashMap<String, Option<Tag>> = HashMap::new();
     // Seeded `Bottom` for the same reason parameters are: a missing entry reads
     // `Top`, and a function returning the result of another would be joined at
@@ -1285,6 +1289,7 @@ fn infer_return_tags(
     for _ in 0..MAX_PASSES.max(lowered.len().saturating_mul(4)) {
         progress.step();
         let mut changed = false;
+        elem_seen.clear();
         for (module, func) in lowered {
             if func.is_generator {
                 continue;
@@ -1322,13 +1327,29 @@ fn infer_return_tags(
                 // One `Return` claiming an element type is not enough: another
                 // may return a sequence of something else, or nothing the pass
                 // can name. `None` in `elem_seen` is "these returns disagree",
-                // and it is sticky.
+                // and it is sticky within the pass.
                 let element = tags.element_of(*value);
                 let seen = elem_seen.entry(func.name.clone()).or_insert(element);
                 if *seen != element {
                     *seen = None;
                 }
             }
+        }
+        // Published every pass, as the tags are, so a function returning
+        // another's list (`return eval_times_u(...)`) sees its element type
+        // within the same round rather than one round late, which is the
+        // difference between agreeing on it and oscillating around it.
+        let pass_elems: ReturnElems = elem_seen
+            .iter()
+            .filter_map(|(name, element)| match element {
+                Some(tag) if published_element(*tag) => Some((name.clone(), *tag)),
+                _ => None,
+            })
+            .chain(seed_elems.iter().filter(|(name, _)| !elem_seen.contains_key(*name)).map(|(n, t)| (n.clone(), *t)))
+            .collect();
+        if pass_elems != return_elems {
+            return_elems = pass_elems;
+            changed = true;
         }
         if !changed {
             progress.settled();
@@ -1342,7 +1363,7 @@ fn infer_return_tags(
     returns.retain(|_, tag| *tag != Tag::Bottom);
     for (name, element) in elem_seen {
         match element {
-            Some(tag) if tag != Tag::Bottom && returns.contains_key(&name) => {
+            Some(tag) if published_element(tag) && returns.contains_key(&name) => {
                 return_elems.insert(name, tag);
             }
             _ => {
@@ -1538,7 +1559,7 @@ fn infer_param_tags(
     // reason. Within one round the rule is the sound one: a call site that
     // hands over a sequence this round whose contents cannot be named leaves
     // the callee with no element type or tuple shape.
-    let mut tuple_seen: HashMap<(String, usize), Option<Vec<Tag>>> = HashMap::new();
+    let mut tuple_seen: HashMap<(String, usize), Option<Vec<tags::Position>>> = HashMap::new();
     // Which functions a parameter can hold, rebuilt each round for the same
     // reason `tuple_seen` is. `None` is "a caller passed something this pass
     // cannot name", and it is what keeps a partial set from being used.
@@ -1600,7 +1621,7 @@ fn infer_param_tags(
         // function something invisible calls is handed anything at all, so it
         // starts with neither and keeps neither.
         let mut round_elems: HashMap<(String, usize), Option<Tag>> = HashMap::new();
-        let mut round_tuples: HashMap<(String, usize), Option<Vec<Tag>>> = HashMap::new();
+        let mut round_tuples: HashMap<(String, usize), Option<Vec<tags::Position>>> = HashMap::new();
         let mut round_callees: HashMap<(String, usize), Option<BTreeSet<String>>> = HashMap::new();
         let mut round_bottoms: HashSet<(String, usize)> = HashSet::new();
         for (_, func) in lowered {
@@ -1808,7 +1829,7 @@ fn infer_param_tags(
                         // caller could size. No `_at_call` twin is needed: a
                         // tuple is immutable, so handing one on cannot change
                         // what is in it.
-                        let shape = arg.and_then(|arg| tags.tuple_of(arg).map(<[Tag]>::to_vec));
+                        let shape = arg.and_then(|arg| tags.tuple_of(arg).map(<[tags::Position]>::to_vec));
                         match round_tuples.entry(key.clone()) {
                             std::collections::hash_map::Entry::Vacant(slot) => {
                                 slot.insert(shape);
@@ -1872,6 +1893,18 @@ fn infer_param_tags(
     (params, param_elems, param_tuples, param_callees, unsettled)
 }
 
+/// Whether an element type is worth publishing to other functions.
+///
+/// `Bottom` is no answer yet, so it stays unpublished. `Top` is published:
+/// dropping it would let spectral_norm's first-round `Top` cycle (parameters
+/// unknown, so `[func((i, u)) ...]` collects `Top`s, which become `u`'s element
+/// type, which keeps `func` returning `Top`) settle to `Float`, but a function
+/// whose list really does hold mixed values would then publish nothing and
+/// its readers would take the next round's narrower guess as proved.
+fn published_element(tag: Tag) -> bool {
+    tag != Tag::Bottom
+}
+
 /// The callee sets every caller agreed on, as the map the tag pass reads.
 ///
 /// `elems_of`'s and `tuples_of`'s twin. `None` is "a caller passed a function
@@ -1891,11 +1924,18 @@ fn callee_sets_of(seen: &HashMap<(String, usize), Option<BTreeSet<String>>>) -> 
 /// `elems_of`'s twin. `None` is a disagreement and drops out; so does a shape
 /// with a `Bottom` in it, which is a position the pass has no answer for yet
 /// rather than a claim about one.
-fn tuples_of(seen: &HashMap<(String, usize), Option<Vec<Tag>>>) -> ParamTupleElems {
+fn tuples_of(seen: &HashMap<(String, usize), Option<Vec<tags::Position>>>) -> ParamTupleElems {
     seen.iter()
         .filter_map(|(key, shape)| match shape {
-            Some(positions) if !positions.iter().any(|tag| *tag == Tag::Bottom) => {
-                Some((key.clone(), positions.clone()))
+            Some(positions) if !positions.iter().any(|position| position.tag == Tag::Bottom) => {
+                let positions = positions
+                    .iter()
+                    .map(|position| tags::Position {
+                        elem: position.elem.filter(|tag| published_element(*tag)),
+                        ..*position
+                    })
+                    .collect();
+                Some((key.clone(), positions))
             }
             _ => None,
         })
@@ -1909,7 +1949,7 @@ fn tuples_of(seen: &HashMap<(String, usize), Option<Vec<Tag>>>) -> ParamTupleEle
 fn elems_of(seen: &HashMap<(String, usize), Option<Tag>>) -> ParamElems {
     seen.iter()
         .filter_map(|(key, element)| match element {
-            Some(tag) if *tag != Tag::Bottom => Some((key.clone(), *tag)),
+            Some(tag) if published_element(*tag) => Some((key.clone(), *tag)),
             _ => None,
         })
         .collect()

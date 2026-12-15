@@ -941,7 +941,8 @@ fn arithmetic_keeps_int_and_float_apart() {
     // An int of either representation: two small operands can promote.
     assert_eq!(binary_of(json!(1), "+", json!(2)), Tag::Integer);
     assert_eq!(binary_of(json!(1), "*", json!(2)), Tag::Integer);
-    assert_eq!(binary_of(json!(1.5), "+", json!(2)), Tag::Number);
+    // A float on either side makes a float: `1.5 + 2` is `3.5`.
+    assert_eq!(binary_of(json!(1.5), "+", json!(2)), Tag::Float);
     // True division is float even when it divides evenly -- `4 / 2` is `2.0`.
     assert_eq!(binary_of(json!(4), "/", json!(2)), Tag::Float);
     // The one operator that is not arithmetic.
@@ -988,7 +989,9 @@ fn promoting_integer_arithmetic_never_proves_a_machine_numeric_payload() {
     // Floor division can promote too (including i64::MIN // -1).
     assert_eq!(binary_tag(BinOp::FloorDiv, Tag::Int, Tag::Int), Tag::Integer);
     assert_eq!(binary_tag(BinOp::TrueDiv, Tag::Int, Tag::Int), Tag::Float);
-    assert_eq!(binary_tag(BinOp::Mul, Tag::Float, Tag::Float), Tag::Number);
+    assert_eq!(binary_tag(BinOp::Mul, Tag::Float, Tag::Float), Tag::Float);
+    assert_eq!(binary_tag(BinOp::Sub, Tag::Int, Tag::Float), Tag::Float);
+    assert_eq!(binary_tag(BinOp::Add, Tag::Number, Tag::Number), Tag::Top);
     assert_eq!(binary_tag(BinOp::Mul, Tag::List, Tag::Int), Tag::List);
     assert_eq!(binary_tag(BinOp::Add, Tag::Tuple, Tag::Tuple), Tag::Tuple);
     assert_eq!(binary_tag(BinOp::Sub, Tag::Set, Tag::Set), Tag::Set);
@@ -3547,9 +3550,11 @@ fn a_method_name_does_not_shadow_a_module_variable() {
 fn list_length_and_same_kind_stores_preserve_element_facts() {
     for (stored, expected) in [
         (Const::Int(7), Tag::Int),
-        (Const::Bool(true), Tag::Bottom),
-        (Const::Float(1.5), Tag::Bottom),
-        (Const::Str("mixed".into()), Tag::Bottom),
+        // A store of another kind gives the element type up: the read is
+        // settled as unknown rather than left undecided.
+        (Const::Bool(true), Tag::Top),
+        (Const::Float(1.5), Tag::Top),
+        (Const::Str("mixed".into()), Tag::Top),
     ] {
         let mut func = Func::new("f");
         let entry = func.new_block(0);

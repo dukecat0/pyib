@@ -1479,6 +1479,15 @@ fn escaping_values_with_aliases(
                             }
                         }
                     }
+                    // Attribute access by run-time name can reach a user
+                    // `__setattr__`/`__getattr__`, which may keep the name
+                    // (a registry keyed by it) or the value; `setattr` stores
+                    // the value even without one.
+                    if matches!(builtin, Builtin::SetAttr | Builtin::GetAttr | Builtin::HasAttr) {
+                        for arg in args {
+                            escape(&mut escaping, *arg, Reason::PassedTo(builtin.name().into()));
+                        }
+                    }
                     if let Some(reverse) = reverse {
                         escape(&mut escaping, *reverse, Reason::PassedTo("__bool__".into()));
                     }

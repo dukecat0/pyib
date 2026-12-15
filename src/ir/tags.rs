@@ -61,7 +61,27 @@ pub type ParamElems = HashMap<(String, usize), Tag>;
 /// does not get: **a tuple is immutable**, so handing one to a callee cannot
 /// invalidate what the caller knew about it. There is no `arg_tuples` shadow
 /// map here for the same reason `ParamElems` needs `arg_elems`.
-pub type ParamTupleElems = HashMap<(String, usize), Vec<Tag>>;
+pub type ParamTupleElems = HashMap<(String, usize), Vec<Position>>;
+
+/// One position of a tuple whose length is known: its tag, and the element
+/// type when that position is a sequence -- so `i, u = i_u` hands `u` the
+/// element type the caller's list had, not just the fact that it is a list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Position {
+    pub tag: Tag,
+    pub elem: Option<Tag>,
+}
+
+impl Position {
+    /// Two paths' views of one position. Element types are agreed rather than
+    /// joined, as `ParamElems` are: a disagreement is no answer.
+    pub fn join(self, other: Position) -> Position {
+        Position {
+            tag: self.tag.join(other.tag),
+            elem: if self.elem == other.elem { self.elem } else { None },
+        }
+    }
+}
 
 /// The functions a parameter can hold, when every caller passes one this pass
 /// can name.
@@ -745,7 +765,7 @@ pub struct TagInfo {
     arg_elems: HashMap<ValueId, Tag>,
     /// The per-position tags of a tuple value whose length is known. Read by a
     /// subscript at a constant index, and by `infer_param_tags` at a call site.
-    tuples: HashMap<ValueId, Vec<Tag>>,
+    tuples: HashMap<ValueId, Vec<Position>>,
     /// The functions a value can be, when it is a function reference or was
     /// carried from one. Read by `infer_param_tags` to follow a `CallValue`.
     callees: HashMap<ValueId, BTreeSet<String>>,
@@ -803,7 +823,7 @@ impl TagInfo {
     ///
     /// No `_at_call` twin: a tuple cannot be mutated, so what a caller knew
     /// about one is still true after it is handed on.
-    pub fn tuple_of(&self, value: ValueId) -> Option<&[Tag]> {
+    pub fn tuple_of(&self, value: ValueId) -> Option<&[Position]> {
         self.tuples.get(&value).map(Vec::as_slice)
     }
 
@@ -984,7 +1004,14 @@ pub(crate) fn binary_tag(op: BinOp, lhs: Tag, rhs: Tag) -> Tag {
         // the path on the left, exactly as `emit_binary_op` routes it.
         BinOp::TrueDiv if lhs == Tag::Path => Tag::Path,
         // True division is float even when it divides evenly: `4 / 2` is `2.0`.
-        BinOp::TrueDiv if lhs.is_number() && rhs.is_number() => Tag::Float,
+        // Of any two ints too, a BigInt included: `int / int` is a float or
+        // an `OverflowError`, never an int.
+        BinOp::TrueDiv
+            if matches!(lhs, Tag::Int | Tag::Bool | Tag::Float | Tag::Number | Tag::Integer | Tag::BigInt)
+                && matches!(rhs, Tag::Int | Tag::Bool | Tag::Float | Tag::Number | Tag::Integer | Tag::BigInt) =>
+        {
+            Tag::Float
+        }
         // `int ** int` is an int only when the exponent is non-negative, which
         // the lattice cannot see -- `Number` is the widest sound claim, the
         // same answer the `pow()` builtin gives below.
@@ -1046,6 +1073,13 @@ pub(crate) fn binary_tag(op: BinOp, lhs: Tag, rhs: Tag) -> Tag {
             if matches!(lhs, Tag::Int | Tag::Bool | Tag::Float | Tag::Number)
                 && matches!(rhs, Tag::Int | Tag::Bool | Tag::Float | Tag::Number)
                 && (lhs == Tag::Float || rhs == Tag::Float) => Tag::Float,
+        // A float on either side makes `+`, `-` and `*` a float, as it does in
+        // CPython. Only against a small int, a bool or a raw number: those are
+        // numeric payloads, where a BigInt operand is a handle.
+        BinOp::Add | BinOp::Sub | BinOp::Mul
+            if (lhs == Tag::Float || rhs == Tag::Float)
+                && matches!(lhs, Tag::Int | Tag::Bool | Tag::Float | Tag::Number)
+                && matches!(rhs, Tag::Int | Tag::Bool | Tag::Float | Tag::Number) => Tag::Float,
         _ if lhs == Tag::Int && rhs == Tag::Int => Tag::Int,
         _ if lhs.is_number() && rhs.is_number() => Tag::Number,
         _ => Tag::Top,
@@ -1283,7 +1317,12 @@ pub fn infer_tags_full_with_symbols(
     // could see. A tuple is immutable, so unlike `list_elems` nothing has to
     // take this away again -- neither a store into it nor handing it to a
     // callee can change what is in it.
-    let mut tuple_elems: HashMap<ValueId, Vec<Tag>> = HashMap::new();
+    let mut tuple_elems: HashMap<ValueId, Vec<Position>> = HashMap::new();
+    // What each loop iterates, when it is `enumerate(xs)` or `zip(a, b, ...)`:
+    // the builtin's arguments, by the iterator value `ForIter` reads. Static,
+    // so it is built once. Each element of such a loop is a tuple whose
+    // positions are known from the arguments' element types.
+    let tuple_iterables = tuple_iterables(func);
     // Which functions a value can be. A function reference names one; a
     // parameter seeded from `param_callees` names whatever its callers pass.
     let mut value_callees: HashMap<ValueId, BTreeSet<String>> = HashMap::new();
@@ -1296,7 +1335,7 @@ pub fn infer_tags_full_with_symbols(
     let mut entry_local_elems: Vec<Option<HashMap<LocalId, Tag>>> = vec![None; func.blocks.len()];
     // The same per-block flow for a local that holds a tuple, so `i, u = i_u`
     // in one block and the arithmetic on `u` in another agree about it.
-    let mut entry_local_tuples: Vec<Option<HashMap<LocalId, Vec<Tag>>>> =
+    let mut entry_local_tuples: Vec<Option<HashMap<LocalId, Vec<Position>>>> =
         vec![None; func.blocks.len()];
     // And for a local that holds a function, so `func` arriving as a parameter
     // and `func(...)` several blocks later are the same question.
@@ -1341,7 +1380,7 @@ pub fn infer_tags_full_with_symbols(
     // And the positions of one that is a tuple. Absent means the callers did
     // not agree on a shape, which reads exactly as it did before this map
     // existed: the subscript claims nothing and the value stays `Bottom`.
-    let mut start_tuples: HashMap<LocalId, Vec<Tag>> = HashMap::new();
+    let mut start_tuples: HashMap<LocalId, Vec<Position>> = HashMap::new();
     // And the functions one can hold.
     let mut start_callees: HashMap<LocalId, BTreeSet<String>> = HashMap::new();
     for index in 0..func.param_count {
@@ -1420,7 +1459,7 @@ pub fn infer_tags_full_with_symbols(
             }
             let mut local_elems: HashMap<LocalId, Tag> =
                 entry_local_elems[index].clone().unwrap_or_default();
-            let mut local_tuples: HashMap<LocalId, Vec<Tag>> =
+            let mut local_tuples: HashMap<LocalId, Vec<Position>> =
                 entry_local_tuples[index].clone().unwrap_or_default();
             let mut local_callees: HashMap<LocalId, BTreeSet<String>> =
                 entry_local_callees[index].clone().unwrap_or_default();
@@ -1478,6 +1517,7 @@ pub fn infer_tags_full_with_symbols(
                         }
                     }
                     Inst::Bin { dst, op, lhs, rhs, .. } => {
+                        let (lhs_value, rhs_value) = (*lhs, *rhs);
                         let lhs = values.get(lhs).copied().unwrap_or(Tag::Bottom);
                         let rhs = values.get(rhs).copied().unwrap_or(Tag::Bottom);
                         // Nothing is claimed until both operands have one:
@@ -1486,6 +1526,17 @@ pub fn infer_tags_full_with_symbols(
                         // and the join only ever widens.
                         if lhs != Tag::Bottom && rhs != Tag::Bottom {
                             changed |= widen(&mut values, *dst, binary_tag(*op, lhs, rhs));
+                        }
+                        // `[0.0] * n` holds what the list it repeats holds.
+                        if op.base() == BinOp::Mul && !op.is_inplace() {
+                            let repeated = match (lhs, rhs) {
+                                (Tag::List, rhs) if matches!(rhs, Tag::Int | Tag::Bool) => Some(lhs_value),
+                                (lhs, Tag::List) if matches!(lhs, Tag::Int | Tag::Bool) => Some(rhs_value),
+                                _ => None,
+                            };
+                            if let Some(element) = repeated.and_then(|list| list_elems.get(&list).copied()) {
+                                list_elems.insert(*dst, element);
+                            }
                         }
                     }
                     // A comparison is a bool everywhere except against an
@@ -1815,11 +1866,14 @@ pub fn infer_tags_full_with_symbols(
                         // round that does -- claiming a half-known shape would
                         // pin a position at a tag a later round cannot lower.
                         if *tuple {
-                            let positions: Vec<Tag> = items
+                            let positions: Vec<Position> = items
                                 .iter()
-                                .map(|item| values.get(item).copied().unwrap_or(Tag::Bottom))
+                                .map(|item| Position {
+                                    tag: values.get(item).copied().unwrap_or(Tag::Bottom),
+                                    elem: list_elems.get(item).copied(),
+                                })
                                 .collect();
-                            if !positions.iter().any(|tag| *tag == Tag::Bottom) {
+                            if !positions.iter().any(|position| position.tag == Tag::Bottom) {
                                 tuple_elems.insert(*dst, positions);
                             }
                         }
@@ -1862,23 +1916,30 @@ pub fn infer_tags_full_with_symbols(
                         // answer to codegen -- `known_tag_of` maps both to
                         // `None` -- so an element type that never settles costs
                         // exactly what it did before.
-                        if let Some(tag) = list_elems.get(container).copied() {
-                            changed |= widen(&mut values, *dst, tag)
-                        }
                         // A tuple at a constant index answers with that
                         // position rather than with an element type it does not
                         // have. Negative counts from the end, as Python does;
                         // an index the pass cannot fold, or one out of range,
                         // claims nothing and leaves the value where it was.
-                        if let (Some(positions), Some(offset)) =
-                            (tuple_elems.get(container), const_ints.get(index).copied())
-                        {
-                            let length = positions.len() as i64;
-                            let at = if offset < 0 { offset + length } else { offset };
-                            if at >= 0 && at < length {
-                                let tag = positions[at as usize];
-                                changed |= widen(&mut values, *dst, tag)
+                        //
+                        // The position *replaces* the element type rather than
+                        // joining it: `(i, u)` has the common element `Top`, and
+                        // a join would hand `i_u[0]` that `Top` too.
+                        let position = match (tuple_elems.get(container), const_ints.get(index).copied()) {
+                            (Some(positions), Some(offset)) => {
+                                let length = positions.len() as i64;
+                                let at = if offset < 0 { offset + length } else { offset };
+                                (at >= 0 && at < length).then(|| positions[at as usize])
                             }
+                            _ => None,
+                        };
+                        if let Some(Position { elem: Some(elem), .. }) = position {
+                            list_elems.insert(*dst, elem);
+                        }
+                        if let Some(tag) = position.map(|position| position.tag)
+                            .or_else(|| list_elems.get(container).copied())
+                        {
+                            changed |= widen(&mut values, *dst, tag)
                         }
                     }
                     // `w[:, a:b]` is an array view, or a trap: the emitter
@@ -2329,11 +2390,13 @@ pub fn infer_tags_full_with_symbols(
                 }
                 for argument in changed_arguments(inst, module, param_mutations, symbols) {
                     // A list's length reads its table directly and cannot
-                    // invoke user code or change its elements.
+                    // invoke user code or change its elements; `enumerate`,
+                    // `zip`, `list` and `tuple` over one copy its elements out,
+                    // no more.
                     if matches!(
                         inst,
                         Inst::CallBuiltin {
-                            builtin: Builtin::Len,
+                            builtin: Builtin::Len | Builtin::Enumerate | Builtin::Zip | Builtin::List | Builtin::Tuple,
                             ..
                         }
                     ) && values.get(&argument) == Some(&Tag::List)
@@ -2382,6 +2445,24 @@ pub fn infer_tags_full_with_symbols(
                     (_, Some(known)) => changed |= widen(&mut values, *element, known),
                     _ => {}
                 }
+                // `for j, x in enumerate(xs)`: the element is `(int, x)`,
+                // whose positions the unpacking subscripts read.
+                if let Some((builtin, args)) = tuple_iterables.get(iter) {
+                    let mut positions: Vec<Position> = Vec::new();
+                    if *builtin == Builtin::Enumerate {
+                        positions.push(Position { tag: Tag::Int, elem: None });
+                    }
+                    // A position whose element type is not known yet is
+                    // `Bottom`, which a subscript reads as no claim at all.
+                    for arg in args {
+                        let tag = list_elems.get(arg).copied().unwrap_or(Tag::Bottom);
+                        positions.push(Position { tag, elem: None });
+                    }
+                    if positions.iter().any(|position| position.tag != Tag::Bottom) {
+                        changed |= widen(&mut values, *element, Tag::Tuple);
+                        tuple_elems.insert(*element, positions);
+                    }
+                }
             }
 
             // Hand the block's locals and its edge arguments to each successor,
@@ -2424,6 +2505,19 @@ pub fn infer_tags_full_with_symbols(
                         }
                     }
                 }
+                // Which of this edge's element-carrying locals the successor
+                // already saw held on an earlier edge, read before the merge
+                // below folds this edge in.
+                let held_before: HashSet<LocalId> = match &entry_locals[successor] {
+                    Some(existing) => local_elems
+                        .keys()
+                        .filter(|local| {
+                            existing.get(local).is_some_and(|tag| *tag != Tag::Bottom)
+                        })
+                        .copied()
+                        .collect(),
+                    None => HashSet::new(),
+                };
                 match &mut entry_locals[successor] {
                     Some(existing) => {
                         for (local, tag) in &locals {
@@ -2441,14 +2535,30 @@ pub fn infer_tags_full_with_symbols(
                     }
                 }
                 // The element type a local holds travels with the locals.
+                // A local that holds a value on one side of the join and no
+                // element type for it is `Top` there, not `Bottom`: an item
+                // store (`points[i] = Box(i)`) drops the element type, and
+                // reading that absence as "nothing yet" let the loop's entry
+                // edge decide the element alone, so `[None] * n` read back
+                // `None` after the loop had filled it with boxes.
                 match &mut entry_local_elems[successor] {
                     Some(existing) => {
+                        for (local, tag) in &locals {
+                            if *tag != Tag::Bottom
+                                && !local_elems.contains_key(local)
+                                && existing.get(local).is_some_and(|e| *e != Tag::Top)
+                            {
+                                existing.insert(*local, Tag::Top);
+                                changed = true;
+                            }
+                        }
                         for (local, element) in &local_elems {
-                            let merged = existing
-                                .get(local)
-                                .copied()
-                                .unwrap_or(Tag::Bottom)
-                                .join(*element);
+                            let earlier = match existing.get(local).copied() {
+                                Some(earlier) => earlier,
+                                None if held_before.contains(local) => Tag::Top,
+                                None => Tag::Bottom,
+                            };
+                            let merged = earlier.join(*element);
                             if existing.get(local).copied() != Some(merged) {
                                 existing.insert(*local, merged);
                                 changed = true;
@@ -2620,6 +2730,41 @@ pub fn infer_tags_full_with_symbols(
                         && values.get(element).copied().unwrap_or(Tag::Bottom) == Tag::Bottom
                     {
                         changed |= widen(&mut values, *element, Tag::Top);
+                    }
+                }
+            }
+        }
+        // The same for a subscript. One whose container has no element type
+        // claims nothing, which is right while that type may still arrive and
+        // wrong once nothing else will move: `total += f(xs)[0]` stored a
+        // `Bottom`, the store left `total`'s tag where it was, and the loop read
+        // `total` back as the `Int` it started as. A container whose element
+        // type is only pending (`Some(Bottom)`, or a tuple position still
+        // `Bottom`) is left for a later round, as the iterator above is.
+        if !changed {
+            for (index, block) in func.blocks.iter().enumerate() {
+                if entry_locals[index].is_none() {
+                    continue;
+                }
+                for inst in &block.insts {
+                    let Inst::Subscript { dst, container, index: key } = inst else { continue };
+                    let settled = |value: &ValueId| {
+                        !matches!(values.get(value).copied(), None | Some(Tag::Bottom))
+                    };
+                    let pending_position = tuple_elems.get(container).is_some_and(|positions| {
+                        const_ints.get(key).is_some_and(|offset| {
+                            let length = positions.len() as i64;
+                            let at = if *offset < 0 { offset + length } else { *offset };
+                            at >= 0 && at < length && positions[at as usize].tag == Tag::Bottom
+                        })
+                    });
+                    if settled(container)
+                        && settled(key)
+                        && !settled(dst)
+                        && list_elems.get(container).copied() != Some(Tag::Bottom)
+                        && !pending_position
+                    {
+                        changed |= widen(&mut values, *dst, Tag::Top);
                     }
                 }
             }
@@ -2956,4 +3101,59 @@ pub fn infer_global_tags(
     returns: &ReturnTags,
 ) -> (GlobalTags, GlobalElems) {
     infer_global_tags_with_symbols(units, returns, &Symbols::default())
+}
+
+
+/// The loops that iterate `enumerate(xs)` (one argument) or `zip(a, b, ...)`
+/// (two or more, no `strict`), by every value that names the iterator: the
+/// `GetIter` and each block parameter it is carried into. A parameter reached
+/// by two different iterators names neither.
+fn tuple_iterables(func: &Func) -> HashMap<ValueId, (Builtin, Vec<ValueId>)> {
+    let mut built: HashMap<ValueId, (Builtin, Vec<ValueId>)> = HashMap::new();
+    for inst in func.blocks.iter().flat_map(|block| block.insts.iter()) {
+        if let Inst::CallBuiltin { dst, builtin, args, key: None, reverse: None, .. } = inst {
+            let fits = match builtin {
+                Builtin::Enumerate => args.len() == 1,
+                Builtin::Zip => args.len() >= 2,
+                _ => false,
+            };
+            if fits {
+                built.insert(*dst, (*builtin, args.clone()));
+            }
+        }
+    }
+    let mut source: HashMap<ValueId, Option<ValueId>> = HashMap::new();
+    for inst in func.blocks.iter().flat_map(|block| block.insts.iter()) {
+        if let Inst::GetIter { dst, iterable } = inst {
+            if built.contains_key(iterable) {
+                source.insert(*dst, Some(*iterable));
+            }
+        }
+    }
+    loop {
+        let mut changed = false;
+        for block in &func.blocks {
+            for (target, args) in block.term.edges() {
+                for (arg, param) in args.iter().zip(&func.blocks[target.0 as usize].params) {
+                    let Some(incoming) = source.get(arg).copied() else { continue };
+                    let merged = match source.get(param).copied() {
+                        None => incoming,
+                        Some(existing) if existing == incoming => existing,
+                        Some(_) => None,
+                    };
+                    if source.get(param).copied() != Some(merged) {
+                        source.insert(*param, merged);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    source
+        .into_iter()
+        .filter_map(|(value, iterable)| Some((value, built.get(&iterable?)?.clone())))
+        .collect()
 }

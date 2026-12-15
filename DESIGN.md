@@ -63,9 +63,10 @@ LibTomMath backend. Results within `±(2**53-1)` are inline; other results
 promote. Potentially promoting SSA/return facts are `Integer` -- an int of
 either representation, joined from `Int` and `BigInt` -- never raw-f64-safe
 `Number`. Whole-function i64 variants still exclude `Bin`; a native i64 *loop*
-region (`int_loops`) admits `+`, `-` and `*` because it can replay: an
-out-of-range result sets a flag, and the loop's exit runs the whole loop again
-on the tagged path, which promotes (finding 46).
+region (`int_loops`) admits `+`, `-`, `*`, `//` and `%` because it can
+replay: an out-of-range result or a zero divisor sets a flag, and the loop's
+exit runs the whole loop again on the tagged path, which promotes or raises
+(findings 46 and 47).
 `Integer` rules out every non-integer runtime tag, so chained arithmetic keeps
 the checked scalar lowering instead of the generic sequence/float dispatch;
 consumers still read the runtime tag, and escape analysis treats each such
@@ -2708,6 +2709,9 @@ their proof obligations; the historical section holds dated timings.
 | 44 | A tuple literal reserves exactly its length (`pyib_tuple_new_reserved`) instead of a list's eight slots; a pair's storage went from 96 to 32 bytes of pool blocks. See [object-graph allocation](#object-graph-allocation-2026-12-12). |
 | 45 | An instance's slot values and tags share one pool block, values first, so an attribute read touches one data line rather than two. |
 | 46 | Native i64 loop regions admit `+`/`-`/`*` and `Integer` slots. Each entry from outside the loop is guarded (every seed a small int, else the tagged loop); arithmetic leaving ±(2**53-1) sets a flag, and the exit replays the loop on the tagged path, which nothing observable separates from the first run. A pre-header bound proof (seeds + trips × per-iteration growth < 2**52) selects a second copy of the region without the flag, which scalar evolution can close: `sum` no longer runs its loop. The region is the natural loop, so a `break` no longer disqualifies it. |
+| 47 | `//` and `%` join the native i64 loop regions with Python's floor semantics (`srem`/`sdiv`, then adjust when the remainder's sign differs from the divisor's). A zero divisor divides by 1 and sets the replay flag, so the tagged replay raises `ZeroDivisionError` at the same iteration. The bound proof counts `a % b` as bounded by `b` and `a // b` by `a`, and pre-proves locals and globals the loop only reads: `primes` went from about 60 ms to 30 ms, level with Codon. |
+| 48 | Tuple positions carry an element type of their own (`Position { tag, elem }`), and a constant-index read takes the position rather than the tuple's common element: `i, u = args` with `args = (i, u)` gives `u` its list element. `enumerate(xs)` and `zip(a, b)` seed their loop element as a tuple of `Int` and each argument's element, and `len`/`enumerate`/`zip`/`list`/`tuple` on a list no longer clear its element. `[x] * n` keeps `x`'s element. A `Float` on either side of `+`/`-`/`*` with a machine number on the other is `Float`, and `/` of numbers is `Float`; codegen emits plain `fadd`/`fsub`/`fmul` for those, and a local whose lattice tag is `Int`/`Float`/`Bool` reads its tag as a constant. |
+| 49 | Two joins that read "no information" as `Bottom` now read it as `Top`. At a block edge, a local that holds a value but carries no element type on one side (an item store gave it up) makes the merged element `Top`: `[None] * n` filled with boxes in a loop read back `None` after it. And a subscript whose container and index have settled but whose result is still `Bottom` widens to `Top`, so `total += f(xs)[0]` no longer leaves `total` an `Int` (made visible by the constant tag reads of finding 48). `setattr`/`getattr`/`hasattr` arguments escape, since a user `__setattr__` can keep the name. |
 
 LLVM/codegen tests should prove work was removed in accepted cases and retained
 in invalidating controls. Timing alone can mistake noise, stale artifacts or a
@@ -3303,10 +3307,15 @@ then library breadth and measured performance.
 
 ### Measured performance candidates
 
-- Extend native i64 loop regions (finding 46) to `//` and `%` with a bound
-  proof for the divisor (`primes`' `n % i`), to nested loops, and to subscripts
-  of typed lists. Preserve checked indices, negative adjustment, zero-divisor
-  raises and generic fallbacks.
+- Extend native i64 loop regions (findings 46 and 47) to nested loops and to
+  subscripts of typed lists. Preserve checked indices, negative adjustment and
+  generic fallbacks.
+- `spectral_norm` is still about 4× Codon. Its `u` elements stay `Top`: the
+  first interprocedural round knows no parameter, so the list comprehension
+  collects `Top`s, which are published as `u`'s element type and feed back
+  through `func`. Not publishing `Top` types it fully (about 20% faster) but
+  would let a genuinely mixed list publish nothing; a sound fix needs the
+  round's guesses kept apart from facts that a later round may only narrow.
 - Scalarize suitable objects/fields across loop phis; extend complex block
   parameter carriers and controlled boxed materialization with ownership proofs.
 - Propagate container facts before escape or through safe interprocedural
@@ -3332,6 +3341,19 @@ multiple current roadmaps. Local artifacts are not guaranteed to exist in a
 fresh clone; rerun the recorded harness or use Git history for full trial logs.
 Do not compare numbers across machines, builds or workload rewrites as if they
 were one before/after experiment.
+
+### Divisions in i64 loops and tuple positions, 2026-12-15
+
+Same machine and harness as below; the machine was busier (CPython about 20%
+slower), so the A/B pairs are the previous commit's build and this one, both
+compiled from the cached adapted sources and run back to back (mean of 5).
+
+| program | before | after | Codon (harness) |
+| --- | ---: | ---: | ---: |
+| primes | 60–65 ms | 30 ms | 31.5 ms |
+| spectral_norm | 85–87 ms | 72–74 ms | 17.4 ms |
+| mandelbrot | 20 ms | 18–19 ms | 20.7 ms |
+| nbody, float | 3, 4–5 ms | 3, 4–5 ms | 11.9, 11.9 ms |
 
 ### Native i64 loops with replay, 2026-12-14
 

@@ -668,3 +668,41 @@ pub(crate) fn emit_builtin_base_method<'ctx>(
         _ => call(state, unit, false, args),
     }
 }
+
+/// `hasattr` answered `True` without a lookup when the object is an instance
+/// of one of `classes` (each defines the attribute somewhere on its MRO), and
+/// by `fallback` for everything else.
+pub(crate) fn emit_hasattr_by_class<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    object: RuntimeValue<'ctx>,
+    classes: &[u64],
+    fallback: impl Fn(&mut CompilerState<'ctx>, &mut UnitState<'ctx>) -> Result<RuntimeValue<'ctx>, String> + Copy,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let is_object = emit_tag_in(state, object.tag(), &[TAG_OBJECT])?;
+    emit_branch_value(state, unit, is_object, |state, unit| {
+        let class_id = emit_object_class(state, unit, object)?;
+        let defines = emit_class_in(state, class_id, classes)?;
+        emit_branch_value(state, unit, defines,
+            |state, _| Ok(RuntimeValue::new(state.f64_type.const_float(1.0), tag_const(state, TAG_BOOL))),
+            fallback)
+    }, fallback)
+}
+
+/// Whether an object's class id is one of `classes`: an `or` of equalities,
+/// false for an empty set.
+fn emit_class_in<'ctx>(
+    state: &CompilerState<'ctx>,
+    class_id: IntValue<'ctx>,
+    classes: &[u64],
+) -> Result<IntValue<'ctx>, String> {
+    let mut defines = state.context.bool_type().const_zero();
+    for class in classes {
+        let same = state
+            .builder
+            .build_int_compare(inkwell::IntPredicate::EQ, class_id, state.i32_type.const_int(*class, false), "hasattr_class")
+            .map_err(builder_error)?;
+        defines = state.builder.build_or(defines, same, "hasattr_defines").map_err(builder_error)?;
+    }
+    Ok(defines)
+}
