@@ -7282,12 +7282,8 @@ fn emit_inst<'ctx>(
             let end_value = lookup(values, *end, &func.name)?;
             refuse_bigint(state, start_value, "slice assignment bounds")?;
             refuse_bigint(state, end_value, "slice assignment bounds")?;
-            let flag = |omitted: &bool| {
-                state
-                    .context
-                    .bool_type()
-                    .const_int(u64::from(*omitted), false)
-            };
+            let start_absent = emit_slice_bound_absent(state, start_value, *start_none)?;
+            let end_absent = emit_slice_bound_absent(state, end_value, *end_none)?;
             state
                 .builder
                 .build_call(
@@ -7295,9 +7291,9 @@ fn emit_inst<'ctx>(
                     &[
                         container_value.payload().into(),
                         start_value.payload().into(),
-                        flag(start_none).into(),
+                        start_absent.into(),
                         end_value.payload().into(),
-                        flag(end_none).into(),
+                        end_absent.into(),
                         value_v.payload().into(),
                     ],
                     "list_set_slice",
@@ -10149,17 +10145,25 @@ fn emit_inst<'ctx>(
             for bound in [start_value, end_value, step_value] {
                 refuse_bigint(state, bound, "slice bounds")?;
             }
-            let flag = |omitted: &bool| state.i32_type.const_int(u64::from(*omitted), false);
+            // A bound is omitted when the source left it out *or* it is `None`
+            // at run time: `xs[a:b]` with `b = None` is `xs[a:]`.
+            let start_absent = emit_slice_bound_absent(state, start_value, *start_none)?;
+            let end_absent = emit_slice_bound_absent(state, end_value, *end_none)?;
+            let step_absent = emit_slice_bound_absent(state, step_value, *step_none)?;
+            let i32_flag = |state: &CompilerState<'ctx>, absent: IntValue<'ctx>| {
+                state.builder.build_int_z_extend(absent, state.i32_type, "slice_bound_absent")
+                    .map_err(builder_error)
+            };
             // The same six operands `emit_binary_slice` builds. A stepped slice
             // reaches the identical helper -- what the emitter needs a slice
             // object for is only getting these values here.
             let operands = SliceOperands {
                 start_val: start_value.payload(),
-                start_none: flag(start_none),
+                start_none: i32_flag(state, start_absent)?,
                 end_val: end_value.payload(),
-                end_none: flag(end_none),
+                end_none: i32_flag(state, end_absent)?,
                 step_val: step_value.payload(),
-                step_none: flag(step_none),
+                step_none: i32_flag(state, step_absent)?,
             };
             let instruction = placeholder_instruction("BINARY_SLICE", 0);
             // Off the *lattice* tag rather than the runtime one: a value loaded

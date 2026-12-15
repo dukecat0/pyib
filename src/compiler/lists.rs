@@ -1530,11 +1530,17 @@ fn emit_plain_list_slice_operands<'ctx>(
     let loop_after = state
         .context
         .append_basic_block(function, "slice_loop_after");
-
-    state
-        .builder
-        .build_unconditional_branch(loop_cond)
-        .map_err(builder_error)?;
+    // A step of 1 -- every `xs[a:b]` -- copies the range in one runtime call;
+    // the loop below is for the strided and reversed slices.
+    let bulk = state.context.append_basic_block(function, "slice_bulk");
+    let unit_step = state.builder.build_int_compare(inkwell::IntPredicate::EQ, step_i32,
+        state.i32_type.const_int(1, false), "slice_unit_step").map_err(builder_error)?;
+    state.builder.build_conditional_branch(unit_step, bulk, loop_cond).map_err(builder_error)?;
+    state.builder.position_at_end(bulk);
+    state.builder.build_call(state.rt.get("pyib_list_append_range"),
+        &[target.payload().into(), list.payload().into(), actual_start.into(), actual_end.into()],
+        "slice_append_range").map_err(builder_error)?;
+    state.builder.build_unconditional_branch(loop_after).map_err(builder_error)?;
 
     state.builder.position_at_end(loop_cond);
     let current = state

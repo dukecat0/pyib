@@ -2049,44 +2049,74 @@ double pyib_str_repeat(double subject, int32_t count) {
  * exact, while that one is searching for the shortest decimal that reads back
  * as the same double. The `%.0f` is not a rounding choice -- the value is
  * already whole. */
+/* "00" through "99": two digits per lookup, so a number takes half the
+ * divisions and none of the reversing. */
+static const char digit_pairs[201] =
+    "00010203040506070809101112131415161718192021222324252627282930313233343536373839"
+    "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
+    "8081828384858687888990919293949596979899";
+
+static inline int32_t decimal_width(uint64_t magnitude) {
+    int32_t width = 1;
+    for (uint64_t limit = 10; width < 20 && magnitude >= limit; limit *= 10) {
+        width++;
+    }
+    return width;
+}
+
+/* The digits of `magnitude`, written backwards from `end`. */
+static inline void write_decimal(char *end, uint64_t magnitude) {
+    while (magnitude >= 100) {
+        uint32_t pair = (uint32_t)(magnitude % 100);
+        magnitude /= 100;
+        end -= 2;
+        memcpy(end, digit_pairs + 2 * pair, 2);
+    }
+    if (magnitude >= 10) {
+        memcpy(end - 2, digit_pairs + 2 * magnitude, 2);
+    } else {
+        end[-1] = (char)('0' + magnitude);
+    }
+}
+
+/* Whether `value` is an int `format_small_int` renders exactly: inside the
+ * range where the int64_t cast is exact and the digits are the whole story. */
+static inline bool small_int_text(double value) {
+    return value > -9.0e15 && value < 9.0e15;
+}
+
+/* `value`'s decimal text at `out`, sized first so every digit is written once
+ * where it ends up; `small_int_text(value)` holds. */
+static inline int32_t format_small_int(char *out, double value) {
+    int64_t n = (int64_t)value;
+    bool negative = n < 0;
+    uint64_t magnitude = negative ? (uint64_t)0 - (uint64_t)n : (uint64_t)n;
+    int32_t length = decimal_width(magnitude) + (negative ? 1 : 0);
+    if (negative) {
+        out[0] = '-';
+    }
+    write_decimal(out + length, magnitude);
+    return length;
+}
+
+static inline int32_t small_int_length(double value) {
+    int64_t n = (int64_t)value;
+    return n < 0 ? decimal_width((uint64_t)0 - (uint64_t)n) + 1 : decimal_width((uint64_t)n);
+}
+
 int32_t pyib_format_int(char *out, double value) {
     /* `snprintf("%.0f")` was ~100ns a call, which is most of what `str(n)` and
      * printing an int cost -- it parses a format string and runs libc's general
-     * float conversion to render digits that are already exact. Writing them
-     * directly is a divide and a store each.
+     * float conversion to render digits that are already exact.
      *
-     * The bound is the range where the int64_t cast is exact and the digits are
-     * the whole story. Integer arithmetic traps past 2**53 so a value outside it
+     * Integer arithmetic traps past 2**53 so a value outside the exact range
      * should not reach here, but `pyib_print_value` will render whatever tag it
      * is handed, and a wrong number is a worse outcome than a slow one -- hence
      * the fallback rather than an assumption. */
-    if (!(value > -9.0e15 && value < 9.0e15)) {
+    if (!small_int_text(value)) {
         return (int32_t)snprintf(out, PYIB_NUMBER_BUFFER, "%.0f", value);
     }
-
-    int64_t n = (int64_t)value;
-    /* Negated into the negative half, which is the side that cannot overflow --
-     * though within +-9e15 neither can. Digits come out backwards and are
-     * reversed into place. */
-    bool negative = n < 0;
-    if (!negative) {
-        n = -n;
-    }
-
-    char digits[20];
-    int32_t count = 0;
-    do {
-        digits[count++] = (char)('0' - (n % 10));
-        n /= 10;
-    } while (n != 0);
-
-    int32_t written = 0;
-    if (negative) {
-        out[written++] = '-';
-    }
-    while (count > 0) {
-        out[written++] = digits[--count];
-    }
+    int32_t written = format_small_int(out, value);
     out[written] = '\0';
     return written;
 }
@@ -2710,8 +2740,13 @@ double pyib_str_of(double value, int32_t tag) {
     case PYIB_TAG_BIGINT:
         return pyib_bigint_to_string(value);
     case PYIB_TAG_INT: {
-        /* Stack first, then a buffer the size of the digits -- see
-         * `pyib_str_from_number` for why. */
+        /* Sized, then written in place: no scratch buffer to copy out of. */
+        if (small_int_text(value)) {
+            int32_t length = small_int_length(value);
+            char *buffer = pyib_str_alloc(length + 1);
+            format_small_int(buffer, value);
+            return pyib_str_adopt(buffer, length);
+        }
         char scratch[PYIB_NUMBER_BUFFER];
         int32_t written = pyib_format_int(scratch, value);
         char *buffer = pyib_str_alloc(written + 1);

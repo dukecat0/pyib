@@ -387,6 +387,28 @@ void pyib_list_append(double id_value, double value, int32_t tag) {
     pyib_list_lengths[id] = length + 1;
 }
 
+/* `source[start:end]` with step 1, appended to `target` as one copy of each
+ * column: the per-element `pyib_list_append` reserved and stored one value at
+ * a time. The bounds are already clamped; an empty range copies nothing. */
+void pyib_list_append_range(double target_value, double source_value, int32_t start, int32_t end) {
+    if (end <= start) {
+        return;
+    }
+    int32_t target = pyib_list_index(target_value);
+    int32_t source = pyib_list_index(source_value);
+    int32_t length = pyib_list_lengths[target];
+    int32_t count = end - start;
+    if (count > INT32_MAX - length) {
+        pyib_trap_math("list is too large");
+    }
+    pyib_list_reserve(target_value, length + count - 1);
+    memmove(pyib_list_value_ptrs[target] + length, pyib_list_value_ptrs[source] + start,
+            (size_t)count * sizeof(double));
+    memmove(pyib_list_tag_ptrs[target] + length, pyib_list_tag_ptrs[source] + start,
+            (size_t)count * sizeof(int32_t));
+    pyib_list_lengths[target] = length + count;
+}
+
 /* How many elements equal `needle`, as a number payload.
  *
  * Equality is `pyib_deep_equal`, which is what makes `xs.count(x)` and `x in xs`

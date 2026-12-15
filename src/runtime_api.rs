@@ -569,6 +569,8 @@ runtime_api! {
     fn pyib_list_reserve(id: F64, index: I32) -> Void;
     fn pyib_dict_reserve(id: F64, index: I32) -> Void;
     fn pyib_list_append(id: F64, value: F64, tag: I32) -> Void;
+    // A step-1 slice's elements appended in one copy; bounds already clamped.
+    fn pyib_list_append_range(target: F64, source: F64, start: I32, end: I32) -> Void;
     // `xs[start:end] = ys`, the step-1 slice assignment `Inst::SetSlice`
     // lowers to. The bounds clamp in the runtime; the value is a list-or-tuple
     // id, whose elements are copied in.

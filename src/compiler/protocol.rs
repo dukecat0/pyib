@@ -706,3 +706,21 @@ fn emit_class_in<'ctx>(
     }
     Ok(defines)
 }
+
+/// Whether a slice bound counts as left out: the source omitted it, or it is
+/// `None` at run time -- `xs[a:b]` with `b = None` is `xs[a:]`, which reading
+/// the None's payload as the number 0 turned into `xs[a:0]`. An `i1`; folds to
+/// a constant wherever the bound's tag is one.
+pub(crate) fn emit_slice_bound_absent<'ctx>(
+    state: &CompilerState<'ctx>,
+    bound: RuntimeValue<'ctx>,
+    omitted: bool,
+) -> Result<IntValue<'ctx>, String> {
+    if omitted {
+        return Ok(state.context.bool_type().const_int(1, false));
+    }
+    state
+        .builder
+        .build_int_compare(inkwell::IntPredicate::EQ, bound.tag(), tag_const(state, TAG_NONE), "slice_bound_none")
+        .map_err(builder_error)
+}

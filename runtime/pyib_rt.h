@@ -801,6 +801,7 @@ void pyib_dict_reserve(double id, int32_t index);
 
 /* Append one tagged value, growing the buffers if needed. */
 void pyib_list_append(double id, double value, int32_t tag);
+void pyib_list_append_range(double target, double source, int32_t start, int32_t end);
 
 /* Layer 2, in collect.c: a mark-sweep over tables that recycle rows, run only
  * at supported loop headers with a complete root set. A module body can

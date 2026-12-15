@@ -2712,6 +2712,9 @@ their proof obligations; the historical section holds dated timings.
 | 47 | `//` and `%` join the native i64 loop regions with Python's floor semantics (`srem`/`sdiv`, then adjust when the remainder's sign differs from the divisor's). A zero divisor divides by 1 and sets the replay flag, so the tagged replay raises `ZeroDivisionError` at the same iteration. The bound proof counts `a % b` as bounded by `b` and `a // b` by `a`, and pre-proves locals and globals the loop only reads: `primes` went from about 60 ms to 30 ms, level with Codon. |
 | 48 | Tuple positions carry an element type of their own (`Position { tag, elem }`), and a constant-index read takes the position rather than the tuple's common element: `i, u = args` with `args = (i, u)` gives `u` its list element. `enumerate(xs)` and `zip(a, b)` seed their loop element as a tuple of `Int` and each argument's element, and `len`/`enumerate`/`zip`/`list`/`tuple` on a list no longer clear its element. `[x] * n` keeps `x`'s element. A `Float` on either side of `+`/`-`/`*` with a machine number on the other is `Float`, and `/` of numbers is `Float`; codegen emits plain `fadd`/`fsub`/`fmul` for those, and a local whose lattice tag is `Int`/`Float`/`Bool` reads its tag as a constant. |
 | 49 | Two joins that read "no information" as `Bottom` now read it as `Top`. At a block edge, a local that holds a value but carries no element type on one side (an item store gave it up) makes the merged element `Top`: `[None] * n` filled with boxes in a loop read back `None` after it. And a subscript whose container and index have settled but whose result is still `Bottom` widens to `Top`, so `total += f(xs)[0]` no longer leaves `total` an `Int` (made visible by the constant tag reads of finding 48). `setattr`/`getattr`/`hasattr` arguments escape, since a user `__setattr__` can keep the name. |
+| 50 | Unicode properties and case mappings come from one generated two-level table (`case_tables.h`, CPython's `unicodedata` layout): `index1[cp >> 8]` names a block, the block names one of 218 records, and a record holds twelve property bits, four "has an expansion" bits and the four simple case deltas. Every `str.is*()`, `repr()`'s printable test, final sigma and `upper`/`lower`/`title`/`casefold` was a binary search per character (and the case mappings first scanned all 102 expansions linearly). `upper()`/`lower()` also write in one pass into a buffer that starts at the input's size and doubles when expansions outgrow it, and `repr()` writes unescaped runs in one call. On a 16k-character mixed-script string: `upper()`+`lower()` 918 → 75 ms (CPython 49), `is*()` 160 → 42 ms, `repr()` 99 → 37 ms. |
+| 51 | A step-1 slice of a list, tuple or bytes copies its range with `pyib_list_append_range` (two `memmove`s) instead of appending element by element: `xs[3:40]` 56 → 14 ms per 200k (CPython 33), and `benchmark_gc_scan`'s sliding window 103 → 63 ms. A slice bound that is `None` at run time is now omitted, not the number 0: `xs[a:b]` with `b = None` returned `[]`. |
+| 52 | `str()` of a small int sizes its text first and writes two digits per step from a pair table straight into the string's buffer, with no reversal and no stack copy (that copy stalled on store forwarding: 27% of `pyib_str_of` sat on one load). |
 
 LLVM/codegen tests should prove work was removed in accepted cases and retained
 in invalidating controls. Timing alone can mistake noise, stale artifacts or a
@@ -3333,6 +3336,14 @@ then library breadth and measured performance.
   Prefer C/intrinsics before assembly; preserve pairwise order, half rounding,
   integer wrapping and floating status. Dense reduction fast paths and the
   initial NumPy expression fusion are already implemented.
+
+### Profiling
+
+`perf` works in the cloud containers even though `/usr/bin/perf` refuses the
+kernel version: run the versioned binary directly, e.g.
+`/usr/lib/linux-tools-6.8.0-155/perf record -g ./program` and `perf annotate
+<symbol> --stdio`. The runtime is linked into each executable, so its
+functions appear by name. valgrind does not run (AVX-512).
 
 ## Historical measurements
 
