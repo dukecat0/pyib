@@ -354,12 +354,16 @@ fn eligible(
                 // stays in tagged code: an out-of-range result sets the
                 // overflow flag, and the way out replays the whole loop on the
                 // tagged path from the state it was entered with (`leave`).
-                // `//` and `%` stay out -- a zero divisor raises, which the
-                // region has no exception state for.
+                // `//` and `%` the same way: a zero divisor sets the flag, and
+                // the replay is what raises `ZeroDivisionError`, at the same
+                // iteration and inside the same handlers.
                 ir::Inst::Bin {
                     dst, op, lhs, rhs, ..
                 } => {
-                    matches!(op.base(), BinOp::Add | BinOp::Sub | BinOp::Mul)
+                    matches!(
+                        op.base(),
+                        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::FloorDiv | BinOp::Mod
+                    )
                         && is_int_or_bool(*lhs)
                         && is_int_or_bool(*rhs)
                         && matches!(tags.tag(*dst), ir::tags::Tag::Int | ir::tags::Tag::Integer)
@@ -1215,15 +1219,30 @@ pub(crate) fn emit<'ctx>(
                     } => {
                         let left = lookup_loop_int(&values, *lhs, name)?;
                         let right = lookup_loop_int(&values, *rhs, name)?;
-                        let (out, overflow) = emit_i64_arithmetic(state, op.base(), left, right)?;
-                        // The same boundary as the tagged path: a double
-                        // stops representing every integer exactly past 2^53,
-                        // and the region has no BigInt. Past it the loop is
-                        // replayed on the tagged path -- see
-                        // `accumulate_overflow`. The proved copy needs no check.
-                        if !*proved {
-                            accumulate_overflow(state, slots, out, overflow)?;
-                        }
+                        let out = match op.base() {
+                            // Floor division and modulo of two small ints
+                            // are small, so the only thing to record is a
+                            // zero divisor -- in the proved copy too, since the
+                            // bound proof says nothing about divisors.
+                            base @ (BinOp::FloorDiv | BinOp::Mod) => {
+                                let (out, zero) = emit_i64_floor_divmod(state, base, left, right)?;
+                                record_replay(state, slots, zero)?;
+                                out
+                            }
+                            base => {
+                                let (out, overflow) = emit_i64_arithmetic(state, base, left, right)?;
+                                // The same boundary as the tagged path: a
+                                // double stops representing every integer
+                                // exactly past 2^53, and the region has no
+                                // BigInt. Past it the loop is replayed on the
+                                // tagged path -- see `accumulate_overflow`.
+                                // The proved copy needs no check.
+                                if !*proved {
+                                    accumulate_overflow(state, slots, out, overflow)?;
+                                }
+                                out
+                            }
+                        };
                         values.insert(*dst, out);
                     }
                     ir::Inst::Cmp { dst, op, lhs, rhs } => {
@@ -1544,6 +1563,13 @@ fn emit_bound_proof<'ctx>(
         Global(&'a str),
     }
     let mut proven: BTreeMap<Var, FloatValue<'ctx>> = BTreeMap::new();
+    // A variable the region only reads holds its seed throughout.
+    for local in region.locals.difference(&region.written_locals) {
+        proven.insert(Var::Local(*local), seed_max);
+    }
+    for global in region.globals.difference(&region.written_globals) {
+        proven.insert(Var::Global(global), seed_max);
+    }
     loop {
         let mut kinds: HashMap<ir::ValueId, Kind<'ctx>> = HashMap::new();
         let mut growth = f64_type.const_zero();
@@ -1625,6 +1651,11 @@ fn emit_bound_proof<'ctx>(
                                         .build_float_mul(*a, *b, "i64_loop_proof_product")
                                         .map_err(builder_error)?,
                                 )
+                            }
+                            // |a % b| < |b| and |a // b| <= |a|, whatever the other is.
+                            (BinOp::Mod, Some(Kind::Bounded(_) | Kind::Accumulator), Some(Kind::Bounded(b)))
+                            | (BinOp::FloorDiv, Some(Kind::Bounded(b)), Some(Kind::Bounded(_) | Kind::Accumulator)) => {
+                                Kind::Bounded(*b)
                             }
                             (
                                 BinOp::Add | BinOp::Sub,
@@ -1751,6 +1782,88 @@ fn accumulate_overflow<'ctx>(
     let merged = state
         .builder
         .build_or(seen, out_of_range, "i64_loop_overflow")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(slots.overflowed, merged)
+        .map_err(builder_error)?;
+    Ok(())
+}
+
+/// Python's `//` or `%` of two i64s, rounding toward negative infinity, and
+/// whether the divisor was zero. A zero divisor is divided by one instead, so
+/// the instruction itself never traps; the flag sends the loop to its replay.
+fn emit_i64_floor_divmod<'ctx>(
+    state: &CompilerState<'ctx>,
+    op: BinOp,
+    left: IntValue<'ctx>,
+    right: IntValue<'ctx>,
+) -> Result<(IntValue<'ctx>, IntValue<'ctx>), String> {
+    let i64_type = state.context.i64_type();
+    let builder = &state.builder;
+    let zero = builder
+        .build_int_compare(inkwell::IntPredicate::EQ, right, i64_type.const_zero(), "i64_loop_div_zero")
+        .map_err(builder_error)?;
+    let divisor = builder
+        .build_select(zero, i64_type.const_int(1, false), right, "i64_loop_divisor")
+        .map_err(builder_error)?
+        .into_int_value();
+    let remainder = builder
+        .build_int_signed_rem(left, divisor, "i64_loop_rem")
+        .map_err(builder_error)?;
+    // C rounds toward zero; Python toward negative infinity. The two differ
+    // exactly when the remainder is nonzero and its sign is not the divisor's.
+    let inexact = builder
+        .build_int_compare(inkwell::IntPredicate::NE, remainder, i64_type.const_zero(), "i64_loop_inexact")
+        .map_err(builder_error)?;
+    let signs = builder
+        .build_xor(remainder, divisor, "i64_loop_signs")
+        .map_err(builder_error)?;
+    let opposite = builder
+        .build_int_compare(inkwell::IntPredicate::SLT, signs, i64_type.const_zero(), "i64_loop_opposite")
+        .map_err(builder_error)?;
+    let adjust = builder
+        .build_and(inexact, opposite, "i64_loop_adjust")
+        .map_err(builder_error)?;
+    let out = match op {
+        BinOp::Mod => {
+            let correction = builder
+                .build_select(adjust, divisor, i64_type.const_zero(), "i64_loop_mod_fix")
+                .map_err(builder_error)?
+                .into_int_value();
+            builder
+                .build_int_add(remainder, correction, "i64_loop_mod")
+                .map_err(builder_error)?
+        }
+        _ => {
+            let quotient = builder
+                .build_int_signed_div(left, divisor, "i64_loop_quot")
+                .map_err(builder_error)?;
+            let correction = builder
+                .build_int_z_extend(adjust, i64_type, "i64_loop_div_fix")
+                .map_err(builder_error)?;
+            builder
+                .build_int_sub(quotient, correction, "i64_loop_floordiv")
+                .map_err(builder_error)?
+        }
+    };
+    Ok((out, zero))
+}
+
+/// Set the replay flag when `condition` holds, with no range check.
+fn record_replay<'ctx>(
+    state: &CompilerState<'ctx>,
+    slots: &IntLoopSlots<'ctx>,
+    condition: IntValue<'ctx>,
+) -> Result<(), String> {
+    let seen = state
+        .builder
+        .build_load(state.context.bool_type(), slots.overflowed, "i64_loop_seen")
+        .map_err(builder_error)?
+        .into_int_value();
+    let merged = state
+        .builder
+        .build_or(seen, condition, "i64_loop_overflow")
         .map_err(builder_error)?;
     state
         .builder
