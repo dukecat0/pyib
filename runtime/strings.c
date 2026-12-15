@@ -1045,89 +1045,78 @@ static int32_t utf8_encode(char *out, uint32_t cp) {
  * `.title()` and `.capitalize()` want the second answer. */
 typedef enum { CASE_LOWER, CASE_UPPER, CASE_TITLE, CASE_FOLD } pyib_case_dir;
 
+/* The most UTF-8 bytes one code point's mapping takes in any direction: six,
+ * for the three-code-point expansions such as U+0390 uppercased. */
+#define PYIB_CASE_MAX_BYTES 6
+
 /* One code point's replacement. Writes to `out` when it is not NULL and returns
  * the byte count either way, so the sizing and filling passes cannot disagree. */
 static int32_t map_case(char *out, uint32_t cp, pyib_case_dir dir) {
-    const uint32_t *exp_cp = dir == CASE_UPPER ? pyib_upper_exp_cp
-        : dir == CASE_TITLE ? pyib_title_exp_cp
-        : dir == CASE_FOLD ? pyib_casefold_exp_cp
-        : pyib_lower_exp_cp;
-    const uint16_t *exp_offset = dir == CASE_UPPER ? pyib_upper_exp_offset
-        : dir == CASE_TITLE ? pyib_title_exp_offset
-        : dir == CASE_FOLD ? pyib_casefold_exp_offset
-        : pyib_lower_exp_offset;
-    const uint8_t *exp_len = dir == CASE_UPPER ? pyib_upper_exp_len
-        : dir == CASE_TITLE ? pyib_title_exp_len
-        : dir == CASE_FOLD ? pyib_casefold_exp_len
-        : pyib_lower_exp_len;
-    const uint8_t *exp_bytes = dir == CASE_UPPER ? pyib_upper_exp_bytes
-        : dir == CASE_TITLE ? pyib_title_exp_bytes
-        : dir == CASE_FOLD ? pyib_casefold_exp_bytes
-        : pyib_lower_exp_bytes;
-    int32_t exp_count = dir == CASE_UPPER ? PYIB_UPPER_EXPANSIONS
-        : dir == CASE_TITLE ? PYIB_TITLE_EXPANSIONS
-        : dir == CASE_FOLD ? PYIB_CASEFOLD_EXPANSIONS
-        : PYIB_LOWER_EXPANSIONS;
-
-    /* Expansions first: a code point in this table has no simple mapping. */
-    for (int32_t i = 0; i < exp_count; i++) {
-        if (exp_cp[i] == cp) {
-            if (out) {
-                memcpy(out, exp_bytes + exp_offset[i], exp_len[i]);
+    /* ASCII maps the same way in every table (title and upper agree on it,
+     * casefold and lower do) and has no expansions. Most text is mostly
+     * ASCII, so it skips both searches. */
+    if (cp < 0x80) {
+        bool to_upper = dir == CASE_UPPER || dir == CASE_TITLE;
+        uint32_t mapped = to_upper ? (cp - 'a' < 26 ? cp - 32 : cp)
+                                   : (cp - 'A' < 26 ? cp + 32 : cp);
+        if (out) {
+            out[0] = (char)mapped;
+        }
+        return 1;
+    }
+    uint32_t record = pyib_unicode_record(cp);
+    static const uint16_t expands[] = {
+        [CASE_UPPER] = PYIB_UF_EXPANDS_UPPER, [CASE_LOWER] = PYIB_UF_EXPANDS_LOWER,
+        [CASE_TITLE] = PYIB_UF_EXPANDS_TITLE, [CASE_FOLD] = PYIB_UF_EXPANDS_CASEFOLD,
+    };
+    if (pyib_record_flags[record] & expands[dir]) {
+        const uint32_t *exp_cp = dir == CASE_UPPER ? pyib_upper_exp_cp
+            : dir == CASE_TITLE ? pyib_title_exp_cp
+            : dir == CASE_FOLD ? pyib_casefold_exp_cp
+            : pyib_lower_exp_cp;
+        const uint16_t *exp_offset = dir == CASE_UPPER ? pyib_upper_exp_offset
+            : dir == CASE_TITLE ? pyib_title_exp_offset
+            : dir == CASE_FOLD ? pyib_casefold_exp_offset
+            : pyib_lower_exp_offset;
+        const uint8_t *exp_len = dir == CASE_UPPER ? pyib_upper_exp_len
+            : dir == CASE_TITLE ? pyib_title_exp_len
+            : dir == CASE_FOLD ? pyib_casefold_exp_len
+            : pyib_lower_exp_len;
+        const uint8_t *exp_bytes = dir == CASE_UPPER ? pyib_upper_exp_bytes
+            : dir == CASE_TITLE ? pyib_title_exp_bytes
+            : dir == CASE_FOLD ? pyib_casefold_exp_bytes
+            : pyib_lower_exp_bytes;
+        int32_t exp_count = dir == CASE_UPPER ? PYIB_UPPER_EXPANSIONS
+            : dir == CASE_TITLE ? PYIB_TITLE_EXPANSIONS
+            : dir == CASE_FOLD ? PYIB_CASEFOLD_EXPANSIONS
+            : PYIB_LOWER_EXPANSIONS;
+        /* `gen_case_tables.py` emits expansions in code point order. */
+        for (int32_t lo = 0, hi = exp_count - 1; lo <= hi;) {
+            int32_t at = lo + (hi - lo) / 2;
+            if (cp < exp_cp[at]) {
+                hi = at - 1;
+            } else if (cp > exp_cp[at]) {
+                lo = at + 1;
+            } else {
+                if (out) {
+                    memcpy(out, exp_bytes + exp_offset[at], exp_len[at]);
+                }
+                return exp_len[at];
             }
-            return exp_len[i];
         }
     }
-
-    const uint32_t *start = dir == CASE_UPPER ? pyib_upper_start
-        : dir == CASE_TITLE ? pyib_title_start
-        : dir == CASE_FOLD ? pyib_casefold_start
-        : pyib_lower_start;
-    const uint16_t *count = dir == CASE_UPPER ? pyib_upper_count
-        : dir == CASE_TITLE ? pyib_title_count
-        : dir == CASE_FOLD ? pyib_casefold_count
-        : pyib_lower_count;
-    const int32_t *delta = dir == CASE_UPPER ? pyib_upper_delta
-        : dir == CASE_TITLE ? pyib_title_delta
-        : dir == CASE_FOLD ? pyib_casefold_delta
-        : pyib_lower_delta;
-    int32_t lo = 0;
-    int32_t hi = (dir == CASE_UPPER ? PYIB_UPPER_RANGES
-        : dir == CASE_TITLE ? PYIB_TITLE_RANGES
-        : dir == CASE_FOLD ? PYIB_CASEFOLD_RANGES
-        : PYIB_LOWER_RANGES) - 1;
-    while (lo <= hi) {
-        int32_t mid = lo + (hi - lo) / 2;
-        if (cp < start[mid]) {
-            hi = mid - 1;
-        } else if (cp >= start[mid] + count[mid]) {
-            lo = mid + 1;
-        } else {
-            return utf8_encode(out, (uint32_t)((int32_t)cp + delta[mid]));
-        }
-    }
-    return utf8_encode(out, cp);
+    int32_t delta = dir == CASE_UPPER ? pyib_record_upper[record]
+        : dir == CASE_TITLE ? pyib_record_title[record]
+        : dir == CASE_FOLD ? pyib_record_casefold[record]
+        : pyib_record_lower[record];
+    return utf8_encode(out, (uint32_t)((int32_t)cp + delta));
 }
 
-static bool in_ranges(uint32_t cp, const uint32_t *start, const uint32_t *end, int32_t count) {
-    int32_t lo = 0;
-    int32_t hi = count - 1;
-    while (lo <= hi) {
-        int32_t mid = lo + (hi - lo) / 2;
-        if (cp < start[mid]) {
-            hi = mid - 1;
-        } else if (cp > end[mid]) {
-            lo = mid + 1;
-        } else {
-            return true;
-        }
-    }
-    return false;
-}
-
-#define PYIB_CASED(cp) in_ranges((cp), pyib_cased_start, pyib_cased_end, PYIB_CASED_RANGES)
-#define PYIB_IGNORABLE(cp) \
-    in_ranges((cp), pyib_ignorable_start, pyib_ignorable_end, PYIB_IGNORABLE_RANGES)
+/* One property bit of a code point's record (`case_tables.h`). */
+#define PYIB_HAS(cp, flag) ((pyib_unicode_flags(cp) & (flag)) != 0)
+#define PYIB_CASED(cp) PYIB_HAS((cp), PYIB_UF_CASED)
+#define PYIB_IGNORABLE(cp) PYIB_HAS((cp), PYIB_UF_IGNORABLE)
+#define PYIB_SPACE(cp) PYIB_HAS((cp), PYIB_UF_SPACE)
 
 /* Greek capital sigma is the one character in Unicode whose *lowercase* depends
  * on its neighbours: it becomes final sigma at the end of a word and ordinary
@@ -1141,6 +1130,20 @@ static bool in_ranges(uint32_t cp, const uint32_t *start, const uint32_t *end, i
  * A per-character test cannot see this, which is why the sweep in
  * `tests/fuzz_case.py` missed it and a fixed test with a whole Greek word did
  * not. */
+/* `preceded` after `cp`: a case-ignorable character leaves it alone, any
+ * other sets it to whether `cp` is cased. ASCII answers without the tables:
+ * its letters are its only cased characters and ' . : ^ ` its only
+ * case-ignorable ones. */
+static inline bool sigma_context(uint32_t cp, bool preceded) {
+    if (cp < 0x80) {
+        if (cp == '\'' || cp == '.' || cp == ':' || cp == '^' || cp == '`') {
+            return preceded;
+        }
+        return (cp | 32) - 'a' < 26;
+    }
+    return PYIB_IGNORABLE(cp) ? preceded : PYIB_CASED(cp);
+}
+
 static bool final_sigma(const char *source, int32_t length, int32_t after, bool preceded) {
     if (!preceded) {
         return false;
@@ -1255,41 +1258,47 @@ static double map_case_string(double subject, bool upper) {
         return pyib_str_adopt(ascii, length);
     }
 
-    /* Both passes have to make the same decision for every character, so the
-     * sigma context is recomputed identically rather than remembered. */
-    int32_t total = 0;
+    /* One pass into a buffer sized for the common case, where every
+     * character keeps its width; it doubles in the rare string that grows
+     * (`ß` becomes `SS`, `ΐ` three code points). No character maps to more
+     * than `PYIB_CASE_MAX_BYTES`, so that much headroom before each one is
+     * enough. */
+    int32_t capacity = length + 16;
+    char *buffer = pyib_str_alloc(capacity + 1);
+    int32_t out = 0;
     bool preceded = false;
     for (int32_t i = 0; i < length;) {
-        uint32_t cp;
-        int32_t width = utf8_decode(source, length, i, &cp);
-        i += width;
-        if (!upper && cp == 0x3A3 && final_sigma(source, length, i, preceded)) {
-            total += utf8_encode(NULL, 0x3C2);
-        } else {
-            total += map_case(NULL, cp, upper ? CASE_UPPER : CASE_LOWER);
+        if (capacity - out < PYIB_CASE_MAX_BYTES) {
+            int32_t grown = capacity * 2;
+            char *larger = pyib_str_alloc(grown + 1);
+            memcpy(larger, buffer, (size_t)out);
+            str_free(buffer);
+            buffer = larger;
+            capacity = grown;
         }
-        if (!PYIB_IGNORABLE(cp)) {
-            preceded = PYIB_CASED(cp);
+        unsigned char byte = (unsigned char)source[i];
+        if (byte < 0x80) {
+            buffer[out++] = (char)(upper ? ((unsigned)(byte - 'a') < 26u ? byte - 32 : byte)
+                                         : ((unsigned)(byte - 'A') < 26u ? byte + 32 : byte));
+            i++;
+            if (!upper) {
+                preceded = sigma_context(byte, preceded);
+            }
+            continue;
         }
-    }
-
-    char *buffer = pyib_str_alloc(total + 1);
-    int32_t out = 0;
-    preceded = false;
-    for (int32_t i = 0; i < length;) {
         uint32_t cp;
-        int32_t width = utf8_decode(source, length, i, &cp);
-        i += width;
+        i += utf8_decode(source, length, i, &cp);
         if (!upper && cp == 0x3A3 && final_sigma(source, length, i, preceded)) {
             out += utf8_encode(buffer + out, 0x3C2);
         } else {
             out += map_case(buffer + out, cp, upper ? CASE_UPPER : CASE_LOWER);
         }
-        if (!PYIB_IGNORABLE(cp)) {
-            preceded = PYIB_CASED(cp);
+        /* Only final sigma reads the context, and only `lower()` has one. */
+        if (!upper) {
+            preceded = sigma_context(cp, preceded);
         }
     }
-    return pyib_str_adopt(buffer, total);
+    return pyib_str_adopt(buffer, out);
 }
 
 double pyib_str_lower(double subject) {
@@ -1341,8 +1350,8 @@ double pyib_str_isidentifier(double subject) {
             || (width == 3 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)))
             || (width == 4 && (cp < 0x10000 || cp > 0x10FFFF))) return 0;
         bool valid = i == 0
-            ? in_ranges(cp, pyib_xid_start_start, pyib_xid_start_end, PYIB_XID_START_RANGES)
-            : in_ranges(cp, pyib_xid_continue_start, pyib_xid_continue_end, PYIB_XID_CONTINUE_RANGES);
+            ? PYIB_HAS(cp, PYIB_UF_XID_START)
+            : PYIB_HAS(cp, PYIB_UF_XID_CONTINUE);
         if (!valid) return 0;
         i += width;
     }
@@ -1393,10 +1402,8 @@ double pyib_str_expandtabs(double subject, int32_t tabsize) {
     return pyib_str_adopt(buffer, (int32_t)total);
 }
 
-#define PYIB_UPPERCASE(cp) \
-    in_ranges((cp), pyib_uppercase_start, pyib_uppercase_end, PYIB_UPPERCASE_RANGES)
-#define PYIB_LOWERCASE(cp) \
-    in_ranges((cp), pyib_lowercase_start, pyib_lowercase_end, PYIB_LOWERCASE_RANGES)
+#define PYIB_UPPERCASE(cp) PYIB_HAS((cp), PYIB_UF_UPPERCASE)
+#define PYIB_LOWERCASE(cp) PYIB_HAS((cp), PYIB_UF_LOWERCASE)
 
 /* `.title()`, `.capitalize()` and `.swapcase()`, which are one walk apart.
  *
@@ -1494,15 +1501,11 @@ double pyib_str_swapcase(double subject) {
     return walk_case_string(subject, WALK_SWAPCASE);
 }
 
-#define PYIB_ALPHA(cp) in_ranges((cp), pyib_alpha_start, pyib_alpha_end, PYIB_ALPHA_RANGES)
-#define PYIB_DECIMAL(cp) \
-    in_ranges((cp), pyib_decimal_start, pyib_decimal_end, PYIB_DECIMAL_RANGES)
-#define PYIB_DIGIT(cp) in_ranges((cp), pyib_digit_start, pyib_digit_end, PYIB_DIGIT_RANGES)
-#define PYIB_NUMERIC(cp) \
-    in_ranges((cp), pyib_numeric_start, pyib_numeric_end, PYIB_NUMERIC_RANGES)
-#define PYIB_SPACE(cp) in_ranges((cp), pyib_space_start, pyib_space_end, PYIB_SPACE_RANGES)
-#define PYIB_PRINTABLE(cp) \
-    in_ranges((cp), pyib_printable_start, pyib_printable_end, PYIB_PRINTABLE_RANGES)
+#define PYIB_ALPHA(cp) PYIB_HAS((cp), PYIB_UF_ALPHA)
+#define PYIB_DECIMAL(cp) PYIB_HAS((cp), PYIB_UF_DECIMAL)
+#define PYIB_DIGIT(cp) PYIB_HAS((cp), PYIB_UF_DIGIT)
+#define PYIB_NUMERIC(cp) PYIB_HAS((cp), PYIB_UF_NUMERIC)
+#define PYIB_PRINTABLE(cp) PYIB_HAS((cp), PYIB_UF_PRINTABLE)
 
 /* The `str.is*()` family. Eleven methods and three rules between them.
  *
@@ -2415,7 +2418,7 @@ static bool split_space(const char *source, int32_t length, int32_t at, int32_t 
     }
     uint32_t cp;
     *width = utf8_decode(source, length, at, &cp);
-    return in_ranges(cp, pyib_space_start, pyib_space_end, PYIB_SPACE_RANGES);
+    return PYIB_SPACE(cp);
 }
 
 static int32_t previous_character(const char *source, int32_t end) {

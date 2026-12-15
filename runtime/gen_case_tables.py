@@ -9,14 +9,16 @@ the same source pyib is checked against. `tests/cases/strings_utf8.py` compares
 built from a *different* Unicode version would show up as a test failure rather
 than as a handful of wrong characters.
 
-Two tables per direction (upper, lower, title, casefold):
+Two kinds of table:
 
-  * ranges of consecutive code points sharing one delta, which is how most of
-    Unicode maps (Latin-1 and Greek are +/-32, Cyrillic +/-32 and +/-80), stored
-    as three parallel arrays so there is no struct padding;
-  * expansions, where one code point becomes several -- `ß` uppercases to `SS`,
-    and `İ` lowercases to `i` plus a combining dot. There are 102 of these for
-    upper and exactly one for lower.
+  * one record per code point, through a two-level index (see
+    `emit_records`): its `str.is*()` and case properties as bits, and its
+    simple case mapping in each direction (upper, lower, title, casefold) as a
+    delta;
+  * per direction, the expansions, where one code point becomes several --
+    `ß` uppercases to `SS`, and `İ` lowercases to `i` plus a combining dot.
+    There are 102 of these for upper and exactly one for lower. A record bit
+    says a code point has one, so only those few are searched for.
 
 Regenerate after a Python upgrade; the header records which version built it.
 """
@@ -59,21 +61,10 @@ def mappings(kind):
 
 
 def emit_direction(kind, out):
-    ranges, expansions = mappings(kind)
+    """The expansions of one direction; its simple mappings are record deltas."""
+    _, expansions = mappings(kind)
 
-    out.append(f"/* {kind}: {len(ranges)} ranges, {len(expansions)} expansions. */")
-    for name, values, ctype in (
-        ("start", [r[0] for r in ranges], "uint32_t"),
-        ("count", [r[1] for r in ranges], "uint16_t"),
-        ("delta", [r[2] for r in ranges], "int32_t"),
-    ):
-        out.append(f"static const {ctype} pyib_{kind}_{name}[] = {{")
-        for i in range(0, len(values), 12):
-            out.append("    " + " ".join(f"{v}," for v in values[i : i + 12]))
-        out.append("};")
-    out.append(f"#define PYIB_{kind.upper()}_RANGES {len(ranges)}")
-    out.append("")
-
+    out.append(f"/* {kind}: {len(expansions)} expansions. */")
     # Expansions: the code points, and their replacements as one UTF-8 blob
     # with an offset per entry, so the whole thing is three flat arrays.
     blob = bytearray()
@@ -105,24 +96,104 @@ def emit_direction(kind, out):
     out.append("")
 
 
-def property_ranges(name, pred, out):
-    """A boolean Unicode property, as start/end range pairs."""
-    ranges = []
-    for cp in range(MAX):
-        if not pred(cp):
-            continue
-        if ranges and ranges[-1][1] + 1 == cp:
-            ranges[-1][1] = cp
-        else:
-            ranges.append([cp, cp])
+FLAGS = (
+    "cased", "ignorable", "uppercase", "lowercase", "alpha", "decimal", "digit",
+    "numeric", "space", "printable", "xid_start", "xid_continue",
+)
+DIRECTIONS = ("upper", "lower", "title", "casefold")
 
-    out.append(f"/* {name}: {len(ranges)} ranges. */")
-    for field, index in (("start", 0), ("end", 1)):
-        out.append(f"static const uint32_t pyib_{name}_{field}[] = {{")
-        for i in range(0, len(ranges), 12):
-            out.append("    " + " ".join(f"{r[index]}," for r in ranges[i : i + 12]))
+
+def emit_records(properties, out):
+    """Every code point's properties and simple case deltas, in two levels.
+
+    A code point's *record* is its property bits (one per `FLAGS` entry, then
+    one per direction saying the mapping is an expansion and lives in that
+    direction's expansion table) and its delta in each direction. There are a
+    few hundred distinct records, so each code point stores a record number;
+    and long runs of code points share whole blocks of record numbers, so the
+    table is `index1[cp >> SHIFT]` naming a block and `index2` holding the
+    distinct blocks -- CPython's own `unicodedata` layout. A lookup is two
+    loads, where a binary search over a range table was ten dependent ones.
+    """
+    deltas = {}
+    expanding = {}
+    for kind in DIRECTIONS:
+        ranges, expansions = mappings(kind)
+        deltas[kind] = {}
+        for start, count, delta in ranges:
+            for cp in range(start, start + count):
+                deltas[kind][cp] = delta
+        expanding[kind] = {cp for cp, _ in expansions}
+
+    empty = (0,) + (0,) * len(DIRECTIONS)
+    records = {empty: 0}
+    per_cp = []
+    for cp in range(MAX):
+        flags = 0
+        for bit, name in enumerate(FLAGS):
+            if properties[name](cp):
+                flags |= 1 << bit
+        for bit, kind in enumerate(DIRECTIONS):
+            if cp in expanding[kind]:
+                flags |= 1 << (len(FLAGS) + bit)
+        record = (flags,) + tuple(deltas[kind].get(cp, 0) for kind in DIRECTIONS)
+        per_cp.append(records.setdefault(record, len(records)))
+
+    def ctype(count):
+        return "uint8_t" if count <= 0x100 else "uint16_t"
+
+    def split(shift):
+        size = 1 << shift
+        blocks = {}
+        index1 = []
+        for start in range(0, MAX, size):
+            block = tuple(per_cp[start : start + size])
+            index1.append(blocks.setdefault(block, len(blocks)))
+        index2 = [entry for block in blocks for entry in block]
+        width = lambda t: 1 if t == "uint8_t" else 2
+        bytes_used = len(index1) * width(ctype(len(blocks))) + len(index2) * width(
+            ctype(len(records))
+        )
+        return bytes_used, shift, index1, index2, len(blocks)
+
+    _, shift, index1, index2, block_count = min(split(shift) for shift in range(4, 11))
+
+    out.append(f"/* {len(records)} records, {block_count} blocks of {1 << shift}. */")
+    for bit, name in enumerate(FLAGS):
+        out.append(f"#define PYIB_UF_{name.upper()} (1u << {bit})")
+    for bit, kind in enumerate(DIRECTIONS):
+        out.append(f"#define PYIB_UF_EXPANDS_{kind.upper()} (1u << {len(FLAGS) + bit})")
+    ordered = sorted(records, key=records.get)
+    out.append("static const uint16_t pyib_record_flags[] = {")
+    for i in range(0, len(ordered), 12):
+        out.append("    " + " ".join(f"{r[0]}," for r in ordered[i : i + 12]))
+    out.append("};")
+    for column, kind in enumerate(DIRECTIONS, start=1):
+        out.append(f"static const int32_t pyib_record_{kind}[] = {{")
+        for i in range(0, len(ordered), 12):
+            out.append("    " + " ".join(f"{r[column]}," for r in ordered[i : i + 12]))
         out.append("};")
-    out.append(f"#define PYIB_{name.upper()}_RANGES {len(ranges)}")
+    out.append(f"#define PYIB_UNICODE_SHIFT {shift}")
+    out.append(f"static const {ctype(block_count)} pyib_unicode_index1[] = {{")
+    for i in range(0, len(index1), 16):
+        out.append("    " + " ".join(f"{v}," for v in index1[i : i + 16]))
+    out.append("};")
+    out.append(f"static const {ctype(len(records))} pyib_unicode_index2[] = {{")
+    for i in range(0, len(index2), 16):
+        out.append("    " + " ".join(f"{v}," for v in index2[i : i + 16]))
+    out.append("};")
+    out.append("")
+    out.append("/* The record number of `cp`; 0, no properties and no mapping, past")
+    out.append(" * the last code point. */")
+    out.append("static inline uint32_t pyib_unicode_record(uint32_t cp) {")
+    out.append(f"    if (cp >= {MAX:#x}) return 0;")
+    out.append("    return pyib_unicode_index2[((uint32_t)pyib_unicode_index1[cp >> PYIB_UNICODE_SHIFT]")
+    out.append("        << PYIB_UNICODE_SHIFT) | (cp & ((1u << PYIB_UNICODE_SHIFT) - 1))];")
+    out.append("}")
+    out.append("")
+    out.append("static inline uint32_t pyib_unicode_flags(uint32_t cp) {")
+    out.append("    return pyib_record_flags[pyib_unicode_record(cp)];")
+    out.append("}")
     out.append("")
 
 
@@ -186,29 +257,38 @@ def main():
     emit_direction("title", out)
     emit_direction("casefold", out)
     # Only U+03A3 lowercases differently depending on its neighbours, but
-    # deciding that needs two whole-Unicode properties. See `final_sigma`.
-    property_ranges("cased", cased, out)
-    property_ranges("ignorable", case_ignorable, out)
+    # deciding that needs two whole-Unicode properties (`cased`, `ignorable`).
+    # See `final_sigma`.
+    #
     # `str.swapcase()` asks which of the two a character *is*, and the answer is
     # not "cased" split in half: a titlecase letter such as U+01C5 is cased and
     # is neither upper nor lower, and swapcase leaves it alone. These are
     # CPython's own `Py_UNICODE_ISUPPER`/`ISLOWER`, asked the same way.
-    property_ranges("uppercase", lambda cp: chr(cp).isupper(), out)
-    property_ranges("lowercase", lambda cp: chr(cp).islower(), out)
-    # The `str.is*()` predicates. Each is the whole-string rule applied to one
-    # character, so the tables are exactly what CPython answers for a
+    #
+    # The `str.is*()` predicates are each the whole-string rule applied to one
+    # character, so the bits are exactly what CPython answers for a
     # one-character string -- the same trick the case directions use, and the
     # same reason: a transcribed list is a list that can fall a character
     # behind the interpreter the tests compare against.
-    property_ranges("alpha", lambda cp: chr(cp).isalpha(), out)
-    property_ranges("decimal", lambda cp: chr(cp).isdecimal(), out)
-    property_ranges("digit", lambda cp: chr(cp).isdigit(), out)
-    property_ranges("numeric", lambda cp: chr(cp).isnumeric(), out)
-    property_ranges("space", lambda cp: chr(cp).isspace(), out)
-    property_ranges("printable", lambda cp: chr(cp).isprintable(), out)
+    #
     # Python identifiers include underscore and use normalized XID properties.
-    property_ranges("xid_start", lambda cp: chr(cp).isidentifier(), out)
-    property_ranges("xid_continue", lambda cp: ("A" + chr(cp)).isidentifier(), out)
+    emit_records(
+        {
+            "cased": cased,
+            "ignorable": case_ignorable,
+            "uppercase": lambda cp: chr(cp).isupper(),
+            "lowercase": lambda cp: chr(cp).islower(),
+            "alpha": lambda cp: chr(cp).isalpha(),
+            "decimal": lambda cp: chr(cp).isdecimal(),
+            "digit": lambda cp: chr(cp).isdigit(),
+            "numeric": lambda cp: chr(cp).isnumeric(),
+            "space": lambda cp: chr(cp).isspace(),
+            "printable": lambda cp: chr(cp).isprintable(),
+            "xid_start": lambda cp: chr(cp).isidentifier(),
+            "xid_continue": lambda cp: ("A" + chr(cp)).isidentifier(),
+        },
+        out,
+    )
     out.append("#endif /* PYIB_CASE_TABLES_H */")
     print("\n".join(out))
 

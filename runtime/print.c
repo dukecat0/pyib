@@ -104,11 +104,29 @@ static void print_string_id(pyib_render *r, double id, int32_t repr) {
      * multi-byte, and a byte-wise loop passed them through raw because their
      * lead bytes are >= 0x80. The escape CPython picks is by width --
      * `\xNN` below U+0100, `\uNNNN` below U+10000, `\UNNNNNNNN` above. */
+    /*
+     * Characters that need no escape are written in runs, one `render_bytes`
+     * per run rather than per character: printable ASCII other than the quote
+     * and backslash is decided from the byte alone, and only the rest is
+     * decoded and looked up. */
+    int32_t run = 0;
     for (int32_t i = 0; i < length;) {
+        unsigned char byte = (unsigned char)buffer[i];
+        if (byte >= 0x20 && byte < 0x7F && byte != (unsigned char)quote && byte != '\\') {
+            i++;
+            continue;
+        }
         uint32_t cp;
+        int32_t at = i;
         int32_t width = pyib_next_code_point(buffer, length, i, &cp);
-        const char *start = buffer + i;
         i += width;
+        if (cp >= 0x80 && pyib_code_point_printable(cp)) {
+            continue;
+        }
+        if (at > run) {
+            render_bytes(r, buffer + run, at - run);
+        }
+        run = i;
         if (cp == (uint32_t)quote) {
             escape[0] = '\\';
             escape[1] = (char)quote;
@@ -121,7 +139,7 @@ static void print_string_id(pyib_render *r, double id, int32_t repr) {
             render_text(r, "\\r");
         } else if (cp == '\t') {
             render_text(r, "\\t");
-        } else if (!pyib_code_point_printable(cp)) {
+        } else {
             int32_t written;
             if (cp < 0x100) {
                 written = snprintf(escape, sizeof escape, "\\x%02x", (unsigned)cp);
@@ -131,9 +149,10 @@ static void print_string_id(pyib_render *r, double id, int32_t repr) {
                 written = snprintf(escape, sizeof escape, "\\U%08x", (unsigned)cp);
             }
             render_bytes(r, escape, written);
-        } else {
-            render_bytes(r, start, width);
         }
+    }
+    if (length > run) {
+        render_bytes(r, buffer + run, length - run);
     }
     render_bytes(r, &quote, 1);
 }
