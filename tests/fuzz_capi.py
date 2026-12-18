@@ -37,9 +37,6 @@ def require_capi_reference():
     raise SystemExit(0)
 
 
-# Every C API harness imports this module, so the check covers them all.
-require_capi_reference()
-
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests/capi/extension.c"
 BODY = '''\
@@ -391,4 +388,5 @@ def main():
 
 
 if __name__ == "__main__":
+    require_capi_reference()
     main()

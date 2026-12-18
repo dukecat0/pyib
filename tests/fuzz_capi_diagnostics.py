@@ -11,7 +11,7 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
-from fuzz_capi import run
+from fuzz_capi import require_capi_reference, run
 from native_toolchain import compiler_command, runtime_dependencies
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -129,4 +129,5 @@ def main():
 
 
 if __name__ == '__main__':
+    require_capi_reference()
     main()
