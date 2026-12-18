@@ -23,6 +23,7 @@ impl LinkPlan {
         ir_path: &Path,
         runtime: runtime::Linkage,
         needs: LinkRequirements,
+        codegen_only: bool,
     ) -> Result<Self, Box<dyn Error>> {
         // Use the clang matching the LLVM that emitted this IR, not Apple's
         // potentially older clang. Preserve the explicit cross-toolchain override.
@@ -31,6 +32,14 @@ impl LinkPlan {
         let mut command = Command::new(&clang);
         let opt = env::var("PYIB_CLANG_OPT").unwrap_or_else(|_| "-O2".to_owned());
         command.args(opt.split_whitespace());
+        // The module arrives optimized: pyib's own pipeline ran at O2 with the
+        // host target machine (compiler/entry.rs). `-O2` still sets the code
+        // generation level; this stops clang running the whole optimization
+        // pipeline over it a second time, which was a third of an executable
+        // build. See `codegen_only` in `build_executable`.
+        if codegen_only {
+            command.args(["-Xclang", "-disable-llvm-optzns"]);
+        }
         command.arg(if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
             "-march=native"
         } else {
@@ -156,10 +165,19 @@ pub(crate) fn build_executable(
     needs: LinkRequirements,
 ) -> Result<(), Box<dyn Error>> {
     let _timer = telemetry::Span::new("aot_link");
-    let plan = LinkPlan::new(ir_path, runtime, needs)?;
     // Training can execute arbitrary program code. Keep PGO opt-in and never
     // train a Tk program, whose GUI could block waiting for user interaction.
-    let pgo_profile = if env::var("PYIB_PGO").is_ok_and(|v| v == "1") && !needs.tk {
+    let pgo = env::var("PYIB_PGO").is_ok_and(|v| v == "1") && !needs.tk;
+    // clang skips its optimization pipeline unless something needs it: PGO
+    // and the sanitizers instrument in that pipeline, `PYIB_NO_OPT` keeps
+    // its old meaning (pyib's pipeline off, clang's on), and an explicit
+    // `PYIB_CLANG_OPT` asks for clang's.
+    let codegen_only = !pgo
+        && !cfg!(pyib_sanitize)
+        && env::var_os("PYIB_NO_OPT").is_none()
+        && env::var_os("PYIB_CLANG_OPT").is_none();
+    let plan = LinkPlan::new(ir_path, runtime, needs, codegen_only)?;
+    let pgo_profile = if pgo {
         match train_profile(&plan, output_path) {
             Ok(profile) => Some(profile),
             Err(err) => {
@@ -428,6 +446,7 @@ mod tests {
                     native_sort,
                     ..LinkRequirements::default()
                 },
+                true,
             )
             .unwrap();
             assert_eq!(plan.args.contains(&archive), native_sort);

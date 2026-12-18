@@ -36,6 +36,17 @@ pub(crate) fn call_binds(
     let vararg = state.function_varargs.get(name);
     let kwarg = state.function_kwargs.get(name);
     let kw_names = kw_names.unwrap_or(&[]);
+    // `*sequence`/`**mapping` (passed last): any parameter may come from
+    // them, so only the explicit arguments are checked here; the rest is the
+    // run time's.
+    let mut star = false;
+    let mut kw_names = kw_names;
+    let mut argc = argc;
+    while kw_names.last().is_some_and(|last| last == "**" || last == "*") {
+        star = true;
+        kw_names = &kw_names[..kw_names.len() - 1];
+        argc -= 1;
+    }
     let Some(positional) = argc.checked_sub(kw_names.len()) else {
         return false;
     };
@@ -67,8 +78,139 @@ pub(crate) fn call_binds(
     filled
         .iter()
         .enumerate()
-        .all(|(index, filled)| *filled || (index >= first_defaulted && index < positional_limit)
+        .all(|(index, filled)| *filled || star || (index >= first_defaulted && index < positional_limit)
             || state.function_keyword_defaults.get(name).is_some_and(|names| names.contains(&params[index])))
+}
+
+/// `'a'`, `'a' and 'b'`, `'a', 'b', and 'c'`: CPython's `format_missing`.
+fn quoted_names(names: &[&str]) -> String {
+    let quoted: Vec<String> = names.iter().map(|name| format!("'{name}'")).collect();
+    match quoted.len() {
+        0 => String::new(),
+        1 => quoted[0].clone(),
+        2 => format!("{} and {}", quoted[0], quoted[1]),
+        n => format!("{}, and {}", quoted[..n - 1].join(", "), quoted[n - 1]),
+    }
+}
+
+/// The TypeError CPython raises for calling `name` with `positional`
+/// positional arguments and keywords `kw_names`, or `None` when they bind.
+///
+/// The checks run in `initialize_locals`'s order (Python/ceval.c), because
+/// the first failure is the message: each keyword in turn (one naming no
+/// parameter is "unexpected", unless some keyword names a positional-only
+/// parameter; one naming a filled parameter is "multiple values"), then too
+/// many positionals, then missing positionals, then missing keyword-only
+/// parameters. The function is named by its qualname, as CPython names it,
+/// and a method's count includes `self`.
+pub(crate) fn call_bind_error(
+    state: &CompilerState<'_>,
+    name: &str,
+    positional: usize,
+    kw_names: &[String],
+) -> Option<String> {
+    let params = state.function_params.get(name)?;
+    let qualname = name.rsplit(':').next().unwrap_or(name);
+    let vararg = state.function_varargs.contains_key(name);
+    let kwarg = state.function_kwargs.contains_key(name);
+    let limit = state.function_positional_counts.get(name).copied().unwrap_or(params.len());
+    let posonly = state.function_posonly_counts.get(name).copied().unwrap_or(0);
+    let mut filled = vec![false; params.len()];
+    for slot in filled.iter_mut().take(positional.min(limit)) {
+        *slot = true;
+    }
+    for keyword in kw_names {
+        match params.iter().enumerate().skip(posonly).find(|(_, param)| *param == keyword).map(|(i, _)| i) {
+            Some(index) if filled[index] => {
+                return Some(format!("{qualname}() got multiple values for argument '{keyword}'"));
+            }
+            Some(index) => filled[index] = true,
+            None if kwarg => {}
+            None => {
+                let positional_only: Vec<&str> = kw_names
+                    .iter()
+                    .filter(|key| params[..posonly].contains(key))
+                    .map(String::as_str)
+                    .collect();
+                if !positional_only.is_empty() {
+                    return Some(format!(
+                        "{qualname}() got some positional-only arguments passed as keyword arguments: '{}'",
+                        positional_only.join(", ")
+                    ));
+                }
+                return Some(format!("{qualname}() got an unexpected keyword argument '{keyword}'"));
+            }
+        }
+    }
+    let defaults = state
+        .function_defaults
+        .get(name)
+        .map(Vec::len)
+        .or_else(|| state.function_runtime_defaults.get(name).copied())
+        .unwrap_or(0)
+        .min(limit);
+    if positional > limit && !vararg {
+        let (takes, plural) = if defaults > 0 {
+            (format!("from {} to {limit}", limit - defaults), true)
+        } else {
+            (limit.to_string(), limit != 1)
+        };
+        let keyword_only = filled[limit..].iter().filter(|given| **given).count();
+        let given = if keyword_only > 0 {
+            format!(
+                "{positional} positional argument{} (and {keyword_only} keyword-only argument{})",
+                if positional != 1 { "s" } else { "" },
+                if keyword_only != 1 { "s" } else { "" }
+            )
+        } else {
+            positional.to_string()
+        };
+        let verb = if positional == 1 && keyword_only == 0 { "was" } else { "were" };
+        return Some(format!(
+            "{qualname}() takes {takes} positional argument{} but {given} {verb} given",
+            if plural { "s" } else { "" }
+        ));
+    }
+    let missing = |names: Vec<&str>, kind: &str| {
+        format!(
+            "{qualname}() missing {} required {kind} argument{}: {}",
+            names.len(),
+            if names.len() == 1 { "" } else { "s" },
+            quoted_names(&names)
+        )
+    };
+    let required = limit - defaults;
+    let positional_missing: Vec<&str> = (positional.min(required)..required)
+        .filter(|index| !filled[*index])
+        .map(|index| params[index].as_str())
+        .collect();
+    if !positional_missing.is_empty() {
+        return Some(missing(positional_missing, "positional"));
+    }
+    let keyword_defaults = state.function_keyword_defaults.get(name);
+    let keyword_missing: Vec<&str> = (limit..params.len())
+        .filter(|index| !filled[*index] && !keyword_defaults.is_some_and(|names| names.contains(&params[*index])))
+        .map(|index| params[index].as_str())
+        .collect();
+    if !keyword_missing.is_empty() {
+        return Some(missing(keyword_missing, "keyword-only"));
+    }
+    None
+}
+
+/// Raise `TypeError(message)` here, unconditionally. What follows is emitted
+/// into a block nothing reaches, so the call it replaces stays well formed.
+pub(crate) fn emit_call_type_error<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    message: &str,
+) -> Result<(), String> {
+    let text = emit_text_value(state, message)?;
+    let slot = entry_alloca(state, state.f64_type, "call_error_message")?;
+    state.builder.build_store(slot, text.payload()).map_err(builder_error)?;
+    let code = state.i32_type.const_int((-2i64) as u64, true);
+    emit_negative_status_raise(state, unit, instruction, code, slot, "TypeError")
 }
 
 /// Resolve a call's arguments into one value per parameter, in declaration
@@ -82,7 +224,7 @@ pub(crate) fn call_binds(
 /// than a silently wrong call.
 pub(crate) fn bind_call_arguments<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
+    unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
     name: &str,
     args: &[StackValueInfo<'ctx>],
@@ -96,9 +238,48 @@ pub(crate) fn bind_call_arguments<'ctx>(
     let vararg = state.function_varargs.get(name).cloned();
     let kwarg = state.function_kwargs.get(name).cloned();
     let kw_names = kw_names.unwrap_or(&[]);
+    // `f(*sequence, **mapping)` whose parts only the run time knows: the
+    // lowerer passes them last, under the names "*" and "**" (in that order),
+    // and they are bound against this signature at run time below.
+    let (kw_names, args, star_mapping) = match kw_names.last() {
+        Some(last) if last == "**" => (
+            &kw_names[..kw_names.len() - 1],
+            &args[..args.len() - 1],
+            args.last().map(|arg| arg.runtime),
+        ),
+        _ => (kw_names, args, None),
+    };
+    let (kw_names, args, star_tuple) = match kw_names.last() {
+        Some(last) if last == "*" => (
+            &kw_names[..kw_names.len() - 1],
+            &args[..args.len() - 1],
+            args.last().map(|arg| arg.runtime),
+        ),
+        _ => (kw_names, args, None),
+    };
     let positional_count = args.len() - kw_names.len();
     let positional_limit = state.function_positional_counts.get(name).copied().unwrap_or(params.len());
     let posonly = state.function_posonly_counts.get(name).copied().unwrap_or(0);
+
+    // Arguments that cannot bind are CPython's TypeError when the call runs,
+    // after they are evaluated -- not a compile error. The call itself is
+    // still emitted, with None for every parameter, where nothing reaches it.
+    if star_tuple.is_none() && star_mapping.is_none() {
+        if let Some(message) = call_bind_error(state, name, positional_count, kw_names) {
+            emit_call_type_error(state, unit, instruction, &message)?;
+            let mut bound: Vec<RuntimeValue<'ctx>> = (0..params.len()).map(|_| none_value(state)).collect();
+            if vararg.is_some() {
+                bound.push(emit_build_tuple_value(state, unit, &[])?);
+            }
+            if kwarg.is_some() {
+                let dict = state.builder.build_call(state.rt.get("pyib_dict_new"), &[], "kwargs_dict")
+                    .map_err(builder_error)?.try_as_basic_value().basic()
+                    .ok_or_else(|| "pyib_dict_new returned void".to_owned())?.into_float_value();
+                bound.push(RuntimeValue::new(dict, tag_const(state, TAG_DICT)));
+            }
+            return Ok(bound);
+        }
+    }
 
     if positional_count > positional_limit && vararg.is_none() {
         return Err(error_at(
@@ -148,52 +329,138 @@ pub(crate) fn bind_call_arguments<'ctx>(
         (None, None) => 0,
     };
     let first_defaulted = positional_limit.saturating_sub(default_count);
+    let defaults = ParamDefaults { name, params: &params, positional_limit, first_defaulted, const_defaults: &const_defaults };
+
+    // The run-time sources, parameter by parameter: the `*` tuple's next
+    // element, the `**` mapping's key, then the default -- with CPython's
+    // TypeErrors for a value supplied twice, a missing argument, too many
+    // positionals and keys no parameter takes. What is left over is `*args`
+    // and `**kwargs`.
+    let mut leftover = None;
+    let mut tuple_value = None;
+    if star_mapping.is_some() || star_tuple.is_some() {
+        let display = emit_text_value(state, name.rsplit(':').next().unwrap_or(name))?;
+        let qualified = emit_text_value(state, &name.replacen(':', ".", 1))?;
+        let tuple = match star_tuple {
+            Some(sequence) => Some(emit_kwargs_call(state, unit, instruction, "pyib_args_tuple",
+                &[sequence.payload().into(), sequence.tag().into(), qualified.payload().into()])?),
+            None => None,
+        };
+        let copy = match star_mapping {
+            Some(mapping) => Some(emit_kwargs_call(state, unit, instruction, "pyib_kwargs_copy",
+                &[mapping.payload().into(), mapping.tag().into(), qualified.payload().into()])?),
+            None => None,
+        };
+        let absent = state.i32_type.const_int(u32::MAX as u64, false);
+        for index in 0..params.len() {
+            let key = emit_text_value(state, &params[index])?;
+            if slots[index].is_some() {
+                if let Some(copy) = copy.filter(|_| index >= posonly) {
+                    emit_kwargs_take(state, unit, instruction, copy, key, display, 2)?;
+                }
+                continue;
+            }
+            let from_tuple = match tuple {
+                Some(tuple) if index >= positional_count && index < positional_limit => {
+                    let tag_slot = entry_alloca(state, state.i32_type, "arg_tag_slot")?;
+                    let offset = state.i32_type.const_int((index - positional_count) as u64, false);
+                    let payload = state.builder.build_call(state.rt.get("pyib_args_take"),
+                        &[tuple.into(), offset.into(), tag_slot.into()], "arg_taken")
+                        .map_err(builder_error)?.try_as_basic_value().basic()
+                        .ok_or("pyib_args_take returned void")?.into_float_value();
+                    let tag = state.builder.build_load(state.i32_type, tag_slot, "arg_taken_tag")
+                        .map_err(builder_error)?.into_int_value();
+                    Some(RuntimeValue::new(payload, tag))
+                }
+                _ => None,
+            };
+            let from_dict = match copy {
+                Some(copy) if index >= posonly => Some(emit_kwargs_take(state, unit, instruction, copy, key, display, 0)?),
+                _ => None,
+            };
+            if from_tuple.is_none() && from_dict.is_none() {
+                continue;
+            }
+            let fallback = emit_parameter_default(state, unit, instruction, &defaults, index)?;
+            let kind = if index < positional_limit { 1 } else { 3 };
+            emit_kwargs_call(state, unit, instruction, "pyib_bind_check", &[
+                from_tuple.map_or(absent, |v| v.tag()).into(),
+                from_dict.map_or(absent, |v| v.tag()).into(),
+                state.i32_type.const_int(u64::from(fallback.is_some()), false).into(),
+                state.i32_type.const_int(kind, false).into(),
+                display.payload().into(),
+                key.payload().into(),
+            ])?;
+            // Last source first, so the first present one wins the selects.
+            let mut value = fallback.unwrap_or_else(|| none_value(state));
+            for source in [from_dict, from_tuple].into_iter().flatten() {
+                let missing = state.builder.build_int_compare(inkwell::IntPredicate::EQ, source.tag(), absent, "arg_absent")
+                    .map_err(builder_error)?;
+                let payload = state.builder.build_select(missing, value.payload(), source.payload(), "arg_value")
+                    .map_err(builder_error)?.into_float_value();
+                let tag = state.builder.build_select(missing, value.tag(), source.tag(), "arg_tag")
+                    .map_err(builder_error)?.into_int_value();
+                value = RuntimeValue::new(payload, tag);
+            }
+            slots[index] = Some(value);
+        }
+        if let Some(tuple) = tuple {
+            let room = positional_limit.saturating_sub(positional_count);
+            if vararg.is_none() {
+                emit_kwargs_call(state, unit, instruction, "pyib_args_count_check", &[
+                    tuple.into(),
+                    state.i32_type.const_int(room as u64, false).into(),
+                    state.i32_type.const_int(positional_limit as u64, false).into(),
+                    state.i32_type.const_int(positional_count as u64, false).into(),
+                    display.payload().into(),
+                ])?;
+            }
+            tuple_value = Some((tuple, room));
+        }
+        if let Some(copy) = copy {
+            if kwarg.is_none() {
+                emit_kwargs_call(state, unit, instruction, "pyib_kwargs_finish",
+                    &[copy.into(), tag_const(state, TAG_DICT).into(), display.payload().into()])?;
+            }
+            leftover = Some(copy);
+        }
+    }
 
     let mut bound = Vec::with_capacity(params.len() + 1);
     for (index, slot) in slots.into_iter().enumerate() {
         match slot {
             Some(value) => bound.push(value),
-            None if state.function_method_defaults.get(name).is_some_and(|defaults| defaults.contains_key(&params[index])) => {
-                let global = &state.function_method_defaults[name][&params[index]];
-                let (payload, tag) = state.module_globals.get(global).copied()
-                    .ok_or_else(|| error_at(instruction, format!("method default '{global}' has no native storage")))?;
-                let payload = state.builder.build_load(state.f64_type, payload, "method_default").map_err(builder_error)?.into_float_value();
-                let tag = state.builder.build_load(state.i32_type, tag, "method_default_tag").map_err(builder_error)?.into_int_value();
-                bound.push(RuntimeValue::new(payload, tag));
-            }
-            None if index >= first_defaulted && index < positional_limit => match &const_defaults {
-                Some(values) => {
-                    bound.push(const_json_runtime_value(
-                        state,
-                        instruction,
-                        &values[index - first_defaulted],
-                    )?);
+            None => match emit_parameter_default(state, unit, instruction, &defaults, index)? {
+                Some(value) => bound.push(value),
+                // A call bound at run time (`f(*xs)`, `f(**kw)`) that still
+                // leaves a parameter without a value -- a keyword-only one
+                // with no `**` mapping to name it -- is CPython's TypeError
+                // when the call runs, after the count checks above.
+                None if star_mapping.is_some() || star_tuple.is_some() => {
+                    let display = emit_text_value(state, name.rsplit(':').next().unwrap_or(name))?;
+                    let key = emit_text_value(state, &params[index])?;
+                    let absent = state.i32_type.const_int(u32::MAX as u64, false);
+                    let kind = if index < positional_limit { 1 } else { 3 };
+                    emit_kwargs_call(state, unit, instruction, "pyib_bind_check", &[
+                        absent.into(),
+                        absent.into(),
+                        state.i32_type.const_zero().into(),
+                        state.i32_type.const_int(kind, false).into(),
+                        display.payload().into(),
+                        key.payload().into(),
+                    ])?;
+                    bound.push(none_value(state));
                 }
                 None => {
-                    bound.push(emit_runtime_default(
-                        state,
-                        unit,
+                    return Err(error_at(
                         instruction,
-                        name,
-                        index - first_defaulted,
-                    )?);
+                        format!(
+                            "function '{name}' is missing a value for parameter '{}'",
+                            params[index]
+                        ),
+                    ));
                 }
             },
-            None if index >= positional_limit && state.function_keyword_defaults.get(name)
-                .is_some_and(|names| names.contains(&params[index])) => {
-                let dictionary = emit_default_component(state, unit, instruction, name, 1, TAG_DICT)?;
-                let key = runtime_string_value(state, string_id(state, &params[index])?)?;
-                bound.push(emit_dict_load_key(state, unit, dictionary, key, Some(instruction))?);
-            }
-            None => {
-                return Err(error_at(
-                    instruction,
-                    format!(
-                        "function '{name}' is missing a value for parameter '{}'",
-                        params[index]
-                    ),
-                ));
-            }
         }
     }
 
@@ -207,17 +474,34 @@ pub(crate) fn bind_call_arguments<'ctx>(
             .skip(positional_limit.min(positional_count))
             .map(|arg| arg.runtime)
             .collect::<Vec<_>>();
-        bound.push(emit_build_tuple_value(state, unit, &extra)?);
+        match tuple_value {
+            // The `*` tuple's elements past the named parameters.
+            Some((tuple, room)) if extra.is_empty() => {
+                let rest = state.builder.build_call(state.rt.get("pyib_args_rest"),
+                    &[tuple.into(), state.i32_type.const_int(room as u64, false).into()], "args_rest")
+                    .map_err(builder_error)?.try_as_basic_value().basic()
+                    .ok_or("pyib_args_rest returned void")?.into_float_value();
+                bound.push(RuntimeValue::new(rest, tag_const(state, TAG_TUPLE)));
+            }
+            Some(_) => {
+                return Err(error_at(instruction, format!(
+                    "function '{name}': extra positional arguments before a *sequence are not supported")));
+            }
+            None => bound.push(emit_build_tuple_value(state, unit, &extra)?),
+        }
     }
     if kwarg.is_some() {
-        let dict_payload = state
-            .builder
-            .build_call(state.rt.get("pyib_dict_new"), &[], "kwargs_dict")
-            .map_err(builder_error)?
-            .try_as_basic_value()
-            .basic()
-            .ok_or_else(|| "pyib_dict_new returned void".to_owned())?
-            .into_float_value();
+        let dict_payload = match leftover {
+            Some(copy) => copy,
+            None => state
+                .builder
+                .build_call(state.rt.get("pyib_dict_new"), &[], "kwargs_dict")
+                .map_err(builder_error)?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| "pyib_dict_new returned void".to_owned())?
+                .into_float_value(),
+        };
         let dict = RuntimeValue::new(dict_payload, tag_const(state, TAG_DICT));
         for (k, v) in extra_kwargs {
             let key_id = string_id(state, &k)? as f64;
@@ -243,6 +527,139 @@ pub(crate) fn bind_call_arguments<'ctx>(
         bound.push(dict);
     }
     Ok(bound)
+}
+
+/// A str built at run time from `text`, for a name the string table was not
+/// collected with (a callee's display name, a parameter name).
+fn emit_text_value<'ctx>(state: &mut CompilerState<'ctx>, text: &str) -> Result<RuntimeValue<'ctx>, String> {
+    let global = state.builder.build_global_string_ptr(text, "kwargs_text").map_err(builder_error)?;
+    let payload = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_str_new"),
+            &[global.as_pointer_value().into(), state.i32_type.const_int(text.len() as u64, false).into()],
+            "kwargs_text_value",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or("pyib_str_new returned void")?
+        .into_float_value();
+    Ok(RuntimeValue::new(payload, tag_const(state, TAG_STRING)))
+}
+
+/// What `bind_call_arguments` needs to find a parameter's default.
+struct ParamDefaults<'a> {
+    name: &'a str,
+    params: &'a [String],
+    positional_limit: usize,
+    first_defaulted: usize,
+    const_defaults: &'a Option<Vec<serde_json::Value>>,
+}
+
+/// The default of parameter `index`, or `None` when it has none.
+fn emit_parameter_default<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    instruction: &PyInstruction,
+    defaults: &ParamDefaults<'_>,
+    index: usize,
+) -> Result<Option<RuntimeValue<'ctx>>, String> {
+    let ParamDefaults { name, params, positional_limit, first_defaulted, const_defaults } = *defaults;
+    if let Some(global) = state.function_method_defaults.get(name).and_then(|d| d.get(&params[index])).cloned() {
+        let (payload, tag) = state.module_globals.get(&global).copied()
+            .ok_or_else(|| error_at(instruction, format!("method default '{global}' has no native storage")))?;
+        let payload = state.builder.build_load(state.f64_type, payload, "method_default").map_err(builder_error)?.into_float_value();
+        let tag = state.builder.build_load(state.i32_type, tag, "method_default_tag").map_err(builder_error)?.into_int_value();
+        return Ok(Some(RuntimeValue::new(payload, tag)));
+    }
+    if index >= first_defaulted && index < positional_limit {
+        return Ok(Some(match const_defaults {
+            // A tuple default keeps its identity when the `def` stored the
+            // tuple in the defaults table, as CPython's function object
+            // keeps it; a method's class body stores none, so it gets an
+            // equal tuple built here.
+            Some(values) if values[index - first_defaulted].is_array()
+                && state.function_runtime_defaults.contains_key(name) =>
+            {
+                emit_runtime_default(state, unit, instruction, name, index - first_defaulted)?
+            }
+            Some(values) => const_default_value(state, unit, instruction, &values[index - first_defaulted])?,
+            None => emit_runtime_default(state, unit, instruction, name, index - first_defaulted)?,
+        }));
+    }
+    if index >= positional_limit
+        && state.function_keyword_defaults.get(name).is_some_and(|names| names.contains(&params[index]))
+    {
+        let dictionary = emit_default_component(state, unit, instruction, name, 1, TAG_DICT)?;
+        let key = runtime_string_value(state, string_id(state, &params[index])?)?;
+        return Ok(Some(emit_plain_dict_load_key(state, unit, dictionary, key, Some(instruction))?));
+    }
+    Ok(None)
+}
+
+/// A constant default as a run-time value. A tuple (`children=()`) with no
+/// defaults-table entry is built element by element, as a `LOAD_CONST` of a
+/// tuple is everywhere else, so each call that omits the argument gets an
+/// equal, immutable tuple rather than the same one.
+fn const_default_value<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    instruction: &PyInstruction,
+    value: &serde_json::Value,
+) -> Result<RuntimeValue<'ctx>, String> {
+    match value.as_array() {
+        Some(items) => {
+            let mut elements = Vec::with_capacity(items.len());
+            for item in items {
+                elements.push(const_default_value(state, unit, instruction, item)?);
+            }
+            crate::compiler::lists::emit_build_sequence_value(state, unit, &elements, TAG_TUPLE)
+        }
+        None => const_json_runtime_value(state, instruction, value),
+    }
+}
+
+/// `name(args..., &status, &message)` for the `**mapping` helpers.
+fn emit_kwargs_call<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    name: &str,
+    args: &[inkwell::values::BasicMetadataValueEnum<'ctx>],
+) -> Result<FloatValue<'ctx>, String> {
+    let status = entry_alloca(state, state.i32_type, "kwargs_status")?;
+    let message = entry_alloca(state, state.f64_type, "kwargs_message")?;
+    let mut call_args = args.to_vec();
+    call_args.extend([inkwell::values::BasicMetadataValueEnum::from(status), message.into()]);
+    let result = state.builder.build_call(state.rt.get(name), &call_args, "kwargs")
+        .map_err(builder_error)?.try_as_basic_value().basic()
+        .ok_or_else(|| format!("{name} returned void"))?.into_float_value();
+    let code = state.builder.build_load(state.i32_type, status, "kwargs_status_value")
+        .map_err(builder_error)?.into_int_value();
+    emit_negative_status_raise(state, unit, instruction, code, message, "TypeError")?;
+    Ok(result)
+}
+
+/// Take `key` out of the working copy: `mode` 0 may be absent (tag -1), 1 is
+/// required, 2 must be absent (the parameter is already bound).
+fn emit_kwargs_take<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    copy: FloatValue<'ctx>,
+    key: RuntimeValue<'ctx>,
+    display: RuntimeValue<'ctx>,
+    mode: u64,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let tag_slot = entry_alloca(state, state.i32_type, "kwarg_tag_slot")?;
+    let payload = emit_kwargs_call(state, unit, instruction, "pyib_kwargs_take", &[
+        copy.into(), key.payload().into(), display.payload().into(),
+        state.i32_type.const_int(mode, false).into(), tag_slot.into(),
+    ])?;
+    let tag = state.builder.build_load(state.i32_type, tag_slot, "kwarg_taken_tag")
+        .map_err(builder_error)?.into_int_value();
+    Ok(RuntimeValue::new(payload, tag))
 }
 
 /// The `offset`-th default of `name`, read out of the function-defaults table
@@ -363,6 +780,34 @@ pub(crate) fn emit_path_method<'ctx>(
             let code = state.exc_classes.builtin_code("OSError").ok_or("missing OSError")?;
             emit_runtime_status_check(state, unit, instruction, status, 1, code, "cannot read file")?;
             Ok(RuntimeValue::new(payload, tag_const(state, TAG_BYTES)))
+        }
+        // `read_text()` is `open().read()`: the snapshot `Path.open` reads,
+        // retagged as the str it already is. UTF-8 is the only encoding
+        // pyib's strings hold, so only it may be named.
+        "read_text" => {
+            if let Some(unknown) = names.iter().find(|name| name.as_str() != "encoding") {
+                return Err(error_at(
+                    instruction,
+                    format!("Path.read_text does not support the '{unknown}' argument"),
+                ));
+            }
+            if args.len() > 1 {
+                return Err(error_at(instruction, "Path.read_text() takes at most an encoding"));
+            }
+            if let Some(encoding) = args.first() {
+                let text = encoding
+                    .known_string_id
+                    .or_else(|| const_string_id(state, encoding.runtime.payload()))
+                    .map(|id| state.string_values[id].to_ascii_lowercase());
+                if !matches!(text.as_deref(), Some("utf-8" | "utf8" | "utf_8")) {
+                    return Err(error_at(
+                        instruction,
+                        "Path.read_text: only a literal encoding=\"utf-8\" is supported",
+                    ));
+                }
+            }
+            let file = emit_path_open(state, instruction, receiver, false)?;
+            Ok(RuntimeValue::new(file.payload(), tag_const(state, TAG_STRING)))
         }
         "open" => {
             if let Some(unknown) = names.iter().find(|name| name.as_str() != "mode") {
@@ -489,6 +934,43 @@ pub(crate) fn emit_build_sequence<'ctx>(
 
 
 
+/// The kinds whose elements live in the list tables, which the emitted
+/// subscripts read and write directly. Every other kind a subscript meets
+/// goes to the protocol (`pyib_value_getitem`, `pyib_value_setitem`), which
+/// answers or raises CPython's TypeError -- named this way round, so a kind
+/// nobody listed is the protocol's and never a list row.
+const LIST_TABLE_TAGS: [u64; 3] = [TAG_LIST, TAG_TUPLE, TAG_BYTES];
+
+/// `v[i]` on an untyped value that is not a str, array or dict: the list
+/// tables for a list, tuple or bytes, the protocol for every other kind.
+fn emit_untyped_list_subscript<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    container: RuntimeValue<'ctx>,
+    index: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let fast = emit_tag_in(state, container.tag(), &LIST_TABLE_TAGS)?;
+    emit_branch_value(
+        state,
+        unit,
+        fast,
+        |state, unit| {
+            let list_index = emit_normalize_list_index(
+                state,
+                unit,
+                container,
+                index.payload(),
+                "subscr_index",
+                Some((instruction, "list index out of range")),
+            )?;
+            emit_list_load_index(state, unit, container, list_index)
+                .map_err(|msg| error_at(instruction, msg))
+        },
+        |state, unit| emit_subscript_fallback(state, unit, container, index),
+    )
+}
+
 pub(crate) fn emit_binary_subscr<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
@@ -498,6 +980,34 @@ pub(crate) fn emit_binary_subscr<'ctx>(
     let index_info = pop_value_info(state, unit)?;
     let index = index_info.runtime;
     let container = pop_value_info(state, unit)?;
+
+    // `self.items[key]` inside a `__getitem__`: a settled sequence whose key
+    // may turn out to be a slice object. Branched on the key's tag; the
+    // other arm is the subscript exactly as it was.
+    let container_tag = container.known_tag.or_else(|| container.runtime.tag().get_zero_extended_constant());
+    if state.uses_slice_objects()
+        && matches!(container_tag, Some(TAG_STRING | TAG_LIST | TAG_TUPLE))
+        && index_info.known_tag.is_none()
+        && index.tag().get_zero_extended_constant().is_none()
+    {
+        let is_slice = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+            index.tag(), tag_const(state, TAG_SLICE), "subscr_key_is_slice").map_err(builder_error)?;
+        let sequence = RuntimeValue::new(container.runtime.payload(),
+            tag_const(state, container_tag.unwrap_or(TAG_LIST)));
+        let value = emit_branch_value(state, unit, is_slice,
+            |state, unit| {
+                let operands = emit_slice_object_operands(state, unit, index)?;
+                emit_list_slice_operands(state, unit, instruction, sequence, operands)
+            },
+            |state, unit| {
+                push_value_info(state, unit, container)?;
+                // Settled, so the branch above is not taken again.
+                push_value_info(state, unit, StackValueInfo { known_tag: Some(TAG_INT), ..index_info })?;
+                emit_binary_subscr(state, unit, instruction)?;
+                pop_value(state, unit)
+            })?;
+        return push_value(state, unit, value);
+    }
 
     if known_or_const_tag(index_info, TAG_SLICE) {
         let slice_value = emit_list_slice(
@@ -534,6 +1044,12 @@ pub(crate) fn emit_binary_subscr<'ctx>(
         Some(TAG_ARRAY) => {
             let value =
                 emit_array_subscript(state, unit, instruction, container.runtime, index_info)?;
+            push_value(state, unit, value)
+        }
+        // Not a list-table kind: a range's element, an instance's
+        // `__getitem__`, or CPython's "not subscriptable".
+        Some(tag) if !LIST_TABLE_TAGS.contains(&tag) => {
+            let value = emit_subscript_fallback(state, unit, container.runtime, index)?;
             push_value(state, unit, value)
         }
         Some(_) => {
@@ -578,6 +1094,15 @@ pub(crate) fn emit_binary_subscr<'ctx>(
                     "subscr_is_slice",
                 )
                 .map_err(builder_error)?;
+            // An instance takes its slice object through `__getitem__`, and
+            // a dict looks it up as a key; neither is sliced here.
+            let is_slice_index = if state.uses_slice_objects() {
+                let protocol = emit_tag_in(state, container.runtime.tag(), &[TAG_OBJECT, TAG_DICT])?;
+                let sliceable = state.builder.build_not(protocol, "subscr_sliceable").map_err(builder_error)?;
+                state.builder.build_and(is_slice_index, sliceable, "subscr_slices").map_err(builder_error)?
+            } else {
+                is_slice_index
+            };
             let slice_bb = state.context.append_basic_block(function, "subscr_slice");
             let index_bb = state.context.append_basic_block(function, "subscr_index");
             state
@@ -602,6 +1127,18 @@ pub(crate) fn emit_binary_subscr<'ctx>(
                     .builder
                     .build_unconditional_branch(after_bb)
                     .map_err(builder_error)?;
+            } else if state.uses_slice_objects() {
+                // A slice object handed in at run time: `self.data[key]`
+                // inside a `__getitem__`. Its row holds the three bounds.
+                let operands = emit_slice_object_operands(state, unit, index)?;
+                let slice_value = if state.uses_arrays() {
+                    emit_untyped_slice(state, unit, instruction, container.runtime, operands)?
+                } else {
+                    emit_list_slice_operands(state, unit, instruction, container.runtime, operands)?
+                };
+                state.builder.build_store(value_ptr, slice_value.payload()).map_err(builder_error)?;
+                state.builder.build_store(tag_ptr, slice_value.tag()).map_err(builder_error)?;
+                state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
             } else {
                 // No compile-time slice state exists for this value, so a slice
                 // tag can never reach this branch at runtime.
@@ -696,119 +1233,30 @@ pub(crate) fn emit_binary_subscr<'ctx>(
 
             state.builder.position_at_end(other_bb);
 
-            if state.uses_dict && state.uses_list {
-                let dict_bb = state.context.append_basic_block(function, "subscr_dict");
-                let list_bb = state.context.append_basic_block(function, "subscr_list");
-                let is_dict = state
-                    .builder
-                    .build_int_compare(
-                        inkwell::IntPredicate::EQ,
-                        container.runtime.tag(),
-                        tag_const(state, TAG_DICT),
-                        "subscr_is_dict",
-                    )
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_conditional_branch(is_dict, dict_bb, list_bb)
-                    .map_err(builder_error)?;
-
-                state.builder.position_at_end(dict_bb);
-                let dict_value = emit_dict_load_key(state, unit, container.runtime, index, Some(instruction))
-                    .map_err(|msg| error_at(instruction, msg))?;
-                state
-                    .builder
-                    .build_store(value_ptr, dict_value.payload())
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_store(tag_ptr, dict_value.tag())
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_unconditional_branch(after_bb)
-                    .map_err(builder_error)?;
-
-                state.builder.position_at_end(list_bb);
-                let list_index = emit_normalize_list_index(
-                    state,
-                    unit,
-                    container.runtime,
-                    index.payload(),
-                    "subscr_index",
-                    Some((instruction, "list index out of range")),
-                )?;
-                let list_value = emit_list_load_index(state, unit, container.runtime, list_index)
-                    .map_err(|msg| error_at(instruction, msg))?;
-                state
-                    .builder
-                    .build_store(value_ptr, list_value.payload())
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_store(tag_ptr, list_value.tag())
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_unconditional_branch(after_bb)
-                    .map_err(builder_error)?;
-            } else if state.uses_dict {
-                let dict_value = emit_dict_load_key(state, unit, container.runtime, index, Some(instruction))
-                    .map_err(|msg| error_at(instruction, msg))?;
-                state
-                    .builder
-                    .build_store(value_ptr, dict_value.payload())
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_store(tag_ptr, dict_value.tag())
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_unconditional_branch(after_bb)
-                    .map_err(builder_error)?;
-            } else if state.uses_list {
-                let list_index = emit_normalize_list_index(
-                    state,
-                    unit,
-                    container.runtime,
-                    index.payload(),
-                    "subscr_index",
-                    Some((instruction, "list index out of range")),
-                )?;
-                let list_value = emit_list_load_index(state, unit, container.runtime, list_index)
-                    .map_err(|msg| error_at(instruction, msg))?;
-                state
-                    .builder
-                    .build_store(value_ptr, list_value.payload())
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_store(tag_ptr, list_value.tag())
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_unconditional_branch(after_bb)
-                    .map_err(builder_error)?;
+            // A dict looks its key up, a list, tuple or bytes reads its row,
+            // and every other kind is the protocol's -- a range's element, an
+            // instance's `__getitem__`, or "not subscriptable". Each table is
+            // read only on its own tag.
+            let rest = |state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>| -> Result<RuntimeValue<'ctx>, String> {
+                if state.uses_list {
+                    emit_untyped_list_subscript(state, unit, instruction, container.runtime, index)
+                } else {
+                    emit_subscript_fallback(state, unit, container.runtime, index)
+                }
+            };
+            let other_value = if state.uses_dict {
+                let is_dict = emit_tag_in(state, container.runtime.tag(), &[TAG_DICT])?;
+                emit_branch_value(state, unit, is_dict,
+                    |state, unit| emit_dict_load_key(state, unit, container.runtime, index, Some(instruction))
+                        .map_err(|msg| error_at(instruction, msg)),
+                    rest)?
             } else {
-                // Neither table exists in this program, so the string branch
-                // above is the only one a real value can take. Trap rather than
-                // read a dummy table, the way the slice branch does.
-                state
-                    .builder
-                    .build_call(
-                        state.exit_fn,
-                        &[state.i32_type.const_int(1, false).into()],
-                        "subscr_not_a_container",
-                    )
-                    .map_err(builder_error)?;
-                state.builder.build_unreachable().map_err(builder_error)?;
-            }
-
-            if state.uses_dict && state.uses_list {
-                let _ = slice_bb;
-                let _ = index_bb;
-            }
+                rest(state, unit)?
+            };
+            state.builder.build_store(value_ptr, other_value.payload()).map_err(builder_error)?;
+            state.builder.build_store(tag_ptr, other_value.tag()).map_err(builder_error)?;
+            state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+            let _ = (slice_bb, index_bb);
 
             state.builder.position_at_end(after_bb);
             let value = state
@@ -827,6 +1275,51 @@ pub(crate) fn emit_binary_subscr<'ctx>(
 }
 
 pub(crate) fn emit_store_subscr<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+) -> Result<(), String> {
+    // `obj[k] = v` where some class here defines `__setitem__`: an instance
+    // calls it (one whose class does not falls to the protocol in the
+    // dispatch's miss arm); anything else is the ordinary store.
+    if state.uses_objects() && state.is_method_name("__setitem__") {
+        let index_info = pop_value_info(state, unit)?;
+        let container = pop_value_info(state, unit)?;
+        let value = pop_value(state, unit)?;
+        let known = container.known_tag.or_else(|| container.runtime.tag().get_zero_extended_constant());
+        if known.is_none_or(|tag| tag == TAG_OBJECT) {
+            let value_info = StackValueInfo {
+                runtime: value, known_tag: value.tag().get_zero_extended_constant(), known_string_id: None,
+                known_argparser_id: None, known_global_name: None,
+            };
+            let dunder = |state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>| -> Result<RuntimeValue<'ctx>, String> {
+                push_value(state, unit, container.runtime)?;
+                emit_method_call(state, unit, instruction, "__setitem__", &[index_info, value_info], None, None)?;
+                pop_value(state, unit)
+            };
+            if known == Some(TAG_OBJECT) {
+                dunder(state, unit)?;
+                return Ok(());
+            }
+            let is_object = emit_tag_in(state, container.runtime.tag(), &[TAG_OBJECT])?;
+            emit_branch_value(state, unit, is_object, dunder, |state, unit| {
+                push_value(state, unit, value)?;
+                push_value_info(state, unit, container)?;
+                push_value_info(state, unit, index_info)?;
+                emit_plain_store_subscr(state, unit, instruction)?;
+                Ok(none_value(state))
+            })?;
+            return Ok(());
+        }
+        push_value(state, unit, value)?;
+        push_value_info(state, unit, container)?;
+        push_value_info(state, unit, index_info)?;
+    }
+    emit_plain_store_subscr(state, unit, instruction)
+}
+
+/// `container[index] = value` without a class's `__setitem__`.
+fn emit_plain_store_subscr<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -861,6 +1354,12 @@ pub(crate) fn emit_store_subscr<'ctx>(
         // base's, which is the whole reason a view is worth having.
         Some(TAG_ARRAY) => {
             emit_array_store(state, unit, instruction, container.runtime, index_info, value)
+        }
+        // Not a list: a dict subclass instance's base dict, or TypeError --
+        // a tuple, a str and a range included, which this once wrote as
+        // list rows.
+        Some(tag) if tag != TAG_LIST => {
+            emit_protocol_setitem(state, unit, container.runtime, index, value)
         }
         Some(_) => {
             if !state.uses_list {
@@ -921,6 +1420,17 @@ pub(crate) fn emit_store_subscr<'ctx>(
             state.builder.build_unreachable().map_err(builder_error)?;
 
             state.builder.position_at_end(index_bb);
+
+            // A list, an array or a dict is stored inline below; every other
+            // kind is the protocol's store, or its TypeError.
+            let protocol_bb = state.context.append_basic_block(function, "store_subscr_protocol");
+            let ordinary_bb = state.context.append_basic_block(function, "store_subscr_ordinary");
+            let stored_inline = emit_tag_in(state, container.runtime.tag(), &[TAG_LIST, TAG_ARRAY, TAG_DICT])?;
+            state.builder.build_conditional_branch(stored_inline, ordinary_bb, protocol_bb).map_err(builder_error)?;
+            state.builder.position_at_end(protocol_bb);
+            emit_protocol_setitem(state, unit, container.runtime, index, value)?;
+            state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+            state.builder.position_at_end(ordinary_bb);
 
             // `grid[1][0] = x` -- a store into a row, which is the read arm's
             // case seen from the other side. Without it the store lands in the
@@ -1120,8 +1630,28 @@ pub(crate) fn emit_list_method<'ctx>(
             if args.len() != 1 {
                 return Err(error_at(instruction, "extend expects one argument"));
             }
-            emit_list_extend_method(state, unit, receiver, args[0].runtime)?;
+            let source = emit_iterable_as_list(state, unit, args[0])?;
+            emit_list_extend_method(state, unit, receiver, source)?;
             push_number(state, unit, state.f64_type.const_float(0.0))
+        }
+        // A shallow copy: a new list of the same elements.
+        "copy" => {
+            if !args.is_empty() {
+                return Err(error_at(instruction, "copy expects no arguments"));
+            }
+            let copy = state
+                .builder
+                .build_call(
+                    state.rt.get("pyib_list_copy"),
+                    &[receiver.payload().into(), state.context.bool_type().const_zero().into()],
+                    "list_copy",
+                )
+                .map_err(builder_error)?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| "pyib_list_copy returned void".to_owned())?
+                .into_float_value();
+            push_value(state, unit, RuntimeValue::new(copy, tag_const(state, TAG_LIST)))
         }
         _ => Err(error_at(
             instruction,
@@ -1460,322 +1990,50 @@ pub(crate) fn emit_shared_method<'ctx>(
     push_int(state, unit, result)
 }
 
+/// `len(x)` for a value whose kind is settled at compile time, read straight
+/// from that kind's table. Any other value -- an untyped one, or a kind with
+/// no inline length -- asks `pyib_value_len` (runtime/protocol.c), which
+/// answers every tag or raises CPython's TypeError. This used to carry its own
+/// runtime tag chain whose last arm read any unlisted kind as a list id.
 pub(crate) fn emit_len_value<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
+    unit: &mut UnitState<'ctx>,
     value: StackValueInfo<'ctx>,
 ) -> Result<FloatValue<'ctx>, String> {
     super::ir_codegen::refuse_bigint(state, value.runtime, "len()")?;
-    if value.known_tag.or_else(|| value.runtime.tag().get_zero_extended_constant()).is_none()
-        && state.import_names.values().any(|module| module == "pyib_capi")
-    {
-        let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
-            .ok_or("missing function for extension array length")?;
-        let array_bb = state.context.append_basic_block(function, "len_extension_array");
-        let other_bb = state.context.append_basic_block(function, "len_extension_other");
-        let done_bb = state.context.append_basic_block(function, "len_extension_done");
-        let slot = entry_alloca(state, state.f64_type, "extension_length")?;
-        let is_array = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
-            value.runtime.tag(), tag_const(state, TAG_ARRAY), "len_extension_is_array").map_err(builder_error)?;
-        state.builder.build_conditional_branch(is_array, array_bb, other_bb).map_err(builder_error)?;
-        state.builder.position_at_end(array_bb);
-        let length = emit_shape_at(state, value.runtime.payload(), 0)?.payload();
-        state.builder.build_store(slot, length).map_err(builder_error)?;
-        state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
-        state.builder.position_at_end(other_bb);
-        let length = emit_len_nonarray(state, unit, value)?;
-        state.builder.build_store(slot, length).map_err(builder_error)?;
-        state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
-        state.builder.position_at_end(done_bb);
-        return state.builder.build_load(state.f64_type, slot, "extension_length_result")
-            .map_err(builder_error).map(|value| value.into_float_value());
-    }
-    emit_len_nonarray(state, unit, value)
-}
-
-fn emit_len_nonarray<'ctx>(
-    state: &mut CompilerState<'ctx>, unit: &UnitState<'ctx>, value: StackValueInfo<'ctx>,
-) -> Result<FloatValue<'ctx>, String> {
-    if known_or_const_tag(value, TAG_STRING) {
-        if let Some(id) = value
-            .known_string_id
-            .or_else(|| const_string_id(state, value.runtime.payload()))
-        {
-            return Ok(state
-                .f64_type
-                .const_float(state.string_values[id].chars().count() as f64));
-        }
-        // Runtime string: read its length from the heap table.
-        let length = emit_string_char_count(state, value.runtime.payload())?;
-        return state
-            .builder
-            .build_unsigned_int_to_float(length, state.f64_type, "len_string_f64")
-            .map_err(builder_error);
-    }
-    // `len(a)` on an array is its *first axis*, not its element count: the two
-    // differ for a 2-D array, where numpy answers 2 for a 2x3 and `a.size`
-    // answers 6. Returned here rather than joining the match below, because an
-    // extent arrives as a double already where every other length is an `i32`
-    // the tail converts.
-    if known_or_const_tag(value, TAG_ARRAY) {
-        return Ok(emit_shape_at(state, value.runtime.payload(), 0)?.payload());
-    }
-    // `len(r)` of a range counts the numbers its bounds yield -- CPython's
-    // formula, computed from the row `MakeRange` minted. Before this arm it
-    // fell into the list tail below and read the range's row id out of the
-    // *list* table: a trap in a program with no lists yet, a stranger's length
-    // once one existed.
-    if known_or_const_tag(value, TAG_RANGE) {
-        let len = state
-            .builder
-            .build_call(
-                state.rt.get("pyib_range_length"),
-                &[value.runtime.payload().into()],
-                "range_len",
-            )
-            .map_err(builder_error)?
-            .try_as_basic_value()
-            .basic()
-            .ok_or_else(|| "pyib_range_length returned void".to_owned())?
-            .into_float_value();
-        return Ok(len);
-    }
-    let len = match value
-        .known_tag
-        .or_else(|| value.runtime.tag().get_zero_extended_constant())
-    {
-        Some(TAG_DICT) => {
-            if !state.uses_dict {
-                return Err("len on non-dict value without dict support".to_owned());
+    let tag = value.known_tag.or_else(|| value.runtime.tag().get_zero_extended_constant());
+    let len = match tag {
+        Some(TAG_STRING) => {
+            if let Some(id) = value
+                .known_string_id
+                .or_else(|| const_string_id(state, value.runtime.payload()))
+            {
+                return Ok(state
+                    .f64_type
+                    .const_float(state.string_values[id].chars().count() as f64));
             }
-            emit_dict_length(state, unit, value.runtime)?
+            emit_string_char_count(state, value.runtime.payload())?
         }
-        // A set's length is its live count, which is not its table size -- the
-        // holes and the tombstones are exactly the difference.
-        Some(TAG_SET) => emit_set_length(state, value.runtime)?,
-        Some(_) => {
-            if !state.uses_list {
-                return Err("len on non-list value without list support".to_owned());
-            }
-            emit_list_length(state, unit, value.runtime)?
-        }
-        None => {
-            let current_block = state
+        // `len(r)` of a range counts the numbers its bounds yield -- CPython's
+        // formula, computed from the row `MakeRange` minted.
+        Some(TAG_RANGE) => {
+            return state
                 .builder
-                .get_insert_block()
-                .ok_or_else(|| "missing current block for len".to_owned())?;
-            let function = current_block
-                .get_parent()
-                .ok_or_else(|| "missing current function for len".to_owned())?;
-            let after_bb = state.context.append_basic_block(function, "len_after");
-            let len_ptr = entry_alloca(state, state.i32_type, "len_result")?;
-
-            // A string's length lives in the string table, not in the list or
-            // dict tables. Without this branch `len(x)` on a value whose tag is
-            // only known at runtime -- an environment lookup, or a function
-            // returning a string on some paths -- took the list path and
-            // evaluated to 0.
-            //
-            // A range read out of a container is the same shape: its payload
-            // is a *range*-table row, so falling through to the list tail
-            // answered whatever that row id named in the wrong table -- which
-            // is how `for r in xs: len(r)` came out 0 while `len(xs[i])`,
-            // whose lattice knew more, was right. `pyib_range_length` reads
-            // the bounds from the row.
-            let range_bb = state.context.append_basic_block(function, "len_range_dyn");
-            let non_range_bb = state
-                .context
-                .append_basic_block(function, "len_non_range");
-            let is_range = state
-                .builder
-                .build_int_compare(
-                    inkwell::IntPredicate::EQ,
-                    value.runtime.tag(),
-                    tag_const(state, TAG_RANGE),
-                    "len_is_range",
-                )
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_conditional_branch(is_range, range_bb, non_range_bb)
-                .map_err(builder_error)?;
-
-            state.builder.position_at_end(range_bb);
-            let range_len = state
-                .builder
-                .build_call(
-                    state.rt.get("pyib_range_length"),
-                    &[value.runtime.payload().into()],
-                    "len_range_payload",
-                )
+                .build_call(state.rt.get("pyib_range_length"), &[value.runtime.payload().into()], "range_len")
                 .map_err(builder_error)?
                 .try_as_basic_value()
                 .basic()
-                .ok_or_else(|| "pyib_range_length returned void".to_owned())?
-                .into_float_value();
-            let range_len_int = state
-                .builder
-                .build_float_to_signed_int(range_len, state.i32_type, "len_range_int")
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_store(len_ptr, range_len_int)
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_unconditional_branch(after_bb)
-                .map_err(builder_error)?;
-
-            state.builder.position_at_end(non_range_bb);
-            let string_bb = state.context.append_basic_block(function, "len_string_dyn");
-            let non_string_bb = state
-                .context
-                .append_basic_block(function, "len_non_string");
-            let is_string = state
-                .builder
-                .build_int_compare(
-                    inkwell::IntPredicate::EQ,
-                    value.runtime.tag(),
-                    tag_const(state, TAG_STRING),
-                    "len_is_string",
-                )
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_conditional_branch(is_string, string_bb, non_string_bb)
-                .map_err(builder_error)?;
-
-            state.builder.position_at_end(string_bb);
-            let dyn_len = emit_string_char_count(state, value.runtime.payload())?;
-            state
-                .builder
-                .build_store(len_ptr, dyn_len)
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_unconditional_branch(after_bb)
-                .map_err(builder_error)?;
-
-            state.builder.position_at_end(non_string_bb);
-            // A set's length, before the dict/list tail below can read its row
-            // id out of the wrong table. The same hole the range arm above was
-            // added to close, and the same symptom: `len(s)` on a set the
-            // lattice could not settle -- one held in an attribute is the
-            // ordinary way that happens -- answered with a *list's* length at
-            // that id, which is 0 in a program whose lists have not reached it
-            // and a stranger's count in one where they have.
-            //
-            // Unconditional, unlike dict and list below: a program with no
-            // set in it cannot reach a `TAG_SET` value, so the arm costs a
-            // compare that is never taken, and gating it on a `uses_sets` flag
-            // that does not exist would be the cheaper half of the same
-            // reasoning.
-            let set_bb = state.context.append_basic_block(function, "len_set_dyn");
-            let non_set_bb = state.context.append_basic_block(function, "len_not_set_dyn");
-            let is_set = state
-                .builder
-                .build_int_compare(
-                    inkwell::IntPredicate::EQ,
-                    value.runtime.tag(),
-                    tag_const(state, TAG_SET),
-                    "len_is_set",
-                )
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_conditional_branch(is_set, set_bb, non_set_bb)
-                .map_err(builder_error)?;
-
-            state.builder.position_at_end(set_bb);
-            let set_len = emit_set_length(state, value.runtime)?;
-            state
-                .builder
-                .build_store(len_ptr, set_len)
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_unconditional_branch(after_bb)
-                .map_err(builder_error)?;
-
-            state.builder.position_at_end(non_set_bb);
-            if state.uses_dict && state.uses_list {
-                let dict_bb = state.context.append_basic_block(function, "len_dict");
-                let list_bb = state.context.append_basic_block(function, "len_list");
-                let is_dict = state
-                    .builder
-                    .build_int_compare(
-                        inkwell::IntPredicate::EQ,
-                        value.runtime.tag(),
-                        tag_const(state, TAG_DICT),
-                        "len_is_dict",
-                    )
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_conditional_branch(is_dict, dict_bb, list_bb)
-                    .map_err(builder_error)?;
-
-                state.builder.position_at_end(dict_bb);
-                let dict_len = emit_dict_length(state, unit, value.runtime)?;
-                state
-                    .builder
-                    .build_store(len_ptr, dict_len)
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_unconditional_branch(after_bb)
-                    .map_err(builder_error)?;
-
-                state.builder.position_at_end(list_bb);
-                let list_len = emit_list_length(state, unit, value.runtime)?;
-                state
-                    .builder
-                    .build_store(len_ptr, list_len)
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_unconditional_branch(after_bb)
-                    .map_err(builder_error)?;
-            } else if state.uses_dict {
-                let dict_len = emit_dict_length(state, unit, value.runtime)?;
-                state
-                    .builder
-                    .build_store(len_ptr, dict_len)
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_unconditional_branch(after_bb)
-                    .map_err(builder_error)?;
-            } else if state.uses_list {
-                let list_len = emit_list_length(state, unit, value.runtime)?;
-                state
-                    .builder
-                    .build_store(len_ptr, list_len)
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_unconditional_branch(after_bb)
-                    .map_err(builder_error)?;
-            } else {
-                // Only strings are possible here, and the string branch above
-                // already handled them; this path is unreachable at runtime.
-                state
-                    .builder
-                    .build_store(len_ptr, state.i32_type.const_zero())
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_unconditional_branch(after_bb)
-                    .map_err(builder_error)?;
-            }
-
-            state.builder.position_at_end(after_bb);
-            state
-                .builder
-                .build_load(state.i32_type, len_ptr, "len_result_load")
-                .map_err(builder_error)?
-                .into_int_value()
+                .ok_or_else(|| "pyib_range_length returned void".to_owned())
+                .map(|length| length.into_float_value());
         }
+        Some(TAG_DICT) if state.uses_dict => emit_dict_length(state, unit, value.runtime)?,
+        // A set's length is its live count, which is not its table size -- the
+        // holes and the tombstones are exactly the difference.
+        Some(TAG_SET) => emit_set_length(state, value.runtime)?,
+        Some(TAG_LIST | TAG_TUPLE | TAG_BYTES) if state.uses_list => {
+            emit_list_length(state, unit, value.runtime)?
+        }
+        _ => return super::protocol::emit_protocol_call(state, unit, "pyib_value_len", value.runtime),
     };
     state
         .builder

@@ -41,12 +41,29 @@ SHAPES = [
     (
         "dynamic_sequence_scalar_add",
         "def f(x):\n    return x + 1\nfor x in [[1, 2], 3]:\n    print(f(x))\n",
-        "cannot add a sequence and a non-sequence",
+        'TypeError: can only concatenate list (not "int") to list',
     ),
     (
         "dynamic_scalar_sequence_add",
         "def f(x):\n    return 1 + x\nfor x in [[1, 2], 3]:\n    print(f(x))\n",
-        "cannot add a sequence and a non-sequence",
+        "TypeError: unsupported operand type(s) for +: 'int' and 'list'",
+    ),
+    # `re` matches str only. A bytes operand whose tag is settled is refused at
+    # compile time; one that is only known at run time stops here instead of
+    # being read as a string id. The bytes come from `read_bytes()`, pyib's one
+    # source of a real bytes value -- a `b"..."` literal is lowered as a str.
+    # `{source}` is the program's own path, filled in below.
+    (
+        "re_bytes_pattern_untyped",
+        "import re\nfrom pathlib import Path\n"
+        "for p in [Path('{source}').read_bytes(), 'a']:\n    print(re.match(p, 'a'))\n",
+        "re: a bytes pattern is not supported",
+    ),
+    (
+        "re_bytes_subject_untyped",
+        "import re\nfrom pathlib import Path\n"
+        "for s in [Path('{source}').read_bytes(), 'a']:\n    print(re.search('a', s))\n",
+        "re: a bytes subject is not supported",
     ),
     (
         "reraise_without_handler",
@@ -81,7 +98,7 @@ SHAPES = [
     (
         "division_by_zero",
         "print(1 // 0)\n",
-        "pyib: integer division or modulo by zero",
+        "pyib: division by zero",
     ),
     (
         "negative_shift",
@@ -168,7 +185,25 @@ SHAPES = [
         "    def __mul__(self, k):\n"
         "        return V(self.x * k)\n"
         "print(2 * V(3))\n",
-        "pyib: unsupported operand type(s) for *: no class here defines __rmul__",
+        "TypeError: unsupported operand type(s) for *: 'int' and 'V'",
+    ),
+    # A local read on a path that never assigned it (CPython's LOAD_FAST_CHECK),
+    # including after a loop whose body did not run.
+    (
+        "unbound_local",
+        "def last(n):\n"
+        "    for i in range(n):\n"
+        "        value = i\n"
+        "    return value\n"
+        "print(last(3))\n"
+        "print(last(0))\n",
+        "UnboundLocalError: cannot access local variable 'value' where it is not associated with a value",
+    ),
+    # Arguments that cannot bind are CPython's TypeError when the call runs.
+    (
+        "call_missing_argument",
+        "def f(a, b):\n    return a + b\nprint(f(1, 2))\nprint(f(1))\n",
+        "TypeError: f() missing 1 required positional argument: 'b'",
     ),
 ]
 
@@ -188,7 +223,7 @@ def main() -> int:
     for name, program, expected in SHAPES:
         source = artifacts / f"unguarded_{name}.py"
         binary = artifacts / f"unguarded_{name}"
-        source.write_text(program, encoding="utf-8")
+        source.write_text(program.replace("{source}", source.as_posix()), encoding="utf-8")
 
         build = subprocess.run(
             [str(pyib), str(source), str(binary)], capture_output=True, text=True

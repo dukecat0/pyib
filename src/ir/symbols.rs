@@ -41,6 +41,8 @@ pub struct Symbols {
     class_names: HashSet<String>,
     /// Qualified names of every module-level variable.
     module_globals: HashSet<String>,
+    /// Qualified module globals some `del` unbinds (`lower::deleted_globals`).
+    deleted_globals: HashSet<String>,
     /// Qualified names of every generator function.
     generators: HashSet<String>,
     /// Bare method names whose *every* implementation is a generator.
@@ -109,6 +111,7 @@ impl Symbols {
             generators,
             emitted_units,
             generator_methods: HashSet::new(),
+            deleted_globals: HashSet::new(),
             module_refs: HashMap::new(),
             known_modules: HashSet::new(),
             builtin_members: HashMap::new(),
@@ -168,6 +171,13 @@ impl Symbols {
         self.module_refs.get(&qualify(module, name)).map(String::as_str)
     }
 
+    /// Whether the program can hold NumPy arrays at all -- the same test as
+    /// the emitter's `uses_arrays`. Only then can an untyped comparison be
+    /// elementwise.
+    pub fn uses_arrays(&self) -> bool {
+        self.known_modules.contains("numpy") || self.known_modules.contains("pyib_capi")
+    }
+
     pub fn is_module(&self, name: &str) -> bool {
         self.known_modules.contains(name)
     }
@@ -180,6 +190,15 @@ impl Symbols {
     /// Whether `qualname` names a module-level variable with storage.
     pub fn is_module_global(&self, qualname: &str) -> bool {
         self.module_globals.contains(qualname)
+    }
+
+    pub fn with_deleted_globals(mut self, names: HashSet<String>) -> Self {
+        self.deleted_globals = names;
+        self
+    }
+
+    pub fn is_deleted_global(&self, qualname: &str) -> bool {
+        self.deleted_globals.contains(qualname)
     }
 
     pub fn is_class(&self, qualname: &str) -> bool {
@@ -237,6 +256,22 @@ impl Symbols {
 
     pub fn is_class_member(&self, name: &str) -> bool {
         self.class_members.contains(name)
+    }
+
+    /// Whether some class overrides `__setattr__`. Then `obj.x = v` is the
+    /// call `type(obj).__setattr__(obj, "x", v)` it is in Python, and lowers
+    /// to one (see `lower_attribute_store`); without one every store is the
+    /// raw slot write `object.__setattr__` makes, and keeps its fast path.
+    pub fn has_setattr_hook(&self) -> bool {
+        self.class_members.contains("__setattr__")
+    }
+
+    /// Whether some class is a context manager. Then `with m:` calls
+    /// `m.__enter__()` and `m.__exit__(...)` as Python does (see `BEFORE_WITH`
+    /// in lowering); without one the only manager is a file, which needs
+    /// neither call.
+    pub fn has_context_managers(&self) -> bool {
+        self.class_members.contains("__enter__") || self.class_members.contains("__exit__")
     }
 
     pub fn with_properties(mut self, names: HashSet<String>) -> Self {

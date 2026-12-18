@@ -49,6 +49,11 @@ pub struct Resolver<'a> {
     /// The function being walked: its locals, or `None` in the module body,
     /// where every binding is a global.
     locals: Option<HashSet<String>>,
+    /// The locals every path to the statement being walked has assigned.
+    /// A read of any other local is refused, which sends the program to the
+    /// stack lowering: that one marks the read and raises UnboundLocalError
+    /// when it misses, as CPython does (`ir::lower::mark_unbound_checks`).
+    assigned: HashSet<String>,
     /// Qualified names of every module-level variable, for the compile's
     /// globals table. Collected here because the bytecode path collects it from
     /// `STORE_NAME`, and a source unit has no instructions to scan.
@@ -78,6 +83,7 @@ pub fn resolve(source: &Source, module_name: &str, tree: &ast::ModModule) -> Fal
         module: module_name.to_owned(),
         scope,
         locals: None,
+        assigned: HashSet::new(),
         module_globals: BTreeSet::new(),
         strings: Vec::new(),
         seen_strings: HashSet::new(),
@@ -280,6 +286,7 @@ impl<'a> Resolver<'a> {
         locals[params.len()..].sort();
 
         self.locals = Some(bound);
+        self.assigned = params.iter().cloned().collect();
         let body = self.block(&def.body)?;
         self.locals = None;
 
@@ -352,6 +359,9 @@ impl<'a> Resolver<'a> {
                     BinOp::MatMul => return self.refuse(span, "array @= is not supported"),
                     BinOp::Shl => "<<=", BinOp::Shr => ">>=",
                 });
+                if let ast::Expr::Name(name) = assign.target.as_ref() {
+                    self.check_assigned(&name.id, span_of(assign.target.as_ref()))?;
+                }
                 let target = self.target(&assign.target)?;
                 let lhs = Expr::Load(target.clone(), span_of(assign.target.as_ref()));
                 let rhs = self.expr(&assign.value)?;
@@ -371,6 +381,7 @@ impl<'a> Resolver<'a> {
                     Some(value) => Some(self.expr(value)?),
                     None => None,
                 };
+                self.unreachable();
                 Ok(Stmt::Return { value, span })
             }
             ast::Stmt::If(branch) => self.if_stmt(branch),
@@ -379,7 +390,11 @@ impl<'a> Resolver<'a> {
                     return self.refuse(span, "`while ... else` is not supported");
                 }
                 let test = self.expr(&loop_.test)?;
+                // The body may not run, and runs first with what was assigned
+                // before the loop; a later iteration only ever has more.
+                let before = self.assigned.clone();
                 let body = self.block(&loop_.body)?;
+                self.assigned = before;
                 Ok(Stmt::While { test, body, span })
             }
             ast::Stmt::For(loop_) => {
@@ -390,8 +405,10 @@ impl<'a> Resolver<'a> {
                     return self.refuse(span, "`for ... else` is not supported");
                 }
                 let iterable = self.expr(&loop_.iter)?;
+                let before = self.assigned.clone();
                 let target = self.target(&loop_.target)?;
                 let body = self.block(&loop_.body)?;
+                self.assigned = before;
                 Ok(Stmt::For {
                     target,
                     iterable,
@@ -399,8 +416,14 @@ impl<'a> Resolver<'a> {
                     span,
                 })
             }
-            ast::Stmt::Break(_) => Ok(Stmt::Break(span)),
-            ast::Stmt::Continue(_) => Ok(Stmt::Continue(span)),
+            ast::Stmt::Break(_) => {
+                self.unreachable();
+                Ok(Stmt::Break(span))
+            }
+            ast::Stmt::Continue(_) => {
+                self.unreachable();
+                Ok(Stmt::Continue(span))
+            }
             ast::Stmt::ClassDef(_) => self.refuse(span, "`class` is not supported yet"),
             ast::Stmt::Import(_) | ast::Stmt::ImportFrom(_) => {
                 self.refuse(span, "`import` is not supported yet")
@@ -423,16 +446,29 @@ impl<'a> Resolver<'a> {
     fn if_stmt(&mut self, branch: &ast::StmtIf) -> Fallible<Stmt> {
         let span = span_of(branch);
         let test = self.expr(&branch.test)?;
+        // Every clause starts from what was assigned before the `if` (a test
+        // assigns nothing: `:=` is refused), and what follows has only what
+        // every clause -- or, with no `else`, the fall-through -- assigned.
+        let before = self.assigned.clone();
         let then = self.block(&branch.body)?;
+        let mut after = std::mem::replace(&mut self.assigned, before.clone());
+        if !branch.elif_else_clauses.iter().any(|clause| clause.test.is_none()) {
+            after.retain(|name| before.contains(name));
+        }
 
         let mut orelse: Vec<Stmt> = Vec::new();
         for clause in branch.elif_else_clauses.iter().rev() {
+            self.assigned = before.clone();
             let body = self.block(&clause.body)?;
+            after.retain(|name| self.assigned.contains(name));
             orelse = match &clause.test {
                 // `else`: the tail, and there is at most one.
                 None => body,
                 Some(test) => {
+                    // Tests run before any clause body.
+                    let clause_end = std::mem::replace(&mut self.assigned, before.clone());
                     let test = self.expr(test)?;
+                    self.assigned = clause_end;
                     vec![Stmt::If {
                         test,
                         then: body,
@@ -443,12 +479,28 @@ impl<'a> Resolver<'a> {
             };
         }
 
+        self.assigned = after;
         Ok(Stmt::If {
             test,
             then,
             orelse,
             span,
         })
+    }
+
+    /// After a `return`, `break` or `continue`: nothing that follows in the
+    /// block runs from here, so this path constrains no later read.
+    fn unreachable(&mut self) {
+        if let Some(locals) = &self.locals {
+            self.assigned = locals.clone();
+        }
+    }
+
+    fn check_assigned(&self, name: &str, span: Span) -> Fallible<()> {
+        if self.is_local(name) && !self.assigned.contains(name) {
+            return self.refuse(span, format!("`{name}` may be read before it is assigned"));
+        }
+        Ok(())
     }
 
     /// The place an assignment writes.
@@ -470,7 +522,10 @@ impl<'a> Resolver<'a> {
     /// which is what `STORE_NAME` means there.
     fn place(&mut self, name: &str) -> Place {
         match &self.locals {
-            Some(locals) if locals.contains(name) => Place::Local(name.to_owned()),
+            Some(locals) if locals.contains(name) => {
+                self.assigned.insert(name.to_owned());
+                Place::Local(name.to_owned())
+            }
             _ => {
                 self.scope.globals.insert(name.to_owned());
                 Place::Global(name.to_owned())
@@ -803,6 +858,7 @@ impl<'a> Resolver<'a> {
 
     fn load(&mut self, name: &str, span: Span) -> Fallible<Expr> {
         if self.is_local(name) {
+            self.check_assigned(name, span)?;
             return Ok(Expr::Load(Place::Local(name.to_owned()), span));
         }
         if self.scope.globals.contains(name) {

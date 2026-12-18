@@ -37,7 +37,10 @@ and [backend setup](../DESIGN.md#numpy).
 - **Generators**: `yield` and `yield from`, driven by iteration only.
 - **Classes**: `__init__`, attributes, methods with `self`, single/multiple
   inheritance, `@property` with direct same-class setters and deleters,
-  `super()`, `@staticmethod`/`@classmethod`.
+  `super()`, `@staticmethod`/`@classmethod`, and base calls through the class
+  (`Base.__init__(self, x)`, `Base.method(obj, ...)`), which find the method
+  along the named class's MRO; reading such a method as a value
+  (`f = Base.method`) is still refused.
   Classes with lowered method defaults capture straight-line class data and
   defaults in source order, including reads of earlier class-local values.
   Custom method decorators can return native functions or closures, with
@@ -52,11 +55,32 @@ and [backend setup](../DESIGN.md#numpy).
   exact-tuple constructor identity, and shared empty constructor/literal results.
   Module-level class decorators receive native class values and bind their
   returned values at runtime. Dynamic bases and runtime class mutation remain unfinished.
+  `__setattr__` overrides run for every attribute store and `setattr()`, with
+  `object.__setattr__` and `super().__setattr__` as the raw store; `__getattr__`
+  answers misses, including method calls and run-time-named `getattr`/`hasattr`.
+  Instances whose class defines `__call__` are callable from attributes
+  (`self.fc(x)`). `__getattribute__` and `__delattr__` are refused
+  ([design](../DESIGN.md#attribute-protocol-__setattr__-and-__getattr__)).
   Plain `typing.NamedTuple` declarations use immutable native tuple storage,
   with named fields, constructor defaults, tuple equality/hashing, and class identity.
   Ordinary methods, generator methods, static/class methods, and read-only
   properties use native dispatch. `__repr__` and `__bool__` overrides also run
-  natively, including nested rendering and `any`/`all`. Other special methods, class decorators,
+  natively, including nested rendering and `any`/`all`. Operators dispatch to
+  `__neg__`, `__invert__`, `__abs__`, `__lt__`/`__le__`/`__gt__`/`__ge__` (any
+  return value), `__matmul__` and the bitwise dunders as well as the arithmetic
+  ones ([design](../DESIGN.md#operator-protocol-unary-orderings--bitwise-and-abs)).
+  `__getitem__` receives slice objects and tuples (`t[1:, 0]`), and a key held
+  in a variable indexes a list, a string or an ndarray as the same index
+  written in place would. The `slice()` builtin builds the same objects, with
+  `start`/`stop`/`step` and `isinstance(k, slice)`, and `id()` is an int that
+  is equal exactly when `is` holds; Ellipsis keys on instances remain
+  unfinished ([design](../DESIGN.md#slice-objects-and-run-time-keys)).
+  A class wrapping an ndarray may reuse its names (`shape`, `sum`, `T`), and
+  `__eq__`/`__ne__` may return a non-bool such as an elementwise mask
+  ([design](../DESIGN.md#wrapper-classes-over-ndarrays));
+  [`examples/torch_subset`](../examples/torch_subset/README.md) is a PyTorch
+  subset built this way.
+  Other special methods, class decorators,
   runtime metadata APIs, and named-tuple subclasses remain unfinished.
   Single-inheritance `threading.local` subclasses use per-thread native storage
   and retain constructor arguments. Native thread creation and locks remain
@@ -68,7 +92,18 @@ and [backend setup](../DESIGN.md#numpy).
   incomplete; see [docs/python-support.md](#implemented-prerequisites).
 - **Exceptions**: full `try`/`except`/`else`/`finally`, typed and bare clauses,
   user subclasses of `Exception`, `raise X from Y`, `assert`, and bare re-raise
-  with nested handler state restored on exit.
+  with nested handler state restored on exit. A read of a local that no
+  assignment reached raises `UnboundLocalError` (a `NameError`) where CPython
+  checks it, in both frontends and in generators. `del` of a local unbinds it,
+  so a later read or a second `del` raises the same way. `del` of a module
+  global (or of a `global` name in a function) unbinds it too: every read of a
+  name some `del` names is checked and raises `NameError`. A global that is
+  never deleted still reads unchecked, so reading one before any assignment
+  ran does not raise. `except E as e` unbinds `e` when the handler ends.
+  `BaseException` is the root above `Exception`, so `issubclass(BaseException,
+  Exception)` is False and a class deriving from `BaseException` directly is
+  not caught by `except Exception`. `issubclass` accepts exception classes,
+  including `type(e)` of a caught exception.
 - **Imports**: local and installed pure-Python modules and packages compiled
   into one binary, with aliases, transitive imports, and namespace packages.
   `PYIB_PACKAGE_PATH` adds build-time source search directories. Packages must
@@ -77,10 +112,24 @@ and [backend setup](../DESIGN.md#numpy).
   `sys`/`string` members, `os.environ`, `pathlib.Path` (construction, `/`,
   `.name`, `.parent`, `mkdir`, `exists`, `open`), `readline` behind `input()`,
   `statistics` (exact rational arithmetic, matching CPython to the last
-  digit), and `re` (a Thompson NFA: linear in the subject, so no pattern makes
-  it blow up -- backreferences and lookaround are refused by name rather than
-  approximated).
-- **Context managers**: `with` over files opened via `Path.open()`.
+  digit), `re` (a Thompson NFA over code points, with Unicode `\w`/`\d`/`\s`
+  and `re.ASCII`; lookahead is supported, while backreferences and
+  lookbehind are refused by name rather than approximated), and
+  `json.loads`/`json.load` (CPython 3.12's decoder: the same values, numbers
+  and error messages, raised as ValueError) and `json.dumps` (`indent`,
+  `sort_keys`, `ensure_ascii`, `separators`), and
+  `collections.defaultdict`/`Counter`/`OrderedDict` (misses, reprs, `type()`,
+  `most_common`/`update`/`subtract`/`total`/`elements`, `move_to_end`,
+  `popitem(last=)`; a defaultdict factory may be a builtin type, a class or
+  a function that captures nothing; no Counter arithmetic or `deque` yet).
+- **Bytes**: `str.encode`, `bytes()`/`bytes(n)`/`bytes(ints)` and
+  `bytes.decode` with UTF-8's `strict`, `replace` and `ignore` handling,
+  matching CPython's error text. Bytes literals (`b"..."`) are bytes, with
+  `+`, `*`, indexing, slicing and `in`.
+- **Context managers**: `with` over files opened via `Path.open()` and over
+  instances of classes defining `__enter__`/`__exit__`, which run on every exit
+  path; a true `__exit__` answer swallows the exception
+  ([design](../DESIGN.md#context-managers-__enter__-and-__exit__)).
 - **Terminal output**: `sys.stdout`/`sys.stderr` and their original-stream
   aliases, with `write`, `writelines`, `flush`, `fileno`, and `isatty` on POSIX.
   `time.monotonic()` and `time.perf_counter()` use the OS monotonic clock.
@@ -150,7 +199,7 @@ bounds and return original sequence positions. A missing item raises
 `ValueError`; the scan stops at the first match and supports user equality
 methods, including exceptions and list mutation during comparison.
 
-String Unicode tables follow CPython 3.12 / Unicode 15.0. `isidentifier()`
+String Unicode tables follow CPython 3.15 / Unicode 17.0. `isidentifier()`
 checks XID rules, including underscore; Python keywords also return true, as
 in CPython. String search bounds accept integers, booleans and `None`.
 Sequence index bounds and split/replacement limits accept integers and
@@ -262,13 +311,23 @@ compatibility.
   instance stores and deletion preserve the class fallback. Computed data
   capture currently requires a class with lowered method defaults, method
   decorators, class decorators, or dataclass definition preludes. Scalar constants retain their existing static path.
+  Constant tuple defaults (`children=()`) bind in both frontends. A function
+  hands back the tuple its `def` stored, so identity holds as in CPython; a
+  method's default is an equal tuple built at each call that omits it, so
+  `Node().children is Node().children` is `False` there.
   Runtime descriptors/function binding in captured assignments is explicitly
   refused. Nested classes, class control flow, scope-producing
   expressions, namespace introspection, computed special members/bases, and defaults on nested or loop-defined
   functions remain explicitly unsupported. Captured closures can take
   required keyword-only parameters; closure defaults need per-function storage.
-  Known invalid bindings produce compiler diagnostics. Fully catchable dynamic
-  call-binding errors remain unfinished.
+  The source frontend lowers the same keyword-only signatures and starred or
+  `**mapping` calls, so torch-style `def zeros(*size, dtype=None)` APIs need
+  no CPython for compilation. A call bound through `*sequence` or `**mapping`
+  raises CPython's TypeError at run time for a missing or doubly supplied
+  argument. So does a call with plain positional and keyword arguments that
+  cannot bind -- too many or too few, an unknown, duplicate or positional-only
+  keyword, or arguments to a class without `__init__` -- with CPython's
+  message, raised when the call runs rather than refused at compile time.
 
 - Native application of class decorators on single, straight-line module-level
   declarations with static native layouts, including supported named tuples.

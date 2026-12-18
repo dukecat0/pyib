@@ -1,11 +1,17 @@
 """Write a small random checkpoint in Hugging Face's GPT-2 file format.
 
-Produces `config.json` and `model.safetensors` exactly as a GPT-2 checkpoint
-on the Hub lays them out -- tensor names, Conv1D (in, out) weight shapes, the
-fused `c_attn` projection, the `attn.bias` causal-mask buffer -- but at a size
-that loads and runs in well under a second. It exists so that `prepare.py`
-and `gpt2.py` can be checked end to end, by `tests/gpt2_compare.py`, on a
+Produces `config.json`, `model.safetensors`, `vocab.json` and `merges.txt`
+exactly as a GPT-2 checkpoint on the Hub lays them out -- tensor names,
+Conv1D (in, out) weight shapes, the fused `c_attn` projection, the
+`attn.bias` causal-mask buffer, a byte-level BPE vocabulary -- but at a size
+that loads and runs in well under a second. It exists so that `gpt2.py` and
+its tokenizer can be checked end to end, by `tests/gpt2_compare.py`, on a
 machine that has not downloaded the real 548 MB checkpoint.
+
+The vocabulary is GPT-2's in miniature: the 256 byte tokens in GPT-2's order,
+then merges learned by plain BPE from `SAMPLE`, then `<|endoftext|>` as the
+last id. The weights are random, so what the model writes is noise; the point
+is that every id the tokenizer produces has an embedding.
 
 CPython only, and it needs NumPy but nothing else: the safetensors file is
 written by hand (an 8-byte little-endian header length, a JSON header, then
@@ -20,6 +26,61 @@ import struct
 from pathlib import Path
 
 import numpy as np
+
+SAMPLE = """Hello, my dog is cute. The quick brown fox jumps over the lazy dog.
+It's a test of the tokenizer: numbers 1234 and 56, punctuation -- "quotes" --
+and text in other scripts: café, naïve, años, 中文, emoji 🙂. The end."""
+
+
+def bytes_to_unicode():
+    """GPT-2's byte -> character table (examples/gpt2/gpt2_tokenizer.py)."""
+    printable = (list(range(ord("!"), ord("~") + 1)) + list(range(ord("\xa1"), ord("\xac") + 1))
+                 + list(range(ord("\xae"), ord("\xff") + 1)))
+    chars = printable[:]
+    extra = 0
+    for b in range(256):
+        if b not in printable:
+            printable.append(b)
+            chars.append(256 + extra)
+            extra += 1
+    return dict(zip(printable, [chr(c) for c in chars]))
+
+
+def train_bpe(vocab_size):
+    """vocab.json and merges.txt contents: byte tokens, then the most frequent
+    adjacent pair of SAMPLE's GPT-2 pieces merged repeatedly (ties to the
+    first pair seen), then <|endoftext|>."""
+    import re
+    split = re.compile(r"""'s|'t|'re|'ve|'m|'ll|'d| ?[^\W\d_]+| ?\d+| ?(?:[^\s\w]|_)+|\s+(?!\S)|\s+""")
+    byte_map = bytes_to_unicode()
+    words = [[byte_map[b] for b in piece.encode("utf-8")] for piece in split.findall(SAMPLE)]
+    # The table's own order is GPT-2's: printable bytes, then the shifted ones.
+    vocab = {char: i for i, char in enumerate(byte_map.values())}
+    merges = []
+    while len(vocab) < vocab_size - 1:
+        counts = {}
+        for word in words:
+            for pair in zip(word, word[1:]):
+                counts[pair] = counts.get(pair, 0) + 1
+        if not counts:
+            break
+        best = max(counts, key=lambda pair: counts[pair])
+        merges.append(best)
+        vocab[best[0] + best[1]] = len(vocab)
+        for k, word in enumerate(words):
+            merged = []
+            i = 0
+            while i < len(word):
+                if i < len(word) - 1 and (word[i], word[i + 1]) == best:
+                    merged.append(word[i] + word[i + 1])
+                    i += 2
+                else:
+                    merged.append(word[i])
+                    i += 1
+            words[k] = merged
+    vocab["<|endoftext|>"] = len(vocab)
+    lines = "#version: 0.2\n" + "".join(a + " " + b + "\n" for a, b in merges)
+    return vocab, lines
 
 
 def build(n_layer, n_head, n_embd, vocab, n_ctx, seed):
@@ -92,7 +153,8 @@ def main():
     parser.add_argument("--layers", type=int, default=2)
     parser.add_argument("--heads", type=int, default=4)
     parser.add_argument("--embd", type=int, default=64)
-    parser.add_argument("--vocab", type=int, default=256)
+    parser.add_argument("--vocab", type=int, default=320,
+                        help="vocabulary size: 256 byte tokens, merges, and <|endoftext|>")
     parser.add_argument("--ctx", type=int, default=64)
     parser.add_argument("--seed", type=int, default=20261124)
     parser.add_argument("--dtype", choices=sorted(CODES), default="F32",
@@ -100,6 +162,8 @@ def main():
     args = parser.parse_args()
     if args.embd % args.heads != 0:
         parser.error("--embd must be a multiple of --heads")
+    if args.vocab < 257:
+        parser.error("--vocab must leave room for the 256 byte tokens and <|endoftext|>")
 
     args.out.mkdir(parents=True, exist_ok=True)
     config = {
@@ -120,6 +184,11 @@ def main():
         "eos_token_id": args.vocab - 1,
     }
     (args.out / "config.json").write_text(json.dumps(config, indent=2) + "\n")
+    vocab, merges = train_bpe(args.vocab)
+    if len(vocab) != args.vocab:
+        parser.error("SAMPLE only supports " + str(len(vocab)) + " tokens; lower --vocab")
+    (args.out / "vocab.json").write_text(json.dumps(vocab, ensure_ascii=False), encoding="utf-8")
+    (args.out / "merges.txt").write_text(merges, encoding="utf-8")
     write_safetensors(args.out / "model.safetensors",
                       build(args.layers, args.heads, args.embd, args.vocab, args.ctx, args.seed),
                       args.dtype)

@@ -7,19 +7,85 @@ jump targets and the half-open ranges in exception tables.
 """
 import dis
 import sys
+from types import SimpleNamespace
 
 SUPPORTED_VERSIONS = {(3, 12), (3, 13), (3, 14), (3, 15)}
 OFFSET_STRIDE = 32 if sys.version_info >= (3, 13) else 1
+
+
+# The argrepr of a LOAD_FAST that came from LOAD_FAST_CHECK: CPython could
+# not prove the local assigned on every path here, so lowering checks it and
+# raises UnboundLocalError. LOAD_FAST's own argrepr is otherwise unused.
+UNBOUND_CHECK = "$unbound-check"
 
 
 def bytecode_offset(offset):
     return offset * OFFSET_STRIDE
 
 
+def contains_slice(value):
+    """A constant tuple with a slice somewhere inside it."""
+    return isinstance(value, tuple) and any(
+        isinstance(element, slice) or contains_slice(element) for element in value)
+
+
+def builds_genexpr(raw, index):
+    """`CALL 0` at `index` is 3.15's genexpr construction: the function a
+    `<genexpr>` code object made, then its iterable, not yet iterated."""
+    if index == 0 or raw[index - 1].opname == "GET_ITER":
+        return False
+    start = computed_callee_start(raw, index)
+    if start is None:
+        return False
+    position = start - 1
+    while position >= 0 and raw[position].opname == "SET_FUNCTION_ATTRIBUTE":
+        position -= 1
+    return (position >= 1 and raw[position].opname == "MAKE_FUNCTION"
+            and raw[position - 1].opname == "LOAD_CONST"
+            and getattr(raw[position - 1].argval, "co_name", None) == "<genexpr>")
+
+
+def computed_callee_start(raw, index):
+    """Where the straight-line callee expression below `raw[index]` begins.
+
+    3.13 pushes NULL *after* a computed callee (`xs[0](...)`, `f(a)(b)`);
+    3.12 pushed it before. Walking back to the shortest run of instructions
+    that leaves exactly one value finds the expression's first instruction.
+    Branches and jump targets inside the run make it ambiguous: None.
+    """
+    net = 0
+    for position in range(index - 1, -1, -1):
+        instruction = raw[position]
+        if instruction.opcode in dis.hasjrel or instruction.opcode in dis.hasjabs:
+            return None
+        if position < index - 1 and raw[position + 1].is_jump_target:
+            return None
+        try:
+            arg = instruction.arg if instruction.opcode >= dis.HAVE_ARGUMENT else None
+            net += dis.stack_effect(instruction.opcode, arg, jump=False)
+        except ValueError:
+            return None
+        if net == 1:
+            return position
+        if net > 1:
+            return None
+    return None
+
+
 def normalized_instructions(code, convert):
     raw = list(dis.get_instructions(code))
     if sys.version_info < (3, 13):
-        return [convert(i) for i in raw]
+        # 3.12 checks a load that may follow a `del` or an unassigned path
+        # with LOAD_FAST_CHECK; lowering reads it as a LOAD_FAST marked with
+        # UNBOUND_CHECK, as it does the same instruction on later versions.
+        result = []
+        for instruction in raw:
+            item = convert(instruction)
+            if item["opname"] == "LOAD_FAST_CHECK":
+                item["opname"] = "LOAD_FAST"
+                item["argrepr"] = UNBOUND_CHECK
+            result.append(item)
+        return result
 
     result = []
     suppressed = set()
@@ -83,6 +149,27 @@ def normalized_instructions(code, convert):
             for bound in bounds:
                 emit("LOAD_CONST", value=bound, representation=repr(bound))
             emit("BUILD_SLICE", len(bounds), len(bounds))
+        elif op == "LOAD_CONST" and contains_slice(instruction.argval):
+            # 3.14 folds a constant index tuple such as `a[:, 1]` into one
+            # constant; 3.12 built it with BUILD_SLICE and BUILD_TUPLE.
+            def emit_constant(value):
+                if isinstance(value, slice):
+                    bounds = (value.start, value.stop) if value.step is None else (
+                        value.start, value.stop, value.step)
+                    for bound in bounds:
+                        emit_constant(bound)
+                    emit("BUILD_SLICE", len(bounds), len(bounds))
+                elif contains_slice(value):
+                    for element in value:
+                        emit_constant(element)
+                    emit("BUILD_TUPLE", len(value), len(value))
+                else:
+                    entry = convert(SimpleNamespace(opname="LOAD_CONST", arg=None, argval=value,
+                                                    argrepr=repr(value), offset=instruction.offset))
+                    entry["offset"] = item["offset"]
+                    result.append(entry)
+                    item["offset"] += 1
+            emit_constant(instruction.argval)
         elif op in {"LOAD_FAST_LOAD_FAST", "LOAD_FAST_BORROW_LOAD_FAST_BORROW",
                   "STORE_FAST_LOAD_FAST", "STORE_FAST_STORE_FAST"}:
             first, second = instruction.argval
@@ -94,7 +181,12 @@ def normalized_instructions(code, convert):
                 emit(name, arg, value, value)
         elif op in {"LOAD_FAST_BORROW", "LOAD_FAST_CHECK"}:
             # From 3.13 LOAD_CLOSURE is assembled as a fast load of a cell.
-            item["opname"] = "LOAD_CLOSURE" if instruction.argval in code.co_cellvars + code.co_freevars else "LOAD_FAST"
+            if instruction.argval in code.co_cellvars + code.co_freevars:
+                item["opname"] = "LOAD_CLOSURE"
+            else:
+                item["opname"] = "LOAD_FAST"
+                if op == "LOAD_FAST_CHECK":
+                    item["argrepr"] = UNBOUND_CHECK
             result.append(item)
         elif op == "LOAD_FAST" and instruction.argval in code.co_cellvars + code.co_freevars:
             item["opname"] = "LOAD_CLOSURE"
@@ -119,6 +211,12 @@ def normalized_instructions(code, convert):
         elif op == "PUSH_NULL" and result and result[-1]["opname"] == "LOAD_ATTR":
             result[-1]["arg"] |= 1
             emit("NOP")
+        elif (op == "PUSH_NULL" and len(result) >= 4 and result[-1]["opname"] == "LOAD_SUPER_ATTR"
+              and result[-4]["opname"] == "LOAD_GLOBAL" and result[-4]["argval"] == "super"):
+            # 3.13 `super().f(*args)` pushes NULL after the attribute; 3.12
+            # folded it into the `super` load, below the callable.
+            result[-4]["arg"] |= 1
+            emit("NOP")
         elif op == "PUSH_NULL" and result and result[-1]["opname"] in {"LOAD_NAME", "LOAD_FAST", "LOAD_BUILD_CLASS"}:
             # 3.13 moved NULL above the callable. Simple loads can be reordered
             # without evaluating anything twice; computed callees retain their
@@ -126,6 +224,17 @@ def normalized_instructions(code, convert):
             previous = result.pop()
             item["offset"], previous["offset"] = previous["offset"], item["offset"]
             result.extend((item, previous))
+        elif op == "PUSH_NULL" and (start := computed_callee_start(raw, index)) is not None:
+            # Move the marker in front of the callee expression, rotating the
+            # offsets so they stay sorted and a jump to the expression's start
+            # still lands on its first instruction.
+            first = bytecode_offset(raw[start].offset)
+            split = next(i for i, entry in enumerate(result) if entry["offset"] >= first)
+            moved = [item] + result[split:]
+            offsets = [entry["offset"] for entry in result[split:]] + [item["offset"]]
+            for entry, offset in zip(moved, offsets):
+                entry["offset"] = offset
+            result[split:] = moved
         elif op == "BINARY_OP" and instruction.argrepr == "[]":
             item["opname"] = "BINARY_SUBSCR"
             result.append(item)
@@ -147,6 +256,19 @@ def normalized_instructions(code, convert):
             emit("END_FOR")
             if dis.stack_effect(dis.opmap["GET_ITER"]) == 1:
                 emit("POP_TOP")
+        elif (op == "GET_ITER" and code.co_name == "<genexpr>" and index + 1 < len(raw)
+              and raw[index + 1].opname == "RETURN_GENERATOR"):
+            # 3.15 takes a genexpr's iterator inside it, before the generator
+            # exists; the call site below takes it instead, eagerly, as 3.12
+            # did. Only the extra iterator slot stays.
+            if dis.stack_effect(dis.opmap["GET_ITER"]) == 1:
+                emit("LOAD_CONST", value=None, representation="None")
+                emit("SWAP", 2, 2)
+            else:
+                emit("NOP")
+        elif op == "CALL" and instruction.arg == 0 and builds_genexpr(raw, index):
+            emit("GET_ITER")
+            result.append(item)
         elif op == "GET_ITER" and dis.stack_effect(dis.opmap["GET_ITER"]) == 1:
             # Early 3.15 builds keep an iterator function pointer beside the
             # iterator. Preserve that slot as None so depths, swaps and handler
@@ -154,6 +276,12 @@ def normalized_instructions(code, convert):
             emit("LOAD_CONST", value=None, representation="None")
             emit("SWAP", 2, 2)
             emit("GET_ITER")
+        elif op == "END_SEND" and dis.stack_effect(dis.opmap["END_SEND"]) == -2:
+            # 3.15's yield-from iterator has the GET_ITER slot above under it
+            # too; END_SEND drops both. Keep the value, drop the extra slot.
+            emit("END_SEND")
+            emit("SWAP", 2, 2)
+            emit("POP_TOP")
         elif op == "NOT_TAKEN":
             emit("NOP")
         elif op == "COPY" and instruction.arg == 1 and [i.opname for i in raw[index:index + 6]] == [
@@ -168,6 +296,11 @@ def normalized_instructions(code, convert):
                 result.append(dict(opname="NOP", arg=None, argval=None,
                                    argrepr="", offset=bytecode_offset(following.offset)))
             index += 5
+        elif op == "WITH_EXCEPT_START" and sys.version_info >= (3, 14):
+            # The prologue above keeps two slots under the handler where 3.12
+            # kept one, so the manager sits five deep rather than four.
+            item.update(arg=5, argval=5)
+            result.append(item)
         elif op == "LOAD_COMMON_CONSTANT" and instruction.argrepr == "AssertionError":
             emit("LOAD_ASSERTION_ERROR")
         elif op == "LOAD_COMMON_CONSTANT" and (

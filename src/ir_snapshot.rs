@@ -6,8 +6,6 @@ use std::mem::size_of;
 
 #[path = "snapshot_schema.rs"]
 mod schema;
-#[cfg(test)]
-pub(crate) use schema::kind;
 use schema::FlatConst;
 pub(crate) use schema::INST_KINDS;
 #[cfg(feature = "compact-ir")]
@@ -21,12 +19,14 @@ pub(crate) struct Capture {
     pub(crate) captured: bool,
 }
 thread_local! {static CAPTURE:std::cell::RefCell<Option<Capture>>=const {std::cell::RefCell::new(None)};}
+#[cfg(feature = "compact-ir")]
 pub(crate) fn start_capture() {
     CAPTURE.with(|c| {
         assert!(c.borrow().is_none());
         *c.borrow_mut() = Some(Capture::default());
     });
 }
+#[cfg(feature = "compact-ir")]
 pub(crate) fn take_capture() -> Capture {
     CAPTURE.with(|c| c.borrow_mut().take().unwrap())
 }
@@ -443,8 +443,6 @@ pub(crate) struct Packed {
     #[cfg(test)]
     pub(crate) image: Vec<u8>,
     #[cfg(test)]
-    pub(crate) index: Vec<u32>,
-    #[cfg(test)]
     pub(crate) hist: [u64; INST_KINDS],
 }
 fn hash(bytes: &[u8]) -> u64 {
@@ -509,8 +507,6 @@ pub(crate) fn pack(funcs: &[Func], context: [u8; 32]) -> Result<Packed, Error> {
         bytes,
         #[cfg(test)]
         image,
-        #[cfg(test)]
-        index,
         #[cfg(test)]
         hist,
     })
@@ -580,15 +576,6 @@ pub(crate) fn open(bytes: &[u8], context: [u8; 32]) -> Result<View, Error> {
     })
 }
 #[cfg(test)]
-pub(crate) fn validate_copy(image: &[u8]) -> Result<Vec<u8>, Error> {
-    inspect(image, false)?;
-    Ok(image.to_vec())
-}
-#[cfg(test)]
-pub(crate) fn load_image(image: &[u8]) -> Result<View, Error> {
-    load_image_limited(image, MAX_IMAGE)
-}
-#[cfg(test)]
 pub(crate) fn load_image_limited(image: &[u8], limit: usize) -> Result<View, Error> {
     let r = inspect_limited(image, true, limit)?;
     Ok(View {
@@ -637,14 +624,6 @@ pub(crate) fn materialize_limited(
         out.push(Func::get(&mut r)?);
     }
     Ok(out)
-}
-#[cfg(test)]
-pub(crate) fn schema_id() -> u64 {
-    u64::from_str_radix(&schema::SCHEMA[..14], 16).unwrap()
-}
-#[cfg(feature = "compact-ir")]
-pub(crate) fn schema_fingerprint() -> &'static str {
-    schema::SCHEMA
 }
 
 #[cfg(test)]

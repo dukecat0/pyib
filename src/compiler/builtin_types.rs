@@ -17,6 +17,14 @@ pub(crate) fn check_builtin_subclassing(
         }
     }
     let mut string_classes = HashSet::new();
+    let mut dict_classes: HashSet<String> = HashSet::new();
+    let mut list_classes: HashSet<String> = HashSet::new();
+    // `class ModelOutput(OrderedDict)`: dict-backed, with the base dict an
+    // OrderedDict row (kind, repr), when the name is collections'.
+    let mut ordered_classes: HashSet<String> = HashSet::new();
+    // `class Vocab(Counter)` / `class Groups(defaultdict)`: dict-backed too,
+    // with the base row a Counter or a defaultdict (kind 3 / 2).
+    let mut kinded_classes: HashMap<String, u8> = HashMap::new();
     let scalar_rebindings: HashSet<_> = units.iter().filter(|unit| unit.is_module_body)
         .flat_map(|unit| unit.instructions.iter().filter_map(|i| {
             if !matches!(i.opname.as_str(), "STORE_NAME" | "STORE_GLOBAL") { return None; }
@@ -90,6 +98,32 @@ pub(crate) fn check_builtin_subclassing(
             }
             if simple {
                 let base_count = bases.len();
+                if base_count == 1 && bases[0] == "dict" && !classes.contains_key(&qualify(&unit.module, "dict")) {
+                    dict_classes.insert(name.clone());
+                }
+                let imports_ordered = unit.instructions.iter().any(|i| i.opname == "IMPORT_FROM"
+                    && extract_name(i).as_deref() == Some("OrderedDict"));
+                for (member, kind) in [("Counter", 3u8), ("defaultdict", 2u8)] {
+                    let imported = unit.instructions.iter().any(|i| i.opname == "IMPORT_FROM"
+                        && extract_name(i).as_deref() == Some(member));
+                    if base_count == 1
+                        && (bases[0] == format!("collections.{member}") || (bases[0] == member && imported))
+                        && !classes.contains_key(&qualify(&unit.module, member))
+                    {
+                        dict_classes.insert(name.clone());
+                        kinded_classes.insert(name.clone(), kind);
+                    }
+                }
+                if base_count == 1
+                    && (bases[0] == "collections.OrderedDict" || (bases[0] == "OrderedDict" && imports_ordered))
+                    && !classes.contains_key(&qualify(&unit.module, "OrderedDict"))
+                {
+                    dict_classes.insert(name.clone());
+                    ordered_classes.insert(name.clone());
+                }
+                if base_count == 1 && bases[0] == "list" && !classes.contains_key(&qualify(&unit.module, "list")) {
+                    list_classes.insert(name.clone());
+                }
                 for (index, base) in bases.into_iter().enumerate() {
                     if scalar_aliases.contains(&qualify(&unit.module, &base))
                         && !classes.contains_key(&qualify(&unit.module, &base))
@@ -126,6 +160,57 @@ pub(crate) fn check_builtin_subclassing(
         if inherited.is_empty() { break; }
         string_classes.extend(inherited);
     }
+    // A dict subclass's subclasses are dict-backed too.
+    loop {
+        let inherited: Vec<_> = classes.iter().filter(|(name, info)| {
+            !dict_classes.contains(*name) && info.bases.iter().any(|base| dict_classes.contains(base))
+        }).map(|(name, _)| name.clone()).collect();
+        if inherited.is_empty() { break; }
+        dict_classes.extend(inherited);
+    }
+    for name in &dict_classes {
+        if let Some(info) = classes.get_mut(name) {
+            info.dict_base = true;
+        }
+    }
+    loop {
+        let inherited: Vec<_> = classes.iter().filter(|(name, info)| {
+            !ordered_classes.contains(*name) && info.bases.iter().any(|base| ordered_classes.contains(base))
+        }).map(|(name, _)| name.clone()).collect();
+        if inherited.is_empty() { break; }
+        ordered_classes.extend(inherited);
+    }
+    for name in &ordered_classes {
+        if let Some(info) = classes.get_mut(name) {
+            info.ordered_base = true;
+            info.dict_kind = 1;
+        }
+    }
+    loop {
+        let inherited: Vec<(String, u8)> = classes.iter().filter(|(name, _)| !kinded_classes.contains_key(*name))
+            .filter_map(|(name, info)| info.bases.iter().find_map(|base| kinded_classes.get(base))
+                .map(|kind| (name.clone(), *kind)))
+            .collect();
+        if inherited.is_empty() { break; }
+        kinded_classes.extend(inherited);
+    }
+    for (name, kind) in &kinded_classes {
+        if let Some(info) = classes.get_mut(name) {
+            info.dict_kind = *kind;
+        }
+    }
+    loop {
+        let inherited: Vec<_> = classes.iter().filter(|(name, info)| {
+            !list_classes.contains(*name) && info.bases.iter().any(|base| list_classes.contains(base))
+        }).map(|(name, _)| name.clone()).collect();
+        if inherited.is_empty() { break; }
+        list_classes.extend(inherited);
+    }
+    for name in &list_classes {
+        if let Some(info) = classes.get_mut(name) {
+            info.list_base = true;
+        }
+    }
     for name in string_classes {
         let info = classes.get_mut(&name).unwrap();
         if info.bases.len() != 1 || !info.methods.is_empty() || !info.properties.is_empty()
@@ -149,6 +234,18 @@ pub(crate) fn emit_builtin_type_call<'ctx>(
     args: &[StackValueInfo<'ctx>],
     keywords: Option<&[String]>,
 ) -> Result<Option<RuntimeValue<'ctx>>, String> {
+    if matches!(ty, BuiltinType::List | BuiltinType::Set | BuiltinType::Dict
+        | BuiltinType::DefaultDict | BuiltinType::Counter | BuiltinType::OrderedDict)
+    {
+        return emit_container_type_call(state, unit, instruction, ty, args, keywords);
+    }
+    if !BuiltinType::ALL.contains(&ty) {
+        emit_trap(
+            state,
+            &format!("pyib: calling the '{}' type through a value is not supported", ty.name()),
+        )?;
+        return Ok(None);
+    }
     if args.len() > 1 || keywords.is_some() {
         emit_trap(
             state,
@@ -170,6 +267,7 @@ pub(crate) fn emit_builtin_type_call<'ctx>(
             BuiltinType::Tuple => {
                 return emit_build_sequence_value(state, unit, &[], TAG_TUPLE).map(Some);
             }
+            _ => unreachable!("only the constructible types reach here"),
         };
         return Ok(Some(RuntimeValue::new(
             state.f64_type.const_zero(),
@@ -215,13 +313,104 @@ pub(crate) fn emit_builtin_type_call<'ctx>(
         }
         BuiltinType::Tuple => {
             // Ordinary tuples can be returned unchanged; generators require
-            // emitted stepping code before their result is canonicalized.
+            // emitted stepping code before their result is canonicalized; and
+            // the protocol raises TypeError for what is not iterable.
             let value = emit_dynamic_iterable(state, unit, arg.runtime,
-                "pyib_tuple_from_iterable", Some("pyib_tuple_finish"))?;
+                "pyib_value_tuple_of", Some("pyib_tuple_finish"))?;
             RuntimeValue::new(value, tag_const(state, TAG_TUPLE))
         }
+        _ => unreachable!("only the constructible types reach here"),
     };
     Ok(Some(result))
+}
+
+/// `t(...)` for a container or `collections` type held in a value: a fresh
+/// list, set or dict of the iterable's elements (a generator is drained
+/// first), or the collections constructor. `None` after the trap for a call
+/// shape these do not take.
+fn emit_container_type_call<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    ty: BuiltinType,
+    args: &[StackValueInfo<'ctx>],
+    keywords: Option<&[String]>,
+) -> Result<Option<RuntimeValue<'ctx>>, String> {
+    let call = |state: &mut CompilerState<'ctx>, name: &str, call_args: &[inkwell::values::BasicMetadataValueEnum<'ctx>]|
+        -> Result<FloatValue<'ctx>, String> {
+        Ok(state.builder.build_call(state.rt.get(name), call_args, "container_type_call")
+            .map_err(builder_error)?.try_as_basic_value().basic()
+            .ok_or_else(|| format!("{name} returned void"))?.into_float_value())
+    };
+    let limit = if ty == BuiltinType::DefaultDict { 2 } else { 1 };
+    if args.len() > limit || keywords.is_some_and(|names| !names.is_empty()) {
+        emit_trap(state, &format!(
+            "pyib: calling the '{}' type through a value takes at most {limit} positional argument(s)", ty.name()))?;
+        // The block is closed; the caller stores nothing after a trap.
+        return Ok(None);
+    }
+    // The iterable as a fresh list (a source of `None` stays `None`).
+    let source_at = if ty == BuiltinType::DefaultDict { 1 } else { 0 };
+    let items = |state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>| -> Result<RuntimeValue<'ctx>, String> {
+        match args.get(source_at) {
+            Some(arg) => {
+                let list = emit_dynamic_iterable(state, unit, arg.runtime, "pyib_value_iter_copy", None)?;
+                Ok(RuntimeValue::new(list, tag_const(state, TAG_LIST)))
+            }
+            None => Ok(none_value(state)),
+        }
+    };
+    let value = match ty {
+        BuiltinType::List => match args.first() {
+            Some(_) => items(state, unit)?,
+            None => RuntimeValue::new(call(state, "pyib_list_new", &[])?, tag_const(state, TAG_LIST)),
+        },
+        BuiltinType::Set => {
+            let set = match args.first() {
+                Some(_) => {
+                    let list = items(state, unit)?;
+                    call(state, "pyib_set_from_list", &[list.payload().into()])?
+                }
+                None => call(state, "pyib_set_new", &[])?,
+            };
+            RuntimeValue::new(set, tag_const(state, TAG_SET))
+        }
+        _ => {
+            // A mapping passes as itself (a Counter counts a dict's values);
+            // anything else is iterated into its pairs or elements.
+            let source = match args.get(source_at) {
+                Some(arg) if arg.runtime.tag().get_zero_extended_constant() == Some(TAG_DICT) => arg.runtime,
+                Some(arg) => {
+                    let is_dict = emit_tag_in(state, arg.runtime.tag(), &[TAG_DICT])?;
+                    let runtime = arg.runtime;
+                    emit_branch_value(state, unit, is_dict, |_, _| Ok(runtime), |state, unit| items(state, unit))?
+                }
+                None => none_value(state),
+            };
+            let payload = match ty {
+                BuiltinType::Dict => match args.first() {
+                    Some(_) => emit_attribute_call(state, unit, "pyib_dict_from", &[
+                        source.payload().into(), source.tag().into(),
+                    ])?,
+                    None => call(state, "pyib_dict_new", &[])?,
+                },
+                BuiltinType::Counter => emit_attribute_call(state, unit, "pyib_counter_new", &[
+                    source.payload().into(), source.tag().into(),
+                ])?,
+                BuiltinType::OrderedDict => emit_attribute_call(state, unit, "pyib_ordereddict_new", &[
+                    source.payload().into(), source.tag().into(),
+                ])?,
+                _ => {
+                    let factory = args.first().map(|arg| arg.runtime).unwrap_or_else(|| none_value(state));
+                    emit_attribute_call(state, unit, "pyib_defaultdict_new", &[
+                        factory.payload().into(), factory.tag().into(), source.payload().into(), source.tag().into(),
+                    ])?
+                }
+            };
+            RuntimeValue::new(payload, tag_const(state, TAG_DICT))
+        }
+    };
+    Ok(Some(value))
 }
 
 pub(crate) fn builtin_type_attribute(name: &str) -> Option<u64> {
@@ -262,6 +451,19 @@ pub(crate) fn emit_native_class_name<'ctx>(
     let builtin_bb = state.context.append_basic_block(function, "builtin_class_name");
     let after_bb = state.context.append_basic_block(function, "class_name_ready");
     let id = float_to_i32(state, value.payload(), "class_name_id")?;
+    // An exception class (`type(e).__name__`): its payload is a class code,
+    // named by the exception table's own name list.
+    let exception_bb = state.context.append_basic_block(function, "exception_class_name");
+    let native_bb = state.context.append_basic_block(function, "native_class_name_kind");
+    let is_exception = state.builder.build_int_compare(inkwell::IntPredicate::EQ, value.tag(),
+        tag_const(state, TAG_EXC_CLASS), "class_name_is_exception").map_err(builder_error)?;
+    state.builder.build_conditional_branch(is_exception, exception_bb, native_bb).map_err(builder_error)?;
+    state.builder.position_at_end(exception_bb);
+    let exception_name = state.builder.build_call(state.rt.get("pyib_exc_class_name_value"), &[id.into()],
+        "exception_class_name_value").map_err(builder_error)?.try_as_basic_value().basic()
+        .ok_or("pyib_exc_class_name_value returned void")?.into_float_value();
+    state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+    state.builder.position_at_end(native_bb);
     let user = state.builder.build_int_compare(inkwell::IntPredicate::ULT, id,
         state.i32_type.const_int(state.classes.len() as u64, false), "class_name_is_user")
         .map_err(builder_error)?;
@@ -277,7 +479,8 @@ pub(crate) fn emit_native_class_name<'ctx>(
     state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
     state.builder.position_at_end(after_bb);
     let result = state.builder.build_phi(state.f64_type, "native_class_name").map_err(builder_error)?;
-    result.add_incoming(&[(&name, user_bb), (&builtin.payload(), builtin_bb)]);
+    let builtin_end = builtin_bb;
+    result.add_incoming(&[(&name, user_bb), (&builtin.payload(), builtin_end), (&exception_name, exception_bb)]);
     Ok(RuntimeValue::new(result.as_basic_value().into_float_value(), tag_const(state, TAG_STRING)))
 }
 

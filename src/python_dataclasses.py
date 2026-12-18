@@ -188,7 +188,7 @@ def lower_dataclasses(tree, resolve_module=None, class_specs=None):
                         raise ValueError("unknown or repeated decorator option")
                     seen.add(keyword.arg)
                     options[keyword.arg] = boolean(keyword.value, keyword.arg)
-            for name in ("order", "unsafe_hash", "frozen", "slots", "weakref_slot"):
+            for name in ("order", "unsafe_hash", "slots", "weakref_slot"):
                 if options[name]:
                     raise ValueError(name + " dataclasses")
 
@@ -399,8 +399,23 @@ def lower_dataclasses(tree, resolve_module=None, class_specs=None):
                     ast.If(test=ast.Compare(left=attr("self", "__class__"), ops=[ast.Is()], comparators=[attr("other", "__class__")]),
                            body=[ast.Return(value=ast.Compare(left=values("self"), ops=[ast.Eq()], comparators=[values("other")]))], orelse=[]),
                     ast.Return(value=ast.Constant(value=False))], node))
-            if options["eq"] or "__eq__" in methods:
+            if options["frozen"] and options["eq"]:
+                # A frozen dataclass with eq hashes by its compared fields, the
+                # way `dataclasses` generates `__hash__` for it.
+                names = [n for n, (s, _) in fields.items() if s["compare"]]
+                generated.append(method("__hash__", arguments(["self"]), [ast.Return(value=ast.Call(
+                    func=ast.Name(id="hash", ctx=ast.Load()),
+                    args=[ast.Tuple(elts=[attr("self", n) for n in names], ctx=ast.Load())], keywords=[]))], node))
+            elif options["eq"] or "__eq__" in methods:
                 generated.append(ast.copy_location(ast.Assign(targets=[ast.Name(id="__hash__", ctx=ast.Store())], value=ast.Constant(value=None)), node))
+            if options["frozen"]:
+                # Assignment to a field after `__init__` raises in CPython;
+                # pyib cannot intercept it, so the module is checked below for
+                # any such assignment and refused if one exists.
+                frozen_fields.update(fields)
+                for statement in generated:
+                    if isinstance(statement, ast.FunctionDef) and statement.name == "__init__":
+                        statement._pyib_frozen_init = True
             node.body = [replacements.get(id(s), s) for s in node.body] + generated
             node.decorator_list = []
             node._pyib_dataclass_before = before
@@ -409,7 +424,23 @@ def lower_dataclasses(tree, resolve_module=None, class_specs=None):
                            "factory": factories.get(name), "module": factory_modules.get(name, module)}
                     for name, (settings, default) in fields.items()}
 
+    frozen_fields = set()
     tree = Lower().visit(tree)
+    if frozen_fields:
+        class FrozenStores(ast.NodeVisitor):
+            def visit_FunctionDef(self, node):
+                if not getattr(node, "_pyib_frozen_init", False):
+                    self.generic_visit(node)
+
+            visit_AsyncFunctionDef = visit_FunctionDef
+
+            def visit_Attribute(self, node):
+                if isinstance(node.ctx, (ast.Store, ast.Del)) and node.attr in frozen_fields:
+                    errors.setdefault("<module>", "native dataclass: assigning '" + node.attr +
+                                      "', a field name of a frozen dataclass (not supported)")
+                self.generic_visit(node)
+
+        FrozenStores().visit(tree)
     if class_specs is not None:
         class_specs.publish()
     # Only imports entirely consumed by the static lowering disappear. Other

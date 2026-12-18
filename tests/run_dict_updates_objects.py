@@ -39,7 +39,9 @@ class DictionaryObjectUpdateTests(unittest.TestCase):
                             selected["PYIB_DISABLE_NEW_OPTIMIZATIONS"] = "1"
                         if no_opt:
                             selected["PYIB_NO_OPT"] = "1"
-                        for mode in os.environ.get("PYIB_TEST_MODES", "aot,archive,bitcode").split(","):
+                        # A PYIB_SANITIZE=1 build has no JIT: its runtime is not bitcode.
+                        default_modes = "aot" if os.environ.get("PYIB_SANITIZE") == "1" else "aot,archive,bitcode"
+                        for mode in os.environ.get("PYIB_TEST_MODES", default_modes).split(","):
                             with self.subTest(frontend=frontend, generic=generic, no_opt=no_opt, mode=mode):
                                 settings = dict(selected)
                                 if mode == "aot":

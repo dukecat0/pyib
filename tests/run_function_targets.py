@@ -50,7 +50,23 @@ class FunctionTargetTests(unittest.TestCase):
         found = re.search(r"^define[^\n]*@py_fn___main___" + re.escape(name)
                           + r"\([^\n]*\{\n(.*?)^}", llvm, re.M | re.S)
         self.assertIsNotNone(found, f"missing emitted function {name}")
-        return found.group(1)
+        # A call the compiler cannot settle goes through a shared per-shape
+        # helper (compiler/outline.rs), so what the function dispatches to is
+        # in the helpers it calls as well as in its own body.
+        body = found.group(1)
+        seen = set()
+        pending = re.findall(r"@(pyib_call_shape_\d+)\(", body)
+        while pending:
+            helper = pending.pop()
+            if helper in seen:
+                continue
+            seen.add(helper)
+            shared = re.search(r"^define[^\n]*@" + re.escape(helper) + r"\([^\n]*\{\n(.*?)^}",
+                               llvm, re.M | re.S)
+            self.assertIsNotNone(shared, f"missing call-shape helper {helper}")
+            body += shared.group(1)
+            pending.extend(re.findall(r"@(pyib_call_shape_\d+)\(", shared.group(1)))
+        return body
 
     def test_singleton_target_calls_directly(self):
         source = """def increase(value):
@@ -350,11 +366,12 @@ print('after')
                     self.assertEqual(built.returncode, 0, built.stderr)
                     actual = self.run_command([str(binary)], env)
                     self.assertEqual(actual.returncode, 1)
-                    self.assertIn(b"cannot take 0 argument(s)", actual.stderr)
-                    self.assertNotIn(b"after", actual.stdout)
+                    # CPython's TypeError, raised when the call runs; pyib
+                    # prints its last traceback line and no frames.
+                    self.assertEqual(actual.stderr.splitlines()[-1:], reference.stderr.splitlines()[-1:])
+                    self.assertEqual(actual.stdout, reference.stdout)
                     results.append((actual.returncode, actual.stdout, actual.stderr))
-            # pyib currently traps, rather than raising a catchable TypeError.
-            # Preserve that existing contract instead of suppressing stderr.
+            self.assertEqual(len(results), 2)
             self.assertEqual(results[0], results[1])
 
     def test_semantics_across_native_modes(self):

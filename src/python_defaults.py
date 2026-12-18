@@ -77,7 +77,17 @@ def lower_method_defaults(tree):
             if not participates and not has_decorators:
                 selected = []
             has_preludes = any(getattr(s, "_pyib_definition_prelude", ()) for s in node.body)
-            if not selected and not has_preludes and not has_decorators and not class_decorators:
+            # A class-level container (`SPECIAL_TOKENS = ["bos", "eos"]`) is a
+            # rooted module global shared by class and instance reads; enums,
+            # NamedTuples and TypedDicts keep their own member handling.
+            special_base = any(isinstance(b, (ast.Name, ast.Attribute)) and
+                               (b.id if isinstance(b, ast.Name) else b.attr) in
+                               {"Enum", "IntEnum", "StrEnum", "Flag", "IntFlag", "NamedTuple", "TypedDict"}
+                               for b in node.bases)
+            has_containers = not special_base and any(
+                isinstance(s, (ast.Assign, ast.AnnAssign)) and isinstance(s.value, (ast.List, ast.Dict, ast.Set, ast.Tuple))
+                for s in node.body)
+            if not selected and not has_preludes and not has_decorators and not class_decorators and not has_containers:
                 self.depth += 1
                 previous = self.scope
                 self.scope += (node.name,)

@@ -548,6 +548,38 @@ pub(crate) fn emit_dict_method<'ctx>(
     args: Vec<StackValueInfo<'ctx>>,
 ) -> Result<(), String> {
     let receiver = pop_value(state, unit)?;
+    if name == "$merge" {
+        let source = args[0].runtime;
+        let status = entry_alloca(state, state.i32_type, "merge_status")?;
+        let message = entry_alloca(state, state.f64_type, "merge_message")?;
+        state
+            .builder
+            .build_call(
+                state.rt.get("pyib_dict_merge"),
+                &[receiver.payload().into(), source.payload().into(), source.tag().into(), status.into(), message.into()],
+                "dict_merge",
+            )
+            .map_err(builder_error)?;
+        let code = state.builder.build_load(state.i32_type, status, "merge_status_value")
+            .map_err(builder_error)?.into_int_value();
+        emit_negative_status_raise(state, unit, instruction, code, message, "TypeError")?;
+        return push_value(state, unit, none_value(state));
+    }
+    // `popitem` is a plain dict method too; the rest are Counter's and
+    // OrderedDict's, and `update` adds counts on a Counter.
+    if state.uses_collections || name == "popitem" {
+        if name == "update" && args.len() == 1 {
+            crate::compiler::collections_builtins::emit_counter_aware_update(
+                state, unit, instruction, receiver, args[0],
+            )?;
+            return push_value(state, unit, none_value(state));
+        }
+        if let Some(value) = crate::compiler::collections_builtins::emit_collections_method(
+            state, unit, instruction, name, receiver, &args,
+        )? {
+            return push_value(state, unit, value);
+        }
+    }
     match name {
         "get" => {
             if args.is_empty() || args.len() > 2 {
@@ -844,6 +876,22 @@ pub(crate) fn emit_dict_method<'ctx>(
             }
             let result = emit_dict_items(state, unit, receiver)?;
             push_value(state, unit, result)
+        }
+        // A shallow copy that keeps a defaultdict's, Counter's or
+        // OrderedDict's kind; `clear()` empties in place.
+        "copy" | "clear" => {
+            if !args.is_empty() {
+                return Err(error_at(instruction, format!("dict.{name}() takes no arguments, got {}", args.len())));
+            }
+            if name == "clear" {
+                state.builder.build_call(state.rt.get("pyib_dict_clear"), &[receiver.payload().into()], "")
+                    .map_err(builder_error)?;
+                return push_value(state, unit, none_value(state));
+            }
+            let copy = state.builder.build_call(state.rt.get("pyib_dict_copy"), &[receiver.payload().into()], "dict_copy")
+                .map_err(builder_error)?.try_as_basic_value().basic()
+                .ok_or("pyib_dict_copy returned void")?.into_float_value();
+            push_value(state, unit, RuntimeValue::new(copy, tag_const(state, TAG_DICT)))
         }
         _ => Err(error_at(
             instruction,

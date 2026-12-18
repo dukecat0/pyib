@@ -46,9 +46,12 @@
 //! entered from tagged code that keeps running afterwards, and every widening
 //! here is a new way for the two to disagree:
 //!
-//!   * `+`, `-`, `*` on ints, with the same 2^53 trap the tagged path emits at
-//!     the same offsets -- `//` and `%` are out until the zero-divisor trap's
-//!     interaction with an enclosing handler is worked through
+//!   * `+`, `-`, `*` on ints, checked against the small range (|x| < 2^53).
+//!     A result outside it does not trap or promote here: it sets a flag, and
+//!     the way out *replays* the loop on the tagged path, which promotes to
+//!     BigInt exactly as CPython would (see "Leaving early" below). `//` and
+//!     `%` are out until the zero-divisor raise's interaction with an
+//!     enclosing handler is worked through
 //!   * comparisons, feeding a `Branch` in their own block
 //!   * integer and bool constants
 //!   * loads and stores of locals and globals whose value is an int there
@@ -71,14 +74,41 @@
 //!
 //! So the rule is not about the region at all: a promoted slot must hold an int
 //! **everywhere**. A local qualifies when every load and store of it in this
-//! function is tagged `Int`; a global when the whole program's tag for it is
-//! `Int`, which is the only answer that holds for a name another unit may
-//! write. Then the seed is the value the slot had, a path that skips the store
-//! writes that same value back, and the two paths cannot disagree.
+//! function is tagged `Int` or `Integer`; a global when the whole program's tag
+//! for it is one of those, which is the only answer that holds for a name
+//! another unit may write. Then the seed is the value the slot had, a path that
+//! skips the store writes that same value back, and the two paths cannot
+//! disagree.
+//!
+//! `Integer` may be a BigInt at run time, whose payload is a handle rather than
+//! a number. That is checked where it can be: the header's own block
+//! **dispatches** each entry from outside the loop through a guard that every
+//! seed is a small int (or a slot not written yet), and anything else runs the
+//! tagged loop, which is emitted beside the region in full.
+//!
+//! ## Leaving early: replay
+//!
+//! The tagged loop is also where the region goes when its arithmetic leaves
+//! the small range. Nothing the region does is visible outside it -- no calls,
+//! no allocation, no IO, and its slots are written back only on a normal exit
+//! -- so on overflow the way out branches back to the tagged header with the
+//! values it was entered with, and the loop runs again from its start on the
+//! path that promotes. The header's `entered` phi (filled in by `ir_codegen`)
+//! is false on that edge, so a replay never re-enters the region.
+//!
+//! ## Proving the flag away
+//!
+//! The overflow flag is a recurrence of its own, read on the way out, and it
+//! alone keeps scalar evolution from replacing a loop like `sum`'s by its
+//! closed form. So the pre-header also tries a **run-time bound proof**
+//! (`emit_bound_proof`): when every accumulator only adds or subtracts bounded
+//! values, `max seed + trips * growth` bounds everything the loop can compute.
+//! When that is under 2^52 the pre-header branches to a second copy of the
+//! region with no flag at all, and that copy is the one LLVM deletes.
 
 use super::*;
 use crate::ir;
-use crate::ir::types::CmpOp;
+use crate::ir::types::{BinOp, CmpOp};
 use inkwell::values::PhiValue;
 use std::collections::BTreeMap;
 
@@ -96,9 +126,28 @@ pub(crate) struct IntLoop {
     /// writes back to the tagged slot.
     pub(crate) written_locals: BTreeSet<u32>,
     pub(crate) written_globals: BTreeSet<String>,
+    /// Block parameters that only ever hold `None` -- the lowerer carries one
+    /// around a loop as a placeholder. They have no `i64` form and need none:
+    /// an exit hands on `None`.
+    pub(crate) none_params: BTreeSet<ir::ValueId>,
 }
 
 /// The `i64` allocas one region carries its state in, built in the entry block.
+/// The largest magnitude a small int holds: the tagged path's range, and the
+/// one every value entering or computed in a region has to stay inside.
+const SMALL_MAX: i64 = (1 << 53) - 1;
+
+/// What `emit` leaves for the tagged emission of the same loop: where the
+/// tagged header continues, and the blocks that replay into it.
+pub(crate) struct IntLoopEntry<'ctx> {
+    /// The tagged header's body. The header's own block keeps the phis and
+    /// dispatches; the tagged loop runs on from here.
+    pub(crate) tagged: BasicBlock<'ctx>,
+    /// Blocks that branch back to the header to replay the loop tagged. Their
+    /// edges are not entries from outside, so `entered` reads false on them.
+    pub(crate) replays: Vec<BasicBlock<'ctx>>,
+}
+
 pub(crate) struct IntLoopSlots<'ctx> {
     /// One per block parameter of a block in the region. A parameter that
     /// carries the range iterator has none -- there is no integer to carry.
@@ -143,9 +192,16 @@ pub(crate) fn plan(
         if covered.contains(&header) {
             continue;
         }
-        let Some(region) =
-            eligible(func, tags, &iterators, &sources, index_loops, module, global_tags, header)
-        else {
+        let Some(region) = eligible(
+            func,
+            tags,
+            &iterators,
+            &sources,
+            index_loops,
+            module,
+            global_tags,
+            header,
+        ) else {
             continue;
         };
         covered.extend(region.blocks.iter().copied());
@@ -173,7 +229,11 @@ fn eligible(
     // from`, whose exit edge carries a value the region has no form for, and an
     // `enumerate`/`zip` header is rewritten into an index loop by a pass that
     // owns those blocks already.
-    let ir::Terminator::ForIter { iter, exhausted: None, .. } = &func.blocks[header.0 as usize].term
+    let ir::Terminator::ForIter {
+        iter,
+        exhausted: None,
+        ..
+    } = &func.blocks[header.0 as usize].term
     else {
         return None;
     };
@@ -209,9 +269,15 @@ fn eligible(
         }
     }
 
-
+    // `Integer` is an int that may have been promoted to a BigInt. The region
+    // takes it anyway: the guard at its entry checks that every value it seeds
+    // from is a small int at run time, and an operation that would leave the
+    // small range replays the loop on the tagged path, which promotes.
     let is_int_or_bool = |value: ir::ValueId| {
-        matches!(tags.tag(value), ir::tags::Tag::Int | ir::tags::Tag::Bool)
+        matches!(
+            tags.tag(value),
+            ir::tags::Tag::Int | ir::tags::Tag::Bool | ir::tags::Tag::Integer
+        )
     };
 
     let mut region = IntLoop {
@@ -221,6 +287,7 @@ fn eligible(
         globals: BTreeSet::new(),
         written_locals: BTreeSet::new(),
         written_globals: BTreeSet::new(),
+        none_params: BTreeSet::new(),
     };
 
     // Values the region defines itself. A use of anything else -- a value from
@@ -247,6 +314,10 @@ fn eligible(
             return None;
         }
         for param in &block.params {
+            if tags.tag(*param) == ir::tags::Tag::None {
+                region.none_params.insert(*param);
+                continue;
+            }
             if !iterators.contains(param) && !is_int_or_bool(*param) {
                 return None;
             }
@@ -254,7 +325,12 @@ fn eligible(
         for inst in &block.insts {
             let ok = match inst {
                 ir::Inst::Const { dst, value } => {
-                    matches!(value, ir::Const::Int(_) | ir::Const::Bool(_)) && is_int_or_bool(*dst)
+                    let small = match value {
+                        ir::Const::Int(number) => number.unsigned_abs() <= SMALL_MAX as u64,
+                        ir::Const::Bool(_) => true,
+                        _ => false,
+                    };
+                    small && is_int_or_bool(*dst)
                 }
                 ir::Inst::LoadLocal { dst, local } => {
                     region.locals.insert(local.0);
@@ -274,18 +350,31 @@ fn eligible(
                     region.written_globals.insert(name.clone());
                     is_int_or_bool(*val)
                 }
-                // This region has neither tags nor heap roots. Without a
-                // complete bound proof, promotion must stay in tagged code,
-                // including // and % on legacy wide inline integers. Neither
-                // a machine trap nor replay of the region is a valid fallback.
-                ir::Inst::Bin { .. } => false,
+                // `+`, `-` and `*`, checked against the small range. Promotion
+                // stays in tagged code: an out-of-range result sets the
+                // overflow flag, and the way out replays the whole loop on the
+                // tagged path from the state it was entered with (`leave`).
+                // `//` and `%` stay out -- a zero divisor raises, which the
+                // region has no exception state for.
+                ir::Inst::Bin {
+                    dst, op, lhs, rhs, ..
+                } => {
+                    matches!(op.base(), BinOp::Add | BinOp::Sub | BinOp::Mul)
+                        && is_int_or_bool(*lhs)
+                        && is_int_or_bool(*rhs)
+                        && matches!(tags.tag(*dst), ir::tags::Tag::Int | ir::tags::Tag::Integer)
+                }
                 ir::Inst::Cmp { lhs, rhs, .. } => is_int_or_bool(*lhs) && is_int_or_bool(*rhs),
                 _ => false,
             };
             if !ok {
                 return None;
             }
-            if !inst.used_values().iter().all(|value| defined.contains(value)) {
+            if !inst
+                .used_values()
+                .iter()
+                .all(|value| defined.contains(value))
+            {
                 return None;
             }
         }
@@ -299,7 +388,12 @@ fn eligible(
                     return None;
                 }
             }
-            ir::Terminator::Branch { cond, then_args, else_args, .. } => {
+            ir::Terminator::Branch {
+                cond,
+                then_args,
+                else_args,
+                ..
+            } => {
                 // The condition is an `i1` produced here, never carried: a
                 // comparison in this same block, exactly as `int_specialize`
                 // requires.
@@ -308,7 +402,10 @@ fn eligible(
                     .iter()
                     .any(|inst| matches!(inst, ir::Inst::Cmp { dst, .. } if dst == cond));
                 if !from_cmp
-                    || !then_args.iter().chain(else_args).all(|value| defined.contains(value))
+                    || !then_args
+                        .iter()
+                        .chain(else_args)
+                        .all(|value| defined.contains(value))
                 {
                     return None;
                 }
@@ -328,7 +425,10 @@ fn eligible(
         }
     }
     for global in &region.globals {
-        if global_tags.get(&(module.to_owned(), global.clone())) != Some(&ir::tags::Tag::Int) {
+        if !matches!(
+            global_tags.get(&(module.to_owned(), global.clone())),
+            Some(ir::tags::Tag::Int | ir::tags::Tag::Integer)
+        ) {
             return None;
         }
     }
@@ -348,40 +448,64 @@ fn eligible(
 /// function rather than of the region: the seed comes from before the loop and
 /// the write-back lands after it, so a store anywhere else that puts something
 /// else in the slot is what would make the round trip lossy.
+///
+/// A local some read checks for being unassigned (`CheckBound` on
+/// `$local:name`) is never one: the write-back after a loop whose body did not
+/// run would store an int over the TAG_UNSET that check is looking for.
 fn local_is_int(func: &ir::Func, tags: &ir::tags::TagInfo, local: u32) -> bool {
-    func.blocks
-        .iter()
-        .flat_map(|block| block.insts.iter())
-        .all(|inst| match inst {
-            ir::Inst::LoadLocal { dst, local: id } if id.0 == local => {
-                tags.tag(*dst) == ir::tags::Tag::Int
-            }
-            ir::Inst::StoreLocal { val, local: id } if id.0 == local => {
-                tags.tag(*val) == ir::tags::Tag::Int
-            }
-            // Every other instruction says nothing about this slot: a local is
-            // reached only through these two.
-            _ => true,
-        })
+    let name = func.locals.get(local as usize).map(String::as_str);
+    let checked = func.blocks.iter().flat_map(|block| &block.insts).any(|inst| matches!(inst,
+        ir::Inst::CheckBound { name: checked, .. }
+            if checked.strip_prefix(ir::lower::UNBOUND_LOCAL_PREFIX).is_some_and(|checked| Some(checked) == name)));
+    !checked
+        && func
+            .blocks
+            .iter()
+            .flat_map(|block| block.insts.iter())
+            .all(|inst| match inst {
+                ir::Inst::LoadLocal { dst, local: id } if id.0 == local => {
+                    matches!(tags.tag(*dst), ir::tags::Tag::Int | ir::tags::Tag::Integer)
+                }
+                ir::Inst::StoreLocal { val, local: id } if id.0 == local => {
+                    matches!(tags.tag(*val), ir::tags::Tag::Int | ir::tags::Tag::Integer)
+                }
+                // Every other instruction says nothing about this slot: a local is
+                // reached only through these two.
+                _ => true,
+            })
 }
 
 /// The header and every block a back edge to it can run through.
-///
-/// `ir_codegen`'s `loop_body_blocks` under another name, kept here so the two
-/// readers of the same rule do not have to share a private helper: a back edge
-/// is an edge to a block that does not come after its source, and the body is
-/// every block between the two.
 fn loop_region(func: &ir::Func, header: ir::BlockId) -> BTreeSet<ir::BlockId> {
-    let mut body = BTreeSet::new();
-    body.insert(header);
-    for (index, block) in func.blocks.iter().enumerate() {
-        let source = index as u32;
-        if source < header.0 {
-            continue;
+    // The natural loop: what the header reaches without passing through
+    // itself, and what reaches the header again. An index range was close, and
+    // took in the unreachable `trap` block a `break` leaves behind, which no
+    // region can carry -- so a loop with a `break` was never one.
+    let mut reached = BTreeSet::from([header]);
+    let mut work = vec![header];
+    while let Some(id) = work.pop() {
+        for (target, _) in func.blocks[id.0 as usize].term.edges() {
+            if target != header && reached.insert(target) {
+                work.push(target);
+            }
         }
-        if block.term.edges().iter().any(|(target, _)| *target == header) {
-            for id in header.0..=source {
-                body.insert(ir::BlockId(id));
+    }
+    let mut body = BTreeSet::from([header]);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for id in &reached {
+            if body.contains(id) {
+                continue;
+            }
+            let returns = func.blocks[id.0 as usize]
+                .term
+                .edges()
+                .iter()
+                .any(|(target, _)| body.contains(target));
+            if returns {
+                body.insert(*id);
+                changed = true;
             }
         }
     }
@@ -461,8 +585,8 @@ fn iterator_sources(func: &ir::Func) -> HashMap<ir::ValueId, ir::ValueId> {
 /// loop and delete it, and it declines to when the trip count is symbolic --
 /// the closed form is `n*(2a + (n-1)d)/2`, which `indvars` judges too expensive
 /// to expand against unknowns. With the constants in hand it folds to one
-/// `add`, and 50M iterations become none. That is the whole of `sum` after the
-/// trap stopped being a side exit.
+/// `add`, and 50M iterations become none -- in the proved copy of the region,
+/// the one without the overflow flag.
 ///
 /// `origins` is what makes it reach: `nums = range(50000000)` then `for k in
 /// nums` puts a global between the `MakeRange` and the `GetIter`, and resolving
@@ -480,9 +604,12 @@ fn constant_bounds(
         .iter()
         .flat_map(|block| block.insts.iter())
         .find_map(|inst| match inst {
-            ir::Inst::MakeRange { dst, start, end, step } if *dst == built => {
-                Some((*start, *end, *step))
-            }
+            ir::Inst::MakeRange {
+                dst,
+                start,
+                end,
+                step,
+            } if *dst == built => Some((*start, *end, *step)),
             _ => None,
         })?;
     let integer = |value: ir::ValueId| {
@@ -491,9 +618,10 @@ fn constant_bounds(
             .iter()
             .flat_map(|block| block.insts.iter())
             .find_map(|inst| match inst {
-                ir::Inst::Const { dst, value: ir::Const::Int(number) } if *dst == defined => {
-                    Some(*number)
-                }
+                ir::Inst::Const {
+                    dst,
+                    value: ir::Const::Int(number),
+                } if *dst == defined => Some(*number),
                 _ => None,
             })
     };
@@ -512,7 +640,7 @@ pub(crate) fn build_slots<'ctx>(
     let mut params = HashMap::new();
     for id in &region.blocks {
         for param in &func.blocks[id.0 as usize].params {
-            if iterators.contains(param) {
+            if iterators.contains(param) || region.none_params.contains(param) {
                 continue;
             }
             params.insert(
@@ -571,16 +699,202 @@ pub(crate) fn emit<'ctx>(
     origins: &ir::origin::Origins,
     iters: &HashMap<ir::ValueId, IteratorSlots<'ctx>>,
     function: FunctionValue<'ctx>,
-) -> Result<(), String> {
+    entered: PhiValue<'ctx>,
+) -> Result<IntLoopEntry<'ctx>, String> {
     let i64_type = state.context.i64_type();
     let name = &func.name;
-    let header_bb = state.context.append_basic_block(function, "i64_loop_header");
+    let header_bb = state
+        .context
+        .append_basic_block(function, "i64_loop_header");
+    let guard_bb = state.context.append_basic_block(function, "i64_loop_guard");
+    let pre_bb = state
+        .context
+        .append_basic_block(function, "i64_loop_preheader");
+    let tagged_bb = state
+        .context
+        .append_basic_block(function, "i64_loop_tagged");
+    // The region's own copy of every block but the header, which is
+    // `header_bb`. The tagged blocks stay what they are: the tagged loop is
+    // emitted beside this one, and runs whenever this one cannot.
+    let fast_blocks: HashMap<ir::BlockId, BasicBlock<'ctx>> = region
+        .blocks
+        .iter()
+        .filter(|id| **id != region.header)
+        .map(|id| {
+            (
+                *id,
+                state
+                    .context
+                    .append_basic_block(function, &format!("i64_loop_bb{}", id.0)),
+            )
+        })
+        .collect();
+    let mut replays: Vec<BasicBlock<'ctx>> = Vec::new();
+
+    // The dispatch, in the header's own block after its phis. Only an entry
+    // from outside the loop may take the region: a back edge of the tagged
+    // loop is mid-iteration, and a replay has just come from the region.
+    state
+        .builder
+        .position_at_end(llvm_blocks[region.header.0 as usize]);
+    state
+        .builder
+        .build_conditional_branch(
+            entered.as_basic_value().into_int_value(),
+            guard_bb,
+            tagged_bb,
+        )
+        .map_err(builder_error)?;
+
+    // The guard: every value the region seeds from must be a small int now.
+    // `Integer` admits a BigInt, whose payload is a handle rather than a
+    // number, and a local or global the region only writes may still hold its
+    // zeroed start. Anything else runs the tagged loop.
+    state.builder.position_at_end(guard_bb);
+    let small = |state: &CompilerState<'ctx>,
+                 payload: FloatValue<'ctx>,
+                 tag: IntValue<'ctx>,
+                 zero_ok: bool|
+     -> Result<IntValue<'ctx>, String> {
+        let is = |want: u64| {
+            state
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::EQ,
+                    tag,
+                    tag_const(state, want),
+                    "i64_loop_guard_tag",
+                )
+                .map_err(builder_error)
+        };
+        let integral = state
+            .builder
+            .build_or(is(TAG_INT)?, is(TAG_BOOL)?, "i64_loop_guard_int")
+            .map_err(builder_error)?;
+        let magnitude = state
+            .builder
+            .build_float_compare(
+                inkwell::FloatPredicate::OLE,
+                payload,
+                state.f64_type.const_float(SMALL_MAX as f64),
+                "i64_loop_guard_high",
+            )
+            .map_err(builder_error)?;
+        let floor = state
+            .builder
+            .build_float_compare(
+                inkwell::FloatPredicate::OGE,
+                payload,
+                state.f64_type.const_float(-(SMALL_MAX as f64)),
+                "i64_loop_guard_low",
+            )
+            .map_err(builder_error)?;
+        let bounded = state
+            .builder
+            .build_and(magnitude, floor, "i64_loop_guard_bounded")
+            .map_err(builder_error)?;
+        let mut ok = state
+            .builder
+            .build_and(integral, bounded, "i64_loop_guard_small")
+            .map_err(builder_error)?;
+        if zero_ok {
+            // A slot no store has reached yet: tag 0 and payload 0.0.
+            let unwritten = state
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::EQ,
+                    tag,
+                    state.i32_type.const_zero(),
+                    "i64_loop_guard_unwritten",
+                )
+                .map_err(builder_error)?;
+            let zero = state
+                .builder
+                .build_float_compare(
+                    inkwell::FloatPredicate::OEQ,
+                    payload,
+                    state.f64_type.const_zero(),
+                    "i64_loop_guard_zero",
+                )
+                .map_err(builder_error)?;
+            let fresh = state
+                .builder
+                .build_and(unwritten, zero, "i64_loop_guard_fresh")
+                .map_err(builder_error)?;
+            ok = state
+                .builder
+                .build_or(ok, fresh, "i64_loop_guard_ok")
+                .map_err(builder_error)?;
+        }
+        Ok(ok)
+    };
+    let mut admitted = state.context.bool_type().const_int(1, false);
+    for (index, param) in func.blocks[region.header.0 as usize]
+        .params
+        .iter()
+        .enumerate()
+    {
+        if !slots.params.contains_key(param) {
+            continue;
+        }
+        let (value_phi, tag_phi) = phis[region.header.0 as usize][index];
+        let ok = small(
+            state,
+            value_phi.as_basic_value().into_float_value(),
+            tag_phi.as_basic_value().into_int_value(),
+            false,
+        )?;
+        admitted = state
+            .builder
+            .build_and(admitted, ok, "i64_loop_guard_all")
+            .map_err(builder_error)?;
+    }
+    for local in &region.locals {
+        let slot = &locals[*local as usize];
+        let payload = state
+            .builder
+            .build_load(state.f64_type, slot.value, "i64_loop_guard_value")
+            .map_err(builder_error)?
+            .into_float_value();
+        let tag = state
+            .builder
+            .build_load(state.i32_type, slot.tag, "i64_loop_guard_tag")
+            .map_err(builder_error)?
+            .into_int_value();
+        let ok = small(state, payload, tag, true)?;
+        admitted = state
+            .builder
+            .build_and(admitted, ok, "i64_loop_guard_all")
+            .map_err(builder_error)?;
+    }
+    for global in &region.globals {
+        let (value_ptr, tag_ptr) = global_slot(state, scratch, global)?;
+        let payload = state
+            .builder
+            .build_load(state.f64_type, value_ptr, "i64_loop_guard_value")
+            .map_err(builder_error)?
+            .into_float_value();
+        let tag = state
+            .builder
+            .build_load(state.i32_type, tag_ptr, "i64_loop_guard_tag")
+            .map_err(builder_error)?
+            .into_int_value();
+        let ok = small(state, payload, tag, true)?;
+        admitted = state
+            .builder
+            .build_and(admitted, ok, "i64_loop_guard_all")
+            .map_err(builder_error)?;
+    }
+    state
+        .builder
+        .build_conditional_branch(admitted, pre_bb, tagged_bb)
+        .map_err(builder_error)?;
 
     // The pre-header. Everything read here was put in place by the tagged path
     // -- the phis by `wire_edge`, the iterator's three slots by the `GetIter`
     // that minted it -- so a range that arrived through a global reads back the
     // same as one built in the block above.
-    state.builder.position_at_end(llvm_blocks[region.header.0 as usize]);
+    state.builder.position_at_end(pre_bb);
     let ir::Terminator::ForIter { iter, .. } = &func.blocks[region.header.0 as usize].term else {
         return Err(format!("{name}: an i64 loop header does not drive a `for`"));
     };
@@ -596,8 +910,13 @@ pub(crate) fn emit<'ctx>(
                     .builder
                     .build_float_to_signed_int(payload, i64_type, "i64_loop_arg")
                     .map_err(builder_error)?;
-                state.builder.build_store(shadow, raw).map_err(builder_error)?;
+                state
+                    .builder
+                    .build_store(shadow, raw)
+                    .map_err(builder_error)?;
             }
+            // A `None` placeholder: an exit hands on `None` itself.
+            None if region.none_params.contains(param) => {}
             // The parameter that carries the iterator. It has no integer form,
             // and the tagged value is what an exit edge hands on.
             None => {
@@ -736,12 +1055,28 @@ pub(crate) fn emit<'ctx>(
     // Every slot is seeded from the value the tagged path left in it, including
     // one the region only writes: a body that never runs, or a branch that
     // skips the store, leaves through the same exit and writes this back.
+    let mut seeds: Vec<FloatValue<'ctx>> = header_params
+        .iter()
+        .enumerate()
+        .filter(|(_, param)| slots.params.contains_key(param))
+        .map(|(index, _)| {
+            phis[region.header.0 as usize][index]
+                .0
+                .as_basic_value()
+                .into_float_value()
+        })
+        .collect();
     for local in &region.locals {
         let loaded = state
             .builder
-            .build_load(state.f64_type, locals[*local as usize].value, "i64_loop_seed")
+            .build_load(
+                state.f64_type,
+                locals[*local as usize].value,
+                "i64_loop_seed",
+            )
             .map_err(builder_error)?
             .into_float_value();
+        seeds.push(loaded);
         let seeded = state
             .builder
             .build_float_to_signed_int(loaded, i64_type, "i64_loop_seed_int")
@@ -758,6 +1093,7 @@ pub(crate) fn emit<'ctx>(
             .build_load(state.f64_type, value_ptr, "i64_loop_seed")
             .map_err(builder_error)?
             .into_float_value();
+        seeds.push(loaded);
         let seeded = state
             .builder
             .build_float_to_signed_int(loaded, i64_type, "i64_loop_seed_int")
@@ -767,273 +1103,618 @@ pub(crate) fn emit<'ctx>(
             .build_store(slots.globals[global], seeded)
             .map_err(builder_error)?;
     }
-    state
-        .builder
-        .build_unconditional_branch(header_bb)
-        .map_err(builder_error)?;
-
-    // The header's IR block is the pre-header now, so every branch the region
-    // makes reads its targets through this rather than out of `llvm_blocks`.
-    let target_block = |id: ir::BlockId| match id == region.header {
-        true => header_bb,
-        false => llvm_blocks[id.0 as usize],
-    };
-
-    for id in &region.blocks {
-        let block = &func.blocks[id.0 as usize];
-        state.builder.position_at_end(target_block(*id));
-        // A value never escapes its block here either: whatever a successor
-        // needs it takes out of the parameter alloca the edge wrote.
-        let mut values: HashMap<ir::ValueId, IntValue<'ctx>> = HashMap::new();
-        let mut conditions: HashMap<ir::ValueId, IntValue<'ctx>> = HashMap::new();
-        for param in &block.params {
-            if let Some(shadow) = slots.params.get(param) {
-                let loaded = state
-                    .builder
-                    .build_load(i64_type, *shadow, "i64_loop_param")
-                    .map_err(builder_error)?
-                    .into_int_value();
-                values.insert(*param, loaded);
-            }
-        }
-
-        for inst in &block.insts {
-            match inst {
-                ir::Inst::Const { dst, value } => {
-                    let constant = match value {
-                        ir::Const::Int(number) => i64_type.const_int(*number as u64, true),
-                        ir::Const::Bool(flag) => i64_type.const_int(*flag as u64, false),
-                        _ => return Err(format!("{name}: non-int constant in an i64 loop")),
-                    };
-                    values.insert(*dst, constant);
-                }
-                ir::Inst::LoadLocal { dst, local } => {
-                    let loaded = state
-                        .builder
-                        .build_load(i64_type, slots.locals[&local.0], "i64_loop_load")
-                        .map_err(builder_error)?
-                        .into_int_value();
-                    values.insert(*dst, loaded);
-                }
-                ir::Inst::StoreLocal { local, val } => {
-                    let value = lookup_loop_int(&values, *val, name)?;
-                    state
-                        .builder
-                        .build_store(slots.locals[&local.0], value)
-                        .map_err(builder_error)?;
-                }
-                ir::Inst::LoadGlobal { dst, name: global } => {
-                    let loaded = state
-                        .builder
-                        .build_load(i64_type, slots.globals[global], "i64_loop_load")
-                        .map_err(builder_error)?
-                        .into_int_value();
-                    values.insert(*dst, loaded);
-                }
-                ir::Inst::StoreGlobal { name: global, val } => {
-                    let value = lookup_loop_int(&values, *val, name)?;
-                    state
-                        .builder
-                        .build_store(slots.globals[global], value)
-                        .map_err(builder_error)?;
-                }
-                ir::Inst::Bin { dst, op, lhs, rhs, .. } => {
-                    let left = lookup_loop_int(&values, *lhs, name)?;
-                    let right = lookup_loop_int(&values, *rhs, name)?;
-                    let (out, overflow) = emit_i64_arithmetic(state, op.base(), left, right)?;
-                    // The same boundary as the tagged path:
-                    // pyib traps where a double stops representing every integer
-                    // exactly, and an i64 loop is an optimisation, not a wider
-                    // integer. *Where* it traps is what differs -- see
-                    // `accumulate_overflow`.
-                    accumulate_overflow(state, slots, out, overflow)?;
-                    values.insert(*dst, out);
-                }
-                ir::Inst::Cmp { dst, op, lhs, rhs } => {
-                    let left = lookup_loop_int(&values, *lhs, name)?;
-                    let right = lookup_loop_int(&values, *rhs, name)?;
-                    let predicate = match op {
-                        CmpOp::Eq => inkwell::IntPredicate::EQ,
-                        CmpOp::Ne => inkwell::IntPredicate::NE,
-                        CmpOp::Lt => inkwell::IntPredicate::SLT,
-                        CmpOp::Le => inkwell::IntPredicate::SLE,
-                        CmpOp::Gt => inkwell::IntPredicate::SGT,
-                        CmpOp::Ge => inkwell::IntPredicate::SGE,
-                        other => {
-                            return Err(format!("{name}: {other:?} is not in the i64 loop subset"))
-                        }
-                    };
-                    let out = state
-                        .builder
-                        .build_int_compare(predicate, left, right, "i64_loop_cmp")
-                        .map_err(builder_error)?;
-                    conditions.insert(*dst, out);
-                    let widened = state
-                        .builder
-                        .build_int_z_extend(out, i64_type, "i64_loop_bool")
-                        .map_err(builder_error)?;
-                    values.insert(*dst, widened);
-                }
-                other => return Err(format!("{name}: {other:?} is not in the i64 loop subset")),
-            }
-        }
-
-        match &block.term {
-            ir::Terminator::Jump { target, args } => {
-                match region.blocks.contains(target) {
-                    true => store_edge(state, func, slots, *target, args, &values, name)?,
-                    false => leave(
-                        state, scratch, tags, region, slots, phis, locals, iterators, function,
-                        *target, args, &values, name,
-                    )?,
-                }
-                state
-                    .builder
-                    .build_unconditional_branch(target_block(*target))
-                    .map_err(builder_error)?;
-            }
-            ir::Terminator::Branch {
-                cond,
-                then_block,
-                then_args,
-                else_block,
-                else_args,
-            } => {
-                let condition = conditions
-                    .get(cond)
-                    .copied()
-                    .ok_or_else(|| format!("{name}: an i64 loop branch is not on a comparison"))?;
-                // Where the branch itself goes. Not `target_block(*id)`: the
-                // 2^53 trap splits the block it checks in, so by here the
-                // builder may be several blocks past the one this IR block
-                // started as, and putting the branch back at the start would
-                // leave the split's continuation without a terminator.
-                let branching = state
-                    .builder
-                    .get_insert_block()
-                    .ok_or_else(|| format!("{name}: no block to branch from in an i64 loop"))?;
-                // Each side leaves from a block of its own, so the write-back an
-                // exit needs does not run on the edge that stays in the loop.
-                // An empty one for the edge that stays is folded before any
-                // other pass looks.
-                let then_bb = edge_block(
-                    state, scratch, func, tags, region, slots, phis, locals, iterators, function,
-                    *then_block, then_args, &values, &target_block, name, "i64_loop_then",
-                )?;
-                let else_bb = edge_block(
-                    state, scratch, func, tags, region, slots, phis, locals, iterators, function,
-                    *else_block, else_args, &values, &target_block, name, "i64_loop_else",
-                )?;
-                state.builder.position_at_end(branching);
-                state
-                    .builder
-                    .build_conditional_branch(condition, then_bb, else_bb)
-                    .map_err(builder_error)?;
-            }
-            ir::Terminator::ForIter {
-                element,
-                body,
-                body_args,
-                exit,
-                exit_args,
-                ..
-            } => {
-                let current = state
-                    .builder
-                    .build_load(i64_type, slots.current, "i64_loop_current")
-                    .map_err(builder_error)?
-                    .into_int_value();
-                let step = state
-                    .builder
-                    .build_load(i64_type, slots.step, "i64_loop_step")
-                    .map_err(builder_error)?
-                    .into_int_value();
-                let limit = state
-                    .builder
-                    .build_load(i64_type, slots.limit, "i64_loop_limit")
-                    .map_err(builder_error)?
-                    .into_int_value();
-                let next = state
-                    .builder
-                    .build_int_add(current, step, "i64_loop_next")
-                    .map_err(builder_error)?;
-                // The pre-header already counted the trips and turned them into
-                // the value the counter stops on, so the direction of travel is
-                // not a question here.
-                let has_next = state
-                    .builder
-                    .build_int_compare(
-                        inkwell::IntPredicate::NE,
-                        current,
-                        limit,
-                        "i64_loop_has_next",
+    // A second copy of the loop for entries the bound proof covers, without
+    // the overflow flag. The flag is a recurrence of its own, and its being
+    // read on the way out is the one thing keeping LLVM from replacing a loop
+    // like `sum`'s by its closed form -- an invariant select on it is not
+    // unswitched, so the choice is made here, once, by a branch.
+    let mut versions = vec![(header_bb, fast_blocks, false)];
+    match emit_bound_proof(state, func, region, start, limit, trips, &seeds)? {
+        Some(proved) => {
+            let proved_header = state
+                .context
+                .append_basic_block(function, "i64_loop_proved_header");
+            let proved_blocks: HashMap<ir::BlockId, BasicBlock<'ctx>> = region
+                .blocks
+                .iter()
+                .filter(|id| **id != region.header)
+                .map(|id| {
+                    (
+                        *id,
+                        state
+                            .context
+                            .append_basic_block(function, &format!("i64_loop_proved_bb{}", id.0)),
                     )
-                    .map_err(builder_error)?;
-
-                let yield_bb = state.context.append_basic_block(function, "i64_loop_yield");
-                let exit_bb = state.context.append_basic_block(function, "i64_loop_leave");
-                state
-                    .builder
-                    .build_conditional_branch(has_next, yield_bb, exit_bb)
-                    .map_err(builder_error)?;
-
-                state.builder.position_at_end(yield_bb);
-                state
-                    .builder
-                    .build_store(slots.current, next)
-                    .map_err(builder_error)?;
-                // The element is the body's last parameter, produced by the step
-                // rather than carried by an edge: a range yields the counter it
-                // had before the increment.
-                let mut body_values = values.clone();
-                body_values.insert(*element, current);
-                let mut with_element = body_args.clone();
-                with_element.push(*element);
-                store_edge(state, func, slots, *body, &with_element, &body_values, name)?;
-                state
-                    .builder
-                    .build_unconditional_branch(target_block(*body))
-                    .map_err(builder_error)?;
-
-                state.builder.position_at_end(exit_bb);
-                leave(
-                    state, scratch, tags, region, slots, phis, locals, iterators, function, *exit,
-                    exit_args, &values, name,
-                )?;
-                state
-                    .builder
-                    .build_unconditional_branch(target_block(*exit))
-                    .map_err(builder_error)?;
-            }
-            other => return Err(format!("{name}: {other:?} does not end an i64 loop block")),
+                })
+                .collect();
+            state
+                .builder
+                .build_conditional_branch(proved, proved_header, header_bb)
+                .map_err(builder_error)?;
+            versions.push((proved_header, proved_blocks, true));
+        }
+        None => {
+            state
+                .builder
+                .build_unconditional_branch(header_bb)
+                .map_err(builder_error)?;
         }
     }
-    Ok(())
+
+    // Every branch the region makes reads its targets through this: its own
+    // blocks inside, the tagged blocks outside.
+    for (version_header, version_blocks, proved) in &versions {
+        let target_block = |id: ir::BlockId| match id == region.header {
+            true => *version_header,
+            false => version_blocks
+                .get(&id)
+                .copied()
+                .unwrap_or(llvm_blocks[id.0 as usize]),
+        };
+
+        for id in &region.blocks {
+            let block = &func.blocks[id.0 as usize];
+            state.builder.position_at_end(target_block(*id));
+            // A value never escapes its block here either: whatever a successor
+            // needs it takes out of the parameter alloca the edge wrote.
+            let mut values: HashMap<ir::ValueId, IntValue<'ctx>> = HashMap::new();
+            let mut conditions: HashMap<ir::ValueId, IntValue<'ctx>> = HashMap::new();
+            for param in &block.params {
+                if let Some(shadow) = slots.params.get(param) {
+                    let loaded = state
+                        .builder
+                        .build_load(i64_type, *shadow, "i64_loop_param")
+                        .map_err(builder_error)?
+                        .into_int_value();
+                    values.insert(*param, loaded);
+                }
+            }
+
+            for inst in &block.insts {
+                match inst {
+                    ir::Inst::Const { dst, value } => {
+                        let constant = match value {
+                            ir::Const::Int(number) => i64_type.const_int(*number as u64, true),
+                            ir::Const::Bool(flag) => i64_type.const_int(*flag as u64, false),
+                            _ => return Err(format!("{name}: non-int constant in an i64 loop")),
+                        };
+                        values.insert(*dst, constant);
+                    }
+                    ir::Inst::LoadLocal { dst, local } => {
+                        let loaded = state
+                            .builder
+                            .build_load(i64_type, slots.locals[&local.0], "i64_loop_load")
+                            .map_err(builder_error)?
+                            .into_int_value();
+                        values.insert(*dst, loaded);
+                    }
+                    ir::Inst::StoreLocal { local, val } => {
+                        let value = lookup_loop_int(&values, *val, name)?;
+                        state
+                            .builder
+                            .build_store(slots.locals[&local.0], value)
+                            .map_err(builder_error)?;
+                    }
+                    ir::Inst::LoadGlobal { dst, name: global } => {
+                        let loaded = state
+                            .builder
+                            .build_load(i64_type, slots.globals[global], "i64_loop_load")
+                            .map_err(builder_error)?
+                            .into_int_value();
+                        values.insert(*dst, loaded);
+                    }
+                    ir::Inst::StoreGlobal { name: global, val } => {
+                        let value = lookup_loop_int(&values, *val, name)?;
+                        state
+                            .builder
+                            .build_store(slots.globals[global], value)
+                            .map_err(builder_error)?;
+                    }
+                    ir::Inst::Bin {
+                        dst, op, lhs, rhs, ..
+                    } => {
+                        let left = lookup_loop_int(&values, *lhs, name)?;
+                        let right = lookup_loop_int(&values, *rhs, name)?;
+                        let (out, overflow) = emit_i64_arithmetic(state, op.base(), left, right)?;
+                        // The same boundary as the tagged path: a double
+                        // stops representing every integer exactly past 2^53,
+                        // and the region has no BigInt. Past it the loop is
+                        // replayed on the tagged path -- see
+                        // `accumulate_overflow`. The proved copy needs no check.
+                        if !*proved {
+                            accumulate_overflow(state, slots, out, overflow)?;
+                        }
+                        values.insert(*dst, out);
+                    }
+                    ir::Inst::Cmp { dst, op, lhs, rhs } => {
+                        let left = lookup_loop_int(&values, *lhs, name)?;
+                        let right = lookup_loop_int(&values, *rhs, name)?;
+                        let predicate = match op {
+                            CmpOp::Eq => inkwell::IntPredicate::EQ,
+                            CmpOp::Ne => inkwell::IntPredicate::NE,
+                            CmpOp::Lt => inkwell::IntPredicate::SLT,
+                            CmpOp::Le => inkwell::IntPredicate::SLE,
+                            CmpOp::Gt => inkwell::IntPredicate::SGT,
+                            CmpOp::Ge => inkwell::IntPredicate::SGE,
+                            other => {
+                                return Err(format!(
+                                    "{name}: {other:?} is not in the i64 loop subset"
+                                ))
+                            }
+                        };
+                        let out = state
+                            .builder
+                            .build_int_compare(predicate, left, right, "i64_loop_cmp")
+                            .map_err(builder_error)?;
+                        conditions.insert(*dst, out);
+                        let widened = state
+                            .builder
+                            .build_int_z_extend(out, i64_type, "i64_loop_bool")
+                            .map_err(builder_error)?;
+                        values.insert(*dst, widened);
+                    }
+                    other => {
+                        return Err(format!("{name}: {other:?} is not in the i64 loop subset"))
+                    }
+                }
+            }
+
+            match &block.term {
+                ir::Terminator::Jump { target, args } => {
+                    match region.blocks.contains(target) {
+                        true => store_edge(state, func, slots, *target, args, &values, name)?,
+                        false => leave(
+                            state,
+                            scratch,
+                            tags,
+                            region,
+                            slots,
+                            phis,
+                            locals,
+                            iterators,
+                            function,
+                            llvm_blocks,
+                            &mut replays,
+                            *target,
+                            args,
+                            &values,
+                            name,
+                        )?,
+                    }
+                    state
+                        .builder
+                        .build_unconditional_branch(target_block(*target))
+                        .map_err(builder_error)?;
+                }
+                ir::Terminator::Branch {
+                    cond,
+                    then_block,
+                    then_args,
+                    else_block,
+                    else_args,
+                } => {
+                    let condition = conditions.get(cond).copied().ok_or_else(|| {
+                        format!("{name}: an i64 loop branch is not on a comparison")
+                    })?;
+                    // Where the branch itself goes. Not `target_block(*id)`: an
+                    // emitted check may split the block it is in, so by here the
+                    // builder may be several blocks past the one this IR block
+                    // started as, and putting the branch back at the start would
+                    // leave the split's continuation without a terminator.
+                    let branching = state
+                        .builder
+                        .get_insert_block()
+                        .ok_or_else(|| format!("{name}: no block to branch from in an i64 loop"))?;
+                    // Each side leaves from a block of its own, so the write-back an
+                    // exit needs does not run on the edge that stays in the loop.
+                    // An empty one for the edge that stays is folded before any
+                    // other pass looks.
+                    let then_bb = edge_block(
+                        state,
+                        scratch,
+                        func,
+                        tags,
+                        region,
+                        slots,
+                        phis,
+                        locals,
+                        iterators,
+                        function,
+                        llvm_blocks,
+                        &mut replays,
+                        *then_block,
+                        then_args,
+                        &values,
+                        &target_block,
+                        name,
+                        "i64_loop_then",
+                    )?;
+                    let else_bb = edge_block(
+                        state,
+                        scratch,
+                        func,
+                        tags,
+                        region,
+                        slots,
+                        phis,
+                        locals,
+                        iterators,
+                        function,
+                        llvm_blocks,
+                        &mut replays,
+                        *else_block,
+                        else_args,
+                        &values,
+                        &target_block,
+                        name,
+                        "i64_loop_else",
+                    )?;
+                    state.builder.position_at_end(branching);
+                    state
+                        .builder
+                        .build_conditional_branch(condition, then_bb, else_bb)
+                        .map_err(builder_error)?;
+                }
+                ir::Terminator::ForIter {
+                    element,
+                    body,
+                    body_args,
+                    exit,
+                    exit_args,
+                    ..
+                } => {
+                    let current = state
+                        .builder
+                        .build_load(i64_type, slots.current, "i64_loop_current")
+                        .map_err(builder_error)?
+                        .into_int_value();
+                    let step = state
+                        .builder
+                        .build_load(i64_type, slots.step, "i64_loop_step")
+                        .map_err(builder_error)?
+                        .into_int_value();
+                    let limit = state
+                        .builder
+                        .build_load(i64_type, slots.limit, "i64_loop_limit")
+                        .map_err(builder_error)?
+                        .into_int_value();
+                    let next = state
+                        .builder
+                        .build_int_add(current, step, "i64_loop_next")
+                        .map_err(builder_error)?;
+                    // The pre-header already counted the trips and turned them into
+                    // the value the counter stops on, so the direction of travel is
+                    // not a question here.
+                    let has_next = state
+                        .builder
+                        .build_int_compare(
+                            inkwell::IntPredicate::NE,
+                            current,
+                            limit,
+                            "i64_loop_has_next",
+                        )
+                        .map_err(builder_error)?;
+
+                    let yield_bb = state.context.append_basic_block(function, "i64_loop_yield");
+                    let exit_bb = state.context.append_basic_block(function, "i64_loop_leave");
+                    state
+                        .builder
+                        .build_conditional_branch(has_next, yield_bb, exit_bb)
+                        .map_err(builder_error)?;
+
+                    state.builder.position_at_end(yield_bb);
+                    state
+                        .builder
+                        .build_store(slots.current, next)
+                        .map_err(builder_error)?;
+                    // The element is the body's last parameter, produced by the step
+                    // rather than carried by an edge: a range yields the counter it
+                    // had before the increment.
+                    let mut body_values = values.clone();
+                    body_values.insert(*element, current);
+                    let mut with_element = body_args.clone();
+                    with_element.push(*element);
+                    store_edge(state, func, slots, *body, &with_element, &body_values, name)?;
+                    state
+                        .builder
+                        .build_unconditional_branch(target_block(*body))
+                        .map_err(builder_error)?;
+
+                    state.builder.position_at_end(exit_bb);
+                    leave(
+                        state,
+                        scratch,
+                        tags,
+                        region,
+                        slots,
+                        phis,
+                        locals,
+                        iterators,
+                        function,
+                        llvm_blocks,
+                        &mut replays,
+                        *exit,
+                        exit_args,
+                        &values,
+                        name,
+                    )?;
+                    state
+                        .builder
+                        .build_unconditional_branch(target_block(*exit))
+                        .map_err(builder_error)?;
+                }
+                other => return Err(format!("{name}: {other:?} does not end an i64 loop block")),
+            }
+        }
+    }
+    Ok(IntLoopEntry {
+        tagged: tagged_bb,
+        replays,
+    })
+}
+
+/// A run-time proof, in the pre-header, that nothing the region computes on
+/// this entry can leave the small range -- so the overflow flag is never set
+/// and the loop can go without it.
+///
+/// The flag is a second recurrence, and a predicate over one is not something
+/// scalar evolution closes, so with it `sum`'s 50M-iteration accumulation runs
+/// every iteration; without it the loop is an add-recurrence LLVM rewrites in
+/// closed form. The proof covers the common shape: **accumulators** -- values
+/// read from a carried slot -- may only be added to or subtracted from
+/// **bounded** values: constants, the loop's own element, and sums and
+/// products of those. An accumulator then grows by at most `G`, the sum of the
+/// bounds of everything added to one, per iteration; so every carried value
+/// stays within `max(|seeds|, B) + (trips + 1) * G`, where `B` bounds the
+/// bounded values themselves. Anything else -- two accumulators combined, an
+/// accumulator multiplied -- grows faster than that, and gets no proof.
+///
+/// The arithmetic is in `double`, compared against 2^52 rather than 2^53 - 1:
+/// the margin is far more than the rounding of a handful of operations, and an
+/// overflow to infinity fails the comparison, which is the safe answer.
+#[allow(clippy::too_many_arguments)]
+fn emit_bound_proof<'ctx>(
+    state: &CompilerState<'ctx>,
+    func: &ir::Func,
+    region: &IntLoop,
+    start: IntValue<'ctx>,
+    limit: IntValue<'ctx>,
+    trips: IntValue<'ctx>,
+    seeds: &[FloatValue<'ctx>],
+) -> Result<Option<IntValue<'ctx>>, String> {
+    enum Kind<'ctx> {
+        Bounded(FloatValue<'ctx>),
+        Accumulator,
+        Unknown,
+    }
+    let f64_type = state.f64_type;
+    let fabs = |value: FloatValue<'ctx>| -> Result<FloatValue<'ctx>, String> {
+        let function = match state.module.get_function("llvm.fabs.f64") {
+            Some(function) => function,
+            None => state.module.add_function(
+                "llvm.fabs.f64",
+                f64_type.fn_type(&[f64_type.into()], false),
+                None,
+            ),
+        };
+        Ok(state
+            .builder
+            .build_call(function, &[value.into()], "i64_loop_proof_abs")
+            .map_err(builder_error)?
+            .try_as_basic_value()
+            .basic()
+            .ok_or("llvm.fabs.f64 returned void")?
+            .into_float_value())
+    };
+    let max = |a: FloatValue<'ctx>, b: FloatValue<'ctx>| -> Result<FloatValue<'ctx>, String> {
+        let greater = state
+            .builder
+            .build_float_compare(inkwell::FloatPredicate::OGT, a, b, "i64_loop_proof_gt")
+            .map_err(builder_error)?;
+        Ok(state
+            .builder
+            .build_select(greater, a, b, "i64_loop_proof_max")
+            .map_err(builder_error)?
+            .into_float_value())
+    };
+    let to_f64 = |value: IntValue<'ctx>, label: &str| {
+        state
+            .builder
+            .build_signed_int_to_float(value, f64_type, label)
+            .map_err(builder_error)
+    };
+    // The element is between `start` and `limit`, whichever way it counts.
+    let element_bound = max(
+        fabs(to_f64(start, "i64_loop_proof_start")?)?,
+        fabs(to_f64(limit, "i64_loop_proof_limit")?)?,
+    )?;
+
+    let mut seed_max = f64_type.const_zero();
+    for seed in seeds {
+        seed_max = max(seed_max, fabs(*seed)?)?;
+    }
+
+    // A variable is bounded when every value the region stores to it is: then
+    // what a load reads is one of those or what it held on entry. Proving that
+    // goes in rounds, each trusting only the variables an earlier round proved,
+    // so no bound is ever derived from itself (`x = x + x` stays unproved).
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    enum Var<'a> {
+        Local(u32),
+        Global(&'a str),
+    }
+    let mut proven: BTreeMap<Var, FloatValue<'ctx>> = BTreeMap::new();
+    loop {
+        let mut kinds: HashMap<ir::ValueId, Kind<'ctx>> = HashMap::new();
+        let mut growth = f64_type.const_zero();
+        let mut bounded_max = element_bound;
+        let mut stores: BTreeMap<Var, Option<FloatValue<'ctx>>> = BTreeMap::new();
+        let mut unknown = false;
+        for id in &region.blocks {
+            for param in &func.blocks[id.0 as usize].params {
+                kinds.insert(*param, Kind::Accumulator);
+            }
+        }
+        // After the params: the element is one, the body block's.
+        for id in &region.blocks {
+            if let ir::Terminator::ForIter { element, .. } = &func.blocks[id.0 as usize].term {
+                kinds.insert(*element, Kind::Bounded(element_bound));
+            }
+        }
+        for id in &region.blocks {
+            for inst in &func.blocks[id.0 as usize].insts {
+                let (dst, kind) = match inst {
+                    ir::Inst::Const { dst, value } => {
+                        let magnitude = match value {
+                            ir::Const::Int(number) => number.unsigned_abs() as f64,
+                            _ => 1.0,
+                        };
+                        (*dst, Kind::Bounded(f64_type.const_float(magnitude)))
+                    }
+                    ir::Inst::LoadLocal { dst, local } => (
+                        *dst,
+                        match proven.get(&Var::Local(local.0)) {
+                            Some(bound) => Kind::Bounded(*bound),
+                            None => Kind::Accumulator,
+                        },
+                    ),
+                    ir::Inst::LoadGlobal { dst, name } => (
+                        *dst,
+                        match proven.get(&Var::Global(name)) {
+                            Some(bound) => Kind::Bounded(*bound),
+                            None => Kind::Accumulator,
+                        },
+                    ),
+                    ir::Inst::StoreLocal { val, .. } | ir::Inst::StoreGlobal { val, .. } => {
+                        let var = match inst {
+                            ir::Inst::StoreLocal { local, .. } => Var::Local(local.0),
+                            ir::Inst::StoreGlobal { name, .. } => Var::Global(name),
+                            _ => unreachable!(),
+                        };
+                        let stored = match kinds.get(val) {
+                            Some(Kind::Bounded(bound)) => Some(*bound),
+                            _ => None,
+                        };
+                        let entry = stores.entry(var).or_insert(stored);
+                        *entry = match (*entry, stored) {
+                            (Some(a), Some(b)) => Some(max(a, b)?),
+                            _ => None,
+                        };
+                        continue;
+                    }
+                    // A comparison is 0 or 1.
+                    ir::Inst::Cmp { dst, .. } => (*dst, Kind::Bounded(f64_type.const_float(1.0))),
+                    ir::Inst::Bin {
+                        dst, op, lhs, rhs, ..
+                    } => {
+                        let kind = match (op.base(), kinds.get(lhs), kinds.get(rhs)) {
+                            (
+                                BinOp::Add | BinOp::Sub,
+                                Some(Kind::Bounded(a)),
+                                Some(Kind::Bounded(b)),
+                            ) => Kind::Bounded(
+                                state
+                                    .builder
+                                    .build_float_add(*a, *b, "i64_loop_proof_sum")
+                                    .map_err(builder_error)?,
+                            ),
+                            (BinOp::Mul, Some(Kind::Bounded(a)), Some(Kind::Bounded(b))) => {
+                                Kind::Bounded(
+                                    state
+                                        .builder
+                                        .build_float_mul(*a, *b, "i64_loop_proof_product")
+                                        .map_err(builder_error)?,
+                                )
+                            }
+                            (
+                                BinOp::Add | BinOp::Sub,
+                                Some(Kind::Accumulator),
+                                Some(Kind::Bounded(b)),
+                            )
+                            | (
+                                BinOp::Add | BinOp::Sub,
+                                Some(Kind::Bounded(b)),
+                                Some(Kind::Accumulator),
+                            ) => {
+                                growth = state
+                                    .builder
+                                    .build_float_add(growth, *b, "i64_loop_proof_growth")
+                                    .map_err(builder_error)?;
+                                Kind::Accumulator
+                            }
+                            _ => {
+                                unknown = true;
+                                Kind::Unknown
+                            }
+                        };
+                        (*dst, kind)
+                    }
+                    _ => continue,
+                };
+                if let Kind::Bounded(bound) = &kind {
+                    bounded_max = max(bounded_max, *bound)?;
+                }
+                kinds.insert(dst, kind);
+            }
+        }
+        let mut promoted = false;
+        for (var, bound) in stores {
+            if let (Some(bound), false) = (bound, proven.contains_key(&var)) {
+                // What it held on entry is one of the seeds.
+                proven.insert(var, max(bound, seed_max)?);
+                promoted = true;
+            }
+        }
+        if promoted {
+            continue;
+        }
+        if unknown {
+            return Ok(None);
+        }
+        let seed_max = max(seed_max, bounded_max)?;
+        let iterations = state
+            .builder
+            .build_float_add(
+                to_f64(trips, "i64_loop_proof_trips")?,
+                f64_type.const_float(1.0),
+                "i64_loop_proof_iterations",
+            )
+            .map_err(builder_error)?;
+        let grown = state
+            .builder
+            .build_float_mul(iterations, growth, "i64_loop_proof_grown")
+            .map_err(builder_error)?;
+        let reach = state
+            .builder
+            .build_float_add(seed_max, grown, "i64_loop_proof_reach")
+            .map_err(builder_error)?;
+        let proved = state
+            .builder
+            .build_float_compare(
+                inkwell::FloatPredicate::OLE,
+                reach,
+                f64_type.const_float((1u64 << 52) as f64),
+                "i64_loop_proved",
+            )
+            .map_err(builder_error)?;
+        return Ok(Some(proved));
+    }
 }
 
 /// Record that `value` left the exactly-representable range, without leaving
 /// the loop to say so.
 ///
-/// `int_specialize`'s `emit_range_trap` branches to a trap block at the check,
-/// which is correct and is the wrong shape here: a branch out of the body is a
-/// **side exit**, and a loop with one is a loop LLVM may not delete, vectorise
-/// or rewrite in closed form. `sum` is the cost of that -- scalar evolution
-/// already computes the answer (`add i64 %seed, 1249999975000000` sits in the
-/// exit block) and the loop runs 50M times anyway, purely to keep asking
-/// whether to trap.
+/// A branch out of the body at the check would be a **side exit**, and a loop
+/// with one is a loop LLVM may not delete, vectorise or rewrite in closed form.
+/// So the check is an `or` into a flag, and the way out reads it once: set, it
+/// replays the loop on the tagged path (`emit_replay_on_overflow`). That is
+/// observationally identical, because nothing between the offending iteration
+/// and the exit can be seen -- the subset forbids calls, allocation and IO, and
+/// the promoted slots are written back only on the path that did not overflow.
 ///
-/// So the check becomes an `or` into a flag and the *trap* moves to the way
-/// out, where `leave` reads it. That is observationally identical rather than
-/// merely close: the subset forbids calls, allocation and IO, so nothing
-/// between the offending iteration and the exit can be seen -- and the promoted
-/// slots are written back after the check, on a path the trap does not reach.
-/// The message and the exit status are the ones the tagged path gives.
-///
-/// What it does not do is remove the work. The flag is a second recurrence, and
-/// a predicate over a chrec is not something scalar evolution closes, so the
-/// loop still runs -- branch-free and vectorisable now rather than a dependent
-/// chain of compares. Deleting it outright needs the bound proved at compile
-/// time, which needs the range's constants through the global they cross.
+/// The flag is still a recurrence, which scalar evolution does not close, so a
+/// loop with it still runs, branch-free. Where `emit_bound_proof` succeeds the
+/// copy of the region that runs has no flag, and no check.
 fn accumulate_overflow<'ctx>(
     state: &CompilerState<'ctx>,
     slots: &IntLoopSlots<'ctx>,
@@ -1078,11 +1759,29 @@ fn accumulate_overflow<'ctx>(
     Ok(())
 }
 
-/// The trap the body deferred, on the way out of the region.
-fn emit_deferred_trap<'ctx>(
+/// The way out of a region whose arithmetic left the small range: back to the
+/// loop's header, to run the whole loop again on the tagged path.
+///
+/// Replaying from the entry is exact because nothing the region did is visible
+/// yet. It makes no calls, allocates nothing and prints nothing, and it writes
+/// the tagged locals and globals only on the way out -- after this check. So
+/// the header's phis still hold the values the loop was entered with, the
+/// tagged slots still hold theirs, and the iterator's slots were only read.
+/// The header's phis take themselves as the incoming value on the replay edge,
+/// and `entered` takes false there, so the dispatch runs the tagged loop.
+///
+/// The check is one flag the body accumulated (`accumulate_overflow`) rather
+/// than a branch at each operation: a side exit is what keeps scalar evolution
+/// from rewriting the loop, and replaying from the start instead of the failing
+/// iteration is what lets the body stay free of one.
+fn emit_replay_on_overflow<'ctx>(
     state: &mut CompilerState<'ctx>,
+    region: &IntLoop,
     slots: &IntLoopSlots<'ctx>,
+    phis: &[Vec<(PhiValue<'ctx>, PhiValue<'ctx>)>],
     function: FunctionValue<'ctx>,
+    llvm_blocks: &[BasicBlock<'ctx>],
+    replays: &mut Vec<BasicBlock<'ctx>>,
 ) -> Result<(), String> {
     let seen = state
         .builder
@@ -1093,21 +1792,26 @@ fn emit_deferred_trap<'ctx>(
         )
         .map_err(builder_error)?
         .into_int_value();
-    let trap_bb = state
+    let replay_bb = state
         .context
-        .append_basic_block(function, "i64_loop_range_trap");
+        .append_basic_block(function, "i64_loop_replay");
     let ok_bb = state
         .context
         .append_basic_block(function, "i64_loop_range_ok");
     state
         .builder
-        .build_conditional_branch(seen, trap_bb, ok_bb)
+        .build_conditional_branch(seen, replay_bb, ok_bb)
         .map_err(builder_error)?;
-    state.builder.position_at_end(trap_bb);
-    emit_trap(
-        state,
-        "pyib: integer arithmetic exceeded 2**53, where a float stops representing every integer exactly",
-    )?;
+    state.builder.position_at_end(replay_bb);
+    for (value_phi, tag_phi) in &phis[region.header.0 as usize] {
+        value_phi.add_incoming(&[(&value_phi.as_basic_value(), replay_bb)]);
+        tag_phi.add_incoming(&[(&tag_phi.as_basic_value(), replay_bb)]);
+    }
+    state
+        .builder
+        .build_unconditional_branch(llvm_blocks[region.header.0 as usize])
+        .map_err(builder_error)?;
+    replays.push(replay_bb);
     state.builder.position_at_end(ok_bb);
     Ok(())
 }
@@ -1156,6 +1860,8 @@ fn edge_block<'ctx>(
     locals: &[Slot<'ctx>],
     iterators: &BTreeSet<ir::ValueId>,
     function: FunctionValue<'ctx>,
+    llvm_blocks: &[BasicBlock<'ctx>],
+    replays: &mut Vec<BasicBlock<'ctx>>,
     target: ir::BlockId,
     args: &[ir::ValueId],
     values: &HashMap<ir::ValueId, IntValue<'ctx>>,
@@ -1169,8 +1875,21 @@ fn edge_block<'ctx>(
         store_edge(state, func, slots, target, args, values, name)?;
     } else {
         leave(
-            state, scratch, tags, region, slots, phis, locals, iterators, function, target, args,
-            values, name,
+            state,
+            scratch,
+            tags,
+            region,
+            slots,
+            phis,
+            locals,
+            iterators,
+            function,
+            llvm_blocks,
+            replays,
+            target,
+            args,
+            values,
+            name,
         )?;
     }
     state
@@ -1193,15 +1912,17 @@ fn leave<'ctx>(
     locals: &[Slot<'ctx>],
     iterators: &BTreeSet<ir::ValueId>,
     function: FunctionValue<'ctx>,
+    llvm_blocks: &[BasicBlock<'ctx>],
+    replays: &mut Vec<BasicBlock<'ctx>>,
     target: ir::BlockId,
     args: &[ir::ValueId],
     values: &HashMap<ir::ValueId, IntValue<'ctx>>,
     name: &str,
 ) -> Result<(), String> {
     // Before anything is written back: the body deferred every 2^53 check to
-    // here, and a trap must not be preceded by the stores of a program that was
-    // never going to reach them.
-    emit_deferred_trap(state, slots, function)?;
+    // here. A loop that left the small range is replayed on the tagged path,
+    // which promotes to BigInt where this one would have to trap.
+    emit_replay_on_overflow(state, region, slots, phis, function, llvm_blocks, replays)?;
     let i64_type = state.context.i64_type();
     let int_tag = tag_const(state, TAG_INT);
 
@@ -1218,8 +1939,14 @@ fn leave<'ctx>(
             .build_signed_int_to_float(raw, state.f64_type, "i64_loop_out_value")
             .map_err(builder_error)?;
         let slot = &locals[*local as usize];
-        state.builder.build_store(slot.value, payload).map_err(builder_error)?;
-        state.builder.build_store(slot.tag, int_tag).map_err(builder_error)?;
+        state
+            .builder
+            .build_store(slot.value, payload)
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_store(slot.tag, int_tag)
+            .map_err(builder_error)?;
     }
     for global in &region.written_globals {
         let raw = state
@@ -1232,8 +1959,14 @@ fn leave<'ctx>(
             .build_signed_int_to_float(raw, state.f64_type, "i64_loop_out_value")
             .map_err(builder_error)?;
         let (value_ptr, tag_ptr) = global_slot(state, scratch, global)?;
-        state.builder.build_store(value_ptr, payload).map_err(builder_error)?;
-        state.builder.build_store(tag_ptr, int_tag).map_err(builder_error)?;
+        state
+            .builder
+            .build_store(value_ptr, payload)
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_store(tag_ptr, int_tag)
+            .map_err(builder_error)?;
     }
     let incoming = state
         .builder
@@ -1263,8 +1996,11 @@ fn leave<'ctx>(
             None if iterators.contains(arg) => slots
                 .iterator
                 .ok_or_else(|| format!("{name}: {arg} leaves an i64 loop with no tagged form"))?,
+            None if region.none_params.contains(arg) => none_value(state),
             None => {
-                return Err(format!("{name}: {arg} leaves an i64 loop with no i64 value"))
+                return Err(format!(
+                    "{name}: {arg} leaves an i64 loop with no i64 value"
+                ))
             }
         };
         value_phi.add_incoming(&[(&runtime.payload(), incoming)]);

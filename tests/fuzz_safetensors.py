@@ -37,6 +37,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PYIB = ROOT / "target" / "release" / "pyib"
+# A PYIB_SANITIZE=1 build has no JIT (its runtime is not bitcode): only the
+# executables run there.
+JIT = os.environ.get("PYIB_SANITIZE") != "1"
 
 REFERENCE = r'''
 import json
@@ -235,8 +238,11 @@ def main() -> int:
             if built.returncode:
                 print(f"fuzz_safetensors: {frontend} compile failed\n{built.stderr}")
                 return 1
-            for mode, command in (("aot", [str(binary), *arguments]),
-                                  ("jit", [str(PYIB), "--jit", str(script), *arguments])):
+            modes = [("aot", [str(binary), *arguments])]
+            # A PYIB_SANITIZE=1 build has no JIT (its runtime is not bitcode).
+            if JIT:
+                modes.append(("jit", [str(PYIB), "--jit", str(script), *arguments]))
+            for mode, command in modes:
                 actual = run(command, env=frontend_env)
                 if actual.returncode or actual.stdout != expected.stdout:
                     want, got = expected.stdout.splitlines(), actual.stdout.splitlines()
@@ -254,7 +260,12 @@ def main() -> int:
                                        b"\x00\x00\x80\x3f", random.Random(4)))
         refusal = directory / "refuse.py"
         refusal.write_text(UNSUPPORTED)
-        stopped = run([str(PYIB), "--jit", str(refusal), str(unsupported)], env=env)
+        if JIT:
+            stopped = run([str(PYIB), "--jit", str(refusal), str(unsupported)], env=env)
+        else:
+            refusing = directory / "refuse"
+            built = run([str(PYIB), str(refusal), str(refusing)], env=env)
+            stopped = run([str(refusing), str(unsupported)], env=env) if built.returncode == 0 else built
         if stopped.returncode == 0 or "safetensors dtype BF16 is not supported" not in stopped.stderr:
             mismatches.append(f"BF16 was not refused by name (exit {stopped.returncode}): "
                               f"{stopped.stdout.strip()} {stopped.stderr.strip()[-200:]}")

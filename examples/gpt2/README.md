@@ -6,12 +6,15 @@ compiles to a standalone executable with no Python interpreter in it. Its
 next-token logits and greedy continuation are checked against CPython + NumPy
 running the same file, and against `transformers`' `GPT2LMHeadModel` itself.
 
-The compiled program reads the weights straight from the checkpoint's
+The compiled program reads the Hub's four files as they are and needs nothing
+prepared ahead of time. It loads the weights straight from
 `model.safetensors` through `safetensors.numpy.load_file`, which is native in
-pyib, and splits the fused attention projection per head with `qkv[:, a:b]`,
-as transformers does. What it cannot do yet -- read `config.json` and tokenize
-the prompt -- happens once in a small CPython step, `prepare.py`. It does not
-import `transformers`, and nothing here is a step towards that; `transformers`
+pyib. It reads the hyperparameters from `config.json` through `json.load`, and
+tokenizes the prompt and decodes the continuation with GPT-2's byte-level BPE
+from `vocab.json` and `merges.txt` (`gpt2_tokenizer.py`). It splits the fused
+attention projection per head with `qkv[:, a:b]`, as transformers does. It
+does not import `transformers`, and nothing here is a step towards that;
+`transformers`
 is built on torch, a prebuilt C++ extension that pyib's native model rules out
 (see [What remains](#what-remains)).
 
@@ -19,14 +22,17 @@ is built on torch, a prebuilt C++ extension that pyib's native model rules out
 
 | File | Runs under | Job |
 | --- | --- | --- |
-| `prepare.py` | CPython, standard library only | Reads `config.json`, `vocab.json`, `merges.txt`; writes `config.txt` and `prompt.txt` |
-| `gpt2.py` | CPython **and** pyib | The model. Loads `model.safetensors`, prints the top-10 next tokens and a greedy continuation (10 tokens, or the optional third argument) generated through a KV cache |
-| `make_synthetic.py` | CPython + NumPy | A small random checkpoint in the Hub's exact file format, for testing without the download |
-| `../../tests/gpt2_compare.py` | CPython | Prepares, runs every mode and diffs them |
+| `gpt2.py` | CPython **and** pyib | The model. Reads `config.json`, tokenizes the prompt, loads `model.safetensors`, prints the top-10 next tokens, a greedy continuation (10 tokens, or the optional third argument) generated through a KV cache, and the decoded text |
+| `gpt2_tokenizer.py` | CPython **and** pyib | GPT-2's byte-level BPE: `encode` and `decode` from `vocab.json` and `merges.txt` |
+| `make_synthetic.py` | CPython + NumPy | A small random checkpoint in the Hub's exact file format, tokenizer files included, for testing without the download |
+| `../../tests/gpt2_compare.py` | CPython | Runs every mode and diffs them |
+| `../../tests/fuzz_gpt2_tokenizer.py` | CPython | The tokenizer under pyib against CPython, and against transformers' `GPT2TokenizerFast` when installed |
 
-The byte-level BPE tokenizer in `prepare.py` is the GPT-2 algorithm in plain
-Python; it uses the `regex` module when installed and an equivalent stdlib
-pattern otherwise.
+The tokenizer is the GPT-2 algorithm in plain Python. Its split pattern spells
+GPT-2's `\p{L}` and `\p{N}` with the stdlib's Unicode classes (`[^\W\d_]`,
+`\d`), since `\p{...}` needs the third-party `regex` module. The two agree on
+ordinary text. They differ on characters such as `²` or `Ⅻ`, which are
+`\p{N}` but not decimal digits.
 
 Under CPython, `gpt2.py` needs NumPy and the `safetensors` package.
 `gpt2_compare.py` gives the CPython run the pure-Python reader that
@@ -44,10 +50,9 @@ for f in config.json vocab.json merges.txt model.safetensors; do
 done
 cd -
 
-python3.12 examples/gpt2/prepare.py ~/gpt2 ~/gpt2-prep --prompt "Hello, my dog is cute"
-python3.12 examples/gpt2/gpt2.py ~/gpt2 ~/gpt2-prep                     # CPython + NumPy
-./target/release/pyib --jit examples/gpt2/gpt2.py ~/gpt2 ~/gpt2-prep    # pyib JIT
-./target/release/pyib examples/gpt2/gpt2.py ~/gpt2-bin && ~/gpt2-bin ~/gpt2 ~/gpt2-prep
+python3.12 examples/gpt2/gpt2.py ~/gpt2 "Hello, my dog is cute"                   # CPython + NumPy
+./target/release/pyib --jit examples/gpt2/gpt2.py ~/gpt2 "Hello, my dog is cute"  # pyib JIT
+./target/release/pyib examples/gpt2/gpt2.py ~/gpt2-bin && ~/gpt2-bin ~/gpt2 "Hello, my dog is cute"
 ```
 
 The differential check, on a synthetic checkpoint (no download) or the real one:
@@ -251,14 +256,51 @@ thread. pyib's BLAS follows the library's own thread settings.
 Each workaround below names the gap behind it. Together they are the work
 list for running a Hugging Face model with nothing but the compiled program.
 
-**Done in `prepare.py`, because the compiled program cannot do it:**
+**No longer workarounds.** The prompt was tokenized by a CPython step,
+`prepare.py`, which is gone. Tokenizing in the compiled program needed:
 
-| Step | Missing in pyib |
-| --- | --- |
-| Read `config.json` | the `json` module |
-| Tokenize the prompt (byte-level BPE) | `str.encode`, `bytes(...)`, keyword arguments to built-ins (`min(key=)`; `sorted(key=len)` fails with a misleading "call has too few arguments"), `re` lookahead (`\s+(?!\S)`) |
+- `re` on characters rather than bytes. The engine (`runtime/regex.c`) stepped
+  over UTF-8 bytes with ASCII-only `\w`/`\d`/`\s`, so on non-ASCII text it
+  answered differently from CPython without any error: `re.findall(r"\w+",
+  "años")` was `['a', 'os']`, and `.` split a character in two. It now steps
+  over code points with Unicode classes and character positions, and supports
+  lookahead (`\s+(?!\S)` is in GPT-2's pattern), `\x`/`\u` escapes and
+  `re.ASCII`. Scanning (`findall`, `sub`, `split`) also follows Python 3.7's
+  rule for empty matches now. `tests/fuzz_re.py` checks all of it.
+- `str.encode`, `bytes(...)` and `bytes.decode` with CPython's UTF-8 error
+  handling (`tests/fuzz_utf8_decode.py`), `dict(pairs)`, `min`/`max` with
+  `key=`, and `Path.read_text`.
+- Four compiler fixes. `"".join(<generator>)` and `xs.extend(<generator>)`
+  read the generator's id as a list's ("list id 0 is out of range"). A
+  generator expression over a zero-argument method call (`c for c in
+  s.split()`) bound the generator as the method's receiver in the bytecode
+  frontend. `piece.encode(...)` on a str of unproven type called the
+  tokenizer class's own `encode` and recursed until the stack overflowed;
+  `encode` and `decode` now dispatch on the runtime tag, as `get` does. And a
+  method returning a cached tuple (`self.bpe(token)`) had its result freed at
+  the end of the caller's loop iteration, because a method call with a tuple
+  result was taken for a builtin allocation
+  (`tests/cases/cached_method_result.py`).
 
-**No longer workarounds.** Earlier versions converted the checkpoint to one
+`gpt2_tokenizer.py` itself still bends in one place: `encode` and `decode`
+use list comprehensions where a generator expression is the obvious
+spelling. A generator expression in a method closes over `self`, and the
+bytecode frontend, which AOT builds use by default, refuses that ("a closure
+with no function index"). The source frontend compiles it.
+
+`config.json` was read by `prepare.py` and handed
+over as a `config.txt` of six numbers, because pyib had no `json` module. It
+has `json.loads` and `json.load` now (`runtime/json.c`, CPython 3.12's
+decoder: same values, same error messages), and `gpt2.py` reads the file
+itself, refusing the variants it does not implement -- another `model_type`,
+a non-tanh activation, an untied head. Doing so
+found one compiler gap: a decoded document has no compile-time type, so
+`config.get("n_ctx", 1024)` was bound to the one class with a `get`
+(`Loader.get(self, name)`) and refused for its arity. Dict readers on an
+unsettled receiver now dispatch on the runtime tag
+(`tests/cases/unsettled_dict_get.py`).
+
+Earlier versions converted the checkpoint to one
 `.npy` per tensor and split `c_attn` into per-head matrices on the CPython
 side. Neither was needed. `load_file` was already native (the first version of
 this README wrongly listed it as a gap), and slicing a non-leading axis --
@@ -276,17 +318,16 @@ float32, and the pass stays float32 throughout (see [Speed](#speed)).
   "calls through instance fields shadowing class methods are not supported".
   When several classes define `__call__` with different arities, a call on a
   list element also fails: "no class's `__call__` takes these arguments".
-- **GELU's tanh is built from `exp(-2|z|)` and `z >= 0`.** There is no
-  `np.tanh`. The simpler `2 / (1 + exp(-2z)) - 1` used by
-  `examples/transformer` overflows on real GPT-2 activations. NumPy returns
-  inf with a RuntimeWarning, and the right answer. pyib stops with "floating-point
-  warnings from a NumPy ufunc are not supported". A model that works in NumPy
-  only because overflow is tolerated will stop here.
-- **The causal mask is an assignment loop.** There is no `np.tril` or
-  `np.where`.
+- **GELU, the causal mask and the greedy step use NumPy directly** --
+  `np.tanh`, `np.tril` with `np.where`, `np.argmax`. Earlier versions built
+  tanh from `exp(-2|z|)` (a plain `exp(-2z)` overflows on real activations, and
+  pyib stops on a floating-point warning where NumPy only warns), filled the
+  mask in a loop, and scanned for the best token, because none of those
+  functions existed. float32 `np.tanh` can differ from NumPy's by one ulp:
+  NumPy uses its own SIMD kernel on x86 (DESIGN.md#numpy).
 - **The embedding lookup is `np.stack([wte[t] for t in tokens])`.** There is
   no list-of-ints (fancy) indexing.
-- **Top-k is a scan.** There is no `np.argmax` or `np.argsort`.
+- **Top-10 is a scan.** There is no `np.argsort`.
 - **The KV cache grows by `np.concatenate`.** Each head's keys and values
   are a (T, d_head) array that gains a row per token, copied each time --
   O(T) per token, which is small beside the projections at GPT-2's sizes.
@@ -318,16 +359,21 @@ lazy modules with `__getattr__`, `importlib`, `getattr`/`setattr`, `**kwargs`
 configs and `inspect`.
 
 The reachable target is the one this example works towards: Hugging Face
-checkpoints and tokenizers read and run natively, with `prepare.py` removed one
-row at a time. In order of what it unlocks:
+checkpoints and tokenizers read and run natively. In order of what it unlocks:
 
-1. The `json` module, so the program reads `config.json` itself.
+1. ~~The `json` module, so the program reads `config.json` itself.~~ Done;
+   `json.dumps` is still missing.
 2. The rest of the NumPy indexing family: transpose permutations, fancy
    indexing (`wte[ids]`), and slice assignment for a preallocated KV cache.
    Free returned arrays in the caller, and speed up the row `max(axis=1)`,
    which are what is left of the long-prompt gap.
-3. `np.tanh`, `np.where`, `np.tril`, `np.argmax`, `np.maximum` and `np.var`.
-4. The tokenizer's string and `re` pieces, and calls through module attributes.
+3. ~~`np.tanh`, `np.where`, `np.tril`, `np.argmax`, `np.maximum` and
+   `np.var`.~~ Done, with `np.argmin` and `np.minimum`; `np.argsort` and
+   `np.nan` remain.
+4. ~~The tokenizer's string and `re` pieces.~~ Done. Calls through module
+   attributes (`self.ln_1(x)`) remain, and so do builtins passed as values
+   (`sorted(xs, key=len)`, now refused with that reason rather than "call has
+   too few arguments").
 5. Speed: re-time on an idle machine. Check that the output-check guard is
    safe on Accelerate, BLIS and MKL before extending it to them. Without a
    system BLAS, the native GEMM kernel needs cache blocking and packing to

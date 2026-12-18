@@ -669,8 +669,42 @@ pub fn attr_seed(units: &[(String, Func)], symbols: &Symbols) -> AttrTags {
     let mut refused: HashSet<String> = HashSet::new();
     let mut stored: HashSet<String> = HashSet::new();
     for (_, func) in units {
+        let literal = |value: &ValueId| func.blocks.iter().flat_map(|block| &block.insts).find_map(|inst| match inst {
+            Inst::Const { dst, value: Const::Str(text) } if dst == value => Some(text.clone()),
+            _ => None,
+        });
         for block in &func.blocks {
             for inst in &block.insts {
+                // A store whose attribute name is only known at run time can
+                // write any attribute with any value, so no store-site join
+                // is an answer for any name: the whole map is given up.
+                // `setattr(obj, name, v)` with a variable name, `object.
+                // __setattr__` with one, and `super().__setattr__`, which
+                // reaches either a raw by-name store or some override.
+                let runtime_named = match inst {
+                    Inst::CallBuiltin { builtin: Builtin::SetAttr, .. } => true,
+                    Inst::CallSuper { name, .. } => name == "__setattr__",
+                    Inst::CallMethod { name, args, .. } if name == super::lower::OBJECT_SETATTR => {
+                        args.first().and_then(literal).is_none()
+                    }
+                    // `obj.x = v` through the `__setattr__` protocol (see
+                    // `lower_attribute_store`). A receiver whose class does not
+                    // override it gets the raw write of `x`, which no `SetAttr`
+                    // records, so the join cannot claim `x`.
+                    Inst::CallMethod { name, args, .. } if name == "__setattr__" => {
+                        match args.first().and_then(literal) {
+                            Some(attribute) => {
+                                refused.insert(attribute);
+                                false
+                            }
+                            None => true,
+                        }
+                    }
+                    _ => false,
+                };
+                if runtime_named {
+                    return AttrTags::default();
+                }
                 let Inst::SetAttr { name, .. } = inst else {
                     continue;
                 };
@@ -791,6 +825,9 @@ fn const_tag(value: &Const) -> Tag {
         Const::Int(_) => Tag::Int,
         Const::BigInt(_) => Tag::BigInt,
         Const::Float(_) => Tag::Float,
+        // `del x`'s unset marker: never read as a value -- a read raises
+        // first -- so it claims nothing about what the local holds.
+        Const::Str(text) if text == super::lower::UNSET_MARK => Tag::Top,
         Const::Str(_) => Tag::Str,
         Const::Complex(_, _) => Tag::Complex,
         // Consumed by `MakeFunction` and never read; the placeholder it lowers
@@ -837,12 +874,22 @@ fn builtin_tag(builtin: Builtin) -> Tag {
         // The same set table; frozenness is a row flag the runtime reads, so
         // the lattice has one set shape, not two.
         Builtin::Set | Builtin::Frozenset => Tag::Set,
+        Builtin::Bytes => Tag::Bytes,
         Builtin::Repr => Tag::Str,
         Builtin::IsInstance => Tag::Bool,
         Builtin::Ord => Tag::Int,
         Builtin::Chr | Builtin::Hex | Builtin::Input => Tag::Str,
         Builtin::Complex => Tag::Complex,
             Builtin::Next => Tag::Top,
+            Builtin::Type => Tag::Class,
+            Builtin::GetAttr => Tag::Top,
+            Builtin::SetAttr => Tag::None,
+            Builtin::HasAttr => Tag::Bool,
+            Builtin::IsSubclass => Tag::Bool,
+            Builtin::Iter => Tag::List,
+            Builtin::Hash => Tag::Int,
+            Builtin::Id => Tag::Int,
+            Builtin::Slice => Tag::Top,
     }
 }
 
@@ -1452,7 +1499,57 @@ pub fn infer_tags_full_with_symbols(
                                 | super::CmpOp::Le | super::CmpOp::Gt | super::CmpOp::Ge
                         ) && (values.get(lhs).copied() == Some(Tag::Array)
                             || values.get(rhs).copied() == Some(Tag::Array));
-                        let tag = if elementwise { Tag::Array } else { Tag::Bool };
+                        // In a program with arrays, an untyped operand may
+                        // be one at run time, so the answer may be either;
+                        // the emitter branches on the operand tags.
+                        let untyped = symbols.uses_arrays()
+                            && matches!(
+                                op,
+                                super::CmpOp::Eq | super::CmpOp::Ne | super::CmpOp::Lt
+                                    | super::CmpOp::Le | super::CmpOp::Gt | super::CmpOp::Ge
+                            )
+                            && (values.get(lhs).copied() == Some(Tag::Top)
+                                || values.get(rhs).copied() == Some(Tag::Top));
+                        // An ordering with an instance on either side is the
+                        // instance's rich comparison, whose answer is whatever
+                        // `__lt__` returns (`ops::emit_instance_dunder`'s
+                        // neighbour in codegen's `Cmp` arm).
+                        let ordering = matches!(
+                            op,
+                            super::CmpOp::Lt | super::CmpOp::Le | super::CmpOp::Gt | super::CmpOp::Ge
+                        );
+                        let operand = |value| values.get(value).copied();
+                        let instance = ordering
+                            && ([lhs, rhs].iter().any(|side| operand(side) == Some(Tag::Object))
+                                || ([lhs, rhs].iter().any(|side| operand(side) == Some(Tag::Top))
+                                    && ["__lt__", "__le__", "__gt__", "__ge__"]
+                                        .iter()
+                                        .any(|name| symbols.is_class_member(name))));
+                        // `==`/`!=` with a possible instance on either side,
+                        // where some class's `__eq__`/`__ne__` answers
+                        // something other than a bool -- an elementwise
+                        // tensor. A `__eq__` returning a bool keeps `Bool`.
+                        let equality_name = match op {
+                            super::CmpOp::Eq => Some("__eq__"),
+                            super::CmpOp::Ne => Some("__ne__"),
+                            _ => None,
+                        };
+                        let rich_equality = equality_name.is_some_and(|name| {
+                            [lhs, rhs].iter().any(|side| matches!(operand(side), Some(Tag::Object) | Some(Tag::Top)))
+                                && symbols.is_class_member(name)
+                                && returns.iter().any(|(target, tag)| {
+                                    target.rsplit('.').next() == Some(name)
+                                        && !matches!(tag, Tag::Bool | Tag::Bottom)
+                                })
+                        });
+                        let instance = instance || rich_equality;
+                        let tag = if elementwise {
+                            Tag::Array
+                        } else if untyped || instance {
+                            Tag::Top
+                        } else {
+                            Tag::Bool
+                        };
                         changed |= widen(&mut values, *dst, tag)
                     }
                     Inst::Un { dst, op, val } => {
@@ -1464,7 +1561,7 @@ pub fn infer_tags_full_with_symbols(
                             // the lattice has no Enum-with-kind to claim.
                             UnOp::Neg | UnOp::Invert => {
                                 match values.get(val).copied().unwrap_or(Tag::Bottom) {
-                                    Tag::Array if *op == UnOp::Neg => Tag::Array,
+                                    Tag::Array => Tag::Array,
                                     Tag::Complex => Tag::Complex,
                                     // `-x` can promote the one inline value
                                     // whose negation leaves the small range.
@@ -1787,8 +1884,16 @@ pub fn infer_tags_full_with_symbols(
                     // `w[:, a:b]` is an array view, or a trap: the emitter
                     // checks the container's runtime tag, so nothing else
                     // can come out of it.
-                    Inst::IndexTuple { dst, .. } => {
-                        changed |= widen(&mut values, *dst, Tag::Array);
+                    //
+                    // Unless the container is an instance: `t[0, 1:]` is its
+                    // `__getitem__`, which answers whatever it returns.
+                    Inst::IndexTuple { dst, container, .. } => {
+                        let tag = match values.get(container).copied() {
+                            Some(Tag::Object) => Tag::Top,
+                            Some(Tag::Top) | None if symbols.is_class_member("__getitem__") => Tag::Top,
+                            _ => Tag::Array,
+                        };
+                        changed |= widen(&mut values, *dst, tag);
                     }
                     // A slice of a list is a list and of a tuple a tuple --
                     // `BINARY_SLICE` selects the result tag from the source at
@@ -1963,6 +2068,11 @@ pub fn infer_tags_full_with_symbols(
                                 // it here is reading a constant, not guessing.
                                 match (receiver, name.as_str()) {
                                     (Tag::Path, "open") => open_result_from(func, args.first()),
+                                    // `with f:` over a file: a file is its own
+                                    // `__enter__`, and its `__exit__` suppresses
+                                    // nothing (codegen's `emit_context_protocol`).
+                                    (Tag::File | Tag::WFile, "__enter__") if args.is_empty() => receiver,
+                                    (Tag::File | Tag::WFile, "__exit__") if args.len() == 3 => Tag::Bool,
                                     _ => {
                                         let builtin = method_result(receiver, name);
                                         // A user method's result, when every
@@ -2004,7 +2114,20 @@ pub fn infer_tags_full_with_symbols(
                                                 if let Some(element) = element {
                                                     list_elems.insert(*dst, element);
                                                 }
-                                                targets.iter().fold(Tag::Bottom, |seen, target| {
+                                                // An untyped receiver may also
+                                                // be the ndarray a wrapper class
+                                                // holds (`self.data.mean()`),
+                                                // whose method of the same name
+                                                // answers its own type.
+                                                let array = if receiver == Tag::Top
+                                                    && symbols.uses_arrays()
+                                                    && super::builtins::has_method(Tag::Array, name)
+                                                {
+                                                    method_result(Tag::Array, name)
+                                                } else {
+                                                    Tag::Bottom
+                                                };
+                                                targets.iter().fold(array, |seen, target| {
                                                     seen.join(
                                                         returns
                                                             .get(target)
@@ -2099,6 +2222,12 @@ pub fn infer_tags_full_with_symbols(
                         // and is refused at emission.
                         let tag = match builtin {
                             Builtin::Open => open_result_from(func, args.get(1)),
+                            // `abs(v)` on an instance is its `__abs__`, which
+                            // answers whatever it returns.
+                            Builtin::Abs if args.first().is_some_and(|arg| matches!(
+                                values.get(arg).copied(),
+                                Some(Tag::Object) | Some(Tag::Top)
+                            ) && (values.get(arg).copied() == Some(Tag::Object) || symbols.is_class_member("__abs__"))) => Tag::Top,
                             _ => builtin_tag(*builtin),
                         };
                         // A copy holds what it copied. `list(range(n))` is the
@@ -2449,6 +2578,51 @@ pub fn infer_tags_full_with_symbols(
             // A value returned is not passed anywhere, so `Return` needs nothing
             // here; `Unset` cannot reach a pass, because the verifier rejects it.
             debug_assert!(!matches!(block.term, Terminator::Unset));
+        }
+        // At the fixpoint, an elementwise comparison whose operand never
+        // settled (`Bottom`, which codegen reads as unknown, like `Top`) may
+        // meet an array at run time in a program with arrays, so its result
+        // is `Top` too -- widened only now, because during the passes `Bottom`
+        // is also "not reached yet", and a loop comparison widened then could
+        // never come back to `Bool`. Widening is a change, so the passes run
+        // again over whatever reads the result.
+        if !changed && symbols.uses_arrays() {
+            for block in &func.blocks {
+                for inst in &block.insts {
+                    if let Inst::Cmp { dst, op, lhs, rhs } = inst {
+                        let unsettled = |value: &ValueId| values.get(value).copied().unwrap_or(Tag::Bottom) == Tag::Bottom;
+                        if matches!(op, super::CmpOp::Eq | super::CmpOp::Ne | super::CmpOp::Lt
+                                | super::CmpOp::Le | super::CmpOp::Gt | super::CmpOp::Ge)
+                            && (unsettled(lhs) || unsettled(rhs))
+                            && values.get(dst).copied() != Some(Tag::Top)
+                        {
+                            changed |= widen(&mut values, *dst, Tag::Top);
+                        }
+                    }
+                }
+            }
+        }
+        // The same at the fixpoint for a loop variable over an iterator that is
+        // reached but holds nothing the pass tracks -- an array, a generator, an
+        // untyped value. Its element stays `Bottom` during the passes (see the
+        // `ForIter` seeding above), and `Bottom` claims nothing: a store built
+        // from it never reaches a global's join. At module scope that left
+        // `m = 10; for v in arr: m = m - v` reading `m` as an int after the loop
+        // although it holds a NumPy scalar. An iterator whose element type is
+        // only pending (`Some(Bottom)`, a global list not yet joined) is left
+        // alone, so a later round can still settle it.
+        if !changed {
+            for block in &func.blocks {
+                if let Terminator::ForIter { iter, element, .. } = &block.term {
+                    let reached = !matches!(values.get(iter).copied(), None | Some(Tag::Bottom) | Some(Tag::Range));
+                    if reached
+                        && list_elems.get(iter).is_none()
+                        && values.get(element).copied().unwrap_or(Tag::Bottom) == Tag::Bottom
+                    {
+                        changed |= widen(&mut values, *element, Tag::Top);
+                    }
+                }
+            }
         }
         if !changed {
             converged = true;

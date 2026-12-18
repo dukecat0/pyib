@@ -257,12 +257,21 @@ pub(crate) fn emit_print_value_call<'ctx>(
 /// Only the list/dict/string id table pointers are real; the operand stack and
 /// local slots are never used, so those get fresh throwaway allocas.
 pub(crate) fn helper_unit_state<'ctx>(state: &CompilerState<'ctx>) -> Result<UnitState<'ctx>, String> {
+    helper_unit_state_sized(state, state.stack_type, state.tag_stack_type)
+}
+
+/// `helper_unit_state` with an operand stack of the given array types.
+pub(crate) fn helper_unit_state_sized<'ctx>(
+    state: &CompilerState<'ctx>,
+    stack_type: ArrayType<'ctx>,
+    tag_stack_type: ArrayType<'ctx>,
+) -> Result<UnitState<'ctx>, String> {
     Ok(UnitState {
-        stack_ptr: entry_alloca(state, state.stack_type, "print_stack")?,
-        tag_stack_ptr: entry_alloca(state, state.tag_stack_type, "print_stack_tags")?,
+        stack_ptr: entry_alloca(state, stack_type, "print_stack")?,
+        tag_stack_ptr: entry_alloca(state, tag_stack_type, "print_stack_tags")?,
         sp_ptr: entry_alloca(state, state.i32_type, "print_sp")?,
-        stack_type: state.stack_type,
-        tag_stack_type: state.tag_stack_type,
+        stack_type,
+        tag_stack_type,
         list_value_ptrs_ptr: state.list_value_ptrs_ptr,
         list_tag_ptrs_ptr: state.list_tag_ptrs_ptr,
         list_lengths_ptr: state.list_lengths_ptr,
@@ -603,7 +612,7 @@ fn emit_percent_arity_raise<'ctx>(
         )
         .map_err(builder_error)?
         .into_float_value();
-    let code = state.i32_type.const_int(EXC_CODE_EXCEPTION, false);
+    let code = state.i32_type.const_int(EXC_CODE_TYPE, false);
     let instance = emit_construct_exception(
         state,
         unit,

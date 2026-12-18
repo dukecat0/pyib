@@ -11,6 +11,9 @@
 
 #include "pyib_rt.h"
 
+#include <math.h>
+#include <stdbool.h>
+#include <stdio.h>
 #include <string.h>
 static const int32_t *exception_state;
 void pyib_register_exception_state(const int32_t *state) { exception_state = state; }
@@ -98,6 +101,14 @@ void pyib_register_object_hash_check(void (*fn)(double)) {
     pyib_object_hash_check = fn;
 }
 
+/* A class's `__hash__`: the emitted dispatch answers the method's int, or
+ * NaN for a class without one (identity hashing). */
+static double (*pyib_object_hash_fn)(double) = NULL;
+
+void pyib_register_object_hash(double (*fn)(double)) {
+    pyib_object_hash_fn = fn;
+}
+
 bool pyib_deep_equal(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag) {
     if (pyib_exception_pending()) return false;
     if (lhs_tag == PYIB_TAG_NUMPY_DTYPE || rhs_tag == PYIB_TAG_NUMPY_DTYPE)
@@ -115,8 +126,22 @@ bool pyib_deep_equal(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag) {
      * string or any other Python value. */
     if (lhs_tag == rhs_tag && lhs == rhs) return true;
     if (pyib_object_eq != NULL) {
-        if (lhs_tag == PYIB_TAG_OBJECT) return pyib_object_eq(lhs, rhs, rhs_tag);
-        if (rhs_tag == PYIB_TAG_OBJECT) return pyib_object_eq(rhs, lhs, lhs_tag);
+        if (lhs_tag == PYIB_TAG_OBJECT && pyib_object_eq(lhs, rhs, rhs_tag)) return true;
+        if (rhs_tag == PYIB_TAG_OBJECT && lhs_tag != PYIB_TAG_OBJECT && pyib_object_eq(rhs, lhs, lhs_tag)) return true;
+    }
+    /* A dict or list subclass instance compares as its base (`dict.__eq__`,
+     * `list.__eq__`), after the class's own `__eq__` had its say. */
+    if (lhs_tag == PYIB_TAG_OBJECT || rhs_tag == PYIB_TAG_OBJECT) {
+        int32_t base_tag = 0;
+        if (lhs_tag == PYIB_TAG_OBJECT) {
+            double base = pyib_builtin_base(lhs, lhs_tag, &base_tag);
+            if (!isnan(base)) return pyib_deep_equal(base, base_tag, rhs, rhs_tag);
+        }
+        if (rhs_tag == PYIB_TAG_OBJECT) {
+            double base = pyib_builtin_base(rhs, rhs_tag, &base_tag);
+            if (!isnan(base)) return pyib_deep_equal(lhs, lhs_tag, base, base_tag);
+        }
+        return false;
     }
     if (lhs_tag != rhs_tag) return false;
 
@@ -222,6 +247,10 @@ int32_t pyib_value_cmp(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag)
     if (lhs_sequence && rhs_sequence) {
         return sequence_cmp(lhs, rhs);
     }
+    /* A one-element ndarray (a NumPy scalar most often) orders by its value;
+     * `pyib_value_order_check` has refused anything larger already. */
+    if (lhs_tag == PYIB_TAG_ARRAY) lhs = pyib_array_scalar_value(lhs);
+    if (rhs_tag == PYIB_TAG_ARRAY) rhs = pyib_array_scalar_value(rhs);
     if (lhs < rhs) {
         return -1;
     }
@@ -365,6 +394,12 @@ static uint32_t hash_at(double value, int32_t tag, int32_t depth) {
     switch (tag) {
     case PYIB_TAG_OBJECT:
         if (pyib_object_hash_check != NULL) pyib_object_hash_check(value);
+        if (pyib_object_hash_fn != NULL) {
+            double own = pyib_object_hash_fn(value);
+            /* Hashed like the int it is, so an instance equal to a number
+             * (by its `__eq__`) can share its bucket. */
+            if (!isnan(own)) return hash_double(own);
+        }
         return hash_double(value) ^ mix32((uint64_t)(uint32_t)tag);
     /* Content, not the id: ids are not canonical, so the same text can be both
      * interned and rebuilt at runtime. The tag is folded in because a Path
@@ -437,4 +472,50 @@ static uint32_t hash_at(double value, int32_t tag, int32_t depth) {
 
 int32_t pyib_hash_value(double value, int32_t tag) {
     return (int32_t)hash_at(value, tag, 0);
+}
+
+/* `hash(x)`. An int (or bool, or integral float) hashes to itself, as in
+ * CPython for the values pyib holds; an instance to its class's `__hash__`;
+ * anything else to the table hash, which CPython's own differs from (str
+ * hashes are randomized there anyway). Lists, dicts, sets and the
+ * subclasses built on them are unhashable. */
+double pyib_value_hash(double value, int32_t tag, int32_t *status, double *message) {
+    *status = 0;
+    if (tag == PYIB_TAG_INT || tag == PYIB_TAG_BOOL) return value;
+    if (tag == PYIB_TAG_FLOAT && value == floor(value) && fabs(value) < 9007199254740992.0) return value;
+    int32_t base_tag = 0;
+    bool based = tag == PYIB_TAG_OBJECT && !isnan(pyib_builtin_base(value, tag, &base_tag));
+    if (tag == PYIB_TAG_LIST || tag == PYIB_TAG_DICT || (tag == PYIB_TAG_SET && !pyib_set_is_frozen(value)) || based) {
+        char text[160];
+        snprintf(text, sizeof text, "unhashable type: '%s'", pyib_type_name(value, tag));
+        *status = -2;
+        *message = pyib_str_new(text, (int32_t)strlen(text));
+        return 0;
+    }
+    if (tag == PYIB_TAG_OBJECT && pyib_object_hash_fn != NULL) {
+        if (pyib_object_hash_check != NULL) pyib_object_hash_check(value);
+        double own = pyib_object_hash_fn(value);
+        if (!isnan(own)) return own;
+    }
+    return (double)hash_at(value, tag, 0);
+}
+
+/* id(v). `is` holds when the tags match and the payloads compare equal, so
+ * the id is built from exactly those two. A heap value's payload is a
+ * non-negative whole number below 2^46 (a handle), and so is any small int:
+ * payload * 64 + tag is exact and distinct per (payload, tag). Anything else
+ * -- a float, a negative or large int -- gets a 52-bit mix of its bits above
+ * that range, which can collide only with another such value. -0.0 and 0.0
+ * are `is`-equal and share an id. */
+double pyib_value_id(double value, int32_t tag) {
+    const double limit = 70368744177664.0; /* 2^46 */
+    if (value == 0.0) value = 0.0;
+    if (value >= 0.0 && value < limit && value == floor(value)) {
+        return value * 64.0 + (double)(tag & 63);
+    }
+    uint64_t bits;
+    memcpy(&bits, &value, sizeof bits);
+    uint64_t mix = (bits ^ ((uint64_t)(uint32_t)tag << 32)) * 0x9E3779B97F4A7C15ull;
+    mix ^= mix >> 29;
+    return 4503599627370496.0 /* 2^52 */ + (double)(mix & ((1ull << 52) - 1));
 }

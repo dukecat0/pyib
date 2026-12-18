@@ -23,7 +23,21 @@ def body(ir, name):
         # sanitize_ident replaces the ':' with '_', without adding a separator.
         found = re.search(r"^define[^\n]*@py_fn___main___?" + name + r"\([^\n]*\{\n(.*?)^}", ir, re.M | re.S)
     assert found, f"missing emitted function {name}"
-    return found.group(1)
+    # A call the compiler cannot settle goes through a shared per-shape helper
+    # (compiler/outline.rs), so the helpers a function calls are part of it.
+    text = found.group(1)
+    seen = set()
+    pending = re.findall(r"@(pyib_call_shape_\d+)\(", text)
+    while pending:
+        helper = pending.pop()
+        if helper in seen:
+            continue
+        seen.add(helper)
+        shared = re.search(r"^define[^\n]*@" + re.escape(helper) + r"\([^\n]*\{\n(.*?)^}", ir, re.M | re.S)
+        assert shared, f"missing call-shape helper {helper}"
+        text += shared.group(1)
+        pending.extend(re.findall(r"@(pyib_call_shape_\d+)\(", shared.group(1)))
+    return text
 
 def jit_supported(env):
     # Probe the binary rather than the environment: PYIB_SANITIZE controls the
@@ -51,7 +65,168 @@ def execute(script, env, name, jit):
         return run([str(PYIB), "--jit", str(script)], env)
     return run_aot(script, env, name)
 
+# --- Runtime tag switches -------------------------------------------------
+#
+# An operation on a value whose tag is unknown at compile time goes through one
+# total entry in runtime/protocol.c (emitted by src/compiler/protocol.rs), which
+# answers every tag or raises CPython's TypeError. A runtime tag switch in the
+# compiler is the bug class that entry replaces: a chain of `tag == TAG_X`
+# arms whose last arm reads the payload as a list id or a number, so a kind
+# nobody listed indexes the wrong table. The switches below existed when that
+# rule was introduced. Each either selects an inline fast path for kinds the
+# protocol also answers, or ends in a raise, a trap or a protocol call. The
+# unknown-tag switches that defaulted to a list or number read (iteration,
+# subscript, slice, contains, len, except matching, the walking builtins) were
+# replaced by protocol calls then.
+#
+# The count per function is a ratchet. A new runtime tag compare outside
+# protocol.rs fails this check. Route an unknown tag to the protocol instead.
+# Or, if the switch is a fast path whose default arm calls the protocol or
+# raises, raise its count here and say so in review. A count that drops must be
+# lowered here, so the slack cannot hide a later switch.
+TAG_SWITCHES = {
+    'builtin_types.rs::emit_container_type_call': 1,
+    'builtin_types.rs::emit_native_class_name': 1,
+    'calls.rs::emit_binary_subscr': 6,  # default arm calls the protocol
+    'calls.rs::emit_numeric_conversion': 3,
+    'calls.rs::emit_plain_store_subscr': 4,  # default arm calls the protocol
+    'calls.rs::emit_shared_method': 1,
+    'calls.rs::emit_store_subscr': 1,
+    'calls.rs::emit_untyped_list_subscript': 1,  # default arm calls the protocol
+    'dicts.rs::emit_dict_or_list_pop': 1,
+    'dunder.rs::emit_object_hash_function': 1,
+    'dunder.rs::emit_tuple_protocol_function': 1,
+    'env_builtins.rs::emit_dict_method': 1,
+    'equality.rs::emit_deep_equal_call': 2,
+    'exceptions.rs::emit_checked_integer_result': 1,
+    'exceptions.rs::emit_exception_instance': 1,
+    'exceptions.rs::emit_exception_message': 1,
+    'exceptions.rs::emit_release_handled_exception': 1,
+    'exceptions.rs::emit_restore_exception': 1,
+    'generators.rs::emit_dynamic_iterable': 1,
+    'generators.rs::emit_next': 1,
+    'ir_codegen.rs::coerce_complex': 4,
+    'ir_codegen.rs::emit_attribute_store_protocol': 1,
+    'ir_codegen.rs::emit_inst': 16,
+    'ir_codegen.rs::emit_lookup_with_getattr': 2,
+    'ir_codegen.rs::emit_object_or_builtin_method': 3,
+    'ir_codegen.rs::emit_raw_attribute_store': 1,
+    'ir_codegen.rs::emit_scalar_neg': 4,
+    'ir_codegen.rs::emit_unary_number': 1,  # default arm calls the protocol
+    'ir_codegen.rs::emit_untyped_array_method': 1,
+    'ir_codegen.rs::emit_untyped_number_arm': 1,
+    'ir_codegen.rs::emit_untyped_slice_attribute': 1,
+    'ir_codegen.rs::refuse_bigint': 1,
+    'iteration.rs::emit_dict_iteration_check': 1,
+    'lists.rs::emit_iter_item': 3,  # default arm calls the protocol
+    'lists.rs::emit_list_index_value': 1,
+    'lists.rs::emit_list_slice_operands': 3,  # default arm calls the protocol
+    'lists.rs::emit_plain_list_slice_operands': 2,  # default arm calls the protocol
+    'lists.rs::emit_sequence_slice_operands': 1,
+    'lists.rs::emit_slice_object_operands': 1,
+    'numpy_builtins.rs::emit_array_abs': 1,
+    'numpy_builtins.rs::emit_array_subscript': 1,
+    'numpy_builtins.rs::emit_array_subscript_scalar': 1,
+    'numpy_builtins.rs::emit_file_loader': 1,
+    'numpy_builtins.rs::emit_np_arange': 1,
+    'numpy_builtins.rs::emit_untyped_array_attribute': 1,
+    'numpy_builtins.rs::emit_untyped_slice': 1,
+    'objects.rs::emit_class_load_const': 1,
+    'objects.rs::emit_class_or_object_load_const': 1,
+    'objects.rs::emit_dynamic_load_attr': 1,
+    'objects.rs::emit_function_call_with_targets': 1,
+    'objects.rs::emit_instance_dispatch_class': 1,
+    'objects.rs::emit_instantiate_dynamic': 1,
+    'objects.rs::emit_method_receiver_class': 1,
+    'objects.rs::emit_namedtuple_attribute': 1,
+    'objects.rs::emit_object_load_attr': 5,
+    'objects.rs::emit_property_load': 1,
+    'objects.rs::emit_property_modify': 2,
+    'objects.rs::emit_require_object': 1,
+    'objects.rs::emit_store_attr': 1,
+    'objects.rs::emit_store_plain_attr': 3,
+    'ops.rs::emit_binary_op': 2,
+    'ops.rs::emit_binary_op_operands': 6,
+    'ops.rs::emit_binary_op_settled': 2,  # default arm calls the protocol
+    'ops.rs::emit_checked_scalar_arithmetic': 1,
+    'ops.rs::emit_checked_scalar_division': 1,
+    'ops.rs::emit_contains_dynamic': 3,  # default arm calls the protocol
+    'ops.rs::emit_contains_op': 1,
+    'ops.rs::emit_divmod_divisor_check': 1,
+    'ops.rs::emit_divmod_operand_checks': 1,
+    'ops.rs::emit_dynamic_add': 5,
+    'ops.rs::emit_instance_dunder_with': 1,
+    'ops.rs::emit_numeric_result_tag': 2,
+    'ops.rs::emit_refuse_bigint_operands': 2,
+    'ops.rs::emit_shift_value': 2,
+    'pathlib_builtins.rs::emit_dynamic_truediv': 3,  # default arm calls the protocol
+    'pathlib_builtins.rs::emit_path_truediv': 1,  # default arm calls the protocol
+    'pathlib_builtins.rs::emit_wfile_method': 1,
+    'printing.rs::emit_percent_arg_dispatch': 1,
+    're_builtins.rs::text_operand': 1,
+    'runtime_methods.rs::emit_install_runtime_method': 1,
+    'runtime_methods.rs::emit_method_call_branches': 1,
+    'runtime_methods.rs::emit_refuse_runtime_method_value': 1,
+    'runtime_methods.rs::emit_runtime_method_call': 4,
+    'runtime_methods.rs::lookup_class': 1,
+    'sets.rs::emit_iterable_as_set': 3,
+    'stdlib.rs::call_os_getenvb': 2,
+    'string_methods.rs::emit_string_method': 1,
+    'thread_local.rs::emit_ensure_local_receiver': 1,
+    'thread_local.rs::emit_local_initializers': 1,
+    'tk_builtins.rs::emit_tcl_trace_dispatch': 1,
+    'types.rs::boxed': 1,
+}
+
+def tag_switch_sites():
+    """Count runtime tag dispatches per (file, function) in src/compiler."""
+    dispatch = re.compile(r"\b(build_int_compare|build_switch|emit_tag_in)\(")
+    sites = {}
+    for path in sorted((ROOT / "src/compiler").glob("*.rs")):
+        if path.name == "protocol.rs":
+            continue
+        lines = path.read_text(encoding="utf-8").splitlines()
+        function = "?"
+        for number, line in enumerate(lines):
+            found = re.match(r"\s*(?:pub(?:\([a-z]+\))?\s+)?fn\s+(\w+)", line)
+            if found:
+                function = found.group(1)
+            if not dispatch.search(line) or "fn emit_tag_in" in line:
+                continue
+            # `emit_tag_in` is always a runtime tag test. A compare or a switch
+            # is one when its operands put a runtime tag against a `TAG_*` kind.
+            window = " ".join(lines[number:number + 6])
+            if "emit_tag_in(" not in line and (
+                    "tag" not in window.lower() or not re.search(r"\bTAG_[A-Z_]+", window)):
+                continue
+            key = f"{path.name}::{function}"
+            sites[key] = sites.get(key, 0) + 1
+    return sites
+
+def check_tag_switches():
+    sites = tag_switch_sites()
+    problems = []
+    for key, count in sorted(sites.items()):
+        allowed = TAG_SWITCHES.get(key)
+        if allowed is None:
+            problems.append(f"{key}: new runtime tag switch ({count} compare(s)); "
+                            "route an unknown tag to runtime/protocol.c")
+        elif count > allowed:
+            problems.append(f"{key}: {count} runtime tag compares, {allowed} allowed; "
+                            "route an unknown tag to runtime/protocol.c")
+        elif count < allowed:
+            problems.append(f"{key}: {count} runtime tag compares, {allowed} allowed; "
+                            "lower its count in TAG_SWITCHES")
+    for key in sorted(set(TAG_SWITCHES) - set(sites)):
+        problems.append(f"{key}: no runtime tag switch left; remove it from TAG_SWITCHES")
+    assert not problems, "runtime tag switches outside src/compiler/protocol.rs:\n  " + "\n  ".join(problems)
+
 def main():
+    if sys.argv[1:] == ["--list-tag-switches"]:
+        for key, count in sorted(tag_switch_sites().items()):
+            print(f"    {key!r}: {count},")
+        return 0
+    check_tag_switches()
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
     for key in ("PYIB_NO_OPT", "PYIB_EMIT_IR", "PYIB_TIMINGS", "PYIB_JIT_BITCODE", "PYIB_NO_BITCODE", "PYIB_DISABLE_NEW_OPTIMIZATIONS"):
@@ -62,7 +237,7 @@ def main():
     bitcode_modes = (False, True) if jit else (False,)
     if not jit:
         print("note: sanitizer build -- using AOT; JIT and runtime bitcode unavailable")
-    checks = 0
+    checks = 1  # check_tag_switches above
     for fixture in ("architecture_contracts.py", "architecture_analysis.py", "source_dict_literals.py",
                     "native_rich/dispatch_architecture.py"):
         script = ROOT / "tests" / fixture if fixture.startswith("native_rich/") else resolve_case(fixture)
@@ -129,6 +304,44 @@ print(scalar(2), counts(2), mono())
     assert "dispatch_hit" not in body(ir[False], "mono")
     assert "dispatch_hit" in body(ir[True], "mono")
     checks += 6
+    # An attribute set on a function somewhere makes every untyped attribute
+    # access branch on whether the receiver is a function. The attribute name
+    # is a runtime str only that arm needs; built before the branch, it was a
+    # string allocation per instance attribute read and store, which cost
+    # binary_trees and chaos more than half their time.
+    attrs = ARTIFACTS / "attr_names.py"
+    attrs.write_text("""class Node:
+    def __init__(self, left=None, right=None):
+        self.left = left
+        self.right = right
+def make(d):
+    return Node(make(d - 1), make(d - 1)) if d > 0 else Node()
+def count(node):
+    if node.left is None:
+        return 1
+    return 1 + count(node.left) + count(node.right)
+def tagged(fn):
+    fn.marked = True
+    return fn
+@tagged
+def helper():
+    return 1
+print(count(make(3)), helper.marked)
+""")
+    settings = {**env, "PYIB_FRONTEND": "bytecode", "PYIB_NO_OPT": "1", "PYIB_NO_BITCODE": "1"}
+    actual = run_aot(attrs, settings, "attr_names")
+    assert (actual.returncode, actual.stdout) == (0, b"15 True\n"), (actual.stderr, actual.stdout)
+    attr_ir = (ARTIFACTS / "attr_names").with_suffix(".ll").read_text()
+    for function in ("Node___init__", "count"):
+        label, callers = "entry", []
+        for line in body(attr_ir, function).splitlines():
+            found = re.match(r"^([A-Za-z0-9_.]+):", line)
+            if found:
+                label = found.group(1)
+            elif "@pyib_str_new(" in line:
+                callers.append(label)
+        assert callers and all(block.startswith("function_attr_") for block in callers), (function, callers)
+    checks += 1
     chain = ARTIFACTS / "long_chain.py"
     chain.write_text("def f0(n):\n    return n + 1\n" + "".join(
         f"def f{i}(n):\n    return f{i-1}(n)\n" for i in range(1, 100)) + "print(f99(2))\n")
@@ -142,11 +355,11 @@ print(scalar(2), counts(2), mono())
     error_cases = [
         ("uncaught_eq", "class Bomb:\n    def __eq__(self, other):\n        raise ValueError('boom')\nx = Bomb()\ny = Bomb()\nprint(x == y)\nprint('after')\n", b"ValueError"),
 
-        ("unsupported_list", "a=[1]\na *= 2\nprint(a)\n", b"list *= is not supported"),
+        ("unsupported_list", "a=[1]\na -= [1]\nprint(a)\n", b"list -= is not supported"),
     ]
     import importlib.util
     if importlib.util.find_spec("numpy") is not None:
-        error_cases.append(("unsupported_array", "import numpy as np\ndef add(v):\n    v += 1\n    return v\nfunctions = [add]\nprint(functions[0](np.array([1,2])))\nprint('after')\n", b"array += is not supported"))
+        error_cases.append(("unsupported_array", "import numpy as np\ndef add(v):\n    v <<= 2\n    return v\nfunctions = [add]\nprint(functions[0](np.array([1,2])))\nprint('after')\n", b"array <<= is not supported"))
     else:
         print("note: 4 array-refusal checks skipped -- numpy unavailable")
     for name, text, message in error_cases:

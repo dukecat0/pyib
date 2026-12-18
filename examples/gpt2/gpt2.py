@@ -1,8 +1,7 @@
 """GPT-2 inference on a real Hugging Face checkpoint, inside pyib's subset.
 
-    python3.12 examples/gpt2/prepare.py <checkpoint> /tmp/gpt2-prep
-    python3.12 examples/gpt2/gpt2.py <checkpoint> /tmp/gpt2-prep        # CPython
-    ./target/release/pyib --jit examples/gpt2/gpt2.py <checkpoint> /tmp/gpt2-prep
+    python3.12 examples/gpt2/gpt2.py <checkpoint> "Hello, my dog is cute"        # CPython
+    ./target/release/pyib --jit examples/gpt2/gpt2.py <checkpoint> "Hello, my dog is cute"
 
 The same file is the implementation and its own reference, as in
 examples/transformer: CPython runs it on real NumPy, pyib compiles it to native
@@ -18,20 +17,23 @@ GPT2Attention, GPT2MLP) and tensors keep their HF names.
 The weights come straight from the checkpoint's model.safetensors, through
 safetensors.numpy.load_file -- native in pyib, the real package under CPython.
 Tensors keep their stored dtype, so a float32 checkpoint (the Hub's) runs the
-whole pass in float32 and a float64 one in float64. prepare.py
-supplies the two things the program cannot read for itself yet: config.json
-(no json module) and the tokenized prompt. README.md lists every such
-workaround and what would remove it.
+whole pass in float32 and a float64 one in float64. The hyperparameters come
+from the checkpoint's config.json, through `json.load`, and the prompt is
+tokenized -- and the continuation decoded -- by GPT-2's byte-level BPE in
+gpt2_tokenizer.py, from vocab.json and merges.txt. Nothing is prepared ahead
+of time: the compiled program reads the Hub's files as they are. README.md
+lists what is still written around pyib's gaps.
 """
 
+import json
 import sys
 from pathlib import Path
+
+from gpt2_tokenizer import GPT2Tokenizer
 
 import numpy as np
 from safetensors.numpy import load_file
 
-FORMAT = "pyib-gpt2"
-VERSION = "1"
 TOP_K = 10
 NEW_TOKENS = 10
 
@@ -48,30 +50,27 @@ class GPT2Config:
         self.scale = 1.0 / float(np.sqrt(float(n_embd // n_head)))
 
 
-def read_text(path):
-    # Bound before the `with`: a local first assigned inside a with-block and
-    # read after it compiles to LOAD_FAST_CHECK, which the bytecode frontend
-    # does not lower.
-    text = ""
-    with path.open() as handle:
-        text = handle.read()
-    return text
-
-
-def load_config(directory):
-    parts = read_text(directory / "config.txt").split()
-    if len(parts) != 14 or parts[0] != FORMAT or parts[1] != VERSION:
-        raise ValueError("not a pyib-gpt2 version 1 directory; run prepare.py")
-    names = ["n_layer", "n_head", "n_embd", "vocab", "n_ctx", "eps"]
-    for i in range(6):
-        if parts[2 + 2 * i] != names[i]:
-            raise ValueError("config.txt field " + str(i) + " is not " + names[i])
-    return GPT2Config(int(parts[3]), int(parts[5]), int(parts[7]), int(parts[9]),
-                      int(parts[11]), float(parts[13]))
-
-
-def load_prompt(directory):
-    return [int(field) for field in read_text(directory / "prompt.txt").split()]
+def load_config(checkpoint):
+    """GPT2Config from the checkpoint's config.json, refusing the variants this
+    file does not implement rather than running them wrongly."""
+    config = {}
+    with (checkpoint / "config.json").open() as handle:
+        config = json.load(handle)
+    model_type = config.get("model_type", "gpt2")
+    if model_type != "gpt2":
+        raise ValueError("not a GPT-2 checkpoint: model_type " + str(model_type))
+    activation = config.get("activation_function", "gelu_new")
+    if activation != "gelu_new" and activation != "gelu_pytorch_tanh":
+        raise ValueError("only the tanh GELU is implemented, not " + str(activation))
+    if not config.get("tie_word_embeddings", True):
+        raise ValueError("only a tied output head is implemented")
+    n_embd = config["n_embd"]
+    n_head = config["n_head"]
+    if n_embd % n_head != 0:
+        raise ValueError("n_embd is not a multiple of n_head")
+    n_ctx = config.get("n_positions", config.get("n_ctx", 1024))
+    return GPT2Config(config["n_layer"], n_head, n_embd, config["vocab_size"], n_ctx,
+                      float(config.get("layer_norm_epsilon", 1e-5)))
 
 
 class Loader:
@@ -259,48 +258,28 @@ def softmax_rows(scores):
 
 
 def causal_mask(length):
-    """Additive mask, 0 on and below the diagonal and -1e30 above. Filled by
-    assignment: there is no np.tril or np.where.
+    """Additive mask, 0 on and below the diagonal and -1e30 above.
 
     float32, because adding a float64 mask to float32 scores would promote the
-    whole forward pass to float64 (see gelu_new). Both values are exact in
+    whole forward pass to float64: `np.where` picks from two float32 arrays,
+    where two Python floats would make it float64. Both values are exact in
     float32, and a float32 mask leaves float64 scores float64."""
-    mask = np.zeros((length, length), dtype=np.float32)
-    for i in range(length):
-        for j in range(i + 1, length):
-            mask[i, j] = -1.0e30
-    return mask
+    ones = np.ones((length, length), dtype=np.float32)
+    return np.where(np.tril(ones) > 0.0, ones * 0.0, ones * -1.0e30)
 
 
 def gelu_new(x):
-    """GPT-2's tanh GELU. tanh is written through exp: there is no np.tanh.
-
-    It is tanh(|z|) = (1 - e) / (1 + e) with e = exp(-2|z|), and the sign put
-    back from z >= 0. examples/transformer's 2 / (1 + exp(-2z)) - 1 is the
-    same function, but real GPT-2 activations reach |z| in the hundreds, where
-    exp(-2z) overflows: NumPy returns inf with a RuntimeWarning (and the right
-    answer), while pyib stops, since it does not implement floating-point
-    warnings. exp(-2|z|) only ever underflows to 0, which both sides ignore.
-
-    Every step keeps x's dtype. `np.multiply(z >= 0.0, 2.0)` would not: a bool
-    array times a Python float is float64, and once one activation is float64
-    every later product with a float32 weight converts the weight to float64
-    first -- 309 MB for the vocabulary table on each call. Multiplying the
-    bools by `two`, an array of x's dtype, keeps a float32 pass float32.
-    """
+    """GPT-2's tanh GELU, as transformers' `gelu_new` writes it. Every step
+    keeps x's dtype: the Python floats are weak scalars, so a float32 pass
+    stays float32."""
     cubic = np.multiply(x, x) * x
-    z = (cubic * 0.044715 + x) * 0.7978845608028654
-    e = np.exp(np.abs(z) * -2.0)
-    two = z * 0.0 + 2.0
-    sign = np.multiply(z >= 0.0, two) - 1.0
-    tanh_z = (1.0 - e) / (1.0 + e) * sign
-    return (1.0 + tanh_z) * 0.5 * x
+    return 0.5 * x * (1.0 + np.tanh((x + cubic * 0.044715) * 0.7978845608028654))
 
 
 def top_k(row, width, k):
     """The k largest entries of a 1-D array as ([ids], [values]), descending,
-    ties to the lower id like np.argmax. A scan, because there is no argmax or
-    argsort; it compiles to a native loop."""
+    ties to the lower id like np.argmax. A scan, because there is no
+    np.argsort; it compiles to a native loop."""
     ids = []
     values = []
     for i in range(width):
@@ -323,15 +302,19 @@ def join_ids(ids):
 
 def main():
     if len(sys.argv) < 3:
-        sys.stderr.write("usage: gpt2.py <checkpoint dir> <directory written by prepare.py> [new tokens]\n")
+        sys.stderr.write("usage: gpt2.py <checkpoint dir> <prompt text> [new tokens]\n")
         return
     checkpoint = Path(sys.argv[1])
-    prepared = Path(sys.argv[2])
-    if not (prepared / "config.txt").exists():
-        sys.stderr.write("missing " + str(prepared / "config.txt") + "; run prepare.py first\n")
+    config = load_config(checkpoint)
+    tokenizer = GPT2Tokenizer(checkpoint)
+    prompt = tokenizer.encode(sys.argv[2])
+    if len(prompt) == 0:
+        sys.stderr.write("the prompt tokenized to nothing\n")
         return
-    config = load_config(prepared)
-    prompt = load_prompt(prepared)
+    if len(prompt) > config.n_ctx:
+        sys.stderr.write("the prompt is " + str(len(prompt)) + " tokens; the model's context is "
+                         + str(config.n_ctx) + "\n")
+        return
     model = GPT2LMHeadModel(checkpoint, config)
 
     print("config " + str(config.n_layer) + "L " + str(config.n_head) + "H n_embd="
@@ -355,9 +338,9 @@ def main():
     if new_tokens > 0 and len(prompt) < config.n_ctx:
         generated.append(ids[0])
     while len(generated) < new_tokens and len(prompt) + len(generated) < config.n_ctx:
-        step = top_k(model.step(generated[len(generated) - 1]), config.vocab_size, 1)
-        generated.append(step[0][0])
+        generated.append(int(np.argmax(model.step(generated[len(generated) - 1]))))
     print("greedy " + join_ids(generated))
+    print("text " + repr(tokenizer.decode(prompt + generated)))
 
 
 main()

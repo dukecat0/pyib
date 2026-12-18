@@ -261,7 +261,7 @@ double pyib_pow_value(double a, int32_t a_tag, double b, int32_t b_tag,
 
     *out_tag = PYIB_TAG_FLOAT;
     if (a == 0.0 && b < 0.0) {
-        pyib_trap_math("0.0 cannot be raised to a negative power");
+        pyib_trap_math("zero to a negative power");
     }
     /* A negative base with a *fractional* exponent is a complex number in
      * CPython; a negative base with an integral float exponent is a real one
@@ -296,7 +296,7 @@ double pyib_divmod_value(double a, int32_t a_tag, double b, int32_t b_tag) {
     if (!(a_integer || a_tag == PYIB_TAG_FLOAT) || !(b_integer || b_tag == PYIB_TAG_FLOAT))
         pyib_trap_math("divmod requires numeric operands");
     if (b == 0.0) {
-        pyib_trap_math("divmod: division by zero");
+        pyib_trap_math("division by zero");
     }
     double q = floor(a / b);
     double r = a - q * b;
@@ -317,6 +317,17 @@ double pyib_divmod_value(double a, int32_t a_tag, double b, int32_t b_tag) {
  * code, not C -- and anything else was never iterable, which is a trap rather
  * than a silent empty list. */
 double pyib_iterable_to_list(double value, int32_t tag) {
+    /* A dict subclass instance iterates its base dict's keys. */
+    if (tag == PYIB_TAG_OBJECT && !isnan(pyib_dict_base(value, tag))) {
+        value = pyib_dict_base(value, tag);
+        tag = PYIB_TAG_DICT;
+    }
+    /* A list subclass instance iterates its base list. */
+    if (tag == PYIB_TAG_OBJECT) {
+        int32_t base_tag = 0;
+        double base = pyib_builtin_base(value, tag, &base_tag);
+        if (!isnan(base)) { value = base; tag = base_tag; }
+    }
     switch (tag) {
     case PYIB_TAG_LIST:
     case PYIB_TAG_TUPLE:
@@ -364,6 +375,20 @@ double pyib_iterable_to_list(double value, int32_t tag) {
         }
         return out;
     }
+    /* An array walks its leading axis, as `for v in a` does on a settled
+     * array: NumPy scalars from a 1-D array, row views from a deeper one. */
+    case PYIB_TAG_ARRAY: {
+        int32_t ndim = pyib_array_ndim(value);
+        if (ndim == 0) pyib_array_trap("iteration over a 0-d array");
+        int64_t count = (int64_t)pyib_array_shape_at(value, 0);
+        double out = pyib_list_new();
+        for (int64_t i = 0; i < count; i++) {
+            double item = ndim == 1 ? pyib_array_scalar_element(value, (double)i)
+                                    : pyib_array_row(value, (double)i);
+            pyib_list_append(out, item, PYIB_TAG_ARRAY);
+        }
+        return out;
+    }
     case PYIB_TAG_STRING: {
         int32_t length = pyib_str_char_count(value);
         double out = pyib_list_new();
@@ -376,6 +401,79 @@ double pyib_iterable_to_list(double value, int32_t tag) {
         pyib_trap_math("cannot iterate a value of this type");
         return pyib_list_new();
     }
+}
+
+/* `s.encode()` / `s.encode("utf-8")`: the str's own UTF-8 bytes, as a
+ * `bytes` value (a list row of small ints, `PYIB_TAG_BYTES`). */
+double pyib_str_encode_utf8(double text) {
+    const unsigned char *data = (const unsigned char *)pyib_str_buffer(text);
+    int32_t length = pyib_str_length(text);
+    double out = pyib_list_new_reserved(length);
+    for (int32_t i = 0; i < length; i++) pyib_list_append(out, (double)data[i], PYIB_TAG_INT);
+    return out;
+}
+
+/* `dict(x)`: a copy of a dict, or a dict built from an iterable of pairs.
+ * Each element must be a two-item sequence -- a tuple, a list or a two-
+ * character str, as CPython accepts. Otherwise `*status` is -1 (ValueError,
+ * wrong length) or -2 (TypeError, not a sequence) and `*message` holds the
+ * text, CPython's word for word. Later pairs replace earlier keys. */
+double pyib_dict_from(double value, int32_t tag, int32_t *status, double *message) {
+    *status = 0;
+    if (tag == PYIB_TAG_OBJECT && !isnan(pyib_dict_base(value, tag))) {
+        value = pyib_dict_base(value, tag);
+        tag = PYIB_TAG_DICT;
+    }
+    double out = pyib_dict_new();
+    if (tag == PYIB_TAG_DICT) {
+        pyib_dict_update(out, value);
+        return out;
+    }
+    double items = pyib_iterable_borrow(value, tag);
+    int32_t list = pyib_list_index(items);
+    int32_t length = pyib_list_lengths[list];
+    for (int32_t i = 0; i < length; i++) {
+        double item = pyib_list_value_ptrs[list][i];
+        int32_t item_tag = pyib_list_tag_ptrs[list][i];
+        char text[160];
+        double key, val;
+        int32_t key_tag, val_tag;
+        if (item_tag == PYIB_TAG_LIST || item_tag == PYIB_TAG_TUPLE) {
+            int32_t pair = pyib_list_index(item);
+            int32_t count = pyib_list_lengths[pair];
+            if (count != 2) {
+                snprintf(text, sizeof text,
+                         "dictionary update sequence element #%d has length %d; 2 is required", i, count);
+                *status = -1;
+                *message = pyib_str_new(text, (int32_t)strlen(text));
+                return out;
+            }
+            key = pyib_list_value_ptrs[pair][0];
+            key_tag = pyib_list_tag_ptrs[pair][0];
+            val = pyib_list_value_ptrs[pair][1];
+            val_tag = pyib_list_tag_ptrs[pair][1];
+        } else if (item_tag == PYIB_TAG_STRING) {
+            int32_t count = pyib_str_char_count(item);
+            if (count != 2) {
+                snprintf(text, sizeof text,
+                         "dictionary update sequence element #%d has length %d; 2 is required", i, count);
+                *status = -1;
+                *message = pyib_str_new(text, (int32_t)strlen(text));
+                return out;
+            }
+            key = pyib_str_char_at(item, 0);
+            val = pyib_str_char_at(item, 1);
+            key_tag = val_tag = PYIB_TAG_STRING;
+        } else {
+            /* 3.14 and later report the element's failed iteration. */
+            snprintf(text, sizeof text, "object is not iterable");
+            *status = -2;
+            *message = pyib_str_new(text, (int32_t)strlen(text));
+            return out;
+        }
+        pyib_dict_store(out, key, key_tag, val, val_tag);
+    }
+    return out;
 }
 
 /* The same materialisation, minus the copy when the value already *is* a list.
@@ -501,6 +599,26 @@ double pyib_class_is(double value, int32_t tag, double class_payload) {
                 pyib_array_dtype(value) == PYIB_DTYPE_F64);
     case PYIB_TYPE_BOOL: return tag == PYIB_TAG_BOOL;
     case PYIB_TYPE_TUPLE: return tag == PYIB_TAG_TUPLE;
+    case PYIB_TYPE_LIST: {
+        int32_t base_tag = 0;
+        return tag == PYIB_TAG_LIST || (!isnan(pyib_builtin_base(value, tag, &base_tag)) && base_tag == PYIB_TAG_LIST);
+    }
+    case PYIB_TYPE_DICT: return tag == PYIB_TAG_DICT || !isnan(pyib_dict_base(value, tag));
+    case PYIB_TYPE_DEFAULTDICT: case PYIB_TYPE_COUNTER: case PYIB_TYPE_ORDEREDDICT: {
+        /* An OrderedDict subclass instance's base row carries the kind. */
+        double base = tag == PYIB_TAG_OBJECT ? pyib_dict_base(value, tag) : NAN;
+        if (!isnan(base)) return pyib_dict_class(base) == class_payload;
+        return tag == PYIB_TAG_DICT && pyib_dict_class(value) == class_payload;
+    }
+    case PYIB_TYPE_SET: return tag == PYIB_TAG_SET && !pyib_set_is_frozen(value);
+    case PYIB_TYPE_FROZENSET: return tag == PYIB_TAG_SET && pyib_set_is_frozen(value);
+    case PYIB_TYPE_BYTES: return tag == PYIB_TAG_BYTES;
+    case PYIB_TYPE_RANGE: return tag == PYIB_TAG_RANGE;
+    case PYIB_TYPE_SLICE: return tag == PYIB_TAG_SLICE;
+    case PYIB_TYPE_COMPLEX: return tag == PYIB_TAG_COMPLEX;
+    case PYIB_TYPE_NONE: return tag == PYIB_TAG_NONE;
+    case PYIB_TYPE_NDARRAY: return tag == PYIB_TAG_ARRAY && !pyib_array_is_scalar(value);
+    case PYIB_TYPE_FUNCTION: return tag == PYIB_TAG_FUNCTION || tag == PYIB_TAG_CLOSURE;
     }
     if (tag == PYIB_TAG_STRING) {
         int32_t actual = pyib_str_type_id(value);
@@ -541,6 +659,20 @@ const char *pyib_builtin_type_name(double class_payload) {
     case PYIB_TYPE_FLOAT: return "float";
     case PYIB_TYPE_BOOL: return "bool";
     case PYIB_TYPE_TUPLE: return "tuple";
+    case PYIB_TYPE_LIST: return "list";
+    case PYIB_TYPE_DICT: return "dict";
+    case PYIB_TYPE_SET: return "set";
+    case PYIB_TYPE_FROZENSET: return "frozenset";
+    case PYIB_TYPE_BYTES: return "bytes";
+    case PYIB_TYPE_RANGE: return "range";
+    case PYIB_TYPE_SLICE: return "slice";
+    case PYIB_TYPE_COMPLEX: return "complex";
+    case PYIB_TYPE_NONE: return "NoneType";
+    case PYIB_TYPE_NDARRAY: return "ndarray";
+    case PYIB_TYPE_FUNCTION: return "function";
+    case PYIB_TYPE_DEFAULTDICT: return "defaultdict";
+    case PYIB_TYPE_COUNTER: return "Counter";
+    case PYIB_TYPE_ORDEREDDICT: return "OrderedDict";
     default: return NULL;
     }
 }
@@ -564,6 +696,21 @@ double pyib_instance_class(double value, int32_t tag) {
         int32_t row = pyib_id_index_checked(value, "object", pyib_next_object_id, pyib_object_gens);
         return pyib_object_class[row];
     }
+    case PYIB_TAG_LIST: return PYIB_TYPE_LIST;
+    case PYIB_TAG_DICT: return pyib_dict_class(value);
+    case PYIB_TAG_SET: return pyib_set_is_frozen(value) ? PYIB_TYPE_FROZENSET : PYIB_TYPE_SET;
+    case PYIB_TAG_BYTES: return PYIB_TYPE_BYTES;
+    case PYIB_TAG_RANGE: return PYIB_TYPE_RANGE;
+    case PYIB_TAG_SLICE: return PYIB_TYPE_SLICE;
+    case PYIB_TAG_COMPLEX: return PYIB_TYPE_COMPLEX;
+    case PYIB_TAG_NONE: return PYIB_TYPE_NONE;
+    case PYIB_TAG_FUNCTION: case PYIB_TAG_CLOSURE: return PYIB_TYPE_FUNCTION;
+    case PYIB_TAG_ARRAY:
+        /* A NumPy scalar's class is its dtype's (`float64`), which has no
+         * identity here yet. */
+        if (!pyib_array_is_scalar(value)) return PYIB_TYPE_NDARRAY;
+        fputs("pyib: the class of a NumPy scalar is not supported\n", stderr);
+        exit(1);
     default:
         fputs("pyib: __class__ of this native value is not supported\n", stderr);
         exit(1);
@@ -573,7 +720,11 @@ double pyib_instance_class(double value, int32_t tag) {
 double pyib_builtin_type_attr(double class_payload, int32_t attribute) {
     const char *name = pyib_builtin_type_name(class_payload);
     if (!name) { fputs("pyib: invalid built-in type identity\n", stderr); exit(1); }
-    const char *text = attribute == 2 ? "builtins" : name;
+    int32_t which = (int32_t)class_payload;
+    const char *module = which == PYIB_TYPE_NDARRAY ? "numpy"
+        : (which == PYIB_TYPE_DEFAULTDICT || which == PYIB_TYPE_COUNTER || which == PYIB_TYPE_ORDEREDDICT)
+            ? "collections" : "builtins";
+    const char *text = attribute == 2 ? module : name;
     return pyib_str_new(text, (int32_t)strlen(text));
 }
 
@@ -586,8 +737,7 @@ double pyib_builtin_str(double value, int32_t tag) {
     case PYIB_TAG_SET: case PYIB_TAG_RANGE:
         return pyib_str_of(value, tag);
     case PYIB_TAG_CLASS:
-        if (pyib_builtin_type_name(value)) return pyib_str_of(value, tag);
-        break;
+        return pyib_str_of(value, tag);
     }
     fputs("pyib: str() of this native value is not supported\n", stderr);
     exit(1);
@@ -614,4 +764,215 @@ double pyib_isinstance(double value, int32_t tag, double cls, int32_t cls_tag) {
         return 0.0;
     }
     return -1.0;
+}
+
+/* What CPython's uncaught error ends with, for a program that has no exception
+ * handling to raise into: `kind` -1 prints `value_error` (the ValueError, or
+ * the subclass CPython would name), -2 prints TypeError. */
+void pyib_fail_status(int32_t kind, const char *value_error, int32_t value_error_length,
+                      double message) {
+    fflush(stdout);
+    if (kind == -2) {
+        fputs("TypeError", stderr);
+    } else if (kind == -3) {
+        fputs("IndexError", stderr);
+    } else if (kind == -4) {
+        fputs("KeyError", stderr);
+    } else if (kind == -5) {
+        fputs("AttributeError", stderr);
+    } else {
+        fwrite(value_error, 1, (size_t)value_error_length, stderr);
+    }
+    fprintf(stderr, ": %.*s\n", (int)pyib_str_length(message), pyib_str_buffer(message));
+    exit(1);
+}
+
+/* `bytes()`, `bytes(n)`, `bytes(iterable of ints)` -- a `PYIB_TAG_BYTES` row,
+ * which is a list of small ints. `tag` NONE is the no-argument form. Errors
+ * set `*status` to -1 (ValueError) or -2 (TypeError) with CPython's text. */
+double pyib_bytes_from(double value, int32_t tag, int32_t *status, double *message) {
+    *status = 0;
+    const char *error = NULL;
+    int32_t kind = -2;
+    if (tag == PYIB_TAG_NONE) return pyib_list_new();
+    if (tag == PYIB_TAG_INT || tag == PYIB_TAG_BOOL) {
+        if (value < 0) {
+            error = "negative count";
+            kind = -1;
+        } else if (value > 2147483647.0) {
+            pyib_trap_math("bytes(n): a count this large is not supported");
+        } else {
+            int32_t count = (int32_t)value;
+            double out = pyib_list_new_reserved(count);
+            for (int32_t i = 0; i < count; i++) pyib_list_append(out, 0.0, PYIB_TAG_INT);
+            return out;
+        }
+    } else if (tag == PYIB_TAG_STRING) {
+        error = "string argument without an encoding";
+    } else if (tag == PYIB_TAG_FLOAT) {
+        error = "cannot convert 'float' object to bytes";
+    }
+    if (!error) {
+        double items = pyib_iterable_borrow(value, tag);
+        int32_t list = pyib_list_index(items);
+        int32_t length = pyib_list_lengths[list];
+        double out = pyib_list_new_reserved(length);
+        for (int32_t i = 0; i < length; i++) {
+            double item = pyib_list_value_ptrs[list][i];
+            int32_t item_tag = pyib_list_tag_ptrs[list][i];
+            if (item_tag != PYIB_TAG_INT && item_tag != PYIB_TAG_BOOL) {
+                error = item_tag == PYIB_TAG_STRING ? "'str' object cannot be interpreted as an integer"
+                      : item_tag == PYIB_TAG_FLOAT ? "'float' object cannot be interpreted as an integer"
+                      : "an element cannot be interpreted as an integer";
+                kind = -2;
+                break;
+            }
+            if (item < 0 || item > 255) {
+                error = "bytes must be in range(0, 256)";
+                kind = -1;
+                break;
+            }
+            pyib_list_append(out, item, PYIB_TAG_INT);
+        }
+        if (!error) return out;
+    }
+    *status = kind;
+    *message = pyib_str_new(error, (int32_t)strlen(error));
+    return pyib_list_new();
+}
+
+/* `b.decode("utf-8", errors)`: `mode` 0 strict, 1 replace, 2 ignore. Follows
+ * CPython's UTF-8 decoder byte for byte: the same well-formedness table
+ * (no overlongs, no surrogates, nothing past U+10FFFF), the same maximal
+ * invalid run replaced by one U+FFFD, and, when strict, the same
+ * UnicodeDecodeError text in `*message` with `*status` -1. */
+double pyib_bytes_decode_utf8(double bytes, int32_t mode, int32_t *status, double *message) {
+    *status = 0;
+    int32_t list = pyib_list_index(bytes);
+    int32_t length = pyib_list_lengths[list];
+    const double *values = pyib_list_value_ptrs[list];
+    char *out = malloc((size_t)length * 3 + 1);
+    if (!out) pyib_trap_math("bytes.decode: out of memory");
+    int32_t written = 0;
+    for (int32_t i = 0; i < length;) {
+        uint32_t b = (uint32_t)values[i];
+        if (b < 0x80) {
+            out[written++] = (char)b;
+            i++;
+            continue;
+        }
+        int32_t need = 0;
+        uint32_t low = 0x80, high = 0xBF;
+        if (b >= 0xC2 && b <= 0xDF) need = 1;
+        else if (b == 0xE0) { need = 2; low = 0xA0; }
+        else if ((b >= 0xE1 && b <= 0xEC) || b == 0xEE || b == 0xEF) need = 2;
+        else if (b == 0xED) { need = 2; high = 0x9F; }
+        else if (b == 0xF0) { need = 3; low = 0x90; }
+        else if (b >= 0xF1 && b <= 0xF3) need = 3;
+        else if (b == 0xF4) { need = 3; high = 0x8F; }
+        const char *reason = NULL;
+        int32_t bad_end = i + 1;
+        if (!need) {
+            reason = "invalid start byte";
+        } else {
+            int32_t k = 1;
+            for (; k <= need; k++) {
+                if (i + k >= length) { reason = "unexpected end of data"; bad_end = length; break; }
+                uint32_t c = (uint32_t)values[i + k];
+                uint32_t lo = k == 1 ? low : 0x80, hi = k == 1 ? high : 0xBF;
+                if (c < lo || c > hi) { reason = "invalid continuation byte"; bad_end = i + k; break; }
+            }
+            if (!reason) {
+                for (int32_t m = 0; m <= need; m++) out[written++] = (char)values[i + m];
+                i += need + 1;
+                continue;
+            }
+        }
+        if (mode == 0) {
+            char text[160];
+            if (bad_end - i == 1) {
+                snprintf(text, sizeof text, "'utf-8' codec can't decode byte 0x%02x in position %d: %s",
+                         b, i, reason);
+            } else {
+                snprintf(text, sizeof text, "'utf-8' codec can't decode bytes in position %d-%d: %s",
+                         i, bad_end - 1, reason);
+            }
+            free(out);
+            *status = -1;
+            *message = pyib_str_new(text, (int32_t)strlen(text));
+            return pyib_str_new("", 0);
+        }
+        if (mode == 1) {
+            out[written++] = (char)0xEF;
+            out[written++] = (char)0xBF;
+            out[written++] = (char)0xBD;
+        }
+        i = bad_end;
+    }
+    double result = pyib_str_new(out, written);
+    free(out);
+    return result;
+}
+
+/* `issubclass(cls, base)`: `base` a class value or a tuple of them. Builtin
+ * identities compare by identity, with bool a subclass of int; user classes
+ * walk the bases table. An exception class -- a builtin one, a user subclass,
+ * or `type(e)` of a caught exception -- is a TAG_EXC_CLASS value holding its
+ * class code, and walks the exception hierarchy `isinstance` walks; it is
+ * never a subclass of an ordinary class, nor an ordinary class of it. */
+static bool subclass_of(double cls, double base) {
+    int32_t have = (int32_t)cls, want = (int32_t)base;
+    if (have == want) return true;
+    if (have == PYIB_TYPE_BOOL && want == PYIB_TYPE_INT) return true;
+    if (have >= PYIB_BUILTIN_TYPE_BASE) return false;
+    return class_has_base(have, want);
+}
+
+static bool exception_subclass_of(double cls, double base) {
+    int32_t code = (int32_t)cls, want = (int32_t)base;
+    while (code > 0 && code < pyib_exc_class_count) {
+        if (code == want) return true;
+        code = pyib_exc_parents[code];
+    }
+    return false;
+}
+
+static bool subclass_matches(double cls, int32_t tag, double base, int32_t base_tag) {
+    if (base_tag != tag) return false;
+    return tag == PYIB_TAG_EXC_CLASS ? exception_subclass_of(cls, base) : subclass_of(cls, base);
+}
+
+double pyib_issubclass(double cls, int32_t tag, double base, int32_t base_tag,
+                       int32_t *status, double *message) {
+    *status = 0;
+    if (tag != PYIB_TAG_CLASS && tag != PYIB_TAG_EXC_CLASS) {
+        const char *text = "issubclass() arg 1 must be a class";
+        *status = -2;
+        *message = pyib_str_new(text, (int32_t)strlen(text));
+        return 0;
+    }
+    if (base_tag == PYIB_TAG_TUPLE) {
+        int32_t list = pyib_list_index(base);
+        for (int32_t i = 0; i < pyib_list_lengths[list]; i++) {
+            if (subclass_matches(cls, tag, pyib_list_value_ptrs[list][i], pyib_list_tag_ptrs[list][i])) return 1;
+        }
+        return 0;
+    }
+    if (base_tag != PYIB_TAG_CLASS && base_tag != PYIB_TAG_EXC_CLASS) {
+        const char *text = "issubclass() arg 2 must be a class, a tuple of classes, or a union";
+        *status = -2;
+        *message = pyib_str_new(text, (int32_t)strlen(text));
+        return 0;
+    }
+    return subclass_matches(cls, tag, base, base_tag) ? 1 : 0;
+}
+
+/* `math.isclose(a, b, rel_tol=, abs_tol=)`, CPython's algorithm (including
+ * its ValueError for a negative tolerance, reported here as a trap). */
+double pyib_math_isclose(double a, double b, double rel_tol, double abs_tol) {
+    if (rel_tol < 0.0 || abs_tol < 0.0) pyib_trap_math("tolerances must be non-negative");
+    if (a == b) return 1.0;
+    if (isinf(a) || isinf(b)) return 0.0;
+    double diff = fabs(b - a);
+    return (diff <= fabs(rel_tol * b) || diff <= fabs(rel_tol * a) || diff <= abs_tol) ? 1.0 : 0.0;
 }

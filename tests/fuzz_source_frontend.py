@@ -621,19 +621,36 @@ print(result_from_capture())
 """,
 })
 
+CASES.update({
+    "keyword_only_parameters": """
+def zeros(*size, dtype=None, fill=0):
+    return (size, dtype, fill)
+def required(a, *, b):
+    return a + b
+args = (2, 3)
+options = {"fill": 1}
+print(zeros(2, 3), zeros(*args, dtype="f", **options), required(1, b=2))
+try:
+    required(*[1])
+except TypeError:
+    print("missing b")
+""",
+})
+
 REJECTIONS = {
     "generator_named": ('print(list((x := n) for n in range(3)))\n', "assignment expressions inside comprehensions"),
     "generator_function_capture": ('def f(n):\n    def g():\n        yield n\n    return g\n', "generator functions with captured variables"),
     "stepped_slice_store": ('xs = [1, 2, 3]\nxs[::2] = [4, 5]\n', "stepped slice assignment"),
     "nested_dynamic_defaults": ('def f(n):\n    def g(value=n):\n        return value\n    return g\n', "scalar constant defaults"),
-    "closure_defaults": ('def f(n):\n    def g(value=1):\n        return n + value\n    return g\n', "closure with default arguments"),
     "comprehension_closure": ('print([lambda: x for x in range(3)])\n', "closures over comprehension targets"),
     "comprehension_named": ('print([(x := n) for n in range(3)])\n', "assignment expressions inside comprehensions"),
     "lambda_default_capture": ('def f(n):\n    return lambda value=n: value\n', "scalar constant defaults"),
     "computed_format": ('width = 3\nprint(f"{1:{width}}")\n', "computed f-string format spec"),
     "ascii_conversion": ('print(f"{1!a}")\n', "!a conversion"),
     "grouped_zero_padding": ('print(f"{1:08,}")\n', "zero padding"),
-    "keyword_only": ('def f(*, flag=True):\n    return flag\n', "keyword-only"),
+    "nested_keyword_only_default": (
+        'def outer():\n    def f(*, flag=True):\n        return flag\n    return f()\nprint(outer())\n',
+        "keyword-only defaults on nested source functions"),
     "with_yield": ('def f(p):\n    with open(p) as stream:\n        yield stream.read()\n', "yield inside with"),
 }
 
@@ -668,8 +685,10 @@ def main():
                 run([compiler, str(source), str(binary)], current)
                 actual = run([str(binary)], current)
                 assert actual == expected, f"{name}: {frontend} AOT\nexpected {expected!r}\nactual {actual!r}"
-                actual = run([compiler, "--jit", str(source)], current)
-                assert actual == expected, f"{name}: {frontend} JIT\nexpected {expected!r}\nactual {actual!r}"
+                # A PYIB_SANITIZE=1 build has no JIT (its runtime is not bitcode).
+                if os.environ.get("PYIB_SANITIZE") != "1":
+                    actual = run([compiler, "--jit", str(source)], current)
+                    assert actual == expected, f"{name}: {frontend} JIT\nexpected {expected!r}\nactual {actual!r}"
             print(name + ": CPython, " + "/".join(frontends) + " AOT and JIT matched")
         for name, (text, reason) in REJECTIONS.items():
             source = Path(directory) / (name + ".py")

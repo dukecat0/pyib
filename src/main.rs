@@ -70,7 +70,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
         .as_deref()
         .is_some_and(|arg| arg == "--help" || arg == "-h")
     {
-        println!("Usage: pyib [script.py [output_executable]]\n       pyib --jit script.py [script_args...]\n       pyib --capi-config\n\nPYIB_CAPI_MODULES=JSON maps native module names to rebuilt C source/object files (executable mode).\n\nOptional compact-ir feature (64-bit Linux):\n       pyib --ir-snapshot script.py output.pysnap\n       pyib --ir-analyze[=rust|goose] input.pysnap [--passes N]");
+        println!("Usage: pyib [script.py [output_executable]]\n       pyib --jit script.py [script_args...]\n       pyib --capi-config\n\nPYIB_CAPI_MODULES=JSON maps native module names to rebuilt C source/object files (executable mode).\n\nOptional compact-ir feature (64-bit Linux):\n       pyib --ir-snapshot script.py output.pysnap\n       pyib --ir-analyze[=rust] input.pysnap [--passes N]");
         return Ok(0);
     }
     let use_jit = first.as_deref().is_some_and(|arg| arg == "--jit");
@@ -137,6 +137,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
         &code_units,
         source.as_ref(),
         runtime::Linkage::for_output(use_jit),
+        !use_jit,
     )
     .map_err(|msg| {
         io::Error::new(
@@ -176,17 +177,32 @@ fn run() -> Result<i32, Box<dyn Error>> {
     }
 
     let ir_path = output_path.with_extension("ll");
-    compiled
-        .module()
-        .print_to_file(&ir_path)
-        .map_err(|err| err.to_string())?;
+    // clang reads bitcode, which it loads several times faster than the
+    // textual IR, and it runs while the readable `.ll` is printed beside it:
+    // neither the parse nor the print is on the critical path any more.
+    // `pyib.bc`, not `bc`: an executable named `foo.bc` must not be its own input.
+    let bitcode_path = output_path.with_extension("pyib.bc");
+    if !compiled.module().write_bitcode_to_path(&bitcode_path) {
+        return Err(io::Error::other(format!("could not write {}", bitcode_path.display())).into());
+    }
     let runtime = compiled.runtime();
     let requirements = compiled.link_requirements();
-    // Release LLVM before spawning clang; the executable backend only needs
-    // the emitted file and the artifact's runtime linkage from this point.
+    let link = {
+        let (bitcode_path, output_path) = (bitcode_path.clone(), output_path.clone());
+        std::thread::spawn(move || {
+            aot::build_executable(&bitcode_path, &output_path, runtime, requirements)
+                .map_err(|err| err.to_string())
+        })
+    };
+    let printed = compiled.module().print_to_file(&ir_path).map_err(|err| err.to_string());
+    // Release LLVM while clang works; the executable backend only needs the
+    // emitted file and the artifact's runtime linkage from this point.
     drop(compiled);
     drop(context);
-    aot::build_executable(&ir_path, &output_path, runtime, requirements)?;
+    let linked = link.join().map_err(|_| "the clang step panicked".to_owned());
+    let _ = fs::remove_file(&bitcode_path);
+    printed?;
+    linked??;
     telemetry::report();
 
     println!("Generated LLVM IR: {}", ir_path.display());

@@ -23,7 +23,9 @@
  * always a float. Errors CPython raises as `StatisticsError` arrive here as
  * traps naming the function, since pyib has nothing catchable. One further
  * divergence past that: a result too large for a double comes back as
- * infinity, where CPython raises OverflowError.
+ * infinity, where CPython raises OverflowError. `stdev` is not one of them
+ * when only the variance is that large: it is the root of the exact
+ * variance, rounded once (`stats_sqrt_variance`).
  */
 
 #include "pyib_rt.h"
@@ -188,8 +190,9 @@ static void big_shl(Big *r, const Big *a, int32_t bits) {
     big_norm(r);
 }
 
-/* b >>= bits, in place. Dropped low bits are the caller's business -- the
- * only user is the division loop, where they sit below the sticky window. */
+/* b >>= bits, in place. Dropped low bits are the caller's business: the
+ * division loop drops them below the sticky window, and the stdev root reads
+ * them with big_low_bits_nonzero first. */
 static void big_shr_in(Big *b, int32_t bits) {
     int32_t words = bits / 32;
     int32_t rem = bits % 32;
@@ -448,17 +451,32 @@ static double stats_round_ratio(const Big *num, uint64_t den, int32_t k) {
     }
     bool sticky = !big_is_zero(&a);
 
-    /* Round to nearest-even at the 53rd bit: `hi` holds 54 significant
-     * bits, so bit 0 of `hi` is the guard and everything the loop left in
-     * `a` is the sticky. */
-    uint64_t mant = hi >> 1;
-    if ((hi & 1) && (sticky || (mant & 1))) mant++;
-    if (mant == 0) return neg ? -0.0 : 0.0;
-    if (mant >> 53) { /* the rounding carried out to exactly 2**53 */
-        mant >>= 1;
-        first_bit++;
+    /* Round to nearest-even. `hi` holds 54 significant bits, its top one
+     * weighing 2**lead; everything the loop left in `a` is the sticky. A
+     * normal result keeps 53 bits, so bit 0 of `hi` is the guard. A
+     * subnormal one keeps fewer -- its last bit weighs 2**-1074 -- and the
+     * rounding has to happen at that bit, here: rounding to 53 bits and
+     * letting ldexp round again to the subnormal's width is two roundings,
+     * which is how `mean` of values near 2**-1022 came out one ulp off. */
+    int32_t lead = first_bit - scale;
+    int32_t drop = 1;
+    if (lead < -1022) drop += -1022 - lead;
+    uint64_t mant, guard;
+    if (drop >= 64) {
+        mant = 0;
+        guard = 0;
+        sticky = sticky || hi != 0;
+    } else {
+        mant = hi >> drop;
+        guard = (hi >> (drop - 1)) & 1;
+        sticky = sticky || (hi & ((UINT64_C(1) << (drop - 1)) - 1)) != 0;
     }
-    double r = ldexp((double)mant, first_bit - 52 - scale);
+    if (guard && (sticky || (mant & 1))) mant++;
+    if (mant == 0) return neg ? -0.0 : 0.0;
+    /* mant * 2**(lead - 53 + drop) is exact: a carry out to 2**53 is a
+     * power of two, and a subnormal's last bit is 2**-1074 by construction.
+     * Past 2**1024 it is infinity, where CPython raises OverflowError. */
+    double r = ldexp((double)mant, lead - 53 + drop);
     return neg ? -r : r;
 }
 
@@ -491,8 +509,15 @@ double pyib_stats_fmean(double seq) {
     return sum / (double)s.count;
 }
 
-static double stats_variance_payload(double seq, bool sample, const char *who,
-                                     bool *all_int) {
+/* The exact variance, as `num * 2**(2*emin) / den`. */
+typedef struct {
+    Big num;
+    uint64_t den;
+    int32_t emin;
+    bool all_int;
+} Variance;
+
+static void stats_variance_exact(double seq, bool sample, const char *who, Variance *v) {
     Scan s;
     stats_scan(seq, who, &s);
     if (sample && s.count < 2) {
@@ -511,26 +536,102 @@ static double stats_variance_payload(double seq, bool sample, const char *who,
     } else {
         big_zero(&lhs); /* unreachable; refuse to fabricate a sign flip */
     }
-    uint64_t den = sample ? (uint64_t)s.count * (uint64_t)(s.count - 1)
-                          : (uint64_t)s.count * (uint64_t)s.count;
-    *all_int = s.all_int;
-    return stats_round_ratio(&lhs, den, 2 * s.emin);
+    v->num = lhs;
+    v->den = sample ? (uint64_t)s.count * (uint64_t)(s.count - 1)
+                    : (uint64_t)s.count * (uint64_t)s.count;
+    v->emin = s.emin;
+    v->all_int = s.all_int;
 }
 
 double pyib_stats_variance(double seq, int32_t *out_tag, bool sample) {
-    bool all_int;
-    double r = stats_variance_payload(
-        seq, sample, sample ? "variance" : "pvariance", &all_int);
-    *out_tag = stats_pick_tag(r, all_int);
+    Variance v;
+    stats_variance_exact(seq, sample, sample ? "variance" : "pvariance", &v);
+    double r = stats_round_ratio(&v.num, v.den, 2 * v.emin);
+    *out_tag = stats_pick_tag(r, v.all_int);
     return r;
 }
 
+/* b /= d in place; returns whether the remainder was non-zero. */
+static bool big_div_u64_in(Big *b, uint64_t d) {
+    unsigned __int128 rem = 0;
+    for (int i = b->n - 1; i >= 0; i--) {
+        unsigned __int128 cur = (rem << 32) | b->limb[i];
+        b->limb[i] = (uint32_t)(cur / d);
+        rem = cur % d;
+    }
+    big_norm(b);
+    return rem != 0;
+}
+
+/* Whether any of b's lowest `bits` bits is set. */
+static bool big_low_bits_nonzero(const Big *b, int32_t bits) {
+    for (int i = 0; i < b->n && bits > 0; i++, bits -= 32) {
+        uint32_t mask = bits >= 32 ? UINT32_MAX : ((UINT32_C(1) << bits) - 1);
+        if (b->limb[i] & mask) return true;
+    }
+    return false;
+}
+
+/* root = floor(sqrt(x)), x non-negative, a bit at a time from the top. The
+ * operands here are ~120 bits, so the ~60 small squarings cost nothing. */
+static void big_isqrt(Big *root, const Big *x) {
+    big_zero(root);
+    if (big_is_zero(x)) return;
+    for (int bit = big_msb(x) / 2; bit >= 0; bit--) {
+        Big candidate = *root, square;
+        /* big_zero resets only the size, so limbs the candidate grows into
+         * are cleared here before a bit is set in one. */
+        while (candidate.n < bit / 32 + 1) candidate.limb[candidate.n++] = 0;
+        candidate.limb[bit / 32] |= UINT32_C(1) << (bit % 32);
+        big_mul_mag(&square, &candidate, &candidate);
+        if (big_cmp_mag(&square, x) <= 0) *root = candidate;
+    }
+}
+
+/* CPython's stdev is `_float_sqrt_of_frac`: the square root of the exact
+ * variance, rounded once. Taking `sqrt` of the already-rounded variance
+ * rounds twice -- the last digit came out wrong -- and goes through a double
+ * that overflows to infinity or underflows to zero where the root itself is
+ * an ordinary number (`pstdev` of values near 1e300 is about 1e299).
+ *
+ * The variance is num * 2**(2*emin) / den, so its root is
+ * sqrt(num / den) * 2**emin. Scale num / den by an even power 2**(2t) so its
+ * integer part has about 120 bits, take the integer root S of that, and make
+ * it round-to-odd -- S | 1 when anything was discarded, the division's
+ * remainder, bits shifted out, or S*S short of the quotient. A round-to-odd
+ * value with this many bits more than the 53 kept rounds to nearest exactly
+ * as the true root would, so one more rounding finishes it. */
+static double stats_sqrt_variance(const Variance *v) {
+    if (big_is_zero(&v->num)) return 0.0;
+    Big den;
+    big_set_u64(&den, v->den);
+    int32_t diff = (big_msb(&v->num) + 1) - (big_msb(&den) + 1);
+    int32_t want = 120 - diff;
+    int32_t t = want >= 0 ? (want + 1) / 2 : -((-want) / 2);
+    Big q;
+    bool inexact = false;
+    if (t >= 0) {
+        if (v->num.n + (2 * t) / 32 + 2 > PYIB_STATS_LIMBS) stats_internal("stdev scale overflow");
+        big_shl(&q, &v->num, 2 * t);
+    } else {
+        q = v->num;
+        inexact = big_low_bits_nonzero(&q, -2 * t);
+        big_shr_in(&q, -2 * t);
+    }
+    q.neg = 0;
+    inexact |= big_div_u64_in(&q, v->den);
+    Big root, square;
+    big_isqrt(&root, &q);
+    big_mul_mag(&square, &root, &root);
+    if (inexact || big_cmp_mag(&square, &q) != 0) root.limb[0] |= 1;
+    if (root.n == 0) root.n = 1;
+    return stats_round_ratio(&root, 1, v->emin - t);
+}
+
 double pyib_stats_stdev(double seq, bool sample) {
-    bool all_int;
-    double var = stats_variance_payload(
-        seq, sample, sample ? "stdev" : "pstdev", &all_int);
-    (void)all_int;
-    return sqrt(var);
+    Variance v;
+    stats_variance_exact(seq, sample, sample ? "stdev" : "pstdev", &v);
+    return stats_sqrt_variance(&v);
 }
 
 /* Even-count median: the exact mean of the two middle elements, forced to

@@ -15,6 +15,31 @@ import sysconfig
 import tempfile
 from native_toolchain import compiler_command, runtime_dependencies
 
+
+def require_capi_reference():
+    """Run under the CPython that pyib's C API models, which is 3.12.
+
+    `runtime/capi/Python.h` declares 3.12 and keeps its private helpers
+    (`_PyTime_*`, `_PyLong_AsInt`, ...), which 3.13 moved out of the public
+    headers, so the extensions these harnesses build only compare against a
+    3.12 reference. Under another interpreter, re-run with PYIB_CAPI_PYTHON
+    (for bytecode extraction too) or skip.
+    """
+    if sys.version_info[:2] == (3, 12):
+        return
+    reference = os.environ.get("PYIB_CAPI_PYTHON")
+    if reference:
+        env = dict(os.environ, PYIB_PYTHON=reference)
+        env.pop("PYIB_CAPI_PYTHON")
+        os.execvpe(reference, [reference, *sys.argv], env)
+    print(f"SKIP C API checks: pyib's C API models CPython 3.12 and this is "
+          f"{sys.version.split()[0]}; set PYIB_CAPI_PYTHON to a 3.12 interpreter")
+    raise SystemExit(0)
+
+
+# Every C API harness imports this module, so the check covers them all.
+require_capi_reference()
+
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests/capi/extension.c"
 BODY = '''\

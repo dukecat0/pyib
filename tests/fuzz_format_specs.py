@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import random
-import subprocess
-import sys
-from pathlib import Path
+
+from harness import outputs, report
 
 
 SPECS = [
@@ -23,32 +22,8 @@ def build_program() -> str:
 
 
 def main() -> int:
-    tests_dir = Path(__file__).resolve().parent
-    project_root = tests_dir.parent
-    pyib = project_root / "target" / "release" / "pyib"
-    if not pyib.exists():
-        print(f"compiler not built: {pyib}", file=sys.stderr)
-        return 2
-    artifacts = tests_dir / ".pyib_artifacts"
-    artifacts.mkdir(exist_ok=True)
-    source = artifacts / "fuzz_format_specs_generated.py"
-    binary = artifacts / "fuzz_format_specs_generated"
-    source.write_text(build_program(), encoding="utf-8")
-    build = subprocess.run([str(pyib), str(source), str(binary)], capture_output=True, text=True)
-    if build.returncode != 0:
-        print(build.stdout, build.stderr, file=sys.stderr)
-        return 1
-    native = subprocess.run([str(binary)], capture_output=True, text=True, encoding="utf-8")
-    expected = subprocess.run([sys.executable, str(source)], capture_output=True, text=True, encoding="utf-8")
-    if native.stdout != expected.stdout:
-        got = native.stdout.splitlines()
-        want = expected.stdout.splitlines()
-        mismatch = next((i for i, pair in enumerate(zip(got, want)) if pair[0] != pair[1]), min(len(got), len(want)))
-        print(f"format mismatch at line {mismatch}: pyib={got[mismatch:mismatch + 1]!r} cpython={want[mismatch:mismatch + 1]!r}")
-        return 1
-    print(f"all {len(expected.stdout.splitlines())} formatted values match CPython")
-    return 0
-
+    got, want = outputs("fuzz_format_specs", build_program())
+    return report(got, want, "formatted values")
 
 if __name__ == "__main__":
     raise SystemExit(main())

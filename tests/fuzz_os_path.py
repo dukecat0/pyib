@@ -15,9 +15,8 @@ and generates its own program).
 from __future__ import annotations
 
 import itertools
-import subprocess
-import sys
-from pathlib import Path
+
+from harness import outputs, report
 
 # Fragments chosen to hit the documented corner cases rather than to look
 # realistic: empty strings, bare and doubled separators, `.`/`..`, and trailing
@@ -77,57 +76,13 @@ def build_program() -> str:
 
 
 def main() -> int:
-    root = Path(__file__).resolve().parent.parent
-    pyib = root / "target" / "release" / "pyib"
-    if not pyib.exists():
-        print(f"compiler not built: {pyib}", file=sys.stderr)
-        return 2
-
-    work = root / "tests" / ".pyib_artifacts"
-    work.mkdir(exist_ok=True)
-    source = work / "fuzz_os_path_generated.py"
-    binary = work / "fuzz_os_path_generated"
     program = build_program()
-    source.write_text(program, encoding="utf-8")
-
-    compiled = subprocess.run(
-        [str(pyib), str(source), str(binary)], capture_output=True, text=True
-    )
-    if compiled.returncode != 0:
-        print("pyib failed to compile the generated program:", file=sys.stderr)
-        print(compiled.stderr.strip(), file=sys.stderr)
-        return 1
-
-    expected = subprocess.run(
-        [sys.executable, str(source)], capture_output=True, text=True
-    ).stdout.splitlines()
-    actual = subprocess.run([str(binary)], capture_output=True, text=True).stdout.splitlines()
-
     calls = [line[len("print(") : -1] for line in program.splitlines() if line.startswith("print(")]
-    mismatches = []
-    first_index = None
-    for i, (call, want, got) in enumerate(itertools.zip_longest(calls, expected, actual)):
-        if want != got:
-            if first_index is None:
-                first_index = i
-            mismatches.append(
-                f"  case {i}: {call}\n    cpython: {want!r}\n    pyib:    {got!r}"
-            )
-
-    total = len(calls)
-    if mismatches:
-        # The index of the first differing case, not just the count: a run
-        # starting at a round number is a limit being hit, which looks nothing
-        # like a path rule being wrong.
-        print(f"{len(mismatches)} of {total} cases differ, first at case {first_index}:\n")
-        print("\n".join(mismatches[:40]))
-        if len(mismatches) > 40:
-            print(f"  ... and {len(mismatches) - 40} more")
-        return 1
-
-    print(f"all {total} os.path cases match CPython")
-    return 0
-
+    got, want = outputs("fuzz_os_path", program)
+    return report(
+        got, want, "os.path cases", limit=40,
+        describe=lambda i: f"case {i} {calls[i] if i < len(calls) else '<extra line>'}",
+    )
 
 if __name__ == "__main__":
     raise SystemExit(main())

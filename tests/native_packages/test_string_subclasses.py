@@ -7,7 +7,7 @@ import subprocess
 import sys
 import unittest
 
-from test_packages import PYIB, ROOT, temporary_directory
+from test_packages import PYIB, ROOT, run_jit, temporary_directory
 
 
 @unittest.skipUnless(PYIB.exists() and sys.platform != "win32", "requires Linux/macOS pyib")
@@ -78,7 +78,7 @@ print(value.__class__ is include, isinstance(str(value), include))
             script.write_text(source, encoding="utf-8")
             expected = subprocess.run([sys.executable, str(script)], capture_output=True, timeout=15)
             env = dict(os.environ, PYIB_STRICT="1", PYIB_FRONTEND="bytecode", PYIB_PYTHON=sys.executable)
-            actual = subprocess.run([str(PYIB), "--jit", str(script)], env=env, capture_output=True, timeout=60)
+            actual = run_jit(script, env)
             self.assertEqual((actual.returncode, actual.stdout, actual.stderr),
                              (expected.returncode, expected.stdout, expected.stderr))
 
@@ -98,7 +98,7 @@ print(child, isinstance(child, Alias), isinstance(child, Child))
                        PYIB_PYTHON=sys.executable, PYIB_GC_STRESS="1")
             expected = subprocess.run([sys.executable, str(script)], capture_output=True, timeout=15)
             self.assertEqual(expected.returncode, 0, expected.stderr)
-            actual = subprocess.run([str(PYIB), "--jit", str(script)], env=env, capture_output=True, timeout=60)
+            actual = run_jit(script, env)
             self.assertEqual((actual.returncode, actual.stdout, actual.stderr),
                              (expected.returncode, expected.stdout, expected.stderr))
             binary = folder / "imported-strings"

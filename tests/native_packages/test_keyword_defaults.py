@@ -42,7 +42,9 @@ class KeywordDefaults(unittest.TestCase):
                             self.assertEqual((actual.returncode, actual.stdout, actual.stderr),
                                              (expected.returncode, expected.stdout, built.stderr + expected.stderr))
 
-    def test_invalid_bindings_are_refused(self):
+    def test_invalid_bindings_raise_type_error(self):
+        # Compiled, then raised when the call runs: CPython's TypeError and
+        # message, as the last line of what CPython prints.
         for source in [
             "def f(*, x=1): return x\nprint(f(2))\n",
             "def f(*, x): return x\nprint(f())\n",
@@ -55,9 +57,13 @@ class KeywordDefaults(unittest.TestCase):
                 reference = subprocess.run([sys.executable, str(script)], capture_output=True, timeout=15)
                 self.assertNotEqual(reference.returncode, 0)
                 env = dict(os.environ, PYIB_STRICT="1", PYIB_FRONTEND="bytecode", PYIB_PYTHON=sys.executable)
-                native = subprocess.run([str(PYIB), "--jit", str(script)], env=env, capture_output=True, timeout=60)
-                self.assertNotEqual(native.returncode, 0)
-                self.assertIn(b"function", native.stderr)
+                binary = Path(directory) / "invalid"
+                built = subprocess.run([str(PYIB), str(script), str(binary)], env=env, capture_output=True, timeout=120)
+                self.assertEqual(built.returncode, 0, built.stderr)
+                native = subprocess.run([str(binary)], env=env, capture_output=True, timeout=15)
+                self.assertEqual(native.returncode, 1, native.stderr)
+                self.assertEqual(native.stdout, reference.stdout)
+                self.assertEqual(native.stderr.splitlines()[-1:], reference.stderr.splitlines()[-1:])
 
     def test_unsupported_default_scopes_are_refused(self):
         sources = [

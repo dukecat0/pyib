@@ -44,12 +44,17 @@ pub(crate) const EXC_CODE_OVERFLOW: u64 = 9;
 pub(crate) const EXC_NO_CAUSE: u64 = u32::MAX as u64;
 pub(crate) const INITIAL_EXC_TABLE_CAPACITY: u64 = 64;
 
+/// `BaseException`, the root. Appended last, after the codes other code
+/// already names, with `Exception` re-parented under it: every builtin class
+/// pyib raises derives from `Exception`, so `except Exception` and `except
+/// BaseException` catch the same builtins, while `issubclass(BaseException,
+/// Exception)` is False and a class deriving from `BaseException` directly
+/// escapes `except Exception`, as in CPython.
+pub(crate) const EXC_CODE_BASE_EXCEPTION: u64 = 19;
+
 /// The builtin classes, in code order starting at 1: `(name, parent code)`.
-/// `BaseException` and `Exception` share code 1 -- nothing pyib models sits
-/// between them -- so `except Exception` catches everything, as it did before
-/// the hierarchy became a real parent chain.
 static BUILTIN_EXCEPTIONS: &[(&str, u64)] = &[
-    ("Exception", 0),
+    ("Exception", EXC_CODE_BASE_EXCEPTION),
     ("ZeroDivisionError", EXC_CODE_ARITHMETIC),
     ("ValueError", EXC_CODE_EXCEPTION),
     ("TypeError", EXC_CODE_EXCEPTION),
@@ -66,19 +71,18 @@ static BUILTIN_EXCEPTIONS: &[(&str, u64)] = &[
     ("EOFError", EXC_CODE_EXCEPTION),
     ("NotImplementedError", EXC_CODE_RUNTIME),
     ("OSError", EXC_CODE_EXCEPTION),
+    // A local read before any assignment reached it (`LOAD_FAST_CHECK`).
+    // A NameError, so `except NameError` catches it as CPython's does.
+    ("UnboundLocalError", 10),
+    ("BaseException", 0),
 ];
 
-/// The names a program can write for a builtin exception class, `BaseException`
-/// included -- which has no row of its own because it shares `Exception`'s code.
+/// The names a program can write for a builtin exception class.
 ///
 /// For `Symbols`, so the lowerer can tell `except ValueError` from a global
 /// load without knowing what a class code is.
 pub(crate) fn builtin_exception_names() -> HashSet<String> {
-    BUILTIN_EXCEPTIONS
-        .iter()
-        .map(|(name, _)| (*name).to_owned())
-        .chain(std::iter::once("BaseException".to_owned()))
-        .collect()
+    BUILTIN_EXCEPTIONS.iter().map(|(name, _)| (*name).to_owned()).collect()
 }
 
 /// Fixed strings the exception machinery needs interned before unit
@@ -88,7 +92,6 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
     &[
         "",
         "'",
-        "integer division or modulo by zero",
         // Checked division emits these guards even when an integer path is
         // selected later. Catchable errors require pre-interned messages.
         "unsupported numeric operands for //",
@@ -102,6 +105,20 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
         "BigInt/float operator %= is not supported",
         "BigInt/float operator divmod is not supported",
         "ord() expected a character",
+        // A call through a value of unknown type whose `__call__` arm no
+        // class could bind (`emit_call_value`).
+        "__call__() cannot take these arguments",
+        // The operator protocol's refusals (`ops::emit_instance_dunder`).
+        "bad operand type for unary -",
+        "bad operand type for unary ~",
+        "bad operand type for abs()",
+        "object is not subscriptable",
+        "unsupported operand type(s) for @",
+        "object does not support the context manager protocol",
+        "'<' not supported between these operands",
+        "'<=' not supported between these operands",
+        "'>' not supported between these operands",
+        "'>=' not supported between these operands",
         "chr() argument must be an integer",
         "chr() arg not in range(0x110000)",
         "cannot read file",
@@ -113,10 +130,10 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
         "load_file: not a well-formed safetensors file",
         "binary arithmetic on bytes is not supported",
         "tuple repetition requires an integer count",
+        "can't multiply sequence by non-int",
         "tuple repetition exceeds native sequence size",
         "tuple repetition with this index protocol is not supported",
         "'bytes' object does not support item assignment",
-        "integer modulo by zero",
         "division by zero",
         "negative shift count",
         "shift operands must be integers",
@@ -126,6 +143,7 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
         "property has no deleter",
         "object has no such attribute",
         "isinstance() arg 2 must be a type, a tuple of types, or a union",
+        "catching classes that do not inherit from BaseException is not allowed",
         "rounded value too large to represent",
         "cannot convert float NaN to integer",
         "cannot convert float infinity to integer",
@@ -153,12 +171,15 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
         "empty separator",
         "str.replace arguments must be str",
         "list.count() takes exactly one argument",
-        " is not in list",
+        "list.index(x): x not in list",
         "tuple.index(x): x not in tuple",
         "sequence method requires a list or tuple receiver",
         "string method requires a string receiver",
         "str search argument must be str",
         "string method does not accept these keyword arguments",
+        "method does not take these arguments",
+        "min() iterable argument is empty",
+        "max() iterable argument is empty",
         "slice indices must be integers or None or have an __index__ method",
         "str.expandtabs() tabsize must be an integer",
         "Python int too large to convert to C int",
@@ -200,9 +221,6 @@ pub(crate) struct ExceptionClasses {
 impl ExceptionClasses {
     /// Code for a builtin class named directly in the source.
     pub(crate) fn builtin_code(&self, name: &str) -> Option<u64> {
-        if name == "BaseException" {
-            return Some(EXC_CODE_EXCEPTION);
-        }
         BUILTIN_EXCEPTIONS
             .iter()
             .position(|(candidate, _)| *candidate == name)
@@ -1083,12 +1101,7 @@ pub(crate) fn emit_raise_builtin<'ctx>(
 ) -> Result<(), String> {
     let code_value = state.i32_type.const_int(code, false);
     let message_id = state.f64_type.const_float(string_id(state, message)? as f64);
-    let args_id = allocate_list(state, unit)?;
-    let args_tuple = RuntimeValue::new(args_id, tag_const(state, TAG_TUPLE));
-    let text = runtime_string_value(state, string_id(state, message)?)?;
-    emit_list_append_value(state, unit, args_tuple, text)?;
-    let instance = emit_new_exception_call(state, code_value, message_id, args_tuple.payload())?;
-    store_raised(state, code_value, instance)?;
+    emit_raise_builtin_in_flight(state, code_value, message_id)?;
     emit_raise_transfer(state, unit, instruction)
 }
 
@@ -1428,14 +1441,10 @@ pub(crate) fn emit_zero_division_trap<'ctx>(
     Ok(())
 }
 
-/// CPython words the message by operator, and all pyib numbers are f64, so this
-/// follows the integer wording -- which is what the operands print as.
-pub(crate) fn zero_division_message(symbol: &str) -> &'static str {
-    match symbol {
-        "%" | "%=" => "integer modulo by zero",
-        "/" | "/=" => "division by zero",
-        _ => "integer division or modulo by zero",
-    }
+/// CPython 3.14 and later word every operator's zero division the same way
+/// (3.12 said "integer modulo by zero" and so on); pyib follows the newest.
+pub(crate) fn zero_division_message(_symbol: &str) -> &'static str {
+    "division by zero"
 }
 
 
@@ -1503,7 +1512,7 @@ pub(crate) fn emit_propagation_check<'ctx>(
     unit: &UnitState<'ctx>,
     instruction: &PyInstruction,
 ) -> Result<(), String> {
-    if !state.uses_exceptions {
+    if !state.uses_exceptions || state.defer_propagation {
         return Ok(());
     }
     let function = state
@@ -2048,7 +2057,16 @@ pub(crate) fn emit_exc_match_value<'ctx>(
 }
 
 
-/// Whether `exc` is caught by a handler for `cls`, where `cls` may be a tuple.
+/// Whether `exc` is caught by `except cls:`.
+///
+/// The ordinary `except ValueError:` names a class the compiler can see, and
+/// walks the class chain inline. Every other `cls` -- a tuple, or a value
+/// whose kind is only known at run time -- goes to `pyib_value_exc_match`,
+/// which is total: a class matches along the chain, a tuple of classes
+/// matches any, and anything else (`except 42`, a list, a tuple holding a
+/// non-class) is CPython's TypeError, raised in place of the exception being
+/// handled. A tuple's id was once read here as a class code when its kind
+/// was not settled.
 ///
 /// The stack-shuffling half of `CHECK_EXC_MATCH` lives in the caller, because
 /// the IR path has the two values already and no stack to take them off.
@@ -2058,51 +2076,11 @@ pub(crate) fn emit_exc_match_info<'ctx>(
     exc: StackValueInfo<'ctx>,
     cls: StackValueInfo<'ctx>,
 ) -> Result<IntValue<'ctx>, String> {
-    // Both values were loaded from the runtime stack, so the match is computed
-    // at runtime. `Exception` (code 1) catches everything we model; the base
-    // classes ArithmeticError/LookupError additionally catch their subclasses.
-    let is_tuple = cls.known_tag == Some(TAG_TUPLE) || cls.known_tag == Some(TAG_LIST);
-    let matched = if is_tuple {
-        // `except (A, B):` matches when the exception matches any tuple element.
-        let acc_ptr = entry_alloca(state, state.context.bool_type(), "exc_tuple_match")?;
-        state
-            .builder
-            .build_store(acc_ptr, state.context.bool_type().const_zero())
-            .map_err(builder_error)?;
-        let index_ptr = entry_alloca(state, state.i32_type, "exc_tuple_i")?;
-        state
-            .builder
-            .build_store(index_ptr, state.i32_type.const_zero())
-            .map_err(builder_error)?;
-        let len = emit_list_length(state, unit, cls.runtime)?;
-        let exc_value = exc.runtime.payload();
-        let cls_runtime = cls.runtime;
-        emit_counted_loop(state, "exc_tuple", index_ptr, len, |state| {
-            let index = state
-                .builder
-                .build_load(state.i32_type, index_ptr, "exc_tuple_idx")
-                .map_err(builder_error)?
-                .into_int_value();
-            let elem = emit_list_load_index(state, unit, cls_runtime, index)?;
-            let m = emit_exc_match_value(state, exc_value, elem.payload())?;
-            let cur = state
-                .builder
-                .build_load(state.context.bool_type(), acc_ptr, "exc_tuple_acc")
-                .map_err(builder_error)?
-                .into_int_value();
-            let next = state.builder.build_or(cur, m, "exc_tuple_or").map_err(builder_error)?;
-            state.builder.build_store(acc_ptr, next).map_err(builder_error)?;
-            Ok(())
-        })?;
-        state
-            .builder
-            .build_load(state.context.bool_type(), acc_ptr, "exc_tuple_result")
-            .map_err(builder_error)?
-            .into_int_value()
-    } else {
-        emit_exc_match_value(state, exc.runtime.payload(), cls.runtime.payload())?
-    };
-    Ok(matched)
+    let known = cls.known_tag.or_else(|| cls.runtime.tag().get_zero_extended_constant());
+    if known == Some(TAG_EXC_CLASS) {
+        return emit_exc_match_value(state, exc.runtime.payload(), cls.runtime.payload());
+    }
+    emit_protocol_exc_match(state, unit, exc.runtime.payload(), cls.runtime)
 }
 
 
@@ -2303,4 +2281,27 @@ pub(crate) fn emit_runtime_status_check<'ctx>(
     }
     state.builder.position_at_end(ok);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_codes_match_their_constants() {
+        let table = collect_exception_classes(&HashMap::new()).expect("builtins only");
+        for (name, code) in [
+            ("Exception", EXC_CODE_EXCEPTION),
+            ("ZeroDivisionError", EXC_CODE_ZERO_DIVISION),
+            ("ArithmeticError", EXC_CODE_ARITHMETIC),
+            ("LookupError", EXC_CODE_LOOKUP),
+            ("EOFError", EXC_CODE_EOF),
+            ("BaseException", EXC_CODE_BASE_EXCEPTION),
+        ] {
+            assert_eq!(table.builtin_code(name), Some(code), "{name}");
+            assert_eq!(table.name(code), name);
+        }
+        assert_eq!(table.parents[EXC_CODE_EXCEPTION as usize], EXC_CODE_BASE_EXCEPTION);
+        assert_eq!(table.parents[EXC_CODE_BASE_EXCEPTION as usize], 0);
+    }
 }

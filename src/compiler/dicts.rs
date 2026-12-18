@@ -161,7 +161,7 @@ pub(crate) fn emit_dict_length<'ctx>(
 /// `.get()` path passes `None` because a miss is its normal outcome.
 pub(crate) fn emit_dict_load_key<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
+    unit: &mut UnitState<'ctx>,
     dict: RuntimeValue<'ctx>,
     key: RuntimeValue<'ctx>,
     missing: Option<&PyInstruction>,
@@ -173,7 +173,7 @@ pub(crate) fn emit_dict_load_key<'ctx>(
 /// whose block-local mutation proof is supplied by `ir::dict_updates`.
 pub(crate) fn emit_dict_load_key_index<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
+    unit: &mut UnitState<'ctx>,
     dict: RuntimeValue<'ctx>,
     key: RuntimeValue<'ctx>,
     missing: Option<&PyInstruction>,
@@ -182,6 +182,84 @@ pub(crate) fn emit_dict_load_key_index<'ctx>(
     let id = emit_id_index(state, dict.payload(), "dict_load_id")?;
     let index = emit_dict_find_index(state, unit, dict.payload(), key)?;
     emit_propagation_check(state, unit, missing.unwrap_or(&placeholder_instruction("BINARY_SUBSCR", 0)))?;
+    // A program that imports `collections`: a miss is the row kind's to
+    // answer (a Counter's 0, a defaultdict's default) before it is KeyError.
+    // The entry index stays the miss sentinel, which is why such programs
+    // never hand it on to a store (`dict_indices` in ir_codegen.rs).
+    if let (Some(instruction), true) = (missing, state.uses_collections) {
+        let is_missing = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                index,
+                state.i32_type.const_int(u32::MAX as u64, false),
+                "dict_read_missing",
+            )
+            .map_err(builder_error)?;
+        let instruction = instruction.clone();
+        let value = emit_branch_value(
+            state,
+            unit,
+            state.builder.build_not(is_missing, "dict_read_found").map_err(builder_error)?,
+            |state, unit| {
+                let value_ptr = emit_dict_value_ptr(state, unit, id, index)?;
+                let tag_ptr = emit_dict_value_tag_ptr(state, unit, id, index)?;
+                let value = state
+                    .builder
+                    .build_load(state.f64_type, value_ptr, "dict_value")
+                    .map_err(builder_error)?
+                    .into_float_value();
+                let tag = state
+                    .builder
+                    .build_load(state.i32_type, tag_ptr, "dict_value_tag")
+                    .map_err(builder_error)?
+                    .into_int_value();
+                Ok(RuntimeValue::new(value, tag))
+            },
+            |state, unit| {
+                crate::compiler::collections_builtins::emit_dict_missing(
+                    state,
+                    unit,
+                    &instruction,
+                    dict,
+                    key,
+                    |state, unit| {
+                        // A constant miss: always the raising branch.
+                        let never = state.i32_type.const_int(u32::MAX as u64, false);
+                        emit_missing_key_check(state, unit, &instruction, never, key)
+                    },
+                )
+            },
+        )?;
+        return Ok((value, index));
+    }
+    emit_dict_read_found(state, unit, id, index, key, missing)
+}
+
+/// A dict read without the `collections` miss hook, for a dict pyib built
+/// itself (keyword defaults), which is never a Counter or a defaultdict.
+pub(crate) fn emit_plain_dict_load_key<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    dict: RuntimeValue<'ctx>,
+    key: RuntimeValue<'ctx>,
+    missing: Option<&PyInstruction>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let id = emit_id_index(state, dict.payload(), "dict_load_id")?;
+    let index = emit_dict_find_index(state, unit, dict.payload(), key)?;
+    emit_propagation_check(state, unit, missing.unwrap_or(&placeholder_instruction("BINARY_SUBSCR", 0)))?;
+    emit_dict_read_found(state, unit, id, index, key, missing).map(|(value, _)| value)
+}
+
+/// The KeyError check (when `missing` names the read) and the entry's load.
+fn emit_dict_read_found<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    id: IntValue<'ctx>,
+    index: IntValue<'ctx>,
+    key: RuntimeValue<'ctx>,
+    missing: Option<&PyInstruction>,
+) -> Result<(RuntimeValue<'ctx>, IntValue<'ctx>), String> {
     if let Some(instruction) = missing {
         emit_missing_key_check(state, unit, instruction, index, key)?;
     }

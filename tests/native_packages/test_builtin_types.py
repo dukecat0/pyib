@@ -6,7 +6,7 @@ import subprocess
 import sys
 import unittest
 
-from test_packages import PYIB, ROOT, temporary_directory
+from test_packages import JIT, PYIB, ROOT, run_jit, temporary_directory
 import test_dataclasses as dataclass_tests
 
 
@@ -62,7 +62,8 @@ print(convert((x + 1 for x in range(3))))
             built = subprocess.run([str(PYIB), str(script), str(binary)], env=env,
                                    capture_output=True, timeout=60)
             self.assertEqual(built.returncode, 0, built.stderr)
-            for command in ([str(binary)], [str(PYIB), "--jit", str(script)]):
+            commands = [[str(binary)]] + ([[str(PYIB), "--jit", str(script)]] if JIT else [])
+            for command in commands:
                 with self.subTest(command=command):
                     actual = subprocess.run(command, env=env, capture_output=True, timeout=60)
                     self.assertEqual((actual.returncode, actual.stdout, actual.stderr),
@@ -88,8 +89,7 @@ for value in [Plain.A, Integer.A, Bits.A, Text.A]:
             expected = subprocess.run([sys.executable, str(script)], capture_output=True, timeout=15)
             self.assertEqual(expected.returncode, 0, expected.stderr)
             env = dict(os.environ, PYIB_STRICT="1", PYIB_FRONTEND="bytecode", PYIB_PYTHON=sys.executable)
-            actual = subprocess.run([str(PYIB), "--jit", str(script)], env=env,
-                                    capture_output=True, timeout=60)
+            actual = run_jit(script, env)
             self.assertEqual((actual.returncode, actual.stdout, actual.stderr),
                              (expected.returncode, expected.stdout, expected.stderr))
 
@@ -121,8 +121,7 @@ print(text.__class__("class callback"), (3).__class__("4"))
             expected = subprocess.run([sys.executable, str(script)], capture_output=True, timeout=15)
             self.assertEqual(expected.returncode, 0, expected.stderr)
             env = dict(os.environ, PYIB_STRICT="1", PYIB_FRONTEND="bytecode", PYIB_PYTHON=sys.executable)
-            actual = subprocess.run([str(PYIB), "--jit", str(script)], env=env,
-                                    capture_output=True, timeout=60)
+            actual = run_jit(script, env)
             self.assertEqual((actual.returncode, actual.stdout, actual.stderr),
                              (expected.returncode, expected.stdout, expected.stderr))
 

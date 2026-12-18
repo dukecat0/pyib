@@ -41,6 +41,11 @@ def check_host_cli(directory, env):
     assert result.returncode == 1 and "input exhausted" in result.stderr
     print("CPython object loader and CLI passed")
 
+# A PYIB_SANITIZE=1 build has no JIT (its runtime is not bitcode), so the JIT
+# runs are left to the other builds.
+JIT = os.environ.get("PYIB_SANITIZE") != "1"
+
+
 def run(args, env):
     result = subprocess.run(args, cwd=ROOT, env=env, capture_output=True,
                             text=True, timeout=180)
@@ -69,7 +74,8 @@ def main():
             current = dict(env, PYIB_FRONTEND=frontend)
             run([compiler, str(source), str(binary)], current)
             assert run([str(binary)], current) == expected, frontend + " AOT mismatch"
-            assert run([compiler, "--jit", str(source)], current) == expected, frontend + " JIT mismatch"
+            if JIT:
+                assert run([compiler, "--jit", str(source)], current) == expected, frontend + " JIT mismatch"
             print(frontend + ": native AOT and JIT passed")
         fixture = Path(directory) / "binary.dat"
         fixture.write_bytes(bytes(range(256)))
@@ -84,7 +90,8 @@ def main():
                 current["PYIB_PYTHON"] = "/nonexistent/pyib-native-source-only"
             run([compiler, str(features), str(binary)], current)
             assert run([str(binary)], current) == expected_features
-            assert run([compiler, "--jit", str(features)], current) == expected_features
+            if JIT:
+                assert run([compiler, "--jit", str(features)], current) == expected_features
         print("Native binary files and runtime type checks passed")
         package = Path(directory) / "shapes"
         package.mkdir()
@@ -102,13 +109,15 @@ def main():
                 current["PYIB_PYTHON"] = "/nonexistent/pyib-native-source-only"
             run([compiler, str(package_main), str(binary)], current)
             assert run([str(binary)], current) == expected_package
-            assert run([compiler, "--jit", str(package_main)], current) == expected_package
+            if JIT:
+                assert run([compiler, "--jit", str(package_main)], current) == expected_package
         print("Package imports, class/function aliases and class defaults passed")
         demo = str(ROOT / "examples/lc3/main.py")
         expected_demo = run([sys.executable, demo], env)
         run([compiler, demo, str(binary)], env)
         assert run([str(binary)], env) == expected_demo
-        assert run([compiler, "--jit", demo], env) == expected_demo
+        if JIT:
+            assert run([compiler, "--jit", demo], env) == expected_demo
         print("Multi-module demo AOT and JIT passed")
         image = Path(directory) / "echo.obj"
         image.write_bytes(bytes.fromhex("3000 f020 f021 f025"))
@@ -118,7 +127,8 @@ def main():
             run([compiler, cli, str(binary)], current)
             options = [str(image), "--input", "Q", "--max-steps", "3"]
             assert run([str(binary)] + options, current) == "Q"
-            assert run([compiler, "--jit", cli] + options, current) == "Q"
+            if JIT:
+                assert run([compiler, "--jit", cli] + options, current) == "Q"
         print("Native .obj CLI AOT and JIT passed")
     print(expected, end="")
 

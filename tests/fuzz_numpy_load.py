@@ -156,10 +156,11 @@ def main() -> int:
             if built.returncode:
                 print(f"fuzz_numpy_load: {frontend} compile failed\n{built.stderr}")
                 return 1
-            for mode, command in (
-                ("aot", [str(binary), *arguments]),
-                ("jit", [str(PYIB), "--jit", str(script), *arguments]),
-            ):
+            modes = [("aot", [str(binary), *arguments])]
+            # A PYIB_SANITIZE=1 build has no JIT (its runtime is not bitcode).
+            if os.environ.get("PYIB_SANITIZE") != "1":
+                modes.append(("jit", [str(PYIB), "--jit", str(script), *arguments]))
+            for mode, command in modes:
                 actual = run(command, env=frontend_env)
                 if actual.returncode or actual.stdout != expected.stdout:
                     mismatches += 1
