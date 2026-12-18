@@ -569,12 +569,12 @@ pub(crate) fn emit_dict_method<'ctx>(
     // OrderedDict's, and `update` adds counts on a Counter.
     if state.uses_collections || name == "popitem" {
         if name == "update" && args.len() == 1 {
-            crate::compiler::collections_builtins::emit_counter_aware_update(
+            crate::compiler::builtins::collections::emit_counter_aware_update(
                 state, unit, instruction, receiver, args[0],
             )?;
             return push_value(state, unit, none_value(state));
         }
-        if let Some(value) = crate::compiler::collections_builtins::emit_collections_method(
+        if let Some(value) = crate::compiler::builtins::collections::emit_collections_method(
             state, unit, instruction, name, receiver, &args,
         )? {
             return push_value(state, unit, value);

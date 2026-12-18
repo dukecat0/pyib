@@ -708,7 +708,7 @@ pub(crate) fn emit_string_method<'ctx>(
     };
     for &position in numeric_positions {
         if let Some(arg) = args.get(position) {
-            super::ir_codegen::refuse_bigint(state, arg.runtime, "string method numeric argument")?;
+            crate::compiler::codegen::refuse_bigint(state, arg.runtime, "string method numeric argument")?;
         }
     }
     let expect = |count: usize| -> Result<(), String> {

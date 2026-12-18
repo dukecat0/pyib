@@ -343,7 +343,7 @@ pub(crate) fn emit_list_insert<'ctx>(
     index: RuntimeValue<'ctx>,
     value: RuntimeValue<'ctx>,
 ) -> Result<(), String> {
-    super::ir_codegen::refuse_bigint(state, index, "list.insert() index")?;
+    crate::compiler::codegen::refuse_bigint(state, index, "list.insert() index")?;
     let insert_pos = float_to_i32(state, index.payload(), "insert_index")?;
     state
         .builder
@@ -490,7 +490,7 @@ pub(crate) fn emit_list_pop_at_index<'ctx>(
     list: RuntimeValue<'ctx>,
     index: RuntimeValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
-    super::ir_codegen::refuse_bigint(state, index, "list.pop() index")?;
+    crate::compiler::codegen::refuse_bigint(state, index, "list.pop() index")?;
     // list table id
     let id = emit_id_index(state, list.payload(), "pop_idx_list_id")?;
     let pop_idx = float_to_i32(state, index.payload(), "pop_idx_index")?;
@@ -588,7 +588,7 @@ pub(crate) fn emit_list_index_value<'ctx>(
         state.f64_type.const_float(i32::MAX as f64),
     ];
     for (index, arg) in args.iter().skip(1).enumerate() {
-        super::ir_codegen::refuse_bigint(state, arg.runtime, "list.index() bounds")?;
+        crate::compiler::codegen::refuse_bigint(state, arg.runtime, "list.index() bounds")?;
         bounds[index] = require_integer_argument(state, unit, instruction, arg.runtime)?;
     }
     let result = state

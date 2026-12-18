@@ -217,7 +217,7 @@ pub(crate) fn emit_dict_load_key_index<'ctx>(
                 Ok(RuntimeValue::new(value, tag))
             },
             |state, unit| {
-                crate::compiler::collections_builtins::emit_dict_missing(
+                crate::compiler::builtins::collections::emit_dict_missing(
                     state,
                     unit,
                     &instruction,

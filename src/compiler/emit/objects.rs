@@ -14,7 +14,7 @@ mod tests {
         const WORKER: &str = "PYIB_TEST_UNKNOWN_DISPATCH_WORKER";
         if std::env::var_os(WORKER).is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "compiler::objects::tests::unknown_calls_share_one_dynamic_dispatch", "--nocapture"])
+                .args(["--exact", "compiler::emit::objects::tests::unknown_calls_share_one_dynamic_dispatch", "--nocapture"])
                 .env(WORKER, "1")
                 .env("PYIB_NO_OPT", "1")
                 .output()

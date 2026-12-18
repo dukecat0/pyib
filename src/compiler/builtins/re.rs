@@ -254,7 +254,7 @@ fn count_of<'ctx>(
 ) -> Result<IntValue<'ctx>, String> {
     match args.get(at) {
         Some(value) => {
-            super::ir_codegen::refuse_bigint(state, value.runtime, "regex count/maxsplit")?;
+            crate::compiler::codegen::refuse_bigint(state, value.runtime, "regex count/maxsplit")?;
             state
                 .builder
                 .build_float_to_signed_int(value.runtime.payload(), state.i32_type, "re_count")
@@ -364,7 +364,7 @@ fn group_operand<'ctx>(
 ) -> Result<(FloatValue<'ctx>, IntValue<'ctx>), String> {
     Ok(match args.get(at) {
         Some(value) => {
-            super::ir_codegen::refuse_bigint(state, value.runtime, "regex group index")?;
+            crate::compiler::codegen::refuse_bigint(state, value.runtime, "regex group index")?;
             let is_name = matches!(value.known_tag, Some(TAG_STRING));
             (
                 value.runtime.payload(),

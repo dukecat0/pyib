@@ -2642,7 +2642,7 @@ pub(crate) fn emit_array_binary<'ctx>(
     // arithmetic, with a bigint refused at run time rather than read as one.
     for (value, tag) in [(left_value, &mut left_tag), (right_value, &mut right_tag)] {
         if *tag == Tag::Integer {
-            super::ir_codegen::refuse_bigint(state, value, "array arithmetic")?;
+            crate::compiler::codegen::refuse_bigint(state, value, "array arithmetic")?;
             *tag = Tag::Int;
         }
     }

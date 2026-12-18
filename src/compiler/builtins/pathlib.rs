@@ -262,17 +262,17 @@ pub(crate) fn emit_path_truediv<'ctx>(
     let joinable = [TAG_STRING, TAG_PATH];
     if let Some(tag) = right.tag().get_zero_extended_constant() {
         if !joinable.contains(&tag) {
-            return super::protocol::emit_protocol_binary_fallback(state, unit, left, right, "/");
+            return crate::compiler::emit::protocol::emit_protocol_binary_fallback(state, unit, left, right, "/");
         }
         return emit_path_join(state, unit, left, right);
     }
-    let is_text = super::protocol::emit_tag_in(state, right.tag(), &joinable)?;
-    super::protocol::emit_branch_value(
+    let is_text = crate::compiler::emit::protocol::emit_tag_in(state, right.tag(), &joinable)?;
+    crate::compiler::emit::protocol::emit_branch_value(
         state,
         unit,
         is_text,
         |state, unit| emit_path_join(state, unit, left, right),
-        |state, unit| super::protocol::emit_protocol_binary_fallback(state, unit, left, right, "/"),
+        |state, unit| crate::compiler::emit::protocol::emit_protocol_binary_fallback(state, unit, left, right, "/"),
     )
 }
 
@@ -348,10 +348,10 @@ pub(crate) fn emit_dynamic_truediv<'ctx>(
     // payloads, so `z / 2` on an untyped complex divided its table id.
     state.builder.position_at_end(numeric_bb);
     const NUMBERS: [u64; 3] = [TAG_INT, TAG_FLOAT, TAG_BOOL];
-    let lhs_number = super::protocol::emit_tag_in(state, lhs.tag(), &NUMBERS)?;
-    let rhs_number = super::protocol::emit_tag_in(state, rhs.tag(), &NUMBERS)?;
+    let lhs_number = crate::compiler::emit::protocol::emit_tag_in(state, lhs.tag(), &NUMBERS)?;
+    let rhs_number = crate::compiler::emit::protocol::emit_tag_in(state, rhs.tag(), &NUMBERS)?;
     let numbers = state.builder.build_and(lhs_number, rhs_number, "div_numbers").map_err(builder_error)?;
-    let quotient = super::protocol::emit_branch_value(
+    let quotient = crate::compiler::emit::protocol::emit_branch_value(
         state,
         unit,
         numbers,
@@ -362,7 +362,7 @@ pub(crate) fn emit_dynamic_truediv<'ctx>(
                 .map_err(builder_error)?;
             Ok(RuntimeValue::new(quotient, tag_const(state, TAG_FLOAT)))
         },
-        |state, unit| super::protocol::emit_protocol_binary_fallback(state, unit, lhs, rhs, "/"),
+        |state, unit| crate::compiler::emit::protocol::emit_protocol_binary_fallback(state, unit, lhs, rhs, "/"),
     )?;
     state
         .builder

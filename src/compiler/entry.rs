@@ -979,7 +979,7 @@ fn compile_units_inner<'ctx>(
         let dests: Vec<String> = string_values
             .iter()
             .filter(|text| text.starts_with('-'))
-            .map(|text| super::argparse_builtins::dest_from_flag(text))
+            .map(|text| super::builtins::argparse::dest_from_flag(text))
             .collect();
         for dest in dests {
             intern_string(&mut string_ids, &mut string_values, &dest);
@@ -1497,7 +1497,7 @@ fn compile_units_inner<'ctx>(
         && ir_program.units().any(|(_, lowered)| {
             matches!(lowered, crate::ir::program::Lowered::Ok { func, tags, .. }
             if !func.is_module_body && !func.is_generator
-                && crate::compiler::ir_codegen::has_function_safepoints(func, tags))
+                && crate::compiler::codegen::has_function_safepoints(func, tags))
         });
     state.slice_builtin = ir_program.units().any(|(_, lowered)| {
         matches!(lowered, crate::ir::program::Lowered::Ok { func, .. }
@@ -1535,7 +1535,7 @@ fn compile_units_inner<'ctx>(
     // `module_globals` and `resolve_ir_name` agree on, so an imported name
     // resolves to the defining module's key and reads the same two slots.
     let complex_globals: HashMap<String, PointerValue> =
-        crate::compiler::ir_codegen::complex_parts_globals(&state, &ir_program)
+        crate::compiler::codegen::complex_parts_globals(&state, &ir_program)
             .into_iter()
             .filter(|key| !state.runtime_class_bindings.contains(key))
             // Method-default reads are made by the argument binder. Keep
@@ -1700,7 +1700,7 @@ fn compile_units_inner<'ctx>(
         // so it is not a growth site either -- the escape pass reads the IR,
         // where the row is still there to be named. Asked with the same
         // function the emitter used, so the report cannot drift from it.
-        let unboxed = crate::compiler::ir_codegen::unboxed_complexes_in(
+        let unboxed = crate::compiler::codegen::unboxed_complexes_in(
             &state,
             split_unit_name(name).0,
             func,

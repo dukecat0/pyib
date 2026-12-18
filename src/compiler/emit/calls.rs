@@ -614,7 +614,7 @@ fn const_default_value<'ctx>(
             for item in items {
                 elements.push(const_default_value(state, unit, instruction, item)?);
             }
-            crate::compiler::lists::emit_build_sequence_value(state, unit, &elements, TAG_TUPLE)
+            crate::compiler::emit::lists::emit_build_sequence_value(state, unit, &elements, TAG_TUPLE)
         }
         None => const_json_runtime_value(state, instruction, value),
     }
@@ -2000,7 +2000,7 @@ pub(crate) fn emit_len_value<'ctx>(
     unit: &mut UnitState<'ctx>,
     value: StackValueInfo<'ctx>,
 ) -> Result<FloatValue<'ctx>, String> {
-    super::ir_codegen::refuse_bigint(state, value.runtime, "len()")?;
+    crate::compiler::codegen::refuse_bigint(state, value.runtime, "len()")?;
     let tag = value.known_tag.or_else(|| value.runtime.tag().get_zero_extended_constant());
     let len = match tag {
         Some(TAG_STRING) => {

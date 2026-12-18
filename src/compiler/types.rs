@@ -685,7 +685,7 @@ pub(crate) struct CompilerState<'ctx> {
     /// with an entry here has *two* bodies: the tagged one every caller can
     /// reach, and this one, which a call site takes when it can prove its
     /// arguments are integers.
-    pub(crate) int_functions: HashMap<String, crate::compiler::int_specialize::IntVariant<'ctx>>,
+    pub(crate) int_functions: HashMap<String, crate::compiler::specialize::int_specialize::IntVariant<'ctx>>,
     /// Dense compile-time index per plain function, the payload of a
     /// `TAG_FUNCTION` value. Built in sorted order so the `CallValue` switch and
     /// the `MakeFunction`/`FunctionRef` sites agree. Excludes the module bodies

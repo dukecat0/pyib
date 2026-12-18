@@ -1281,13 +1281,13 @@ pub(crate) fn emit_next<'ctx>(
             }
             let code = state
                 .i32_type
-                .const_int(crate::compiler::exceptions::EXC_CODE_STOPITERATION, false);
+                .const_int(crate::compiler::emit::exceptions::EXC_CODE_STOPITERATION, false);
             let exception =
-                crate::compiler::exceptions::emit_construct_exception(state, unit, code, &args)?;
+                crate::compiler::emit::exceptions::emit_construct_exception(state, unit, code, &args)?;
             push_value(state, unit, exception)?;
             let exception = pop_value_info(state, unit)?;
-            crate::compiler::exceptions::emit_raise_value(state, unit, exception)?;
-            crate::compiler::exceptions::emit_raise_transfer(state, unit, instruction)?;
+            crate::compiler::emit::exceptions::emit_raise_value(state, unit, exception)?;
+            crate::compiler::emit::exceptions::emit_raise_transfer(state, unit, instruction)?;
         }
     } else {
         state

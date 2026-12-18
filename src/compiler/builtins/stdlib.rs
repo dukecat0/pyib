@@ -504,7 +504,7 @@ fn build_registry() -> Vec<StdlibModule> {
         module("safetensors", Vec::new()),
         module("safetensors.numpy", vec![
             function("load_file", Arity::Exactly(1), TAG_DICT,
-                super::numpy_builtins::emit_safetensors_load_file).with_dicts(),
+                super::numpy::emit_safetensors_load_file).with_dicts(),
         ]),
         module("pyib_capi", vec![
             untagged_function("call", Arity::Between(3, 4), emit_capi_call)
@@ -813,17 +813,17 @@ fn build_registry() -> Vec<StdlibModule> {
             "collections",
             vec![
                 function("defaultdict", Arity::Between(0, 2), TAG_DICT,
-                    super::collections_builtins::emit_defaultdict)
+                    super::collections::emit_defaultdict)
                     .keywords(&["**"])
                     .with_lists()
                     .with_dicts(),
                 function("Counter", Arity::Between(0, 1), TAG_DICT,
-                    super::collections_builtins::emit_counter)
+                    super::collections::emit_counter)
                     .keywords(&["**"])
                     .with_lists()
                     .with_dicts(),
                 function("OrderedDict", Arity::Between(0, 1), TAG_DICT,
-                    super::collections_builtins::emit_ordereddict)
+                    super::collections::emit_ordereddict)
                     .keywords(&["**"])
                     .with_lists()
                     .with_dicts(),
@@ -1674,7 +1674,7 @@ fn call_argparse_argument_error<'ctx>(
     args: &[StackValueInfo<'ctx>],
     _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let code = state.i32_type.const_int(crate::compiler::exceptions::EXC_CODE_VALUE, false);
+    let code = state.i32_type.const_int(crate::compiler::emit::exceptions::EXC_CODE_VALUE, false);
     emit_construct_exception(state, unit, code, args)
 }
 
@@ -1685,7 +1685,7 @@ fn call_argparse_argument_type_error<'ctx>(
     args: &[StackValueInfo<'ctx>],
     _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let code = state.i32_type.const_int(crate::compiler::exceptions::EXC_CODE_VALUE, false);
+    let code = state.i32_type.const_int(crate::compiler::emit::exceptions::EXC_CODE_VALUE, false);
     emit_construct_exception(state, unit, code, args)
 }
 

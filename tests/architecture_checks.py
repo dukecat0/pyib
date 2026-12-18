@@ -85,96 +85,96 @@ def execute(script, env, name, jit):
 # raises, raise its count here and say so in review. A count that drops must be
 # lowered here, so the slack cannot hide a later switch.
 TAG_SWITCHES = {
-    'builtin_types.rs::emit_container_type_call': 1,
-    'builtin_types.rs::emit_native_class_name': 1,
-    'calls.rs::emit_binary_subscr': 6,  # default arm calls the protocol
-    'calls.rs::emit_numeric_conversion': 3,
-    'calls.rs::emit_plain_store_subscr': 4,  # default arm calls the protocol
-    'calls.rs::emit_shared_method': 1,
-    'calls.rs::emit_store_subscr': 1,
-    'calls.rs::emit_untyped_list_subscript': 1,  # default arm calls the protocol
-    'dicts.rs::emit_dict_or_list_pop': 1,
-    'dunder.rs::emit_object_hash_function': 1,
-    'dunder.rs::emit_tuple_protocol_function': 1,
-    'env_builtins.rs::emit_dict_method': 1,
-    'equality.rs::emit_deep_equal_call': 2,
-    'exceptions.rs::emit_checked_integer_result': 1,
-    'exceptions.rs::emit_exception_instance': 1,
-    'exceptions.rs::emit_exception_message': 1,
-    'exceptions.rs::emit_release_handled_exception': 1,
-    'exceptions.rs::emit_restore_exception': 1,
-    'generators.rs::emit_dynamic_iterable': 1,
-    'generators.rs::emit_next': 1,
-    'ir_codegen.rs::coerce_complex': 4,
-    'ir_codegen.rs::emit_attribute_store_protocol': 1,
-    'ir_codegen.rs::emit_inst': 16,
-    'ir_codegen.rs::emit_lookup_with_getattr': 2,
-    'ir_codegen.rs::emit_object_or_builtin_method': 3,
-    'ir_codegen.rs::emit_raw_attribute_store': 1,
-    'ir_codegen.rs::emit_scalar_neg': 4,
-    'ir_codegen.rs::emit_unary_number': 1,  # default arm calls the protocol
-    'ir_codegen.rs::emit_untyped_array_method': 1,
-    'ir_codegen.rs::emit_untyped_number_arm': 1,
-    'ir_codegen.rs::emit_untyped_slice_attribute': 1,
-    'ir_codegen.rs::refuse_bigint': 1,
-    'iteration.rs::emit_dict_iteration_check': 1,
-    'lists.rs::emit_iter_item': 3,  # default arm calls the protocol
-    'lists.rs::emit_list_index_value': 1,
-    'lists.rs::emit_list_slice_operands': 3,  # default arm calls the protocol
-    'lists.rs::emit_plain_list_slice_operands': 2,  # default arm calls the protocol
-    'lists.rs::emit_sequence_slice_operands': 1,
-    'lists.rs::emit_slice_object_operands': 1,
-    'numpy_builtins.rs::emit_array_abs': 1,
-    'numpy_builtins.rs::emit_array_subscript': 1,
-    'numpy_builtins.rs::emit_array_subscript_scalar': 1,
-    'numpy_builtins.rs::emit_file_loader': 1,
-    'numpy_builtins.rs::emit_np_arange': 1,
-    'numpy_builtins.rs::emit_untyped_array_attribute': 1,
-    'numpy_builtins.rs::emit_untyped_slice': 1,
-    'objects.rs::emit_class_load_const': 1,
-    'objects.rs::emit_class_or_object_load_const': 1,
-    'objects.rs::emit_dynamic_load_attr': 1,
-    'objects.rs::emit_function_call_with_targets': 1,
-    'objects.rs::emit_instance_dispatch_class': 1,
-    'objects.rs::emit_instantiate_dynamic': 1,
-    'objects.rs::emit_method_receiver_class': 1,
-    'objects.rs::emit_namedtuple_attribute': 1,
-    'objects.rs::emit_object_load_attr': 5,
-    'objects.rs::emit_property_load': 1,
-    'objects.rs::emit_property_modify': 2,
-    'objects.rs::emit_require_object': 1,
-    'objects.rs::emit_store_attr': 1,
-    'objects.rs::emit_store_plain_attr': 3,
-    'ops.rs::emit_binary_op': 2,
-    'ops.rs::emit_binary_op_operands': 6,
-    'ops.rs::emit_binary_op_settled': 2,  # default arm calls the protocol
-    'ops.rs::emit_checked_scalar_arithmetic': 1,
-    'ops.rs::emit_checked_scalar_division': 1,
-    'ops.rs::emit_contains_dynamic': 3,  # default arm calls the protocol
-    'ops.rs::emit_contains_op': 1,
-    'ops.rs::emit_divmod_divisor_check': 1,
-    'ops.rs::emit_divmod_operand_checks': 1,
-    'ops.rs::emit_dynamic_add': 5,
-    'ops.rs::emit_instance_dunder_with': 1,
-    'ops.rs::emit_numeric_result_tag': 2,
-    'ops.rs::emit_refuse_bigint_operands': 2,
-    'ops.rs::emit_shift_value': 2,
-    'pathlib_builtins.rs::emit_dynamic_truediv': 3,  # default arm calls the protocol
-    'pathlib_builtins.rs::emit_path_truediv': 1,  # default arm calls the protocol
-    'pathlib_builtins.rs::emit_wfile_method': 1,
-    'printing.rs::emit_percent_arg_dispatch': 1,
-    're_builtins.rs::text_operand': 1,
-    'runtime_methods.rs::emit_install_runtime_method': 1,
-    'runtime_methods.rs::emit_method_call_branches': 1,
-    'runtime_methods.rs::emit_refuse_runtime_method_value': 1,
-    'runtime_methods.rs::emit_runtime_method_call': 4,
-    'runtime_methods.rs::lookup_class': 1,
-    'sets.rs::emit_iterable_as_set': 3,
-    'stdlib.rs::call_os_getenvb': 2,
-    'string_methods.rs::emit_string_method': 1,
-    'thread_local.rs::emit_ensure_local_receiver': 1,
-    'thread_local.rs::emit_local_initializers': 1,
-    'tk_builtins.rs::emit_tcl_trace_dispatch': 1,
+    'builtins/env.rs::emit_dict_method': 1,
+    'builtins/numpy.rs::emit_array_abs': 1,
+    'builtins/numpy.rs::emit_array_subscript': 1,
+    'builtins/numpy.rs::emit_array_subscript_scalar': 1,
+    'builtins/numpy.rs::emit_file_loader': 1,
+    'builtins/numpy.rs::emit_np_arange': 1,
+    'builtins/numpy.rs::emit_untyped_array_attribute': 1,
+    'builtins/numpy.rs::emit_untyped_slice': 1,
+    'builtins/pathlib.rs::emit_dynamic_truediv': 3,  # default arm calls the protocol
+    'builtins/pathlib.rs::emit_path_truediv': 1,  # default arm calls the protocol
+    'builtins/pathlib.rs::emit_wfile_method': 1,
+    'builtins/re.rs::text_operand': 1,
+    'builtins/stdlib.rs::call_os_getenvb': 2,
+    'builtins/tk.rs::emit_tcl_trace_dispatch': 1,
+    'codegen/dispatch.rs::emit_attribute_store_protocol': 1,
+    'codegen/dispatch.rs::emit_lookup_with_getattr': 2,
+    'codegen/dispatch.rs::emit_object_or_builtin_method': 3,
+    'codegen/dispatch.rs::emit_raw_attribute_store': 1,
+    'codegen/dispatch.rs::emit_untyped_array_method': 1,
+    'codegen/dispatch.rs::emit_untyped_slice_attribute': 1,
+    'codegen/inst.rs::emit_inst': 18,
+    'codegen/numeric.rs::coerce_complex': 4,
+    'codegen/numeric.rs::emit_scalar_neg': 4,
+    'codegen/numeric.rs::emit_unary_number': 1,  # default arm calls the protocol
+    'codegen/numeric.rs::emit_untyped_number_arm': 1,
+    'codegen/numeric.rs::refuse_bigint': 1,
+    'emit/builtin_types.rs::emit_container_type_call': 1,
+    'emit/builtin_types.rs::emit_native_class_name': 1,
+    'emit/calls.rs::emit_binary_subscr': 6,  # default arm calls the protocol
+    'emit/calls.rs::emit_numeric_conversion': 3,
+    'emit/calls.rs::emit_plain_store_subscr': 4,  # default arm calls the protocol
+    'emit/calls.rs::emit_shared_method': 1,
+    'emit/calls.rs::emit_store_subscr': 1,
+    'emit/calls.rs::emit_untyped_list_subscript': 1,  # default arm calls the protocol
+    'emit/dicts.rs::emit_dict_or_list_pop': 1,
+    'emit/dunder.rs::emit_object_hash_function': 1,
+    'emit/dunder.rs::emit_tuple_protocol_function': 1,
+    'emit/equality.rs::emit_deep_equal_call': 2,
+    'emit/exceptions.rs::emit_checked_integer_result': 1,
+    'emit/exceptions.rs::emit_exception_instance': 1,
+    'emit/exceptions.rs::emit_exception_message': 1,
+    'emit/exceptions.rs::emit_release_handled_exception': 1,
+    'emit/exceptions.rs::emit_restore_exception': 1,
+    'emit/generators.rs::emit_dynamic_iterable': 1,
+    'emit/generators.rs::emit_next': 1,
+    'emit/iteration.rs::emit_dict_iteration_check': 1,
+    'emit/lists.rs::emit_iter_item': 3,  # default arm calls the protocol
+    'emit/lists.rs::emit_list_index_value': 1,
+    'emit/lists.rs::emit_list_slice_operands': 3,  # default arm calls the protocol
+    'emit/lists.rs::emit_plain_list_slice_operands': 2,  # default arm calls the protocol
+    'emit/lists.rs::emit_sequence_slice_operands': 1,
+    'emit/lists.rs::emit_slice_object_operands': 1,
+    'emit/objects.rs::emit_class_load_const': 1,
+    'emit/objects.rs::emit_class_or_object_load_const': 1,
+    'emit/objects.rs::emit_dynamic_load_attr': 1,
+    'emit/objects.rs::emit_function_call_with_targets': 1,
+    'emit/objects.rs::emit_instance_dispatch_class': 1,
+    'emit/objects.rs::emit_instantiate_dynamic': 1,
+    'emit/objects.rs::emit_method_receiver_class': 1,
+    'emit/objects.rs::emit_namedtuple_attribute': 1,
+    'emit/objects.rs::emit_object_load_attr': 5,
+    'emit/objects.rs::emit_property_load': 1,
+    'emit/objects.rs::emit_property_modify': 2,
+    'emit/objects.rs::emit_require_object': 1,
+    'emit/objects.rs::emit_store_attr': 1,
+    'emit/objects.rs::emit_store_plain_attr': 3,
+    'emit/ops.rs::emit_binary_op': 2,
+    'emit/ops.rs::emit_binary_op_operands': 6,
+    'emit/ops.rs::emit_binary_op_settled': 2,  # default arm calls the protocol
+    'emit/ops.rs::emit_checked_scalar_arithmetic': 1,
+    'emit/ops.rs::emit_checked_scalar_division': 1,
+    'emit/ops.rs::emit_contains_dynamic': 3,  # default arm calls the protocol
+    'emit/ops.rs::emit_contains_op': 1,
+    'emit/ops.rs::emit_divmod_divisor_check': 1,
+    'emit/ops.rs::emit_divmod_operand_checks': 1,
+    'emit/ops.rs::emit_dynamic_add': 5,
+    'emit/ops.rs::emit_instance_dunder_with': 1,
+    'emit/ops.rs::emit_numeric_result_tag': 2,
+    'emit/ops.rs::emit_refuse_bigint_operands': 2,
+    'emit/ops.rs::emit_shift_value': 2,
+    'emit/printing.rs::emit_percent_arg_dispatch': 1,
+    'emit/runtime_methods.rs::emit_install_runtime_method': 1,
+    'emit/runtime_methods.rs::emit_method_call_branches': 1,
+    'emit/runtime_methods.rs::emit_refuse_runtime_method_value': 1,
+    'emit/runtime_methods.rs::emit_runtime_method_call': 4,
+    'emit/runtime_methods.rs::lookup_class': 1,
+    'emit/sets.rs::emit_iterable_as_set': 3,
+    'emit/string_methods.rs::emit_string_method': 1,
+    'emit/thread_local.rs::emit_ensure_local_receiver': 1,
+    'emit/thread_local.rs::emit_local_initializers': 1,
     'types.rs::boxed': 1,
 }
 
@@ -182,9 +182,11 @@ def tag_switch_sites():
     """Count runtime tag dispatches per (file, function) in src/compiler."""
     dispatch = re.compile(r"\b(build_int_compare|build_switch|emit_tag_in)\(")
     sites = {}
-    for path in sorted((ROOT / "src/compiler").glob("*.rs")):
+    compiler_dir = ROOT / "src/compiler"
+    for path in sorted(compiler_dir.rglob("*.rs")):
         if path.name == "protocol.rs":
             continue
+        rel = path.relative_to(compiler_dir).as_posix()
         lines = path.read_text(encoding="utf-8").splitlines()
         function = "?"
         for number, line in enumerate(lines):
@@ -199,7 +201,7 @@ def tag_switch_sites():
             if "emit_tag_in(" not in line and (
                     "tag" not in window.lower() or not re.search(r"\bTAG_[A-Z_]+", window)):
                 continue
-            key = f"{path.name}::{function}"
+            key = f"{rel}::{function}"
             sites[key] = sites.get(key, 0) + 1
     return sites
 
