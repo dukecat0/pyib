@@ -12,7 +12,7 @@ from test_packages import PYIB, ROOT, run_jit, temporary_directory
 
 class DecoratorResolution(unittest.TestCase):
     def test_shadowed_imports_and_module_attributes_keep_python_semantics(self):
-        spec = importlib.util.spec_from_file_location("python_dataclasses", ROOT / "src/python_dataclasses.py")
+        spec = importlib.util.spec_from_file_location("python_dataclasses", ROOT / "src/python_bridge/python_dataclasses.py")
         helper = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(helper)
         sources = [

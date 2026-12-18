@@ -164,7 +164,7 @@ CASES['base_exception'] = (ROOT / 'tests/cases/base_exception.py').read_text(enc
 
 class BytecodeVersionTests(unittest.TestCase):
     def test_common_constant_operand_decoding(self):
-        spec = importlib.util.spec_from_file_location('pyib_bytecode', ROOT / 'src/python_bytecode.py')
+        spec = importlib.util.spec_from_file_location('pyib_bytecode', ROOT / 'src/python_bridge/python_bytecode.py')
         adapter = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(adapter)
         adapter.sys = SimpleNamespace(version_info=(3, 15))

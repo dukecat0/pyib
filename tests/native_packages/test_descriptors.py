@@ -9,7 +9,7 @@ import unittest
 
 from test_packages import PYIB, ROOT, temporary_directory
 
-spec = importlib.util.spec_from_file_location("python_descriptors", ROOT / "src/python_descriptors.py")
+spec = importlib.util.spec_from_file_location("python_descriptors", ROOT / "src/python_bridge/python_descriptors.py")
 descriptors = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(descriptors)
 

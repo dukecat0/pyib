@@ -9,7 +9,7 @@ import unittest
 import test_dataclasses as dataclass_tests
 from test_packages import PYIB, ROOT, temporary_directory
 
-spec = importlib.util.spec_from_file_location("python_overloads", ROOT / "src/python_overloads.py")
+spec = importlib.util.spec_from_file_location("python_overloads", ROOT / "src/python_bridge/python_overloads.py")
 overloads = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(overloads)
 

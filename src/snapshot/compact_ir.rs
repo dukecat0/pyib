@@ -1,5 +1,5 @@
 //! Opt-in snapshot export and compact instruction analysis. Never executes IR.
-use crate::ir_snapshot::{self as snapshot, INST_NAMES};
+use super::ir_snapshot::{self as snapshot, INST_NAMES};
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};

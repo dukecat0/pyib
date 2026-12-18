@@ -1,25 +1,14 @@
 mod aot;
 mod backend;
-#[cfg(all(
-    feature = "compact-ir",
-    target_os = "linux",
-    target_pointer_width = "64"
-))]
-mod compact_ir;
 mod compiler;
 mod frontend;
 mod ir;
-#[cfg(all(
-    any(test, feature = "compact-ir"),
-    target_os = "linux",
-    target_pointer_width = "64"
-))]
-mod ir_snapshot;
 mod jit;
 mod numeric;
 mod python_bridge;
 mod runtime;
 mod runtime_api;
+mod snapshot;
 mod telemetry;
 
 use std::env;
@@ -62,7 +51,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
             target_os = "linux",
             target_pointer_width = "64"
         ))]
-        return compact_ir::run(first.as_deref().unwrap(), args);
+        return snapshot::compact_ir::run(first.as_deref().unwrap(), args);
         #[cfg(not(all(feature = "compact-ir", target_os = "linux", target_pointer_width = "64")))]
         return Err("compact IR commands require 64-bit Linux and cargo build --release --features compact-ir".into());
     }

@@ -9,7 +9,7 @@ import unittest
 import test_dataclasses as dataclass_tests
 from test_packages import PYIB, ROOT, temporary_directory
 
-spec = importlib.util.spec_from_file_location("python_namedtuples", ROOT / "src/python_namedtuples.py")
+spec = importlib.util.spec_from_file_location("python_namedtuples", ROOT / "src/python_bridge/python_namedtuples.py")
 namedtuples = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(namedtuples)
 
