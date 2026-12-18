@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Three-way memory comparison: CPython vs pyib vs Codon.
+"""Four-way memory comparison: CPython vs pyib vs Codon vs Nuitka.
 
 Peak RSS of each program, read through the same `peak_rss_bytes` the
 `memory_growth` harness uses (`/usr/bin/time`: GNU `-f %M` on Linux, BSD `-l`
 on macOS). The axis pyib is designed to win: a standalone binary that starts at
-~1.2MB, against CPython's ~13MB interpreter and Codon's ~7.4MB runtime (libomp).
+~1.2MB, against CPython's ~13MB interpreter, Codon's ~7.4MB runtime (libomp),
+and Nuitka's libpython-linked binary.
 
 `memory_growth.py` is the rigorous form -- six points, a slope, a ceiling. This
-is the one-number-per-program form, so it can put pyib beside the other two
+is the one-number-per-program form, so it can put pyib beside the other
 compilers rather than beside a ceiling.
 
     benchmarks/bench_memory.py                  # the benchmark_* corpus plus fib
@@ -18,31 +19,20 @@ compilers rather than beside a ceiling.
 The compiler is rebuilt first unless `--no-build` says otherwise.
 
 Codon is found at $CODON, else ~/.codon/bin/codon, else PATH.
+Nuitka is found at $NUITKA, else `<--python> -m nuitka`, else PATH.
 """
 from __future__ import annotations
 
 import argparse
-import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-from _support import ROOT, TESTS_DIR, artifact_key, benchmark_programs, link_codon_runtime, table
+from _support import ROOT, TESTS_DIR, artifact_key, benchmark_programs, find_codon, find_nuitka, link_codon_runtime, table
 
 from memory_growth import peak_rss_bytes
 
 COMPILE_TIMEOUT = 300
-
-def find_codon() -> Path | None:
-    override = os.environ.get("CODON")
-    if override:
-        return Path(override)
-    bundled = Path.home() / ".codon" / "bin" / "codon"
-    if bundled.exists():
-        return bundled
-    found = shutil.which("codon")
-    return Path(found) if found else None
 
 
 def build_pyib(pyib: Path, source: Path, out: Path, root: Path) -> bool:
@@ -67,6 +57,28 @@ def build_codon(codon: Path, source: Path, out: Path, root: Path) -> bool:
     return result.returncode == 0 and out.exists()
 
 
+def build_nuitka(nuitka: list[str], source: Path, out: Path) -> bool:
+    if out.exists():
+        out.unlink()
+    try:
+        result = subprocess.run(
+            [
+                *nuitka,
+                "--assume-yes-for-downloads",
+                "--remove-output",
+                "--quiet",
+                "--no-progressbar",
+                f"--output-dir={out.parent}",
+                f"--output-filename={out.name}",
+                str(source.resolve()),
+            ],
+            cwd=str(out.parent), capture_output=True, text=True, timeout=COMPILE_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        return False
+    return result.returncode == 0 and out.exists()
+
+
 def fmt_mb(peak: int | None) -> str:
     if peak is None:
         return "-"
@@ -79,6 +91,7 @@ def main() -> int:
     parser.add_argument("--filter", help="only programs whose name contains this")
     parser.add_argument("--no-build", action="store_true",
                         help="skip `cargo build --release`")
+    parser.add_argument("--python", default="python3.12")
     args = parser.parse_args()
 
     tests_dir = TESTS_DIR
@@ -104,6 +117,7 @@ def main() -> int:
         print(f"compiler not built: {pyib}", file=sys.stderr)
         return 2
     codon = find_codon()
+    nuitka = find_nuitka(args.python)
 
     programs = benchmark_programs(args.all, args.filter)
 
@@ -113,6 +127,8 @@ def main() -> int:
 
     work = project_root / "tests" / ".pyib_artifacts"
     work.mkdir(exist_ok=True)
+    nuitka_work = work / "nuitka"
+    nuitka_work.mkdir(exist_ok=True)
     if codon:
         link_codon_runtime(codon, work)
 
@@ -122,30 +138,40 @@ def main() -> int:
         stem = artifact_key(program)
         pyib_bin = work / f"{stem}_mem"
         codon_bin = work / f"{stem}_mem_codon"
+        nuitka_bin = nuitka_work / f"{stem}_mem_nuitka"
 
         pyib_ok = build_pyib(pyib, program, pyib_bin, project_root)
         codon_ok = codon is not None and build_codon(codon, program, codon_bin, project_root)
+        nuitka_ok = nuitka is not None and build_nuitka(nuitka, program, nuitka_bin)
 
-        cpython = peak_rss_bytes(["python3.12", str(program)], project_root)
+        cpython = peak_rss_bytes([args.python, str(program)], project_root)
         pyib_peak = peak_rss_bytes([str(pyib_bin)], project_root) if pyib_ok else None
         codon_peak = peak_rss_bytes([str(codon_bin)], project_root) if codon_ok else None
+        nuitka_peak = peak_rss_bytes([str(nuitka_bin)], project_root) if nuitka_ok else None
 
         if not pyib_ok:
             skipped.append(f"{stem}: pyib did not compile")
         if codon and not codon_ok:
             skipped.append(f"{stem}: codon did not compile")
+        if nuitka and not nuitka_ok:
+            skipped.append(f"{stem}: nuitka did not compile")
 
-        rows.append([
+        row = [
             stem,
             fmt_mb(cpython),
             fmt_mb(pyib_peak),
-            fmt_mb(codon_peak),
-        ])
+        ]
+        if codon is not None:
+            row.append(fmt_mb(codon_peak))
+        if nuitka is not None:
+            row.append(fmt_mb(nuitka_peak))
+        rows.append(row)
 
-    headers = ["program", "cpython", "pyib", "codon"]
-    if codon is None:
-        headers = ["program", "cpython", "pyib"]
-        rows = [row[:3] for row in rows]
+    headers = ["program", "cpython", "pyib"]
+    if codon is not None:
+        headers.append("codon")
+    if nuitka is not None:
+        headers.append("nuitka")
     print(table(rows, headers))
     for note in skipped:
         print(f"  (skipped) {note}", file=sys.stderr)

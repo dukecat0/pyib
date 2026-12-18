@@ -64,6 +64,29 @@ def find_codon() -> Path | None:
     return Path(found) if found else None
 
 
+def find_nuitka(python: str | None = "python3.12") -> list[str] | None:
+    override = os.environ.get("NUITKA")
+    if override:
+        path = Path(override).expanduser()
+        return [str(path)] if path.exists() else None
+    if python:
+        candidate = Path(python).expanduser()
+        interp = str(candidate) if candidate.is_file() else shutil.which(python)
+        if interp:
+            try:
+                probe = subprocess.run(
+                    [interp, "-c", "import nuitka"],
+                    capture_output=True,
+                    timeout=15,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                probe = None
+            if probe is not None and probe.returncode == 0:
+                return [interp, "-m", "nuitka"]
+    found = shutil.which("nuitka")
+    return [found] if found else None
+
+
 def link_codon_runtime(codon: Path, directory: Path) -> None:
     """Keep Codon's @loader_path libomp dependency beside its executable."""
     lib = codon.parent.parent / "lib" / "codon" / "libomp.dylib"

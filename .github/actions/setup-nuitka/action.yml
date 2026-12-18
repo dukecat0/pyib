@@ -1,0 +1,49 @@
+name: Set up Nuitka
+description: Install and verify the Nuitka compiler for benchmarking on Linux
+inputs:
+  python:
+    description: Python executable to install and run Nuitka with
+    default: 'python3.12'
+  version:
+    description: Optional pinned Nuitka version (e.g. 2.7.12); empty installs latest
+    default: ''
+runs:
+  using: composite
+  steps:
+    - name: Install Nuitka and Linux build helpers
+      shell: bash
+      env:
+        NUITKA_PYTHON: ${{ inputs.python }}
+        NUITKA_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends patchelf ccache
+        if [[ -n "$NUITKA_VERSION" ]]; then
+          "$NUITKA_PYTHON" -m pip install "nuitka==${NUITKA_VERSION}" ordered-set
+        else
+          "$NUITKA_PYTHON" -m pip install nuitka ordered-set
+        fi
+        "$NUITKA_PYTHON" -m nuitka --version
+        smoke_dir="$RUNNER_TEMP/nuitka-smoke"
+        mkdir -p "$smoke_dir"
+        printf 'print(42)\n' > "$smoke_dir/smoke.py"
+        (
+          cd "$smoke_dir"
+          "$NUITKA_PYTHON" -m nuitka \
+            --assume-yes-for-downloads \
+            --remove-output \
+            --quiet \
+            --no-progressbar \
+            --output-dir="$smoke_dir" \
+            --output-filename="smoke" \
+            "$smoke_dir/smoke.py"
+        )
+        if ! out="$("$smoke_dir/smoke" 2>/dev/null)" || [[ "$out" != 42 ]]; then
+          libdir="$("$NUITKA_PYTHON" -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR") or "")')"
+          if [[ -n "$libdir" ]]; then
+            export LD_LIBRARY_PATH="${libdir}:${LD_LIBRARY_PATH:-}"
+            echo "LD_LIBRARY_PATH=${LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          fi
+          [[ "$("$smoke_dir/smoke")" == 42 ]]
+        fi

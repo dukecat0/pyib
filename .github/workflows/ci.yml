@@ -218,7 +218,7 @@ jobs:
         run: python3 tests/run_compare.py
 
   benchmark:
-    name: Benchmark (pyib vs CPython vs Codon)
+    name: Benchmark (pyib vs CPython vs Codon vs Nuitka)
     runs-on: ubuntu-24.04
 
     env:
@@ -234,6 +234,15 @@ jobs:
           sudo apt-get install -y llvm-22-dev libpolly-22-dev clang-22
           echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
           echo "LD_LIBRARY_PATH=/usr/lib/llvm-22/lib:${LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+
+      # bench_compare.py and bench_memory.py default to `python3.12` as the
+      # CPython baseline, and Nuitka targets Python 3.12 cleanly while 3.15
+      # support is still catching up. Set up 3.12 first so `python3` resolves
+      # to 3.15 below while `python3.12` carries both numpy and Nuitka.
+      - name: Set up Python 3.12 (CPython baseline and Nuitka)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
 
       - name: Set up Python 3.15
         uses: actions/setup-python@v5
@@ -252,7 +261,9 @@ jobs:
         run: sudo apt-get install -y libopenblas0-pthread
 
       - name: Install numpy
-        run: python3 -m pip install numpy
+        run: |
+          python3 -m pip install numpy
+          python3.12 -m pip install numpy
 
       - name: Install hyperfine
         run: |
@@ -263,29 +274,36 @@ jobs:
       - name: Set up Codon
         uses: ./.github/actions/setup-codon
 
+      - name: Set up Nuitka
+        uses: ./.github/actions/setup-nuitka
+        with:
+          python: python3.12
+
       - name: Verify toolchain versions
         run: |
           clang --version
           llvm-config --version
           python3 --version
+          python3.12 --version
           codon --version
+          python3.12 -m nuitka --version
           hyperfine --version
 
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
         with:
-          # Separate from the other jobs: this toolchain also has hyperfine and Codon on PATH
+          # Separate from the other jobs: this toolchain also has hyperfine, Codon and Nuitka on PATH
           # but more importantly we do not want a sanitized `libpyib_rt.a` to be restored here.
           key: bench-codon-1
 
       - name: Build pyib (release)
         run: cargo build --release
 
-      - name: Run benchmark (pyib vs CPython vs Codon)
+      - name: Run benchmark (pyib vs CPython vs Codon vs Nuitka)
         run: python3 benchmarks/bench_compare.py --json /tmp/bench_compare
 
-      - name: Run memory benchmark (pyib vs CPython vs Codon)
+      - name: Run memory benchmark (pyib vs CPython vs Codon vs Nuitka)
         run: python3 benchmarks/bench_memory.py
 
       - name: Upload hyperfine exports

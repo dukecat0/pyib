@@ -7,7 +7,7 @@ PYTHON ?= python3.15
 BENCH_EXPORTS := tests/.bench/hyperfine
 
 # `bench_compare.py` skips the loop above entirely: it drives hyperfine itself,
-# so that CPython, pyib and Codon are timed in one invocation per program.
+# so that CPython, pyib, Codon and Nuitka are timed in one invocation per program.
 COMPARE_EXPORTS := tests/.bench_compare
 
 python-compat:
@@ -48,9 +48,10 @@ bench: test
 	done
 	@python3.12 benchmarks/bench_summary.py $(BENCH_EXPORTS)
 
-# Three-way: CPython vs pyib vs Codon, over the programs written to be timed.
-# Codon comes from $$CODON, else ~/.codon/bin/codon, else PATH; without it this
-# still runs and reports two columns. See benchmarks/bench_compare.py.
+# Four-way: CPython vs pyib vs Codon vs Nuitka, over the programs written to be
+# timed. Codon comes from $$CODON, else ~/.codon/bin/codon, else PATH; Nuitka
+# comes from $$NUITKA, else `<--python> -m nuitka`, else PATH. Without either,
+# this still runs and omits unavailable columns. See benchmarks/bench_compare.py.
 compare:
 	@python3.12 benchmarks/bench_compare.py --json $(COMPARE_EXPORTS)
 
@@ -60,8 +61,8 @@ compare:
 compare-all:
 	@python3.12 benchmarks/bench_compare.py --all --runs 5 --json $(COMPARE_EXPORTS)
 
-# Three-way *memory*: peak RSS of CPython vs pyib vs Codon, one number per
-# program. `compare` times them; this weighs them.
+# Four-way *memory*: peak RSS of CPython vs pyib vs Codon vs Nuitka, one number
+# per program. `compare` times them; this weighs them.
 compare-mem:
 	@python3.12 benchmarks/bench_memory.py
 

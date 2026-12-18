@@ -6,7 +6,7 @@ GC-stress testing, rather than a separate unchecked workload corpus.
 
 | Runner | Measures |
 | --- | --- |
-| `bench_compare.py` | CPython / pyib / Codon whole-program time, compilation and binary size |
+| `bench_compare.py` | CPython / pyib / Codon / Nuitka whole-program time, compilation and binary size |
 | `bench_memory.py` | Peak RSS using the same workloads |
 | `bench_jit.py` | JIT launch-inclusive time separately from execution; optional preserved baseline |
 | `bench_architecture.py` | Interleaved baseline/current JIT launch and AOT compilation |

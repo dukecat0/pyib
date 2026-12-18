@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""Three-way benchmark: CPython vs pyib vs Codon.
+"""Four-way benchmark: CPython vs pyib vs Codon vs Nuitka.
 
 `make bench` answers "is pyib faster than CPython", which it always is and so
 stops being informative. The question that decides the project is a different
-one: on a program all three accept, is pyib faster than Codon -- the other
-ahead-of-time Python compiler with an LLVM back end -- and where is it not.
+one: on a program these compilers accept, how does pyib compare against Codon
+and Nuitka, and where is it ahead or behind.
 
-For each program this compiles it with both compilers, checks both binaries
-against CPython's output, times all three with hyperfine, and reports four
-things per program:
+For each program this compiles it with the available compilers, checks every
+binary against CPython's output, times them together with hyperfine, and
+reports four things per program:
 
-  * wall time, and the pyib/Codon ratio, which is the headline
-  * compile time, since Codon monomorphises the whole program and pyib does not
+  * wall time, and ratios against CPython, Codon and Nuitka
+  * compile time, since Codon monomorphises and Nuitka compiles generated C
   * binary size, which is the axis pyib is designed to win
-  * whether Codon accepted the program at all -- the compared subsets differ,
-    and a program only one compiler takes is a result about coverage
+  * whether each compiler accepted the program at all -- the compared subsets
+    differ, and a program only one compiler takes is a result about coverage
 
 Programs whose compiled form runs in under `STARTUP_BOUND` are reported apart:
 their timing is process startup, not the code, and averaging the two kinds of
@@ -25,8 +25,9 @@ measurement into one table hides both.
     benchmarks/bench_compare.py --filter dict   # a substring of the name
     benchmarks/bench_compare.py --json out/     # keep hyperfine's exports
 
-Codon is found at $CODON, else ~/.codon/bin/codon, else PATH. Without it the
-run still works and reports two columns instead of three.
+Codon is found at $CODON, else ~/.codon/bin/codon, else PATH.
+Nuitka is found at $NUITKA, else `<--python> -m nuitka`, else PATH.
+Without either, the run still works and omits the unavailable columns.
 """
 
 from __future__ import annotations
@@ -43,7 +44,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from _support import ROOT, TESTS_DIR, artifact_key, benchmark_programs, find_codon, fmt_time, geomean, link_codon_runtime, table
+from _support import ROOT, TESTS_DIR, artifact_key, benchmark_programs, find_codon, find_nuitka, fmt_time, geomean, link_codon_runtime, table
 
 # Below this, a run measures exec + dyld + exit rather than the program.
 STARTUP_BOUND = 0.005
@@ -69,6 +70,7 @@ class Entry:
     source: Path
     pyib: Build
     codon: Build
+    nuitka: Build
     # Filled in by the timing pass; None where that command was not run.
     times: dict[str, float] = field(default_factory=dict)
     # Compilers that produced a binary disagreeing with CPython.
@@ -99,7 +101,7 @@ def first_error_line(text: str) -> str:
     text = ANSI.sub("", text)
     for line in text.splitlines():
         stripped = line.strip()
-        if "error:" in stripped.lower():
+        if any(token in stripped.lower() for token in ("error:", "fatal:")):
             return stripped[:120]
     for line in text.splitlines():
         if line.strip():
@@ -153,6 +155,34 @@ def build_codon(codon: Path, source: Path, out: Path, root: Path) -> Build:
     return Build(True, elapsed, out.stat().st_size, out)
 
 
+def build_nuitka(nuitka: list[str], source: Path, out: Path) -> Build:
+    if out.exists():
+        out.unlink()
+    started = time.perf_counter()
+    try:
+        result = run(
+            [
+                *nuitka,
+                "--assume-yes-for-downloads",
+                "--remove-output",
+                "--quiet",
+                "--no-progressbar",
+                f"--output-dir={out.parent}",
+                f"--output-filename={out.name}",
+                str(source.resolve()),
+            ],
+            out.parent,
+            COMPILE_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        return Build(False, error=f"timed out after {COMPILE_TIMEOUT}s")
+    elapsed = time.perf_counter() - started
+
+    if result.returncode != 0 or not out.exists():
+        return Build(False, elapsed, error=first_error_line(result.stderr or result.stdout))
+    return Build(True, elapsed, out.stat().st_size, out)
+
+
 def capture(args: list[str], cwd: Path) -> tuple[int, str, str] | None:
     """Exit status, stdout and stderr, or None if the program hung.
 
@@ -181,6 +211,8 @@ def time_program(
         commands.append(("pyib", str(entry.pyib.binary)))
     if entry.codon.ok and entry.codon.binary and "codon" not in entry.failed:
         commands.append(("codon", str(entry.codon.binary)))
+    if entry.nuitka.ok and entry.nuitka.binary and "nuitka" not in entry.failed:
+        commands.append(("nuitka", str(entry.nuitka.binary)))
 
     with tempfile.TemporaryDirectory() as scratch:
         export_path = Path(scratch) / "export.json"
@@ -190,7 +222,7 @@ def time_program(
             args += ["--command-name", name, command]
 
         try:
-            subprocess.run(args, capture_output=True, text=True, timeout=RUN_TIMEOUT * 4)
+            subprocess.run(args, capture_output=True, text=True, timeout=RUN_TIMEOUT * max(4, len(commands) + 1))
         except subprocess.TimeoutExpired:
             return
         if not export_path.exists():
@@ -218,24 +250,41 @@ def fmt_ratio(numerator: float | None, denominator: float | None) -> str:
     return f"{numerator / denominator:.2f}x"
 
 
-def report(entries: list[Entry], have_codon: bool) -> None:
+def report(entries: list[Entry], have_codon: bool, have_nuitka: bool) -> None:
     def timing_table(subset: list[Entry], title: str) -> None:
         if not subset:
             return
-        headers = ["program", "cpython", "pyib", "codon", "vs cpython", "vs codon"]
+        headers = ["program", "cpython", "pyib"]
+        if have_codon:
+            headers.append("codon")
+        if have_nuitka:
+            headers.append("nuitka")
+        headers.append("vs cpython")
+        if have_codon:
+            headers.append("vs codon")
+        if have_nuitka:
+            headers.append("vs nuitka")
         rows = []
         for entry in sorted(subset, key=lambda e: e.times.get("pyib", 0), reverse=True):
             cpython = entry.times.get("cpython")
             pyib = entry.times.get("pyib")
             codon = entry.times.get("codon")
-            rows.append([
+            nuitka = entry.times.get("nuitka")
+            row = [
                 entry.name + ("!" if entry.diverged else ""),
                 fmt_time(cpython),
                 fmt_time(pyib),
-                fmt_time(codon),
-                fmt_ratio(cpython, pyib),
-                fmt_ratio(codon, pyib),
-            ])
+            ]
+            if have_codon:
+                row.append(fmt_time(codon))
+            if have_nuitka:
+                row.append(fmt_time(nuitka))
+            row.append(fmt_ratio(cpython, pyib))
+            if have_codon:
+                row.append(fmt_ratio(codon, pyib))
+            if have_nuitka:
+                row.append(fmt_ratio(nuitka, pyib))
+            rows.append(row)
         print(f"\n{title}\n")
         print(table(rows, headers))
 
@@ -245,41 +294,69 @@ def report(entries: list[Entry], have_codon: bool) -> None:
     timing_table(compute, "Wall time (compute-bound)")
     timing_table(startup, f"Wall time (startup-bound, under {fmt_time(STARTUP_BOUND)})")
 
-    # `vs codon` is codon/pyib, so above 1 means pyib is ahead. Reported as a
+    # `vs <other>` is other/pyib, so above 1 means pyib is ahead. Reported as a
     # geometric mean because these are ratios: an arithmetic mean of speedups
     # weights a 10x win against a 10x loss as a 5x average win.
-    ratios = [
-        e.times["codon"] / e.times["pyib"]
-        for e in compute
-        if e.times.get("codon") and e.times.get("pyib")
-    ]
-    if ratios:
-        mean = geomean(ratios)
-        verdict = "pyib ahead" if mean > 1 else "codon ahead"
-        print(f"\nGeometric mean over {len(ratios)} compute-bound programs both compiled: "
-              f"{mean:.2f}x ({verdict})")
+    for label, key, enabled in (
+        ("Codon", "codon", have_codon),
+        ("Nuitka", "nuitka", have_nuitka),
+    ):
+        if not enabled:
+            continue
+        ratios = [
+            e.times[key] / e.times["pyib"]
+            for e in compute
+            if e.times.get(key) and e.times.get("pyib")
+        ]
+        if ratios:
+            mean = geomean(ratios)
+            verdict = "pyib ahead" if mean > 1 else f"{label.lower()} ahead"
+            print(f"\nGeometric mean vs {label} over {len(ratios)} compute-bound programs both compiled: "
+                  f"{mean:.2f}x ({verdict})")
 
-    built = [e for e in entries if e.pyib.ok or e.codon.ok]
+    built = [e for e in entries if e.pyib.ok or e.codon.ok or e.nuitka.ok]
     if built:
-        headers = ["program", "pyib build", "codon build", "pyib size", "codon size"]
+        headers = ["program", "pyib build"]
+        if have_codon:
+            headers.append("codon build")
+        if have_nuitka:
+            headers.append("nuitka build")
+        headers.append("pyib size")
+        if have_codon:
+            headers.append("codon size")
+        if have_nuitka:
+            headers.append("nuitka size")
         rows = []
         for entry in sorted(built, key=lambda e: e.name):
-            rows.append([
+            row = [
                 entry.name,
                 fmt_time(entry.pyib.seconds) if entry.pyib.ok else "-",
-                fmt_time(entry.codon.seconds) if entry.codon.ok else "-",
-                fmt_size(entry.pyib.size),
-                fmt_size(entry.codon.size),
-            ])
+            ]
+            if have_codon:
+                row.append(fmt_time(entry.codon.seconds) if entry.codon.ok else "-")
+            if have_nuitka:
+                row.append(fmt_time(entry.nuitka.seconds) if entry.nuitka.ok else "-")
+            row.append(fmt_size(entry.pyib.size))
+            if have_codon:
+                row.append(fmt_size(entry.codon.size))
+            if have_nuitka:
+                row.append(fmt_size(entry.nuitka.size))
+            rows.append(row)
         print("\nBuild time and binary size\n")
         print(table(rows, headers))
+        notes = []
         if have_codon:
-            print("\nCodon's binary excludes libomp.dylib, which it loads at startup;"
-                  "\npyib's is standalone. Sizes are not like for like in pyib's favour.")
+            notes.append("Codon's binary excludes libomp.dylib, which it loads at startup;")
+        if have_nuitka:
+            notes.append("Nuitka's binary is built in accelerated mode and links dynamically against libpython;")
+        if notes:
+            notes.append("pyib's is standalone. Sizes are not like for like in pyib's favour.")
+            print("\n" + "\n".join(notes))
 
     refused_codon = [e for e in entries if not e.codon.ok and e.pyib.ok]
-    refused_pyib = [e for e in entries if not e.pyib.ok and e.codon.ok]
-    refused_both = [e for e in entries if not e.pyib.ok and not e.codon.ok]
+    refused_nuitka = [e for e in entries if not e.nuitka.ok and e.pyib.ok]
+    refused_pyib = [e for e in entries if not e.pyib.ok and (e.codon.ok or e.nuitka.ok)]
+    refused_all = [e for e in entries if not e.pyib.ok and not e.codon.ok and not e.nuitka.ok]
 
     def refusals(subset: list[Entry], title: str, which: str) -> None:
         if not subset:
@@ -291,8 +368,10 @@ def report(entries: list[Entry], have_codon: bool) -> None:
 
     if have_codon:
         refusals(refused_codon, "Compiled by pyib, refused by Codon", "codon")
-    refusals(refused_pyib, "Compiled by Codon, refused by pyib", "pyib")
-    refusals(refused_both, "Refused by both", "pyib")
+    if have_nuitka:
+        refusals(refused_nuitka, "Compiled by pyib, refused by Nuitka", "nuitka")
+    refusals(refused_pyib, "Compiled by another compiler, refused by pyib", "pyib")
+    refusals(refused_all, "Refused by all", "pyib")
 
     failed = [e for e in entries if e.failed]
     if failed:
@@ -313,9 +392,12 @@ def report(entries: list[Entry], have_codon: bool) -> None:
             print(f"  {entry.name}: {', '.join(labels)}")
 
     print()
-    print(f"{len(entries)} programs: "
-          f"pyib compiled {sum(1 for e in entries if e.pyib.ok)}, "
-          f"codon compiled {sum(1 for e in entries if e.codon.ok)}")
+    counts = [f"pyib compiled {sum(1 for e in entries if e.pyib.ok)}"]
+    if have_codon:
+        counts.append(f"codon compiled {sum(1 for e in entries if e.codon.ok)}")
+    if have_nuitka:
+        counts.append(f"nuitka compiled {sum(1 for e in entries if e.nuitka.ok)}")
+    print(f"{len(entries)} programs: " + ", ".join(counts))
 
 
 def main() -> int:
@@ -357,8 +439,13 @@ def main() -> int:
     if codon:
         print(f"Codon: {codon}")
     else:
-        print("Codon not found ($CODON, ~/.codon/bin/codon, PATH); "
-              "reporting pyib against CPython only.")
+        print("Codon not found ($CODON, ~/.codon/bin/codon, PATH); skipping Codon.")
+
+    nuitka = find_nuitka(args.python)
+    if nuitka:
+        print(f"Nuitka: {' '.join(nuitka)}")
+    else:
+        print(f"Nuitka not found ($NUITKA, `{args.python} -m nuitka`, PATH); skipping Nuitka.")
 
     sources = benchmark_programs(args.all, args.filter)
     if not sources:
@@ -366,8 +453,8 @@ def main() -> int:
         return 0
 
     artifacts = tests_dir / ".bench_artifacts"
-    pyib_dir, codon_dir = artifacts / "pyib", artifacts / "codon"
-    for directory in (pyib_dir, codon_dir):
+    pyib_dir, codon_dir, nuitka_dir = artifacts / "pyib", artifacts / "codon", artifacts / "nuitka"
+    for directory in (pyib_dir, codon_dir, nuitka_dir):
         directory.mkdir(parents=True, exist_ok=True)
     if codon:
         link_codon_runtime(codon, codon_dir)
@@ -382,10 +469,14 @@ def main() -> int:
             build_codon(codon, source, codon_dir / name, root)
             if codon else Build(False, error="codon not installed")
         )
-        entry = Entry(name, source, pyib_build, codon_build)
+        nuitka_build = (
+            build_nuitka(nuitka, source, nuitka_dir / name)
+            if nuitka else Build(False, error="nuitka not installed")
+        )
+        entry = Entry(name, source, pyib_build, codon_build, nuitka_build)
 
         expected = capture([args.python, str(source)], source.parent)
-        for label, build in (("pyib", pyib_build), ("codon", codon_build)):
+        for label, build in (("pyib", pyib_build), ("codon", codon_build), ("nuitka", nuitka_build)):
             if not build.ok or not build.binary:
                 continue
             actual = capture([str(build.binary)], build.binary.parent)
@@ -405,7 +496,7 @@ def main() -> int:
         time_program(entry, args.python, args.runs, args.warmup, args.json)
         entries.append(entry)
 
-    report(entries, have_codon=codon is not None)
+    report(entries, have_codon=codon is not None, have_nuitka=nuitka is not None)
     return 0
 
 
