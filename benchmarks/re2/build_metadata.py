@@ -61,7 +61,7 @@ def main():
             'CXX': {'path': args.cxx_compiler, 'id': args.cxx_id, 'version': args.cxx_version},
         },
         'dependencies': dependencies,
-        'pyib_regex_sha256': hashlib.sha256((args.pyib_root / 'runtime' / 'regex.c').read_bytes()).hexdigest(),
+        'pyib_regex_sha256': hashlib.sha256((args.pyib_root / 'runtime' / 'stdlib' / 'regex.c').read_bytes()).hexdigest(),
         'sources': {'runtime': source_fingerprint(args.pyib_root / 'runtime'),
                     'libtommath': source_fingerprint(args.pyib_root / 'third_party/libtommath'),
                     'benchmark': source_fingerprint(args.benchmark_dir)},

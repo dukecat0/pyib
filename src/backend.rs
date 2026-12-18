@@ -128,7 +128,7 @@ fn tcl_runtime_symbols() -> &'static std::collections::HashSet<&'static str> {
         std::sync::OnceLock::new();
     SYMBOLS.get_or_init(|| {
         let mut names = std::collections::HashSet::new();
-        for line in include_str!("../runtime/tcl.c").lines() {
+        for line in include_str!("../runtime/stdlib/tcl.c").lines() {
             if line.starts_with(|c: char| c.is_whitespace()) {
                 continue;
             }
@@ -152,7 +152,7 @@ fn readline_native_symbols() -> &'static std::collections::HashSet<&'static str>
     static SYMBOLS: std::sync::OnceLock<std::collections::HashSet<&'static str>> =
         std::sync::OnceLock::new();
     SYMBOLS.get_or_init(|| {
-        include_str!("../runtime/readline.c")
+        include_str!("../runtime/stdlib/readline.c")
             .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .filter(|name| {
                 *name == "readline" || name.starts_with("rl_") || name.contains("history")

@@ -13,7 +13,7 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
-from native_toolchain import compiler_command, runtime_dependencies
+from native_toolchain import compiler_command, runtime_c_sources, runtime_dependencies, runtime_include_flags
 
 
 def require_capi_reference():
@@ -254,12 +254,12 @@ def main():
         run([*compiler, *dependency_flags, "-std=gnu11", "-O1", "-g", "-pthread", *flags,
              "-ffunction-sections", "-fdata-sections",
              "-Wl,-dead_strip" if sys.platform == "darwin" else "-Wl,--gc-sections",
-             "-I", ROOT / "runtime", "-I", ROOT / "runtime/capi",
+             *runtime_include_flags(ROOT),
              ROOT / "tests/capi/check.c", ROOT / "tests/capi/buffer_check.c", ROOT / "tests/capi/type_check.c",
              ROOT / "tests/capi/module_check.c", ROOT / "tests/capi/error_check.c",
              ROOT / "tests/capi/ndarray_check.c",
              ROOT / "tests/capi/phase_extension.c", FIXTURE,
-             *sorted((ROOT / "runtime").glob("*.c")), *dependency_sources,
+             *runtime_c_sources(ROOT), *dependency_sources,
              *shlex.split(os.environ.get("LDFLAGS", "")), "-lm",
              *([] if sys.platform == "darwin" else ["-ldl"]), "-o", binary], env=env)
         print(run([binary], env=env).stdout.strip())

@@ -15,7 +15,7 @@ static void *gc_realloc(void *ptr, size_t size) {
     return fail_growth ? NULL : realloc(ptr, size);
 }
 #define realloc gc_realloc
-#include "../../runtime/collect.c"
+#include "../../runtime/core/collect.c"
 #undef realloc
 
 static void force_gc(void) {

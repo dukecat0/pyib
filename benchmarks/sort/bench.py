@@ -50,7 +50,7 @@ def digest(p):
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
 def snapshot():
-    paths = sorted((ROOT / "runtime").glob("*.c")) + sorted((ROOT / "runtime").glob("*.h"))
+    paths = sorted((ROOT / "runtime").rglob("*.c")) + sorted((ROOT / "runtime").rglob("*.h"))
     paths += [p for p in HERE.iterdir() if p.suffix in (".c", ".cpp", ".h", ".py")]
     return {str(p.relative_to(ROOT)): digest(p) for p in paths}
 
@@ -79,9 +79,10 @@ def build(options, work, metadata):
     flags = ["-O2", "-DNDEBUG", "-march=native", "-fno-lto", "-ffunction-sections", "-fdata-sections", "-pthread"]
     if options.sanitize:
         flags += ["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer", "-g"]
-    includes = ["-I", ROOT / "runtime", "-I", HERE, "-I", options.deps / "x86-simd-sort/src",
+    includes = ["-I", ROOT / "runtime", "-I", ROOT / "runtime/core", "-I", ROOT / "runtime/numpy",
+                "-I", ROOT / "runtime/capi", "-I", HERE, "-I", options.deps / "x86-simd-sort/src",
                 "-I", options.deps / "highway", "-I", options.deps / "powersort/src"]
-    sources = [(p, [], cc) for p in sorted((ROOT / "runtime").glob("*.c"))]
+    sources = [(p, [], cc) for p in sorted((ROOT / "runtime").rglob("*.c"))]
     sources += [(HERE / "bridge.c", [], cc)]
     sources += [(HERE / "bench.cpp", [], cxx), (HERE / "powersort.cpp", [], cxx), (HERE / "vq.cpp", [], cxx)]
     sources += [(HERE / "simd.cpp", ["-DSORT_XSS_NAME=sort_xss_avx2", "-march=x86-64-v3", "-mtune=znver5"], cxx),

@@ -1138,8 +1138,8 @@ mod tests {
 
     #[test]
     fn private_lifecycle_hooks_match_the_runtime() {
-        let header = include_str!("../runtime/pyib_rt.h");
-        let collector = include_str!("../runtime/collect.c");
+        let header = include_str!("../runtime/core/pyib_rt.h");
+        let collector = include_str!("../runtime/core/collect.c");
         for contract in PRIVATE_LIFECYCLES {
             assert!(matches!(contract.tag, 31 | 32));
             for hook in [contract.begin, contract.trace, contract.sweep] {
@@ -2366,7 +2366,7 @@ mod tests {
     /// catches: change the header's spelling and this names the column.
     #[test]
     fn columns_match_the_runtime_header() {
-        let header = include_str!("../runtime/pyib_rt.h");
+        let header = include_str!("../runtime/core/pyib_rt.h");
         for column in COLUMNS {
             // The declaration the header actually carries, in whichever of the
             // two shapes it is written -- so a column declared with the *wrong*

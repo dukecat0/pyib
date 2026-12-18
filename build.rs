@@ -23,7 +23,7 @@ use std::process::Command;
 /// only needs its names and opcode-specialized call adapters. Keeping these
 /// together prevents a new public name from silently calling the wrong kernel.
 fn generate_numpy_unary_api() {
-    let source = std::fs::read_to_string("runtime/numpy_unary.def").expect("NumPy ufunc catalog");
+    let source = std::fs::read_to_string("runtime/numpy/numpy_unary.def").expect("NumPy ufunc catalog");
     let mut symbols = std::collections::HashMap::new();
     let mut names = std::collections::HashSet::new();
     let mut constants = String::new();
@@ -121,62 +121,69 @@ fn sanitizing() -> bool {
 }
 
 const RUNTIME_SOURCES: &[&str] = &[
-    "runtime/bigint.c",
-    "runtime/capi.c",
-    "runtime/capi_memory.c",
-    "runtime/capi_diagnostics.c",
-    "runtime/capi_context.c",
-    "runtime/capi_args.c",
-    "runtime/capi_calls.c",
-    "runtime/capi_protocol.c",
-    "runtime/capi_exceptions.c",
-    "runtime/capi_slice.c",
-    "runtime/capi_hash.c",
-    "runtime/capi_thread.c",
-    "runtime/capi_time.c",
-    "runtime/capi_unicode.c",
-    "runtime/capi_unicode_writer.c",
-    "runtime/capi_repr.c",
-    "runtime/capi_format.c",
-    "runtime/capi_bytes.c",
-    "runtime/capi_dict.c",
-    "runtime/capi_buffer.c",
-    "runtime/capi_types.c",
-    "runtime/capi_ndarray.c",
-    "runtime/capi_bridge.c",
-    "runtime/pool.c",
-    "runtime/strings.c",
-    "runtime/shortest_float.c",
-    "runtime/format_number.c",
-    "runtime/unicode_printable.c",
-    "runtime/print.c",
-    "runtime/equal.c",
-    "runtime/trap.c",
-    "runtime/containers.c",
-    "runtime/sort.c",
-    "runtime/thread_local.c",
-    "runtime/sets.c",
-    "runtime/arrays.c",
-    "runtime/array_format.c",
-    "runtime/array_bridge.c",
-    "runtime/numpy_dtype.c",
-    "runtime/numpy_blas.c",
-    "runtime/regions.c",
-    "runtime/collect.c",
-    "runtime/files.c",
-    "runtime/csv.c",
-    "runtime/json.c",
-    "runtime/protocol.c",
-    "runtime/collections.c",
-    "runtime/regex.c",
-    "runtime/urllib.c",
-    "runtime/builtins.c",
-    "runtime/os.c",
-    "runtime/process.c",
-    "runtime/stats.c",
-    "runtime/tcl.c",
-    "runtime/random.c",
-    "runtime/readline.c",
+    // Core runtime
+    "runtime/core/bigint.c",
+    "runtime/core/builtins.c",
+    "runtime/core/collect.c",
+    "runtime/core/containers.c",
+    "runtime/core/equal.c",
+    "runtime/core/format_number.c",
+    "runtime/core/pool.c",
+    "runtime/core/print.c",
+    "runtime/core/protocol.c",
+    "runtime/core/regions.c",
+    "runtime/core/sets.c",
+    "runtime/core/shortest_float.c",
+    "runtime/core/sort.c",
+    "runtime/core/strings.c",
+    "runtime/core/trap.c",
+    "runtime/core/unicode_printable.c",
+    // CPython C API compatibility layer
+    "runtime/capi/capi.c",
+    "runtime/capi/capi_args.c",
+    "runtime/capi/capi_bridge.c",
+    "runtime/capi/capi_buffer.c",
+    "runtime/capi/capi_bytes.c",
+    "runtime/capi/capi_calls.c",
+    "runtime/capi/capi_context.c",
+    "runtime/capi/capi_diagnostics.c",
+    "runtime/capi/capi_dict.c",
+    "runtime/capi/capi_exceptions.c",
+    "runtime/capi/capi_format.c",
+    "runtime/capi/capi_hash.c",
+    "runtime/capi/capi_memory.c",
+    "runtime/capi/capi_ndarray.c",
+    "runtime/capi/capi_protocol.c",
+    "runtime/capi/capi_repr.c",
+    "runtime/capi/capi_slice.c",
+    "runtime/capi/capi_thread.c",
+    "runtime/capi/capi_time.c",
+    "runtime/capi/capi_types.c",
+    "runtime/capi/capi_unicode.c",
+    "runtime/capi/capi_unicode_writer.c",
+    // NumPy runtime
+    "runtime/numpy/arrays.c",
+    "runtime/numpy/array_ops.c",
+    "runtime/numpy/array_linalg.c",
+    "runtime/numpy/array_select.c",
+    "runtime/numpy/array_format.c",
+    "runtime/numpy/array_bridge.c",
+    "runtime/numpy/numpy_dtype.c",
+    "runtime/numpy/numpy_blas.c",
+    // Stdlib runtime
+    "runtime/stdlib/collections.c",
+    "runtime/stdlib/csv.c",
+    "runtime/stdlib/files.c",
+    "runtime/stdlib/json.c",
+    "runtime/stdlib/os.c",
+    "runtime/stdlib/process.c",
+    "runtime/stdlib/random.c",
+    "runtime/stdlib/readline.c",
+    "runtime/stdlib/regex.c",
+    "runtime/stdlib/stats.c",
+    "runtime/stdlib/tcl.c",
+    "runtime/stdlib/thread_local.c",
+    "runtime/stdlib/urllib.c",
 ];
 
 /// The pinned BigInt backend is embedded in both runtime forms. Enumerate the
@@ -410,6 +417,9 @@ fn archive(name: &str, instrumented: bool) {
     let mut build = cc::Build::new();
     build
         .include("runtime")
+        .include("runtime/core")
+        .include("runtime/numpy")
+        .include("runtime/capi")
         .include("third_party/libtommath")
         .flag("-include")
         .flag("third_party/libtommath/pyib_ltm_config.h")
@@ -492,6 +502,7 @@ fn native_sort_objects(instrumented: bool) -> Vec<PathBuf> {
         .cargo_metadata(false)
         .out_dir(out)
         .include("runtime")
+        .include("runtime/core")
         .include("third_party/highway")
         .opt_level(2)
         .pic(true)
@@ -504,7 +515,7 @@ fn native_sort_objects(instrumented: bool) -> Vec<PathBuf> {
         .flag("-fdata-sections")
         .flag("-march=x86-64")
         .define("NDEBUG", None)
-        .file("runtime/sort_simd.cpp")
+        .file("runtime/core/sort_simd.cpp")
         .file("third_party/highway/hwy/os_rng.cc");
     if let Some(clang) = matching_clang() {
         build.compiler(clang);
@@ -623,6 +634,9 @@ fn emit_bitcode() {
             "-emit-llvm",
             "-c",
             "-Iruntime",
+            "-Iruntime/core",
+            "-Iruntime/numpy",
+            "-Iruntime/capi",
             "-Ithird_party/libtommath",
             "-include",
             "third_party/libtommath/pyib_ltm_config.h",

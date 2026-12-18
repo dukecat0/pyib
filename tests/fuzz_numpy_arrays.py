@@ -28,7 +28,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from native_toolchain import compiler_command
+from native_toolchain import compiler_command, numpy_runtime_sources, runtime_include_flags
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -42,7 +42,7 @@ UNARY_CATALOG = [
     (int(code), name, policy)
     for code, name, policy in re.findall(
         r'^NUMPY_UNARY_OP\(\w+,\s*(\d+),\s*(\w+),\s*(\w+),',
-        (ROOT / 'runtime/numpy_unary.def').read_text(), re.M)
+        (ROOT / 'runtime/numpy/numpy_unary.def').read_text(), re.M)
 ]
 UNARY_NAMES = {code: name for code, name, _ in UNARY_CATALOG}
 
@@ -90,11 +90,8 @@ def build(tmp: Path) -> Path:
             "-Wextra",
             "-Werror",
             *os.environ.get("CFLAGS", "").split(),
-            f"-I{ROOT / 'runtime'}",
-            str(ROOT / "runtime" / "arrays.c"),
-            str(ROOT / "runtime" / "numpy_blas.c"),
-            str(ROOT / "runtime" / "array_format.c"),
-            str(ROOT / "runtime" / "shortest_float.c"),
+            *runtime_include_flags(ROOT),
+            *map(str, numpy_runtime_sources(ROOT)),
             str(Path(__file__).parent / "numpy_support" / "array_driver.c"),
             "-lm",
             *(["-ldl"] if sys.platform.startswith("linux") else []),

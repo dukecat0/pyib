@@ -9,7 +9,7 @@ import sys
 
 # This file is also invoked directly, from outside the repository.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from native_toolchain import compiler_command, runtime_dependencies
+from native_toolchain import compiler_command, runtime_c_sources, runtime_dependencies, runtime_include_flags
 
 
 def main():
@@ -29,8 +29,8 @@ def main():
     command = compiler_command(default='cc') + dependency_flags + ['-O1', '-g', '-DHAVE_TCL=1', '-ffunction-sections', '-fdata-sections']
     if sanitize:
         command += ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']
-    command += ['-I', str(root / 'runtime'), str(root / 'tests/tk_support/trace_runtime.c')]
-    command += [str(p) for p in sorted((root / 'runtime').glob('*.c')) if p.name != 'collect.c']
+    command += [*runtime_include_flags(root), str(root / 'tests/tk_support/trace_runtime.c')]
+    command += [str(p) for p in runtime_c_sources(root, exclude=('collect.c',))]
     command += list(map(str, dependency_sources))
     command += shlex.split(package.stdout) + shlex.split(os.environ.get('LDFLAGS', ''))
     command += ['-Wl,-dead_strip' if sys.platform == 'darwin' else '-Wl,--gc-sections', '-lm', '-o', str(binary)]

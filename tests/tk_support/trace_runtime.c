@@ -4,7 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <tcl.h>
-#include "../../runtime/collect.c"
+#include "../../runtime/core/collect.c"
 
 static double variable;
 static int calls;

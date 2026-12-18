@@ -16,7 +16,7 @@ import struct
 import subprocess
 import sys
 import tempfile
-from native_toolchain import compiler_command, runtime_dependencies
+from native_toolchain import compiler_command, runtime_c_sources, runtime_dependencies, runtime_include_flags
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -43,7 +43,7 @@ def codegen_contract(cc, flags, out, source):
               "-fno-vectorize", "-fno-slp-vectorize"]
     ir_path = out / "strings.ll"
     command = [*cc, *flags, *target, "-O3", "-S", "-emit-llvm",
-               "-I", str(ROOT / "runtime"), str(source),
+               *runtime_include_flags(ROOT), str(source),
                "-o", str(ir_path)]
     subprocess.run(command, check=True)
     assembly_path = out / "strings.s"
@@ -88,7 +88,7 @@ def codegen_contract(cc, flags, out, source):
         f'#include "{source.as_posix()}"\n' + "\n".join(
             f'__attribute__((flatten)) double probe_{name}(double s) {{ '
             f'return classify_string(s, IS_{name[2:].upper()}); }}' for name in names))
-    probe_command = [*cc, *flags, *target, "-O3", "-S", "-I", str(ROOT / "runtime"),
+    probe_command = [*cc, *flags, *target, "-O3", "-S", *runtime_include_flags(ROOT),
                      str(probe)]
     probe_ir = out / "stateful.ll"
     probe_assembly = out / "stateful.s"
@@ -178,13 +178,12 @@ def semantic_checks(cc, flags, out, source):
                         "-fno-sanitize-recover=all", "-fno-omit-frame-pointer"]
                        if sanitize else [])
     binary = out / "check"
-    runtime = [p for p in sorted((ROOT / "runtime").glob("*.c"))
-               if p.name != "strings.c"]
+    runtime = runtime_c_sources(ROOT, exclude=("strings.c",))
     subprocess.run([
         *cc, *flags, *dependency_flags, "-O2", "-g", "-UNDEBUG", *sanitizer_flags,
         "-ffunction-sections", "-fdata-sections",
         "-Wl,-dead_strip" if sys.platform == "darwin" else "-Wl,--gc-sections",
-        "-I", str(ROOT / "runtime"), str(ROOT / "tests/string_simd/check.c"),
+        *runtime_include_flags(ROOT), str(ROOT / "tests/string_simd/check.c"),
         str(source), *map(str, runtime), *dependency_sources,
         *shlex.split(os.environ.get("LDFLAGS", "")), "-lm", "-o", str(binary),
     ], check=True)
@@ -225,7 +224,7 @@ def main():
     parser.add_argument("--arch", choices=("arm64", "x86_64"))
     parser.add_argument("--codegen-only", action="store_true")
     parser.add_argument("--semantics-only", action="store_true")
-    parser.add_argument("--strings-source", type=Path, default=ROOT / "runtime/strings.c",
+    parser.add_argument("--strings-source", type=Path, default=ROOT / "runtime/core/strings.c",
                         help="source override for unchanged-baseline controls")
     args = parser.parse_args()
     if args.codegen_only and args.semantics_only:

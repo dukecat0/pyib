@@ -93,13 +93,17 @@ def main():
     if baseline is None:
         baseline = folder / "arrays_before.c"
         baseline.write_text(baseline_source(), encoding="utf-8")
-    sources = {"before": baseline, "blas": ROOT / "runtime/arrays.c"}
-    for mode, source in sources.items():
+    sources = {"before": [baseline], "blas": [
+        ROOT / "runtime/numpy/arrays.c", ROOT / "runtime/numpy/array_ops.c",
+        ROOT / "runtime/numpy/array_linalg.c", ROOT / "runtime/numpy/array_select.c",
+    ]}
+    for mode, mode_sources in sources.items():
         binary = folder / mode
-        extra = [str(ROOT / "runtime/numpy_blas.c")] if mode == "blas" else []
+        extra = [str(ROOT / "runtime/numpy/numpy_blas.c")] if mode == "blas" else []
         checked_run([args.cc, "-std=c11", "-O2", "-flto", f"-fuse-ld={args.linker}", "-Wall", "-Wextra", "-Werror",
-                     f"-I{ROOT / 'runtime'}", str(source), *extra, str(ROOT / "runtime/array_format.c"),
-                     str(ROOT / "runtime/shortest_float.c"), str(ROOT / "benchmarks/bench_numpy_matmul.c"),
+                     f"-I{ROOT / 'runtime'}", f"-I{ROOT / 'runtime/core'}", f"-I{ROOT / 'runtime/numpy'}",
+                     *map(str, mode_sources), *extra, str(ROOT / "runtime/numpy/array_format.c"),
+                     str(ROOT / "runtime/core/shortest_float.c"), str(ROOT / "benchmarks/bench_numpy_matmul.c"),
                      "-lm", *(["-ldl"] if sys.platform.startswith("linux") else []),
                      "-o", str(binary)], env)
         binaries[mode] = binary

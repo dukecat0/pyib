@@ -10,7 +10,7 @@ import unittest
 
 # This file is also invoked directly, from outside the repository.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from native_toolchain import compiler_command
+from native_toolchain import compiler_command, numpy_runtime_sources, runtime_include_flags
 
 ROOT = Path(__file__).resolve().parents[2]
 PROBE = r'''
@@ -125,8 +125,8 @@ class BackendTests(unittest.TestCase):
         cls.directory = Path(cls.tmp.name)
         cls.env = {k: v for k, v in os.environ.items()
                    if k not in ("PYIB_NUMPY_BACKEND", "PYIB_BLAS_LIBRARY")}
-        cls.probe = cls.compile("probe", PROBE, ["numpy_blas.c"])
-        cls.debt = cls.compile("debt", DEBT, ["arrays.c", "numpy_blas.c", "array_format.c", "shortest_float.c"])
+        cls.probe = cls.compile("probe", PROBE, [ROOT / "runtime/numpy/numpy_blas.c"])
+        cls.debt = cls.compile("debt", DEBT, numpy_runtime_sources(ROOT))
         cls.mock = cls.compile("mock", MOCK, shared=True)
         cls.ilp64 = cls.compile("ilp64", MOCK + '\nconst char *openblas_get_config(void) { return "OpenBLAS USE64BITINT"; }', shared=True)
         # Identifies as LP64 OpenBLAS, so its output is checked instead of its inputs scanned.
@@ -139,8 +139,8 @@ class BackendTests(unittest.TestCase):
         path.write_text(source)
         output = cls.directory / (name + (".so" if shared else ""))
         args = [*compiler_command(default="cc"), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-                *shlex.split(os.environ.get("CFLAGS", "")), "-I" + str(ROOT / "runtime"), str(path)]
-        args += [str(ROOT / "runtime" / item) for item in sources]
+                *shlex.split(os.environ.get("CFLAGS", "")), *runtime_include_flags(ROOT), str(path)]
+        args += [str(item) for item in sources]
         if shared:
             args += ["-dynamiclib"] if sys.platform == "darwin" else ["-shared", "-fPIC"]
         args += ["-lm", *(["-ldl"] if sys.platform.startswith("linux") else []), "-o", str(output)]

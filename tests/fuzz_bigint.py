@@ -239,12 +239,12 @@ def main():
     pin = verify_vendor()
     sanitize = args.sanitize or os.environ.get('PYIB_SANITIZE') == '1'
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
-    sources = [ROOT / 'tests/bigint/check.c', ROOT / 'runtime/bigint.c',
+    sources = [ROOT / 'tests/bigint/check.c', ROOT / 'runtime/core/bigint.c',
                *sorted((ROOT / 'third_party/libtommath').glob('*.c'))]
     identity = f'stage{args.stage}-{args.linkage}-{"asan" if sanitize else "normal"}'
     binary = ARTIFACTS / ('check-' + identity)
     command = [os.environ.get('CC', 'clang-22'), '-std=c11', '-O1' if sanitize else '-O2',
-               '-g', '-Wall', '-Wextra', '-Werror', '-I' + str(ROOT / 'runtime'),
+               '-g', '-Wall', '-Wextra', '-Werror', '-I' + str(ROOT / 'runtime'), '-I' + str(ROOT / 'runtime/core'),
                '-I' + str(ROOT / 'third_party/libtommath'), '-include',
                str(ROOT / 'third_party/libtommath/pyib_ltm_config.h')]
     if sanitize:
@@ -253,7 +253,7 @@ def main():
     result = subprocess.run([str(binary), str(args.stage)], text=True, capture_output=True)
     print(result.stdout, end='')
     print(result.stderr, end='')
-    headers = [*sorted((ROOT / 'runtime').glob('*.h')),
+    headers = [*sorted((ROOT / 'runtime').rglob('*.h')),
                *sorted((ROOT / 'third_party/libtommath').glob('*.h'))]
     report = {'stage': args.stage, 'sanitized': sanitize, 'linkage': args.linkage,
               'commands': commands, 'upstream': pin, 'status': 'testing',

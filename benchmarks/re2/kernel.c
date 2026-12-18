@@ -2,7 +2,7 @@
  * Include the original TU to expose re_run without adding a runtime API.
  * Matching returns all capture spans, without allocating public match objects.
  */
-#include "regex.c"
+#include "stdlib/regex.c"
 
 /* Generated-program globals, matching benchmarks/bench_runtime.c. */
 int32_t *pyib_exc_codes = NULL;

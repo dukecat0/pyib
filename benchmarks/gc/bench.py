@@ -26,10 +26,12 @@ def build(name, collector=None):
     OUT.mkdir(parents=True, exist_ok=True)
     binary = OUT / name
     subprocess.run([
-        os.environ.get("CC", "clang"), "-O2", "-flto", "-I", str(ROOT / "runtime"),
+        os.environ.get("CC", "clang"), "-O2", "-flto",
+        "-I", str(ROOT / "runtime"), "-I", str(ROOT / "runtime/core"),
+        "-I", str(ROOT / "runtime/numpy"), "-I", str(ROOT / "runtime/capi"),
         str(ROOT / "benchmarks/gc/bench.c"),
         *[str(collector) if collector and p.name == "collect.c" else str(p)
-          for p in sorted((ROOT / "runtime").glob("*.c"))],
+          for p in sorted((ROOT / "runtime").rglob("*.c"))],
         *shlex.split(os.environ.get("LDFLAGS", "")), "-lm", "-o", str(binary),
     ], check=True)
     return binary

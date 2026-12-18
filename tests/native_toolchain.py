@@ -11,6 +11,37 @@ import subprocess
 import sys
 
 
+def runtime_include_flags(root):
+    """Return `-I` flags covering `runtime/` and its header subdirectories."""
+    runtime = Path(root) / "runtime"
+    return [
+        "-I", str(runtime),
+        "-I", str(runtime / "core"),
+        "-I", str(runtime / "numpy"),
+        "-I", str(runtime / "capi"),
+    ]
+
+
+def runtime_c_sources(root, *, exclude=()):
+    """Return every C translation unit under `runtime/` in deterministic order."""
+    excluded = set(exclude)
+    return sorted(p for p in (Path(root) / "runtime").rglob("*.c") if p.name not in excluded)
+
+
+def numpy_runtime_sources(root):
+    """Return the C sources implementing the standalone NumPy array runtime."""
+    runtime = Path(root) / "runtime"
+    return [
+        runtime / "numpy/arrays.c",
+        runtime / "numpy/array_ops.c",
+        runtime / "numpy/array_linalg.c",
+        runtime / "numpy/array_select.c",
+        runtime / "numpy/numpy_blas.c",
+        runtime / "numpy/array_format.c",
+        runtime / "core/shortest_float.c",
+    ]
+
+
 def runtime_dependencies(root):
     """Return extra C flags and sources needed when compiling runtime/*.c.
 

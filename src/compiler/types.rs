@@ -1513,7 +1513,7 @@ mod tests {
     /// rather than the other way round.
     #[test]
     fn tags_match_the_runtime_header() {
-        let header = include_str!("../../runtime/pyib_rt.h");
+        let header = include_str!("../../runtime/core/pyib_rt.h");
         let defined: std::collections::HashMap<&str, u64> = header
             .lines()
             .filter_map(|line| line.strip_prefix("#define PYIB_TAG_"))
@@ -1585,7 +1585,7 @@ mod tests {
     /// no trap -- so the number is pinned here the way the tags are.
     #[test]
     fn id_layout_matches_the_runtime_header() {
-        let header = include_str!("../../runtime/pyib_id.h");
+        let header = include_str!("../../runtime/core/pyib_id.h");
         let bits: u32 = header
             .lines()
             .find_map(|line| line.strip_prefix("#define PYIB_ID_INDEX_BITS "))

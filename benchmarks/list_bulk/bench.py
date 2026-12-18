@@ -40,8 +40,9 @@ def main():
     for version in ("before", "after"):
         binary = artifacts / f"{version}-{mode}"
         sources = [baseline if version == "before" and p.name == "containers.c" else p
-                   for p in sorted((root / "runtime").glob("*.c"))]
-        subprocess.run([cc, *flags, "-I", str(root / "runtime"),
+                   for p in sorted((root / "runtime").rglob("*.c"))]
+        subprocess.run([cc, *flags, "-I", str(root / "runtime"), "-I", str(root / "runtime/core"),
+                        "-I", str(root / "runtime/numpy"), "-I", str(root / "runtime/capi"),
                         str(root / "benchmarks/list_bulk/bench.c"), *map(str, sources),
                         "-lm", "-o", str(binary)], check=True)
         binaries[version] = binary
@@ -65,7 +66,7 @@ def main():
     result = {"compiler": subprocess.check_output([cc, "--version"], text=True).splitlines()[0],
               "flags": flags, "runs": args.runs,
               "baseline_sha256": hashlib.sha256(baseline.read_bytes()).hexdigest(),
-              "current_sha256": hashlib.sha256((root / "runtime/containers.c").read_bytes()).hexdigest(),
+              "current_sha256": hashlib.sha256((root / "runtime/core/containers.c").read_bytes()).hexdigest(),
               "rows": rows}
     output_path = artifacts / f"{mode}.json"
     output_path.write_text(json.dumps(result, indent=2) + "\n")

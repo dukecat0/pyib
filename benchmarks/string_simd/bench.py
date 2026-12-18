@@ -299,8 +299,8 @@ def main(argv=None):
         if sys.implementation.name != "cpython":
             raise ValueError("run this driver with CPython to obtain the semantic oracle")
         before = options.before_source.resolve()
-        if before == (ROOT / "runtime/strings.c").resolve():
-            raise ValueError("--before-source must be a preserved copy, not runtime/strings.c itself")
+        if before == (ROOT / "runtime/core/strings.c").resolve():
+            raise ValueError("--before-source must be a preserved copy, not runtime/core/strings.c itself")
         cc, flags, link_flags, compiler = compiler_config(options)
     except ValueError as exc:
         parser.error(str(exc))
@@ -326,15 +326,16 @@ def main(argv=None):
     }
     binaries = {label: work / label for label in ("before", "current")}
     try:
-        sources = sorted((ROOT / "runtime").glob("*.c"))
+        sources = sorted((ROOT / "runtime").rglob("*.c"))
         for label, binary in binaries.items():
             inputs = [before if label == "before" and path.name == "strings.c" else path for path in sources]
-            cmd = [*cc, *flags, "-I", str(ROOT / "runtime"), str(HARNESS),
+            cmd = [*cc, *flags, "-I", str(ROOT / "runtime"), "-I", str(ROOT / "runtime/core"),
+                   "-I", str(ROOT / "runtime/numpy"), "-I", str(ROOT / "runtime/capi"), str(HARNESS),
                    *map(str, inputs), *link_flags, "-o", str(binary)]
             result, wall = command(cmd)
             (work / f"{label}-build.log").write_text(result.stdout + result.stderr, encoding="utf-8")
             data["builds"][label] = {"command": cmd, "seconds": wall, "binary": str(binary),
-                                      "strings_source": str(before if label == "before" else ROOT / "runtime/strings.c")}
+                                      "strings_source": str(before if label == "before" else ROOT / "runtime/core/strings.c")}
         data["hashes"]["sources_before_sampling"] = snapshot(source_paths)
         unchanged(data["hashes"]["sources_before_build"], data["hashes"]["sources_before_sampling"], "sources")
         data["hashes"]["binaries_before_sampling"] = snapshot(binaries.values())

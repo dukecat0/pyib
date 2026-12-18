@@ -22,7 +22,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from native_toolchain import compiler_command
+from native_toolchain import compiler_command, runtime_include_flags
 
 sys.path.insert(0, str(Path(__file__).parent / "numpy_support"))
 from repr_model import corpus  # noqa: E402
@@ -83,7 +83,8 @@ def build(tmp: Path) -> Path:
             "-Wextra",
             "-Werror",
             *os.environ.get("CFLAGS", "").split(),
-            str(ROOT / "runtime" / "array_format.c"),
+            *runtime_include_flags(ROOT),
+            str(ROOT / "runtime" / "numpy" / "array_format.c"),
             str(driver),
             "-lm",
             "-o",

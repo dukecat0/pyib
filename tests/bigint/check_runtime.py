@@ -20,12 +20,14 @@ def main():
     binary = out / ("check-runtime-" + ("asan" if args.sanitize else "normal"))
     command = [os.environ.get("CC", "clang-22"), "-std=gnu11", "-O1" if args.sanitize else "-O2",
                "-g", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
-               "-I" + str(root / "runtime"), "-I" + str(root / "third_party/libtommath"),
+               "-I" + str(root / "runtime"), "-I" + str(root / "runtime/core"),
+               "-I" + str(root / "runtime/numpy"), "-I" + str(root / "runtime/capi"),
+               "-I" + str(root / "third_party/libtommath"),
                "-include", str(root / "third_party/libtommath/pyib_ltm_config.h")]
     if args.sanitize:
         command += ["-fsanitize=address,undefined,float-cast-overflow", "-fno-sanitize-recover=all",
                     "-fno-omit-frame-pointer"]
-    sources = [root / "tests/bigint/check_runtime.c", *sorted((root / "runtime").glob("*.c")),
+    sources = [root / "tests/bigint/check_runtime.c", *sorted((root / "runtime").rglob("*.c")),
                *sorted((root / "third_party/libtommath").glob("*.c"))]
     subprocess.run([*command, *map(str, sources), "-lm", "-o", str(binary)], check=True)
     env = dict(os.environ)

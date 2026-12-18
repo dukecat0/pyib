@@ -21,7 +21,7 @@ from pathlib import Path
 import shlex
 import subprocess
 import sys
-from native_toolchain import compiler_command, runtime_dependencies
+from native_toolchain import compiler_command, runtime_c_sources, runtime_dependencies, runtime_include_flags
 
 
 def sha256(path):
@@ -72,16 +72,16 @@ def main():
     manifest["compiler"] = run([*cc, "--version"], capture_output=True, text=True).stdout
     manifest["cxx_compiler"] = run([*cxx, "--version"], capture_output=True, text=True).stdout
     common = ["-O2", "-g", "-march=x86-64", "-DNDEBUG", "-ffunction-sections", "-fdata-sections",
-              "-I" + str(root / "runtime"), "-I" + str(root / "third_party/highway")]
+              *runtime_include_flags(root), "-I" + str(root / "third_party/highway")]
     instrument = (["-fsanitize=address,undefined,float-cast-overflow", "-fno-sanitize-recover=all",
                    "-fno-omit-frame-pointer"] if sanitized else [])
     common += instrument
     driver = root / "tests/sort_simd/check.c"
     dependency_flags, dependency_sources = runtime_dependencies(root)
-    c_sources = [*sorted((root / "runtime").glob("*.c")), *dependency_sources]
-    cpp_sources = [root / "runtime/sort_simd.cpp", root / "third_party/highway/hwy/os_rng.cc"]
+    c_sources = [*runtime_c_sources(root), *dependency_sources]
+    cpp_sources = [root / "runtime/core/sort_simd.cpp", root / "third_party/highway/hwy/os_rng.cc"]
     inputs = [driver, Path(__file__).resolve(), *c_sources, *cpp_sources,
-              *sorted((root / "runtime").glob("*.h")),
+              *sorted((root / "runtime").rglob("*.h")),
               *sorted((root / "third_party/libtommath").glob("*.h")),
               *sorted((root / "third_party/highway/hwy").rglob("*.h"))]
     source_hashes = {str(p.relative_to(root)): sha256(p) for p in inputs}

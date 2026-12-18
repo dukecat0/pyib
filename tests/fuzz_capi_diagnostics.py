@@ -12,7 +12,7 @@ import sys
 import sysconfig
 import tempfile
 from fuzz_capi import require_capi_reference, run
-from native_toolchain import compiler_command, runtime_dependencies
+from native_toolchain import compiler_command, runtime_c_sources, runtime_dependencies, runtime_include_flags
 
 ROOT = Path(__file__).resolve().parents[1]
 HELPER = '''import diagnostics_demo
@@ -68,8 +68,8 @@ def main():
         run([*compiler, *dependency_flags, '-std=gnu11', '-O1', '-g', '-pthread', *flags,
              '-ffunction-sections', '-fdata-sections',
              '-Wl,-dead_strip' if sys.platform == 'darwin' else '-Wl,--gc-sections',
-             '-I', ROOT / 'runtime', '-I', ROOT / 'runtime/capi',
-             ROOT / 'tests/capi/diagnostics_check.c', *sorted((ROOT / 'runtime').glob('*.c')), *dependency_sources,
+             *runtime_include_flags(ROOT),
+             ROOT / 'tests/capi/diagnostics_check.c', *runtime_c_sources(ROOT), *dependency_sources,
              '-lm', *([] if sys.platform == 'darwin' else ['-ldl']), '-o', native], env=env)
         checked = run([native], env={**env, 'ASAN_OPTIONS': env.get('ASAN_OPTIONS', 'detect_leaks=0')})
         assert checked.stderr.count('OwnedWarning: owned category') == 2, checked

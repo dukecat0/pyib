@@ -16,12 +16,13 @@ set(RE2_BUILD_TESTING OFF CACHE BOOL "" FORCE)
 set(RE2_INSTALL OFF CACHE BOOL "" FORCE)
 add_subdirectory("${RE2_BENCH_DEPS}/abseil" deps/abseil EXCLUDE_FROM_ALL)
 add_subdirectory("${RE2_BENCH_DEPS}/re2" deps/re2 EXCLUDE_FROM_ALL)
-file(GLOB RUNTIME_SOURCES CONFIGURE_DEPENDS "${PYIB_ROOT}/runtime/*.c")
+file(GLOB_RECURSE RUNTIME_SOURCES CONFIGURE_DEPENDS "${PYIB_ROOT}/runtime/*.c")
 list(FILTER RUNTIME_SOURCES EXCLUDE REGEX "/regex\\.c$")
 file(GLOB BIGINT_SOURCES CONFIGURE_DEPENDS "${PYIB_ROOT}/third_party/libtommath/*.c")
 add_library(pyib_bench_runtime STATIC kernel.c ${RUNTIME_SOURCES} ${BIGINT_SOURCES})
 target_include_directories(pyib_bench_runtime PRIVATE
-  "${PYIB_ROOT}/runtime" "${PYIB_ROOT}/third_party/libtommath")
+  "${PYIB_ROOT}/runtime" "${PYIB_ROOT}/runtime/core" "${PYIB_ROOT}/runtime/numpy"
+  "${PYIB_ROOT}/runtime/capi" "${PYIB_ROOT}/third_party/libtommath")
 target_compile_options(pyib_bench_runtime PRIVATE
   -include "${PYIB_ROOT}/third_party/libtommath/pyib_ltm_config.h")
 add_executable(regex_bench bench.cc)

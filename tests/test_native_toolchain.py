@@ -172,9 +172,9 @@ class RuntimeDependenciesTests(unittest.TestCase):
             ltm.mkdir(parents=True)
             for name in ("bn_z.c", "bn_a.c", "tommath.h", "pyib_ltm_config.h"):
                 (ltm / name).touch()
-            (root / "runtime").mkdir()
+            (root / "runtime/core").mkdir(parents=True)
             for name in ("bigint.c", "collect.c", "strings.c"):
-                (root / "runtime" / name).touch()
+                (root / "runtime/core" / name).touch()
             override = root / "custom_strings.c"
             for relative in harnesses:
                 with self.subTest(harness=relative):
@@ -205,15 +205,15 @@ class RuntimeDependenciesTests(unittest.TestCase):
                     self.assertIn(shlex.join(flags), shlex.join(compiled))
                     for source in sources:
                         self.assertIn(str(source), compiled)
-                    self.assertIn(str(root / "runtime/bigint.c"), compiled)
+                    self.assertIn(str(root / "runtime/core/bigint.c"), compiled)
                     self.assertIn("-fno-sanitize-recover=all", compiled)
                     if relative in ("fuzz_gc.py", "tk_support/check_runtime.py"):
-                        self.assertNotIn(str(root / "runtime/collect.c"), compiled)
+                        self.assertNotIn(str(root / "runtime/core/collect.c"), compiled)
                     else:
-                        self.assertIn(str(root / "runtime/collect.c"), compiled)
+                        self.assertIn(str(root / "runtime/core/collect.c"), compiled)
                     if relative == "fuzz_string_simd.py":
                         self.assertIn(str(override), compiled)
-                        self.assertNotIn(str(root / "runtime/strings.c"), compiled)
+                        self.assertNotIn(str(root / "runtime/core/strings.c"), compiled)
 
     def test_sort_runtime_dependencies_are_c_only_and_hashed(self):
         import fuzz_sort_simd
@@ -224,8 +224,8 @@ class RuntimeDependenciesTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix="pyib sort deps ") as directory:
             root = Path(directory)
-            inputs = ("tests/fuzz_sort_simd.py", "tests/sort_simd/check.c", "runtime/bigint.c",
-                      "runtime/sort_simd.cpp", "third_party/highway/hwy/os_rng.cc",
+            inputs = ("tests/fuzz_sort_simd.py", "tests/sort_simd/check.c", "runtime/core/bigint.c",
+                      "runtime/core/sort_simd.cpp", "third_party/highway/hwy/os_rng.cc",
                       "third_party/libtommath/bn_a.c", "third_party/libtommath/bn_z.c",
                       "third_party/libtommath/tommath.h", "third_party/libtommath/pyib_ltm_config.h")
             for name in inputs:

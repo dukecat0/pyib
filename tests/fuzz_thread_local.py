@@ -9,7 +9,7 @@ from pathlib import Path
 import shlex
 import subprocess
 import sys
-from native_toolchain import compiler_command, runtime_dependencies
+from native_toolchain import compiler_command, runtime_c_sources, runtime_dependencies, runtime_include_flags
 
 
 def main():
@@ -28,8 +28,8 @@ def main():
         *compiler_command(), *dependency_flags, "-std=gnu11", "-O2", "-g", "-pthread", *flags,
         "-ffunction-sections", "-fdata-sections",
         "-Wl,-dead_strip" if sys.platform == "darwin" else "-Wl,--gc-sections",
-        "-I", str(root / "runtime"), str(root / "tests/thread_local/check.c"),
-        *[str(path) for path in sorted((root / "runtime").glob("*.c"))],
+        *runtime_include_flags(root), str(root / "tests/thread_local/check.c"),
+        *[str(path) for path in runtime_c_sources(root)],
         *dependency_sources,
         *shlex.split(os.environ.get("LDFLAGS", "")), "-lm", "-o", str(binary),
     ], check=True, timeout=120)

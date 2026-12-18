@@ -22,8 +22,8 @@ class ProvenanceContract(unittest.TestCase):
         self.root = Path(temporary.name)
         self.driver = self.root / 'alternate_driver'
         self.driver.write_bytes(b'fixture executable')
-        (self.root / 'runtime').mkdir()
-        (self.root / 'runtime' / 'regex.c').write_text('current checkout, not build source')
+        (self.root / 'runtime' / 'stdlib').mkdir(parents=True)
+        (self.root / 'runtime' / 'stdlib' / 'regex.c').write_text('current checkout, not build source')
         (self.root / 'dependencies.json').write_text('{"unrelated": true}')
         self.metadata = {
             'schema_version': 1,

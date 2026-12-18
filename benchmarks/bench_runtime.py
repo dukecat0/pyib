@@ -166,8 +166,10 @@ def build(project_root: Path) -> Path:
     artifacts.mkdir(exist_ok=True)
     binary = artifacts / "bench_runtime"
     sources = [str(project_root / "benchmarks" / "bench_runtime.c")]
-    sources += sorted(str(p) for p in (project_root / "runtime").glob("*.c"))
-    command = ["clang", "-O2", "-flto", f"-I{project_root / 'runtime'}",
+    sources += sorted(str(p) for p in (project_root / "runtime").rglob("*.c"))
+    command = ["clang", "-O2", "-flto",
+               f"-I{project_root / 'runtime'}", f"-I{project_root / 'runtime/core'}",
+               f"-I{project_root / 'runtime/numpy'}", f"-I{project_root / 'runtime/capi'}",
                *sources, "-o", str(binary), "-lm"]
     result = subprocess.run(command, capture_output=True, text=True)
     if result.returncode != 0:
