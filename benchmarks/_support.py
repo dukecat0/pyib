@@ -13,7 +13,8 @@ import time
 # Entry points also work as direct files, without installation or PYTHONPATH.
 ROOT = Path(__file__).resolve().parents[1]
 TESTS_DIR = ROOT / "tests"
-sys.path.insert(0, str(TESTS_DIR))
+sys.path.insert(0, str(TESTS_DIR / "lib"))
+sys.path.insert(0, str(TESTS_DIR / "checks"))
 from suite_selection import artifact_key, benchmark_programs, resolve_case  # noqa: E402
 
 

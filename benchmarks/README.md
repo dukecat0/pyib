@@ -25,7 +25,7 @@ GC-stress testing, rather than a separate unchecked workload corpus.
 
 `_support.py` owns the small shared reporting, Codon-linking, source-hashing,
 checked launch and telemetry helpers. Workload selection comes from
-`tests/suite_selection.py`; measurement policies stay in their runners.
+`tests/lib/suite_selection.py`; measurement policies stay in their runners.
 Different timing boundaries, input setup and BLAS thread policies are deliberate,
 not redundant implementations.
 

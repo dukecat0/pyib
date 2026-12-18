@@ -26,13 +26,13 @@ test-tools:
 cpython-audit:
 	cargo build --release
 	python3.12 -m unittest discover -s tests/cpython_audit
-	python3.12 tests/cpython_compat.py
+	python3.12 tests/checks/cpython_compat.py
 	python3.12 tests/cpython_audit/reproduce.py
 
 bench: test
 	@rm -rf $(BENCH_EXPORTS)
 	@mkdir -p $(BENCH_EXPORTS)
-	@$(PYTHON) tests/suite_selection.py --records | \
+	@$(PYTHON) tests/lib/suite_selection.py --records | \
 	while IFS="$$(printf '	')" read -r name test key; do \
 		binary="tests/.pyib_artifacts/$$key"; \
 		if [ ! -x "$$binary" ]; then \
@@ -87,5 +87,5 @@ bench-numpy:
 # Optional compact IR storage/analysis (`--features compact-ir`).
 test-compact-ir:
 	cargo build --locked --release --features compact-ir
-	$(PYTHON) tests/run_compact_ir.py
+	$(PYTHON) tests/checks/run_compact_ir.py
 	cargo test --locked --release ir_snapshot::tests -- --test-threads=1

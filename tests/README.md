@@ -6,12 +6,24 @@ Run commands from the repository root.
 
 - `cases/`: Python programs compiled and compared against CPython, including
   `benchmark_*.py` workloads and complete `imports*/` package fixtures.
-- Top-level `run_*.py`, `source_frontend.py`, `fuzz_*.py`, and other harnesses:
-  Python orchestration, not compiler input programs.
-- `suite_selection.py`: shared case discovery, explicit fixture resolution and
-  collision-checked artifact identities for tests and benchmarks.
-- `test_suite_selection.py`, `test_benchmark_support.py`: fast infrastructure tests.
-- `run_function_targets.py`: direct/small-set function-value dispatch contracts,
+- `run_compare.py`, `bytecode_versions.py`: top-level test suite and bytecode
+  parity entrypoints.
+- `lib/`: shared test helpers (`suite_selection.py`, `harness.py`,
+  `native_toolchain.py`) for case discovery, collision-checked artifact keys,
+  and C runtime/toolchain setup.
+- `unit/`: fast Python infrastructure unit tests (`test_suite_selection.py`,
+  `test_benchmark_support.py`, `test_native_toolchain.py`).
+- `fuzz/`: standalone differential and native-runtime fuzz harnesses
+  (`fuzz_*.py`).
+- `checks/`: standalone checks and runners (`architecture_checks.py`,
+  `check_bigint.py`, `core_suite.py`, `cpython_compat.py`, `ir_entry_allocas.py`,
+  `memory_growth.py`, `probe_numpy_capi.py`, `run_compact_ir.py`,
+  `run_dict_updates_objects.py`, `run_function_targets.py`, `run_jit.py`,
+  `source_frontend.py`, `unguarded_errors.py`).
+- `compare/`: example and external-compiler comparison runners
+  (`autograd_gpt_compare.py`, `codon_compare.py`, `gpt2_compare.py`,
+  `torch_subset_compare.py`, `transformer_compare.py`).
+- `checks/run_function_targets.py`: direct/small-set function-value dispatch contracts,
   opaque-caller and handler fallbacks, and both frontends in AOT/JIT/GC modes.
   `PYIB_TEST_BINARY=/path/to/pyib` selects a preserved compiler for reproduction.
 - `native_packages/`, `native_rich/`, `cpython_audit/`: package/integration audits.
@@ -114,11 +126,11 @@ GC-stress coverage.
 make test-tools                         # corpus/layout and benchmark helper tests
 cargo test                              # Rust and runtime unit tests
 make test                               # full differential suite and harnesses
-python3.15 tests/run_jit.py              # native AOT/JIT/linkage/GC checks
-make test-compact-ir                    # optional snapshot CLI and analysis
-python3.15 tests/fuzz_capi.py            # C extension source/object linkage vs CPython
-python3.15 tests/fuzz_numpy_capi.py      # NumPy source API and copied mutation outputs
-python3.15 tests/source_frontend.py      # source-only coverage and output checks
+python3.15 tests/checks/run_jit.py        # native AOT/JIT/linkage/GC checks
+make test-compact-ir                      # optional snapshot CLI and analysis
+python3.15 tests/fuzz/fuzz_capi.py        # C extension source/object linkage vs CPython
+python3.15 tests/fuzz/fuzz_numpy_capi.py  # NumPy source API and copied mutation outputs
+python3.15 tests/checks/source_frontend.py # source-only coverage and output checks
 make python-compat PYTHON=python3.14
 make cpython-audit                       # pinned upstream corpus; downloads data
 ```
@@ -137,9 +149,9 @@ orchestration. Programs must have distinct artifact keys: `function.py` uses
 `function`; `imports/main.py` uses `imports`.
 
 ```sh
-python3.15 tests/suite_selection.py             # absolute source paths
-python3.15 tests/suite_selection.py --records   # ID, source, artifact key (TSV)
-python3.15 tests/suite_selection.py --benchmarks
+python3.15 tests/lib/suite_selection.py             # absolute source paths
+python3.15 tests/lib/suite_selection.py --records   # ID, source, artifact key (TSV)
+python3.15 tests/lib/suite_selection.py --benchmarks
 ```
 
 Source coverage and benchmark `--all` now use the same intended native corpus
@@ -153,8 +165,8 @@ regression cannot silently reduce coverage.
 The direct driver below requires Linux/WSL.
 
 ```sh
-CC=clang-22 CXX=clang++-22 python3.15 tests/fuzz_sort_simd.py
-CC=clang-22 CXX=clang++-22 PYIB_SANITIZE=1 python3.15 tests/fuzz_sort_simd.py
+CC=clang-22 CXX=clang++-22 python3.15 tests/fuzz/fuzz_sort_simd.py
+CC=clang-22 CXX=clang++-22 PYIB_SANITIZE=1 python3.15 tests/fuzz/fuzz_sort_simd.py
 # Separately, using a compiler built with PYIB_SANITIZE=1 (not the normal one):
 python3.15 tests/sort_simd/check_production.py --pyib /path/to/sanitized/pyib
 ```
@@ -176,21 +188,21 @@ CPython only as an external expected-output oracle.
 
 ```sh
 cargo build --release --locked --jobs 1
-python3.15 tests/check_bigint.py --phase literals
-python3.15 tests/check_bigint.py --phase divmod
-python3.15 tests/check_bigint.py --phase all
+python3.15 tests/checks/check_bigint.py --phase literals
+python3.15 tests/checks/check_bigint.py --phase divmod
+python3.15 tests/checks/check_bigint.py --phase all
 python3.15 tests/bigint/check_refusals.py
 python3.15 tests/bigint/check_refusals.py --matrix
 python3.15 tests/bigint/check_promotion_memory.py
 python3.15 tests/bigint/check_promotion_memory.py --operation divmod
 python3.15 tests/bigint/check_emitted_debt.py
 CC=clang-22 python3.12 tests/bigint/check_runtime.py --sanitize
-CC=clang-22 python3.12 tests/fuzz_bigint.py --stage 3 --linkage archive
-CC=clang-22 PYIB_SANITIZE=1 python3.12 tests/fuzz_bigint.py --stage 3 --linkage archive
-CC=clang-22 python3.12 tests/fuzz_bigint.py --stage 3 --linkage bitcode
+CC=clang-22 python3.12 tests/fuzz/fuzz_bigint.py --stage 3 --linkage archive
+CC=clang-22 PYIB_SANITIZE=1 python3.12 tests/fuzz/fuzz_bigint.py --stage 3 --linkage archive
+CC=clang-22 python3.12 tests/fuzz/fuzz_bigint.py --stage 3 --linkage bitcode
 # Instrument the actual production runtime archive, not only the direct driver:
 PYIB_SANITIZE=1 cargo build --release --locked --jobs 1
-ASAN_OPTIONS=detect_leaks=0 python3.12 tests/check_bigint.py --phase all --aot-only --require-sanitizer --output tests/.pyib_artifacts/bigint/production-sanitized
+ASAN_OPTIONS=detect_leaks=0 python3.12 tests/checks/check_bigint.py --phase all --aot-only --require-sanitizer --output tests/.pyib_artifacts/bigint/production-sanitized
 # Restore the ordinary compiler; sanitizer builds intentionally have no JIT.
 cargo build --release --locked --jobs 1
 ```

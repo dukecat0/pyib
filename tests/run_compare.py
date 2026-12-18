@@ -21,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
 from suite_selection import artifact_key, case_id, discover_programs
 
 
@@ -54,7 +55,7 @@ BACKENDS = (
 # Not a `fuzz_*` harness -- it compares a compiled program against a ceiling
 # rather than against CPython -- but it runs the same way: it generates its own
 # programs and reports itself. See DESIGN.md#memory.
-MEMORY_HARNESS = "memory_growth.py"
+MEMORY_HARNESS = "checks/memory_growth.py"
 
 
 def backend_env(backend: Backend) -> dict[str, str]:
@@ -303,15 +304,15 @@ def main() -> int:
     plans = [
         (harness, backend)
         for harness in [
-            tests_dir / "test_suite_selection.py",
-            tests_dir / "test_benchmark_support.py",
-            tests_dir / "test_native_toolchain.py",
-            tests_dir / "run_dict_updates_objects.py",
-            tests_dir / "run_function_targets.py",
-            *sorted(tests_dir.glob("fuzz_*.py")),
+            tests_dir / "unit" / "test_suite_selection.py",
+            tests_dir / "unit" / "test_benchmark_support.py",
+            tests_dir / "unit" / "test_native_toolchain.py",
+            tests_dir / "checks" / "run_dict_updates_objects.py",
+            tests_dir / "checks" / "run_function_targets.py",
+            *sorted((tests_dir / "fuzz").glob("fuzz_*.py")),
             tests_dir / MEMORY_HARNESS,
-            tests_dir / "unguarded_errors.py",
-            tests_dir / "run_jit.py",
+            tests_dir / "checks" / "unguarded_errors.py",
+            tests_dir / "checks" / "run_jit.py",
             tests_dir / "bytecode_versions.py",
             tests_dir / "native_packages" / "test_packages.py",
             tests_dir / "native_packages" / "test_terminal.py",
@@ -322,15 +323,15 @@ def main() -> int:
             tests_dir / "native_packages" / "test_dataclasses.py",
             # The external-corpus coverage probe: reports the count of Codon's
             # benchmarks that compile, run and match CPython. See its header.
-            tests_dir / "codon_compare.py",
+            tests_dir / "compare" / "codon_compare.py",
             # DESIGN.md stage 6's measurement: how much of the corpus the source
             # frontend reaches, and whether what it reaches still matches CPython.
-            tests_dir / "source_frontend.py",
+            tests_dir / "checks" / "source_frontend.py",
             # An IR ratchet, not a differential test: an alloca outside an entry
             # block is a per-iteration stack allocation, which is a crash on a
             # big enough input and invisible on everything smaller.
-            tests_dir / "ir_entry_allocas.py",
-            tests_dir / "architecture_checks.py",
+            tests_dir / "checks" / "ir_entry_allocas.py",
+            tests_dir / "checks" / "architecture_checks.py",
             tests_dir / "numpy_support" / "check_backend.py",
         ]
         for backend in BACKENDS

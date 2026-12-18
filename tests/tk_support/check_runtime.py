@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 # This file is also invoked directly, from outside the repository.
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from native_toolchain import compiler_command, runtime_c_sources, runtime_dependencies, runtime_include_flags
 
 
