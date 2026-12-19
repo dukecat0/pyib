@@ -90,11 +90,15 @@ fn visit(
         if target.name.is_empty() {
             continue;
         }
-        if target.speculative
-            && (resolver.is_known_builtin_member(&target.name)
-                || target.name.starts_with("__future__."))
-        {
-            continue;
+        if target.speculative {
+            if resolver.is_known_builtin_member(&target.name) {
+                continue;
+            }
+            if let Some((parent, _)) = target.name.rsplit_once('.') {
+                if resolver.is_native_single_file_module(parent) {
+                    continue;
+                }
+            }
         }
         // Parent packages initialize before their imported submodules.
         let components: Vec<_> = target.name.split('.').collect();

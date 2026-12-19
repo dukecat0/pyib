@@ -455,6 +455,29 @@ impl ModuleResolver {
         self.builtin_members.contains(qualified)
     }
 
+    /// Whether `parent` is a native builtin single-file module (never a package
+    /// with submodules on disk, and not locally shadowed in `self.root`).
+    /// Speculative `from <parent> import <attr>` lookups skip probing stdlib
+    /// for these so `source-only` stays Python-free for `from enum import Enum`,
+    /// `from abc import ABC`, `from typing import ...`, `from __future__ import ...`.
+    pub(super) fn is_native_single_file_module(&mut self, parent: &str) -> bool {
+        const NATIVE_PACKAGES: &[&str] = &[
+            "collections",
+            "urllib",
+            "tkinter",
+            "numpy",
+            "safetensors",
+        ];
+        if !self.native_modules.contains(parent) {
+            return false;
+        }
+        let root = parent.split('.').next().unwrap_or(parent);
+        if NATIVE_PACKAGES.contains(&root) {
+            return false;
+        }
+        matches!(self.locate_local_regular(parent), Located::Missing)
+    }
+
     fn external_search_paths(&mut self) -> Result<Vec<PathBuf>, String> {
         let mut paths = vec![self.root.clone()];
         paths.extend(self.override_paths.iter().cloned());
@@ -990,7 +1013,9 @@ fn import_fails(
                     continue;
                 }
                 let sub = format!("{base}.{}", alias.name.as_str());
-                if resolver.is_known_builtin_member(&sub) {
+                if resolver.is_known_builtin_member(&sub)
+                    || resolver.is_native_single_file_module(&base)
+                {
                     continue;
                 }
                 if resolver.classify(&sub)? == ModuleKind::Binary {

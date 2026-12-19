@@ -245,6 +245,7 @@ def main():
     binary = ARTIFACTS / ('check-' + identity)
     command = [os.environ.get('CC', 'clang-22'), '-std=c11', '-O1' if sanitize else '-O2',
                '-g', '-Wall', '-Wextra', '-Werror', '-I' + str(ROOT / 'runtime'), '-I' + str(ROOT / 'runtime/core'),
+               '-I' + str(ROOT / 'runtime/numpy'), '-I' + str(ROOT / 'runtime/capi'),
                '-I' + str(ROOT / 'third_party/libtommath'), '-include',
                str(ROOT / 'third_party/libtommath/pyib_ltm_config.h')]
     if sanitize:
