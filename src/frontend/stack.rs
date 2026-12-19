@@ -2517,6 +2517,11 @@ fn literal(expr: &ast::Expr) -> Option<Value> {
                 (0..count).flat_map(|_| items.clone()).collect(),
             ))
         }
+        ast::Expr::BinOp(s) if s.op == ast::Operator::Pow => {
+            let lhs = literal(&s.left)?;
+            let rhs = literal(&s.right)?;
+            fold_int_pow(&lhs, &rhs)
+        }
         ast::Expr::UnaryOp(s) if s.op == ast::UnaryOp::USub => {
             let value = literal(&s.operand)?;
             if let Some(decimal) = crate::numeric::bigint_decimal(&value) {
@@ -2528,6 +2533,94 @@ fn literal(expr: &ast::Expr) -> Option<Value> {
         }
         _ => None,
     }
+}
+
+fn literal_i128(value: &Value) -> Option<i128> {
+    if let Some(n) = value.as_i64() {
+        return Some(i128::from(n));
+    }
+    crate::numeric::bigint_decimal(value).and_then(|d| d.parse::<i128>().ok())
+}
+
+/// Constant-fold integer exponentiation `a ** b` (matching CPython's bytecode
+/// peephole folder) so expressions like `10**17` and `10**20` lower to exact
+/// integer/BigInt constants in `source-only` mode as well as bytecode mode.
+fn fold_int_pow(lhs: &Value, rhs: &Value) -> Option<Value> {
+    let base = literal_i128(lhs)?;
+    let exp = literal_i128(rhs)?;
+    if exp < 0 {
+        return None;
+    }
+    if exp == 0 {
+        return Some(crate::numeric::integer_json("1"));
+    }
+    if base == 0 {
+        return Some(crate::numeric::integer_json("0"));
+    }
+    if base == 1 {
+        return Some(crate::numeric::integer_json("1"));
+    }
+    if base == -1 {
+        return Some(crate::numeric::integer_json(if exp % 2 == 0 { "1" } else { "-1" }));
+    }
+    let exp_u32 = u32::try_from(exp).ok()?;
+    let abs_base = base.unsigned_abs();
+    let bits = 128 - abs_base.leading_zeros();
+    if u64::from(exp_u32).saturating_mul(u64::from(bits)) > 4096 {
+        return None;
+    }
+    let negative = base < 0 && (exp_u32 % 2 == 1);
+    if let Some(mag) = abs_base.checked_pow(exp_u32) {
+        let decimal = if negative { format!("-{mag}") } else { mag.to_string() };
+        return Some(crate::numeric::integer_json(&decimal));
+    }
+    // Arbitrary-precision fallback in base 10^9 for exponents past u128 (up to 4096 bits).
+    const RADIX: u64 = 1_000_000_000;
+    let mul = |a: &[u32], b: &[u32]| -> Vec<u32> {
+        let mut out = vec![0u32; a.len() + b.len()];
+        for (i, &da) in a.iter().enumerate() {
+            let mut carry = 0u64;
+            for (j, &db) in b.iter().enumerate() {
+                let prod = u64::from(da) * u64::from(db) + u64::from(out[i + j]) + carry;
+                out[i + j] = (prod % RADIX) as u32;
+                carry = prod / RADIX;
+            }
+            out[i + b.len()] = (u64::from(out[i + b.len()]) + carry) as u32;
+        }
+        while out.len() > 1 && out.last() == Some(&0) {
+            out.pop();
+        }
+        out
+    };
+    let mut b_limbs = Vec::new();
+    let mut rem = abs_base;
+    while rem > 0 {
+        b_limbs.push((rem % u128::from(RADIX)) as u32);
+        rem /= u128::from(RADIX);
+    }
+    let mut acc = vec![1u32];
+    let mut e = exp_u32;
+    while e > 0 {
+        if e & 1 == 1 {
+            acc = mul(&acc, &b_limbs);
+        }
+        e >>= 1;
+        if e > 0 {
+            b_limbs = mul(&b_limbs, &b_limbs);
+        }
+    }
+    let mut decimal = String::new();
+    if negative {
+        decimal.push('-');
+    }
+    let mut iter = acc.iter().rev();
+    if let Some(&first) = iter.next() {
+        decimal.push_str(&first.to_string());
+        for &limb in iter {
+            decimal.push_str(&format!("{limb:09}"));
+        }
+    }
+    Some(crate::numeric::integer_json(&decimal))
 }
 
 #[cfg(test)]
@@ -2659,6 +2752,27 @@ mod tests {
                 .count(),
             1100
         );
+    }
+
+    #[test]
+    fn constant_integer_powers_fold_to_exact_constants() {
+        let units = module("a = 10**17\nb = 2**100\nc = (-2)**63\nd = 2**-1\n");
+        let consts: Vec<_> = units[0]
+            .instructions
+            .iter()
+            .filter(|i| i.opname == "LOAD_CONST")
+            .map(|i| &i.argval)
+            .collect();
+        assert!(consts.contains(&&crate::numeric::integer_json("100000000000000000")));
+        assert!(consts.contains(&&crate::numeric::integer_json(
+            "1267650600228229401496703205376"
+        )));
+        assert!(consts.contains(&&crate::numeric::integer_json("-9223372036854775808")));
+        // Negative exponent must remain a runtime BINARY_OP ** (yields float).
+        assert!(units[0]
+            .instructions
+            .iter()
+            .any(|i| i.opname == "BINARY_OP" && i.argrepr == "**"));
     }
 }
 
