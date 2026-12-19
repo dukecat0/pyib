@@ -850,14 +850,20 @@ resolver = PackageResolver(root, json.loads(sys.argv[2]))
 # everything it imports, so `main` can run the initialisers in list order.
 units = []
 done = set()
+failed_stdlib = set()
 native_class_specs = {}
+strict_mode = os.environ.get("PYIB_STRICT") == "1"
+
+
+class _StdlibLoadFailed(Exception):
+    pass
 
 
 def find_module(name):
     return resolver.find(name)
 
 
-def load_imports(tree, module, is_package, defer_stdlib_dataclasses=False):
+def load_imports(tree, module, is_package, defer_stdlib_dataclasses=False, in_stdlib=False):
     for name in import_targets(tree, module, is_package):
         # Importing `a.b.c` runs `a` and `a.b` first, so the ancestors are
         # loaded ahead of it -- the order Python itself uses, which matters
@@ -866,15 +872,40 @@ def load_imports(tree, module, is_package, defer_stdlib_dataclasses=False):
         parts = name.split(".")
         for depth in range(1, len(parts) + 1):
             ancestor = ".".join(parts[:depth])
-            found = find_module(ancestor)
+            if ancestor in failed_stdlib:
+                if in_stdlib and not strict_mode:
+                    raise _StdlibLoadFailed(ancestor)
+                break
+            try:
+                found = find_module(ancestor)
+            except ValueError as error:
+                if in_stdlib and not strict_mode:
+                    raise _StdlibLoadFailed(str(error))
+                raise
             if found:
+                is_stdlib = resolver.is_stdlib_source(found[0])
                 if (defer_stdlib_dataclasses and ancestor == "dataclasses"
-                        and resolver.is_stdlib_source(found[0])):
+                        and is_stdlib):
                     continue
-                load(ancestor, found[0], found[1])
+                if is_stdlib and not in_stdlib and not strict_mode:
+                    saved_units = len(units)
+                    saved_done = set(done)
+                    saved_specs = dict(native_class_specs)
+                    try:
+                        load(ancestor, found[0], found[1], in_stdlib=True)
+                    except _StdlibLoadFailed:
+                        del units[saved_units:]
+                        done.clear()
+                        done.update(saved_done)
+                        native_class_specs.clear()
+                        native_class_specs.update(saved_specs)
+                        failed_stdlib.add(ancestor)
+                        break
+                else:
+                    load(ancestor, found[0], found[1], in_stdlib=in_stdlib or is_stdlib)
 
 
-def load(module, file_path, is_package):
+def load(module, file_path, is_package, in_stdlib=False):
     if module in done:
         return
     done.add(module)
@@ -895,6 +926,8 @@ def load(module, file_path, is_package):
         tree, has_overloads = lower_overloads(tree, find_module)
         tree = lower_namedtuples(tree, find_module)
     except ValueError as error:
+        if in_stdlib and not strict_mode:
+            raise _StdlibLoadFailed(module + ": " + str(error))
         sys.stderr.write(module + ": " + str(error) + "\n")
         raise SystemExit(1)
     if has_overloads and OVERLOAD_MODULE not in done:
@@ -904,15 +937,17 @@ def load(module, file_path, is_package):
         runtime_tree = ast.fix_missing_locations(ast.Module(body=[dummy], type_ignores=[]))
         units.extend(convert_code(compile(runtime_tree, "<native typing.overload>", "exec"), OVERLOAD_MODULE, False, {}))
     tree = lower_property_accessors(tree)
-    load_imports(tree, module, is_package, defer_stdlib_dataclasses=True)
+    load_imports(tree, module, is_package, defer_stdlib_dataclasses=True, in_stdlib=in_stdlib)
 
     tree, dataclass_errors = lower_dataclasses(tree, find_module,
         NativeClassSpecs(tree, module, is_package, native_class_specs))
     if dataclass_errors:
         scope, error = next(iter(dataclass_errors.items()))
+        if in_stdlib and not strict_mode:
+            raise _StdlibLoadFailed(module + ":" + scope + ": " + error)
         sys.stderr.write(module + ":" + scope + ": " + error + "\n")
         raise SystemExit(1)
-    load_imports(tree, module, is_package, defer_stdlib_dataclasses=False)
+    load_imports(tree, module, is_package, defer_stdlib_dataclasses=False, in_stdlib=in_stdlib)
     tree, method_defaults, method_default_errors, method_decorators, runtime_classes = lower_method_defaults(tree)
 
     tree = EraseAnnotations().visit(tree)
