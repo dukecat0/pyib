@@ -1106,8 +1106,7 @@ static void addthread(ThreadList *list, ReProg *prog, int32_t pc, Caps *caps,
         }
         return;
     case OP_NWORDB:
-        /* sre's special case: `\B` never matches an empty subject. */
-        if (len > 0 && !at_word_boundary(prog, subject, at)) {
+        if (!at_word_boundary(prog, subject, at)) {
             addthread(list, prog, pc + 1, caps, subject, at, gen);
         }
         return;
