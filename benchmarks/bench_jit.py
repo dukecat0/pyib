@@ -8,9 +8,11 @@ Commands are shuffled within each repetition and their output is checked
 against CPython before a timing is accepted.
 
 The optional codon mode times a release executable, excluding its build time
-just as aot does. Build times are saved separately. With Codon selected, the
-floating-point workload prints exact integer chunks of its final value to
-avoid comparing different default float formatting conventions.
+just as aot does. Build times are saved separately. The optional codon-jit mode
+times `codon run -release` end-to-end (including JIT compile overhead). With
+either Codon mode selected, the floating-point workload prints exact integer
+chunks of its final value to avoid comparing different default float formatting
+conventions.
 """
 from __future__ import annotations
 
@@ -40,6 +42,7 @@ MODES = {
     "aot": {},
     "aot-no-blas": {"PYIB_NUMPY_BACKEND": "native"},
     "codon": {},
+    "codon-jit": {},
     "jit": {},
     "jit-no-blas": {"PYIB_NUMPY_BACKEND": "native"},
     "jit-bitcode-no-blas": {"PYIB_JIT_BITCODE": "1", "PYIB_NUMPY_BACKEND": "native"},
@@ -89,8 +92,9 @@ def main():
         parser.error("baseline binary does not exist")
     if os.environ.get("PYIB_SANITIZE") == "1":
         parser.error("benchmark an unsanitized release build")
-    codon = find_codon() if "codon" in modes else None
-    if "codon" in modes and codon is None:
+    needs_codon = any(mode in ("codon", "codon-jit") for mode in modes)
+    codon = find_codon() if needs_codon else None
+    if needs_codon and codon is None:
         parser.error("Codon not found ($CODON, ~/.codon/bin/codon, PATH)")
     directory = ROOT / "tests/.bench_artifacts/jit"
     directory.mkdir(parents=True, exist_ok=True)
@@ -175,12 +179,13 @@ def main():
         if any(mode.startswith("aot") for mode in modes):
             _, builds["aot"] = command([str(pyib), str(script), str(binary)], env)
         codon_binary = directory / f"{name}_codon"
-        if codon is not None:
+        if "codon" in modes:
             _, builds["codon"] = command([str(codon), "build", "-release", "-o", str(codon_binary), str(script)], env)
         commands = {
             mode: ([sys.executable, str(script)] if mode == "cpython" else
                    [str(binary)] if mode.startswith("aot") else
                    [str(codon_binary)] if mode == "codon" else
+                   [str(codon), "run", "-release", str(script)] if mode == "codon-jit" else
                    [str(baseline if mode.startswith("before-") else pyib), "--jit", str(script)])
             for mode in modes
         }

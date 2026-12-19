@@ -306,6 +306,9 @@ jobs:
       - name: Run memory benchmark (pyib vs CPython vs Codon vs Nuitka)
         run: python3 benchmarks/bench_memory.py
 
+      - name: Run JIT benchmark (CPython vs pyib AOT/JIT vs Codon JIT)
+        run: python3 benchmarks/bench_jit.py --runs 5 --modes cpython,aot,jit,jit-bitcode,codon-jit --output /tmp/bench_compare/jit.json
+
       - name: Upload hyperfine exports
         if: always()
         uses: actions/upload-artifact@v4
