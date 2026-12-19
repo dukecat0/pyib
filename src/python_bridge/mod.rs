@@ -857,6 +857,23 @@ def find_module(name):
     return resolver.find(name)
 
 
+def load_imports(tree, module, is_package, defer_stdlib_dataclasses=False):
+    for name in import_targets(tree, module, is_package):
+        # Importing `a.b.c` runs `a` and `a.b` first, so the ancestors are
+        # loaded ahead of it -- the order Python itself uses, which matters
+        # because a package's __init__ can have side effects the submodule
+        # depends on.
+        parts = name.split(".")
+        for depth in range(1, len(parts) + 1):
+            ancestor = ".".join(parts[:depth])
+            found = find_module(ancestor)
+            if found:
+                if (defer_stdlib_dataclasses and ancestor == "dataclasses"
+                        and resolver.is_stdlib_source(found[0])):
+                    continue
+                load(ancestor, found[0], found[1])
+
+
 def load(module, file_path, is_package):
     if module in done:
         return
@@ -886,17 +903,7 @@ def load(module, file_path, is_package):
         runtime_tree = ast.fix_missing_locations(ast.Module(body=[dummy], type_ignores=[]))
         units.extend(convert_code(compile(runtime_tree, "<native typing.overload>", "exec"), OVERLOAD_MODULE, False, {}))
     tree = lower_property_accessors(tree)
-    for name in import_targets(tree, module, is_package):
-        # Importing `a.b.c` runs `a` and `a.b` first, so the ancestors are
-        # loaded ahead of it -- the order Python itself uses, which matters
-        # because a package's __init__ can have side effects the submodule
-        # depends on.
-        parts = name.split(".")
-        for depth in range(1, len(parts) + 1):
-            ancestor = ".".join(parts[:depth])
-            found = find_module(ancestor)
-            if found:
-                load(ancestor, found[0], found[1])
+    load_imports(tree, module, is_package, defer_stdlib_dataclasses=True)
 
     tree, dataclass_errors = lower_dataclasses(tree, find_module,
         NativeClassSpecs(tree, module, is_package, native_class_specs))
@@ -904,6 +911,7 @@ def load(module, file_path, is_package):
         scope, error = next(iter(dataclass_errors.items()))
         sys.stderr.write(module + ":" + scope + ": " + error + "\n")
         raise SystemExit(1)
+    load_imports(tree, module, is_package, defer_stdlib_dataclasses=False)
     tree, method_defaults, method_default_errors, method_decorators, runtime_classes = lower_method_defaults(tree)
 
     tree = EraseAnnotations().visit(tree)

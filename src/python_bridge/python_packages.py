@@ -37,26 +37,24 @@ def package_install_paths():
     return paths, True
 
 
-def package_search_paths():
-    # Importing site under -S defines its path helpers without running main(),
-    # .pth executable lines, sitecustomize, or usercustomize.
-    import site
-    import sys
+def stdlib_search_paths():
+    """Pure-Python stdlib directories: PYIB_STDLIB_PATH or host CPython stdlib."""
+    import sysconfig
 
-    paths = []
-    for variable in ("PYIB_PACKAGE_PATH", "PYTHONPATH"):
-        setting = os.environ.get(variable)
-        if setting:
-            paths.extend(p or os.curdir for p in setting.split(os.pathsep))
-    installed, allow_user = package_install_paths()
-    if allow_user and not sys.flags.no_user_site and not os.environ.get("PYTHONNOUSERSITE"):
-        user = site.getusersitepackages()
-        paths.extend([user] if isinstance(user, str) else user)
-    paths.extend(installed)
+    setting = os.environ.get("PYIB_STDLIB_PATH")
+    if setting:
+        raw = [p or os.curdir for p in setting.split(os.pathsep)]
+    else:
+        stdlib = sysconfig.get_paths().get("stdlib")
+        raw = [stdlib] if stdlib else []
+    return list(dict.fromkeys(os.path.abspath(path) for path in raw if path))
+
+
+def _expand_pth_paths(directories):
     # Declarative .pth paths are useful for editable installations. Executable
     # lines deliberately stay disabled, just as they do for the extractor.
     expanded = []
-    for directory in paths:
+    for directory in directories:
         expanded.append(directory)
         if not os.path.isdir(directory):
             continue
@@ -69,15 +67,66 @@ def package_search_paths():
                     if not line or line.startswith(("#", "import ", "import\t")):
                         continue
                     expanded.append(os.path.join(directory, line))
+    return expanded
+
+
+def package_search_paths():
+    # Importing site under -S defines its path helpers without running main(),
+    # .pth executable lines, sitecustomize, or usercustomize.
+    import site
+    import sys
+
+    override_paths = []
+    for variable in ("PYIB_PACKAGE_PATH", "PYTHONPATH"):
+        setting = os.environ.get(variable)
+        if setting:
+            override_paths.extend(p or os.curdir for p in setting.split(os.pathsep))
+    stdlib_paths = stdlib_search_paths()
+    site_paths = []
+    installed, allow_user = package_install_paths()
+    if allow_user and not sys.flags.no_user_site and not os.environ.get("PYTHONNOUSERSITE"):
+        user = site.getusersitepackages()
+        site_paths.extend([user] if isinstance(user, str) else user)
+    site_paths.extend(installed)
+    # Precedence after local script dir and exact native builtins:
+    #   1. PYIB_PACKAGE_PATH / PYTHONPATH (with declarative .pth)
+    #   2. Pure-Python stdlib fallback (PYIB_STDLIB_PATH or host stdlib)
+    #   3. Installed site-packages (with declarative .pth)
+    expanded = (
+        _expand_pth_paths(override_paths)
+        + stdlib_paths
+        + _expand_pth_paths(site_paths)
+    )
     return list(dict.fromkeys(os.path.abspath(path) for path in expanded))
 
 
 class PackageResolver:
     def __init__(self, root, native_modules):
         self.root = root
-        self.native_roots = {name.split(".")[0] for name in native_modules}
+        self.native_modules = set(native_modules)
         self.specs = {}
+        self.local_specs = {}
         self.search_paths = None
+        self._stdlib_roots = None
+
+    def stdlib_roots(self):
+        if self._stdlib_roots is None:
+            self._stdlib_roots = [os.path.realpath(path) for path in stdlib_search_paths()]
+        return self._stdlib_roots
+
+    def is_stdlib_source(self, file_path):
+        if not file_path:
+            return False
+        real = os.path.realpath(file_path)
+        for root in self.stdlib_roots():
+            if real == root or real.startswith(root + os.sep):
+                return True
+        return False
+
+    def _get_search_paths(self):
+        if self.search_paths is None:
+            self.search_paths = package_search_paths()
+        return self.search_paths
 
     @staticmethod
     def spec(name, paths):
@@ -89,27 +138,45 @@ class PackageResolver:
             spec.submodule_search_locations = list(spec.submodule_search_locations)
         return spec
 
-    def find(self, name):
+    def _locate_local_spec(self, name):
+        if name not in self.local_specs:
+            parent, dot, _ = name.rpartition(".")
+            if dot:
+                parent_spec = self._locate_local_spec(parent)
+                paths = parent_spec.submodule_search_locations if parent_spec else None
+                spec = self.spec(name, paths) if paths is not None else None
+            else:
+                spec = self.spec(name, [self.root])
+            if spec is not None and (spec.loader is None or spec.origin is None):
+                spec = None
+            self.local_specs[name] = spec
+        return self.local_specs[name]
+
+    def _locate_spec(self, name):
         if name not in self.specs:
             parent, dot, _ = name.rpartition(".")
             if dot:
-                self.find(parent)
-                parent_spec = self.specs.get(parent)
+                parent_spec = self._locate_spec(parent)
                 paths = parent_spec.submodule_search_locations if parent_spec else None
                 spec = self.spec(name, paths) if paths is not None else None
             else:
                 spec = self.spec(name, [self.root])
                 if spec is None or spec.loader is None:
-                    if name in self.native_roots:
-                        spec = None
-                    else:
-                        if self.search_paths is None:
-                            self.search_paths = package_search_paths()
-                        # An earlier namespace portion does not hide a later
-                        # regular package. Search all portions in one operation.
-                        spec = self.spec(name, [self.root, *self.search_paths])
+                    # An earlier namespace portion does not hide a later
+                    # regular package. Search all portions in one operation.
+                    spec = self.spec(name, [self.root, *self._get_search_paths()])
             self.specs[name] = spec
-        spec = self.specs[name]
+        return self.specs[name]
+
+    def find(self, name):
+        if name in self.native_modules:
+            # Local script directory beats native builtins; external packages
+            # and stdlib source never replace an exact native module, while
+            # unregistered submodules of a native package still resolve via
+            # `_locate_spec` without loading the native parent from source.
+            spec = self._locate_local_spec(name)
+        else:
+            spec = self._locate_spec(name)
         if spec is None:
             return None
         package = spec.submodule_search_locations is not None

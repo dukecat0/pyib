@@ -58,9 +58,17 @@ def lower_dataclasses(tree, resolve_module=None, class_specs=None):
 
     if aliases and resolve_module is not None:
         resolved = resolve_module("dataclasses")
-        standard_source = os.path.join(os.path.dirname(os.__file__), "dataclasses.py")
+        standard_dirs = [os.path.dirname(os.__file__)]
+        if os.environ.get("PYIB_STDLIB_PATH"):
+            standard_dirs.extend(
+                p or os.curdir for p in os.environ["PYIB_STDLIB_PATH"].split(os.pathsep)
+            )
+        standard_sources = {
+            os.path.realpath(os.path.join(directory, "dataclasses.py"))
+            for directory in standard_dirs
+        }
         if resolved is not None and (resolved[0] is None or
-                                     os.path.realpath(resolved[0]) != os.path.realpath(standard_source)):
+                                     os.path.realpath(resolved[0]) not in standard_sources):
             # A local package can own this name. Its decorator is ordinary user
             # code, regardless of whether it exports the stdlib's spellings.
             return tree, {}

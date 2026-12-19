@@ -106,6 +106,52 @@ class Discovery(unittest.TestCase):
         self.assertIsNone(resolver.find("numpy"))
         self.assertIsNone(resolver.find("os.path"))
 
+    def test_partially_native_package_allows_unregistered_submodules(self):
+        stdlib = self.root / "stdlib"
+        self.write(stdlib / "collections/__init__.py", 'raise RuntimeError("native parent")\n')
+        self.write(stdlib / "collections/abc.py", "value = 1\n")
+        self.write(stdlib / "urllib/__init__.py", 'raise RuntimeError("native parent")\n')
+        self.write(stdlib / "urllib/parse.py", 'raise RuntimeError("native child")\n')
+        self.write(stdlib / "urllib/request.py", "value = 2\n")
+        self.write(self.local / "math.py", "value = 99\n")
+        with patch.dict(os.environ, {"PYIB_STDLIB_PATH": str(stdlib)}):
+            resolver = packages.PackageResolver(
+                str(self.local), ["collections", "urllib", "urllib.parse", "math"]
+            )
+            self.assertIsNone(resolver.find("collections"))
+            self.assertEqual(resolver.find("collections.abc"), (str(stdlib / "collections/abc.py"), False))
+            self.assertIsNone(resolver.find("urllib"))
+            self.assertIsNone(resolver.find("urllib.parse"))
+            self.assertEqual(resolver.find("urllib.request"), (str(stdlib / "urllib/request.py"), False))
+            self.assertEqual(resolver.find("math"), (str(self.local / "math.py"), False))
+
+    def test_stdlib_fallback_and_precedence(self):
+        stdlib = self.root / "stdlib"
+        site_dir = self.root / "site"
+        self.write(stdlib / "pure_mod.py", "source = 'stdlib'\n")
+        self.write(stdlib / "override_mod.py", "source = 'stdlib'\n")
+        self.write(self.external / "override_mod.py", "source = 'package_path'\n")
+        self.write(site_dir / "pure_mod.py", "source = 'site'\n")
+        with patch.dict(os.environ, {"PYIB_STDLIB_PATH": str(stdlib)}), \
+             patch.object(packages, "package_install_paths", return_value=([str(site_dir)], False)):
+            resolver = packages.PackageResolver(str(self.local), [])
+            self.assertEqual(resolver.find("override_mod"), (str(self.external / "override_mod.py"), False))
+            self.assertEqual(resolver.find("pure_mod"), (str(stdlib / "pure_mod.py"), False))
+            self.assertTrue(resolver.is_stdlib_source(str(stdlib / "pure_mod.py")))
+            self.assertFalse(resolver.is_stdlib_source(str(self.external / "override_mod.py")))
+            (self.external / "override_mod.py").unlink()
+            fallback = packages.PackageResolver(str(self.local), [])
+            self.assertEqual(fallback.find("override_mod"), (str(stdlib / "override_mod.py"), False))
+
+    def test_default_stdlib_fallback_finds_host_pure_python_module(self):
+        with patch.dict(os.environ, {"PYIB_STDLIB_PATH": ""}):
+            resolver = packages.PackageResolver(str(self.local), ["math"])
+            found = resolver.find("colorsys")
+            self.assertIsNotNone(found)
+            self.assertTrue(found[0].endswith("colorsys.py"))
+            self.assertFalse(found[1])
+            self.assertTrue(resolver.is_stdlib_source(found[0]))
+
     def test_declarative_pth_without_executable_lines(self):
         self.write(self.external / "paths.pth", "extra\nimport sys; raise RuntimeError('executed')\n")
         self.write(self.external / "extra/pkg/__init__.py", "")
