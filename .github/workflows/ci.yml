@@ -313,3 +313,55 @@ jobs:
           name: bench-compare-json
           path: /tmp/bench_compare
           if-no-files-found: ignore
+
+  cpython-gate:
+    name: CPython 3.12 compatibility gate (Linux, LLVM 22)
+    runs-on: ubuntu-24.04
+
+    env:
+      LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
+      RUSTFLAGS: '-D warnings'
+      CFLAGS: '-Werror'
+      OPENBLAS_NUM_THREADS: '1'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LLVM 22 and Clang
+        run: |
+          wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s -- 22
+          sudo apt-get install -y llvm-22-dev libpolly-22-dev clang-22
+          echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=/usr/lib/llvm-22/lib:${LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Tcl/Tk and readline dev headers
+        run: sudo apt-get install -y tcl-dev tk-dev pkg-config libreadline-dev libopenblas0-pthread
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: rt-readline-1
+
+      - name: Cache pinned CPython 3.12.3 tarball
+        uses: actions/cache@v4
+        with:
+          path: tests/.pyib_artifacts/cpython-3.12.3.tar.xz
+          key: cpython-corpus-3.12.3-56bfef1fdfc1221ce6720e43a661e3eb41785dd914ce99698d8c7896af4bdaa1
+
+      - name: Build pyib (release)
+        run: cargo build --release
+
+      - name: Fetch and verify pinned CPython 3.12.3 corpus
+        run: python3 tests/checks/cpython_compat.py fetch
+
+      - name: Run CPython audit harness & scaffold parity tests
+        run: python3 -m unittest discover -s tests/cpython_audit -v
+
+      - name: Run CPython 3.12 compatibility gate (all 4 configs)
+        run: python3 tests/checks/cpython_compat.py gate --jobs 4

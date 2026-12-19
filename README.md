@@ -179,11 +179,13 @@ Build it with `cargo build --release --features compact-ir`, then use
 `pyib --ir-analyze output.pysnap`. Ordinary compilation and JIT execution do
 not use it.
 
-Audit native compatibility against the complete pinned CPython 3.12.3 test
-corpus with `make cpython-audit`. The runner separates suite import blockers,
-isolated native passes, unsupported behavior and correctness defects. See
-[the compatibility audit](DESIGN.md#compatibility-audit) for the measured scope,
-results and remaining work.
+Fetch the pinned CPython 3.12.3 upstream test corpus with `make cpython-fetch`,
+run the offline 4-configuration ratcheting baseline gate (`bytecode` /
+`source-only` × `AOT` / `JIT`) with `make cpython-gate` (or ratchet new native
+passes with `python3.12 tests/checks/cpython_compat.py gate --update-baseline`),
+and run the full compatibility audit and framework readiness report with
+`make cpython-audit`. See [the compatibility audit](DESIGN.md#compatibility-audit)
+for the measured scope, results and remaining work.
 
 Benchmark JIT against CPython and executable mode with `make bench-jit`.
 `benchmarks/bench_jit.py` reports launch-inclusive wall time and program execution

@@ -2850,8 +2850,37 @@ by SHA-256, includes the entire source tree and upstream LICENSE, and lives in
 
 - [Official source archive](https://www.python.org/ftp/python/3.12.3/Python-3.12.3.tar.xz)
 - [Upstream regression testing documentation](https://docs.python.org/3.12/library/test.html)
-- Machine-readable results: [tests/cpython_compatibility_summary.json](tests/cpython_compatibility_summary.json)
+- Machine-readable results: [tests/checks/cpython_compatibility_summary.json](tests/checks/cpython_compatibility_summary.json)
 - Minimal cases and both native outputs: [tests/cpython_audit/reproductions.json](tests/cpython_audit/reproductions.json)
+- Checked-in ratcheting baselines: [baseline_bytecode.txt](tests/cpython_audit/baseline_bytecode.txt) and [baseline_source.txt](tests/cpython_audit/baseline_source.txt)
+
+### Whole-module compatibility gate and strangler scaffold
+
+`make cpython-fetch` downloads, SHA-256 verifies, and extracts the pinned CPython
+3.12.3 tarball into `tests/.pyib_artifacts/Python-3.12.3`. `make cpython-gate`
+runs strictly offline against that cache using CPython 3.12.x as both the live
+oracle and `PYIB_PYTHON`, evaluating every test ID in `baseline_bytecode.txt` and
+`baseline_source.txt` across all four configurations (`bytecode` / `source-only`
+× `AOT` / `JIT`) with globally normalized `stdout` and `stderr` matching.
+
+- **Implementation identity:** `sys.implementation` exposes `name == "pyib"`,
+  `cache_tag == None`, `version == (3, 12, 3, 'final', 0)`, and
+  `hexversion == 0x030c03f0`, so upstream `@cpython_only` and
+  `check_impl_detail()` guards self-skip as `out_of_scope` rather than noisy gaps.
+- **Whole-module runs & strangler scaffold:** Unmodified upstream test files
+  compile in non-strict mode alongside the temporary, cross-checked pyib-owned
+  scaffold in `tests/cpython_audit/scaffold/` (`unittest` and `test.support`,
+  with all optional `regrtest` resources disabled and no pyib-specific skips for
+  interpreter-spawning tests). Individual test IDs run against the compiled
+  binary with trap isolation and resume without recompiling. Once a file runs
+  whole-module for a frontend, whole-module results supersede strict single-method
+  probes for every test ID in that file.
+- **Ratcheting & framework readiness:** `cpython-gate` fails on any baseline
+  regression, ignores platform skips in the reference run, lists newly passing
+  tests without modifying baselines, and updates the two sorted plain-text
+  baseline files only with `--update-baseline`. `make cpython-audit` also checks
+  strict compilation readiness of each upstream `Lib/unittest` and
+  `Lib/test/support` module so scaffold files can be replaced manually one by one.
 
 ### What was measured
 

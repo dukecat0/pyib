@@ -413,87 +413,11 @@ def write_json(path, value):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--corpus", type=Path, default=ROOT / f"tests/.pyib_artifacts/Python-{VERSION}")
-    parser.add_argument("--pyib", type=Path, default=ROOT / "target/release/pyib")
-    parser.add_argument("--probe-modules", default="all",
-                        help="all corpus files (default), or comma-separated test_ module suffixes")
-    parser.add_argument("--skip-modules", action="store_true")
-    parser.add_argument("--inventory-only", action="store_true")
-    parser.add_argument("--jobs", type=int, default=4)
-    parser.add_argument("--timeout", type=float, default=15)
-    parser.add_argument("--summary", type=Path, default=ROOT / "tests/checks/cpython_compatibility_summary.json")
-    parser.add_argument("--fail-on-gaps", action="store_true")
-    args = parser.parse_args()
-    if sys.version_info[:2] != (3, 12) or os.name != "posix":
-        parser.error("Run with Python 3.12 on Linux/macOS/WSL, like the compiler.")
-    if args.jobs < 1 or args.timeout <= 0:
-        parser.error("jobs and timeout must be positive")
-    corpus = fetch(args.corpus.resolve())
-    ARTIFACTS.mkdir(parents=True, exist_ok=True)
-    catalog = inventory(corpus)
-    write_json(ARTIFACTS / "inventory.json", catalog)
-    summary = {"upstream": {"version": VERSION, "url": URL, "sha256": SHA256},
-               "python": sys.version, "inventory": {"python_test_files": len(catalog),
-               "syntactic_test_definitions": sum(r.get("test_definitions", 0) for r in catalog),
-               "parse_error_fixtures": sum("parse_error" in r for r in catalog)},
-               "limitations": ["Inventory counts source definitions, not dynamically generated or inherited unittest cases.",
-                               "Whole modules are checked for strict lowering only; lowering is not a test pass.",
-                               "Probes adapt eligible complete method bodies, not fixtures or whole upstream suites.",
-                               "CPython-only APIs, unavailable resources and adapter exclusions are not native passes."]}
-    print(summary["inventory"], flush=True)
-    if args.inventory_only:
-        write_json(args.summary, summary)
-        return 0
-    binary = args.pyib.resolve()
-    if not binary.is_file():
-        parser.error("Build first: cargo build --release")
-    env = environment()
-    # Validate positive and negative controls before a missing toolchain or an
-    # accidental interpreter launcher can turn thousands of cases into fake data.
-    control = ARTIFACTS / "control.py"
-    control.write_text('print("NATIVE_CONTROL")\n', encoding="utf-8")
-    positive = execute([str(binary), "--jit", str(control)], ARTIFACTS, env, args.timeout)
-    control.write_text('import unittest\nprint("MUST_NOT_RUN")\n', encoding="utf-8")
-    negative = execute([str(binary), "--jit", str(control)], ARTIFACTS, env, args.timeout)
-    if positive["returncode"] != 0 or positive["stdout"] != "NATIVE_CONTROL\n" or negative["returncode"] == 0:
-        raise RuntimeError(f"Native audit controls failed: {positive!r}, {negative!r}")
-    summary.update(pyib_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
-                   git_revision=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
-                   settings={"jobs": args.jobs, "timeout": args.timeout, "probe_modules": args.probe_modules,
-                             "strict": True, "frontend": "bytecode", "mode": "jit",
-                             "memory_limit_bytes": 2147483648 if sys.platform.startswith("linux") and shutil.which("prlimit") else None},
-                   controls={"positive": positive, "negative": negative})
-    module_results = []
-    if not args.skip_modules:
-        module_results = pooled(entrypoints(corpus), lambda p: run_module(p, corpus, binary, env, args.timeout,
-                                ARTIFACTS / "modules"), args.jobs, "modules")
-    write_json(ARTIFACTS / "modules.json", module_results)
-    candidates = probes(corpus, args.probe_modules.split(","), ARTIFACTS / "probes", catalog)
-    blocked = [r for r in candidates if r["status"] != "pending"]
-    results = pooled([r for r in candidates if r["status"] == "pending"],
-                     lambda r: run_probe(r, binary, env, args.timeout), args.jobs, "probes") + blocked
-    results.sort(key=lambda r: r["id"])
-    write_json(ARTIFACTS / "probes.json", results)
-    groups = defaultdict(Counter)
-    for record in results:
-        groups[record["file"]][record["status"]] += 1
-    summary.update(module_lowering=dict(Counter(r["status"] for r in module_results)),
-                   probes=dict(Counter(r["status"] for r in results)), by_file=dict(groups),
-                   passed=[{"id": r["id"], "line": r["line"], "assertions": r["assertions"]}
-                           for r in results if r["status"] == "native_pass"],
-                   mismatches=[{"id": r["id"], "line": r["line"], "status": r["status"], "reason": r["reason"]}
-                               for r in results if r["status"] in ("behavior_mismatch", "internal_error", "crash", "timeout")],
-                   blocked_imports=dict(Counter(match[1] for r in module_results
-                                      if (match := re.search(r"cannot import '([^']+)'", r["reason"])))),
-                   common_module_blockers=Counter(r["reason"] for r in module_results).most_common(15),
-                   common_probe_blockers=Counter(r.get("reason", "") for r in results
-                                                 if r["status"] == "compile_rejected").most_common(25))
-    write_json(args.summary, summary)
-    print(json.dumps({"modules": summary["module_lowering"], "probes": summary["probes"]}, indent=2))
-    print(f"Summary: {args.summary}\nDetailed records: {ARTIFACTS}")
-    gaps = any(r["status"] != "native_pass" for r in results) or any(r["status"] != "lowering_completed" for r in module_results)
-    return int(args.fail_on_gaps and gaps)
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from tests.cpython_audit.cli import main as audit_cli_main  # noqa: PLC0415
+
+    return audit_cli_main(sys.argv[1:])
 
 
 if __name__ == "__main__":

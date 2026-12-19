@@ -632,6 +632,19 @@ fn build_registry() -> Vec<StdlibModule> {
                 value("__stderr__", TAG_WFILE, emit_sys_stderr_member).posix(),
             ],
         ),
+        // PEP 421 implementation identity: `name == "pyib"` lets upstream
+        // CPython-only guards (`@support.cpython_only`, `check_impl_detail()`)
+        // distinguish pyib from CPython while matching the 3.12 compatibility
+        // baseline metadata.
+        module(
+            "sys.implementation",
+            vec![
+                text("name", "pyib"),
+                value("cache_tag", TAG_NONE, emit_sys_implementation_cache_tag),
+                value("version", TAG_TUPLE, emit_sys_implementation_version).with_lists(),
+                integer("hexversion", 0x030c_03f0),
+            ],
+        ),
         module(
             "time",
             vec![
@@ -1469,6 +1482,63 @@ fn emit_sys_stderr_member<'ctx>(
     emit_sys_output_member(state, 2)
 }
 
+fn emit_sys_implementation_cache_tag<'ctx>(
+    state: &mut CompilerState<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    Ok(none_value(state))
+}
+
+fn emit_sys_implementation_version<'ctx>(
+    state: &mut CompilerState<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let list = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_list_new_reserved"),
+            &[state.i32_type.const_int(5, false).into()],
+            "sys_impl_version",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_list_new_reserved returned void".to_owned())?
+        .into_float_value();
+    let release = state
+        .builder
+        .build_global_string_ptr("final", "sys_impl_release")
+        .map_err(builder_error)?;
+    let release_str = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_str_new"),
+            &[
+                release.as_pointer_value().into(),
+                state.i32_type.const_int(5, false).into(),
+            ],
+            "sys_impl_release_str",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_str_new returned void".to_owned())?
+        .into_float_value();
+    let append = state.rt.get("pyib_list_append");
+    let elements = [
+        (state.f64_type.const_float(3.0), tag_const(state, TAG_INT)),
+        (state.f64_type.const_float(12.0), tag_const(state, TAG_INT)),
+        (state.f64_type.const_float(3.0), tag_const(state, TAG_INT)),
+        (release_str, tag_const(state, TAG_STRING)),
+        (state.f64_type.const_float(0.0), tag_const(state, TAG_INT)),
+    ];
+    for (payload, tag) in elements {
+        state
+            .builder
+            .build_call(append, &[list.into(), payload.into(), tag.into()], "")
+            .map_err(builder_error)?;
+    }
+    Ok(RuntimeValue::new(list, tag_const(state, TAG_TUPLE)))
+}
+
 fn call_time_monotonic<'ctx>(
     state: &mut CompilerState<'ctx>,
     _unit: &mut UnitState<'ctx>,
@@ -1842,6 +1912,7 @@ fn lattice_tag(returns: Option<u64>) -> crate::ir::tags::Tag {
     match returns {
         Some(TAG_STRING) => Tag::Str,
         Some(TAG_BOOL) => Tag::Bool,
+        Some(TAG_NONE) => Tag::None,
         Some(TAG_FLOAT) => Tag::Number,
         Some(TAG_LIST) => Tag::List,
         Some(TAG_TUPLE) => Tag::Tuple,

@@ -117,7 +117,9 @@ and [backend setup](../DESIGN.md#numpy).
   Packages and pure-Python stdlib modules must stay within the supported Python
   subset; see [Rich status](#implemented-prerequisites).
 - **Standard library** ([extension guide](../DESIGN.md#standard-library)): selected `os`/`os.path`/
-  `sys`/`string` members, `os.environ`, `pathlib.Path` (construction, `/`,
+  `sys` (including `sys.platform`, `sys.argv`, standard streams, and
+  `sys.implementation` with `name == "pyib"`, `cache_tag == None`,
+  `version == (3, 12, 3, 'final', 0)`, `hexversion == 0x030c03f0`)/`string` members, `os.environ`, `pathlib.Path` (construction, `/`,
   `.name`, `.parent`, `mkdir`, `exists`, `open`), `readline` behind `input()`,
   `statistics` (exact rational arithmetic, matching CPython to the last
   digit), `re` (a Thompson NFA over code points, with Unicode `\w`/`\d`/`\s`

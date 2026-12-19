@@ -1,4 +1,4 @@
-.PHONY: test-compact-ir test test-tools bench bench-jit bench-numpy compare compare-all compare-mem compare-mem-all bench-runtime cpython-audit python-compat
+.PHONY: test-compact-ir test test-tools bench bench-jit bench-numpy compare compare-all compare-mem compare-mem-all bench-runtime cpython-fetch cpython-gate cpython-audit python-compat
 
 # Override with e.g. make python-compat PYTHON=python3.14.
 PYTHON ?= python3.15
@@ -21,12 +21,20 @@ test:
 test-tools:
 	$(PYTHON) -m unittest discover -s tests -p 'test_*.py'
 
-# Downloads a checksummed CPython 3.12.3 corpus and reports native coverage.
-# Gaps are expected; add --fail-on-gaps to use the audit as a parity gate.
-cpython-audit:
+# Downloads and verifies the checksummed CPython 3.12.3 upstream corpus into the local cache.
+cpython-fetch:
+	python3.12 tests/checks/cpython_compat.py fetch
+
+# Offline ratcheting regression gate against checked-in bytecode and source-only baselines.
+cpython-gate:
 	cargo build --release
-	python3.12 -m unittest discover -s tests/cpython_audit
-	python3.12 tests/checks/cpython_compat.py
+	python3.12 tests/checks/cpython_compat.py gate
+
+# Full 4-configuration compatibility audit (whole-module + probes + framework readiness).
+cpython-audit: cpython-fetch
+	cargo build --release
+	python3.12 -m unittest discover -s tests/cpython_audit -v
+	python3.12 tests/checks/cpython_compat.py audit
 	python3.12 tests/cpython_audit/reproduce.py
 
 bench: test
