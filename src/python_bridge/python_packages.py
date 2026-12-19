@@ -168,6 +168,23 @@ class PackageResolver:
             self.specs[name] = spec
         return self.specs[name]
 
+    def classify(self, name):
+        """Classify a module name as 'native', 'source', 'binary', or 'missing'."""
+        if name in self.native_modules:
+            spec = self._locate_local_spec(name)
+            if spec is None:
+                return "native"
+        else:
+            spec = self._locate_spec(name)
+        if spec is None:
+            return "missing"
+        package = spec.submodule_search_locations is not None
+        if spec.origin is None and package:
+            return "source"
+        if spec.origin and any(spec.origin.endswith(suffix) for suffix in SOURCE_SUFFIXES):
+            return "source"
+        return "binary"
+
     def find(self, name):
         if name in self.native_modules:
             # Local script directory beats native builtins; external packages
@@ -282,5 +299,141 @@ def erase_type_checking(tree, module=None):
                 visited = self.visit(statement)
                 result.extend(visited if isinstance(visited, list) else [visited])
             return result or [replacement]
+
+    return Fold().visit(tree)
+
+
+def _catches_import_error(handler_type, shadowed):
+    if handler_type is None:
+        return False
+    if isinstance(handler_type, ast.Name):
+        return (
+            handler_type.id in ("ImportError", "ModuleNotFoundError")
+            and handler_type.id not in shadowed
+        )
+    if isinstance(handler_type, ast.Tuple):
+        return any(_catches_import_error(elt, shadowed) for elt in handler_type.elts)
+    return False
+
+
+def _uses_name(statements, name):
+    if not name:
+        return False
+    for stmt in statements:
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Name) and node.id == name:
+                return True
+    return False
+
+
+def _import_fails(stmt, module, is_package, resolver):
+    def ancestors_available(fullname):
+        parts = fullname.split(".")
+        for depth in range(1, len(parts) + 1):
+            if resolver.classify(".".join(parts[:depth])) in ("binary", "missing"):
+                return False
+        return True
+
+    if isinstance(stmt, ast.Import):
+        return any(not ancestors_available(alias.name) for alias in stmt.names)
+    if isinstance(stmt, ast.ImportFrom):
+        if stmt.level == 0:
+            base = stmt.module or ""
+            if not base or not ancestors_available(base):
+                return True
+        else:
+            parts = [] if module == "__main__" else module.split(".")
+            if not is_package:
+                parts = parts[:-1]
+            drop = stmt.level - 1
+            if not parts or drop >= len(parts):
+                return True
+            prefix = ".".join(parts[:len(parts) - drop])
+            base = prefix + "." + stmt.module if stmt.module else prefix
+            if not ancestors_available(base):
+                return True
+        for alias in stmt.names:
+            if alias.name == "*":
+                continue
+            if resolver.classify(base + "." + alias.name) == "binary":
+                return True
+        return False
+    return False
+
+
+def fold_import_errors(tree, module, is_package, resolver):
+    """Statically fold `try/except (ImportError, ModuleNotFoundError)` blocks
+    whose direct import resolves to an unavailable module or binary extension.
+
+    Runs after `erase_type_checking` and before import traversal so optional C
+    accelerators (such as `_bisect` or `_heapq`) take their pure-Python branch
+    without aborting module discovery, while unguarded binary-extension imports
+    remain hard compile errors.
+    """
+    shadowed = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            shadowed.add(node.id)
+        elif isinstance(node, ast.arg):
+            shadowed.add(node.arg)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            shadowed.add(node.name)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            shadowed.add(node.name)
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name != "*":
+                    shadowed.add(alias.asname or alias.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                shadowed.add(alias.asname or alias.name.split(".")[0])
+
+    class Fold(ast.NodeTransformer):
+        def visit_Try(self, node):
+            matching = None
+            for handler in node.handlers:
+                if _catches_import_error(handler.type, shadowed):
+                    matching = handler
+                    break
+            if matching is None or _uses_name(matching.body, matching.name):
+                return self.generic_visit(node)
+
+            failing_index = None
+            for index, stmt in enumerate(node.body):
+                if _import_fails(stmt, module, is_package, resolver):
+                    failing_index = index
+                    break
+            if failing_index is None:
+                return self.generic_visit(node)
+
+            prefix = node.body[:failing_index]
+            if prefix and node.handlers[0] is not matching:
+                return self.generic_visit(node)
+
+            replacement = ast.copy_location(ast.Pass(), node)
+            folded_prefix = []
+            for stmt in prefix:
+                visited = self.visit(stmt)
+                folded_prefix.extend(visited if isinstance(visited, list) else [visited])
+            folded_handler = []
+            for stmt in matching.body:
+                visited = self.visit(stmt)
+                folded_handler.extend(visited if isinstance(visited, list) else [visited])
+            combined = folded_prefix + folded_handler
+            if node.finalbody:
+                folded_finally = []
+                for stmt in node.finalbody:
+                    visited = self.visit(stmt)
+                    folded_finally.extend(visited if isinstance(visited, list) else [visited])
+                return ast.copy_location(
+                    ast.Try(
+                        body=combined or [replacement],
+                        handlers=[],
+                        orelse=[],
+                        finalbody=folded_finally or [replacement],
+                    ),
+                    node,
+                )
+            return combined or [replacement]
 
     return Fold().visit(tree)

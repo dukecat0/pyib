@@ -235,6 +235,117 @@ class TypingGuards(unittest.TestCase):
         self.assertIn("if __name__", ast.unparse(packages.erase_type_checking(tree, "library")))
 
 
+class ImportErrorFolding(unittest.TestCase):
+    def setUp(self):
+        self.tmp = temporary_directory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.local = self.root / "local"
+        self.external = self.root / "external"
+        self.local.mkdir()
+        self.external.mkdir()
+        self.environment = patch.dict(os.environ, {
+            "PYIB_PACKAGE_PATH": str(self.external),
+            "PYIB_STDLIB_PATH": str(self.root / "stdlib"),
+        })
+        self.environment.start()
+        self.addCleanup(self.environment.stop)
+
+    def write(self, path, source):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source, encoding="utf-8")
+
+    def fold(self, source, module="__main__", is_package=False, native=()):
+        resolver = packages.PackageResolver(str(self.local), native)
+        tree = packages.fold_import_errors(ast.parse(source), module, is_package, resolver)
+        return ast.unparse(ast.fix_missing_locations(tree))
+
+    def test_optional_c_accelerator_missing_folds_to_except(self):
+        source = "def f():\n    return 1\ntry:\n    from _bisect import *\nexcept ImportError:\n    pass\n"
+        result = self.fold(source)
+        self.assertNotIn("_bisect", result)
+        self.assertIn("def f():", result)
+
+    def test_binary_extension_inside_try_folds_while_unguarded_still_raises(self):
+        from importlib.machinery import EXTENSION_SUFFIXES
+        ext = self.external / ("_accel" + EXTENSION_SUFFIXES[0])
+        ext.write_bytes(b"")
+        source = (
+            "try:\n"
+            "    import _accel\n"
+            "    mode = 'c'\n"
+            "except ModuleNotFoundError:\n"
+            "    mode = 'py'\n"
+        )
+        result = self.fold(source)
+        self.assertNotIn("_accel", result)
+        self.assertIn("mode = 'py'", result)
+        resolver = packages.PackageResolver(str(self.local), [])
+        with self.assertRaisesRegex(ValueError, "binary extension"):
+            resolver.find("_accel")
+
+    def test_nested_try_tuple_handler_else_and_finally(self):
+        source = (
+            "x = 0\n"
+            "try:\n"
+            "    x = 1\n"
+            "    import _missing_a\n"
+            "except (ValueError, ImportError):\n"
+            "    try:\n"
+            "        import _missing_b\n"
+            "    except ModuleNotFoundError:\n"
+            "        y = 2\n"
+            "else:\n"
+            "    y = 99\n"
+            "finally:\n"
+            "    z = 3\n"
+        )
+        result = self.fold(source)
+        self.assertNotIn("_missing_a", result)
+        self.assertNotIn("_missing_b", result)
+        self.assertNotIn("y = 99", result)
+        self.assertIn("x = 1", result)
+        self.assertIn("y = 2", result)
+        self.assertIn("finally:", result)
+        self.assertIn("z = 3", result)
+
+    def test_available_native_or_source_import_is_not_folded(self):
+        self.write(self.external / "pure.py", "helper = 1\n")
+        source = (
+            "try:\n"
+            "    from collections import deque\n"
+            "    from pure import helper\n"
+            "except ImportError:\n"
+            "    fallback = True\n"
+        )
+        result = self.fold(source, native=("collections",))
+        self.assertIn("from collections import deque", result)
+        self.assertIn("from pure import helper", result)
+        self.assertIn("except ImportError:", result)
+
+    def test_from_package_binary_submodule_folds_but_attribute_does_not(self):
+        from importlib.machinery import EXTENSION_SUFFIXES
+        self.write(self.external / "pkg/__init__.py", "attr = 1\n")
+        (self.external / ("pkg/_fast" + EXTENSION_SUFFIXES[0])).write_bytes(b"")
+        folded = self.fold(
+            "try:\n    from pkg import _fast\nexcept ImportError:\n    mode = 'pure'\n"
+        )
+        self.assertNotIn("_fast", folded)
+        self.assertIn("mode = 'pure'", folded)
+        kept = self.fold(
+            "try:\n    from pkg import attr\nexcept ImportError:\n    mode = 'pure'\n"
+        )
+        self.assertIn("from pkg import attr", kept)
+
+    def test_shadowed_import_error_or_used_binding_is_not_folded(self):
+        shadowed = "class ImportError(Exception):\n    pass\ntry:\n    import _missing\nexcept ImportError:\n    pass\n"
+        self.assertIn("import _missing", self.fold(shadowed))
+        used_exc = "try:\n    import _missing\nexcept ImportError as exc:\n    msg = str(exc)\n"
+        self.assertIn("import _missing", self.fold(used_exc))
+        unused_exc = "try:\n    import _missing\nexcept ImportError as exc:\n    fallback = 1\n"
+        self.assertNotIn("import _missing", self.fold(unused_exc))
+
+
 @unittest.skipUnless(PYIB.exists() and sys.platform != "win32", "requires a Linux/macOS pyib build")
 class NativePackages(unittest.TestCase):
     def test_source_only_package_reexport_aliases(self):
@@ -366,6 +477,142 @@ class NativePackages(unittest.TestCase):
                     finally:
                         hidden.rename(libraries)
                         (root / "hidden-main.py").rename(script)
+
+    def test_stdlib_bisect_and_optional_binary_accelerator(self):
+        from importlib.machinery import EXTENSION_SUFFIXES
+        with temporary_directory() as directory:
+            root = Path(directory)
+            libraries = root / "libraries"
+            libraries.mkdir()
+            (libraries / ("_fake_ext" + EXTENSION_SUFFIXES[0])).write_bytes(b"")
+            (libraries / "accel_pkg.py").write_text(
+                "try:\n"
+                "    import _fake_ext\n"
+                "    MODE = 'c'\n"
+                "except ImportError:\n"
+                "    MODE = 'py'\n",
+                encoding="utf-8",
+            )
+            script = root / "main.py"
+            script.write_text(
+                "import bisect\n"
+                "import colorsys\n"
+                "import accel_pkg\n"
+                "xs = [1, 3, 5, 7]\n"
+                "bisect.insort_right(xs, 4)\n"
+                "h, s, v = colorsys.rgb_to_hsv(0.2, 0.4, 0.6)\n"
+                "print(xs, bisect.bisect_left(xs, 4), bisect.bisect_right(xs, 4), round(h, 4), accel_pkg.MODE)\n",
+                encoding="utf-8",
+            )
+            base_env = dict(os.environ, PYIB_PACKAGE_PATH=str(libraries), PYIB_PYTHON=sys.executable,
+                            PYIB_STRICT="1")
+            base_env.pop("PYIB_STDLIB_PATH", None)
+            reference = subprocess.run([sys.executable, str(script)], env=dict(base_env, PYTHONPATH=str(libraries)),
+                                       capture_output=True, text=True, timeout=30)
+            self.assertEqual(reference.returncode, 0, reference.stderr)
+            for frontend in ("bytecode", "source-only"):
+                with self.subTest(frontend=frontend):
+                    env = dict(base_env, PYIB_FRONTEND=frontend)
+                    binary = root / f"stdlib_fallback_{frontend}"
+                    built = subprocess.run([str(PYIB), str(script), str(binary)], env=env,
+                                           capture_output=True, text=True, timeout=60)
+                    self.assertEqual(built.returncode, 0, built.stderr)
+                    actual = subprocess.run([str(binary)], capture_output=True, text=True, timeout=15)
+                    self.assertEqual((actual.returncode, actual.stdout, actual.stderr),
+                                     (0, reference.stdout, ""))
+                    jit = run_jit(script, env, timeout=60, text=True)
+                    self.assertEqual((jit.returncode, jit.stdout, jit.stderr),
+                                     (0, reference.stdout, ""))
+
+                    unguarded = root / "unguarded.py"
+                    unguarded.write_text("import _fake_ext\n", encoding="utf-8")
+                    failed = subprocess.run([str(PYIB), str(unguarded), str(root / f"unguarded_{frontend}")],
+                                            env=env, capture_output=True, text=True, timeout=60)
+                    self.assertNotEqual(failed.returncode, 0)
+                    self.assertIn("binary extension", failed.stderr)
+
+    def test_source_only_stdlib_path_offline_and_version_fence(self):
+        import stat
+        import sysconfig
+        with temporary_directory() as directory:
+            root = Path(directory)
+            stdlib = root / "custom_stdlib"
+            overrides = root / "overrides"
+            (stdlib / "collections").mkdir(parents=True)
+            (stdlib / "collections/__init__.py").write_text('raise RuntimeError("native parent")\n', encoding="utf-8")
+            (stdlib / "collections/pyib_sub.py").write_text("TAG = 'stdlib-sub'\n", encoding="utf-8")
+            (stdlib / "demo_std.py").write_text("ORIGIN = 'stdlib'\n", encoding="utf-8")
+            overrides.mkdir()
+            (overrides / "demo_std.py").write_text("ORIGIN = 'override'\n", encoding="utf-8")
+
+            script = root / "main.py"
+            script.write_text(
+                "import collections\n"
+                "import collections.pyib_sub\n"
+                "import demo_std\n"
+                "d = collections.deque([1, 2])\n"
+                "print(len(d), collections.pyib_sub.TAG, demo_std.ORIGIN)\n",
+                encoding="utf-8",
+            )
+            # Offline source-only with explicit PYIB_STDLIB_PATH needs no host Python.
+            offline_env = dict(
+                os.environ,
+                PYIB_FRONTEND="source-only",
+                PYIB_STRICT="1",
+                PYIB_PACKAGE_PATH=str(overrides),
+                PYIB_STDLIB_PATH=str(stdlib),
+                PYIB_PYTHON="/nonexistent/must-not-run-python",
+            )
+            for label, expected_out in (("override", "2 stdlib-sub override\n"), ("fallback", "2 stdlib-sub stdlib\n")):
+                if label == "fallback":
+                    (overrides / "demo_std.py").unlink()
+                with self.subTest(phase=label):
+                    jit = run_jit(script, offline_env, timeout=60, text=True)
+                    self.assertEqual((jit.returncode, jit.stdout, jit.stderr), (0, expected_out, ""))
+
+            # Also verify real host Lib/ works offline via PYIB_STDLIB_PATH.
+            host_stdlib = sysconfig.get_paths().get("stdlib")
+            if host_stdlib:
+                bisect_script = root / "use_bisect.py"
+                bisect_script.write_text(
+                    "import bisect\nprint(bisect.bisect_left([10, 20, 30], 20))\n",
+                    encoding="utf-8",
+                )
+                bisect_env = dict(
+                    os.environ,
+                    PYIB_FRONTEND="source-only",
+                    PYIB_STRICT="1",
+                    PYIB_STDLIB_PATH=host_stdlib,
+                    PYIB_PYTHON="/nonexistent/must-not-run-python",
+                )
+                bisect_env.pop("PYIB_PACKAGE_PATH", None)
+                jit = run_jit(bisect_script, bisect_env, timeout=60, text=True)
+                self.assertEqual((jit.returncode, jit.stdout, jit.stderr), (0, "1\n", ""))
+
+            # Unsupported PYIB_PYTHON outside 3.12-3.15 must be rejected by the version fence.
+            fake_py = root / "fake_py311.sh"
+            fake_py.write_text("#!/bin/sh\necho 'PYIB_VERSION_MISMATCH 3.11.9' >&2\nexit 1\n", encoding="utf-8")
+            fake_py.chmod(fake_py.stat().st_mode | stat.S_IXUSR)
+            fence_script = root / "fence.py"
+            fence_script.write_text("import bisect\nprint(bisect.bisect_left([1, 2], 2))\n", encoding="utf-8")
+            fence_env = dict(
+                os.environ,
+                PYIB_FRONTEND="source-only",
+                PYIB_STRICT="1",
+                PYIB_PYTHON=str(fake_py),
+            )
+            fence_env.pop("PYIB_STDLIB_PATH", None)
+            fence_env.pop("PYIB_PACKAGE_PATH", None)
+            rejected = subprocess.run(
+                [str(PYIB), str(fence_script), str(root / "fence_bin")],
+                env=fence_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("3.12", rejected.stderr)
+            self.assertIn("3.11.9", rejected.stderr)
 
 
 if __name__ == "__main__":

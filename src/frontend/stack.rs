@@ -31,7 +31,8 @@ pub fn load(path: &Path) -> Result<Loaded> {
     let mut units = Vec::new();
     let mut visited = HashSet::new();
     let root = path.parent().unwrap_or(Path::new("."));
-    visit(path, "__main__", false, root, &mut visited, &mut units)?;
+    let mut resolver = super::modules::ModuleResolver::new(root);
+    visit(Some(path), "__main__", false, &mut resolver, &mut visited, &mut units)?;
     // CPython's LOAD_FAST_CHECK, which the bytecode frontend gets for free.
     for unit in &mut units {
         crate::ir::lower::mark_unbound_checks(unit);
@@ -44,41 +45,82 @@ pub fn load(path: &Path) -> Result<Loaded> {
 }
 
 fn visit(
-    path: &Path,
+    path: Option<&Path>,
     module: &str,
     package: bool,
-    root: &Path,
+    resolver: &mut super::modules::ModuleResolver,
     visited: &mut HashSet<String>,
     units: &mut Vec<CodeUnit>,
 ) -> Result<()> {
     if !visited.insert(module.to_owned()) {
         return Ok(());
     }
-    let source = Source::read(path).map_err(|e| Diagnostic {
-        path: path.to_owned(),
+    let Some(file_path) = path else {
+        // PEP 420 namespace package: emit an empty module initializer.
+        let virtual_path = std::path::PathBuf::from(format!("<namespace {module}>"));
+        let source = Source::new(virtual_path, String::new());
+        let mut emitter = Emitter::new(&source, module, "<module>", true, false, Vec::new());
+        emitter.emit("RETURN_CONST", None, Value::Null, "");
+        units.push(emitter.unit);
+        return Ok(());
+    };
+    let source = Source::read(file_path).map_err(|e| Diagnostic {
+        path: file_path.to_owned(),
         line: 1,
         column: 1,
         message: e.to_string(),
     })?;
-    let tree = super::parse::parse(&source)?;
+    let mut tree = super::parse::parse(&source)?;
+    super::modules::erase_type_checking(&mut tree.body, module);
+    super::modules::fold_import_errors(&mut tree.body, module, package, resolver).map_err(
+        |message| Diagnostic {
+            path: file_path.to_owned(),
+            line: 1,
+            column: 1,
+            message,
+        },
+    )?;
     let mut imports = Vec::new();
     collect_imports(&tree.body, module, package, &mut imports);
     let mut emitter = Emitter::new(&source, module, "<module>", package, false, Vec::new());
     emitter.body(&tree.body)?;
     emitter.emit("RETURN_CONST", None, Value::Null, "");
     let children = std::mem::take(&mut emitter.children);
-    for name in imports {
+    for target in imports {
+        if target.name.is_empty() {
+            continue;
+        }
+        if target.speculative
+            && (resolver.is_known_builtin_member(&target.name)
+                || target.name.starts_with("__future__."))
+        {
+            continue;
+        }
         // Parent packages initialize before their imported submodules.
-        let components: Vec<_> = name.split('.').collect();
+        let components: Vec<_> = target.name.split('.').collect();
         for count in 1..=components.len() {
             let name = components[..count].join(".");
-            let relative = name.replace('.', "/");
-            let file = module_file(root, Path::new(&format!("{relative}.py")));
-            let init = module_file(root, &Path::new(&relative).join("__init__.py"));
-            if let Some(init) = init {
-                visit(&init, &name, true, root, visited, units)?;
-            } else if let Some(file) = file {
-                visit(&file, &name, false, root, visited, units)?;
+            if count == components.len()
+                && target.speculative
+                && resolver.is_known_builtin_member(&name)
+            {
+                continue;
+            }
+            let found = resolver.find(&name).map_err(|message| Diagnostic {
+                path: file_path.to_owned(),
+                line: 1,
+                column: 1,
+                message,
+            })?;
+            if let Some(found) = found {
+                visit(
+                    found.path.as_deref(),
+                    &name,
+                    found.is_package,
+                    resolver,
+                    visited,
+                    units,
+                )?;
             }
             // Otherwise this is a builtin (or unavailable) module, resolved by
             // the same registry the bytecode frontend uses. Never import it here.
@@ -91,27 +133,9 @@ fn visit(
     Ok(())
 }
 
-// Python module names are case-sensitive even on a case-insensitive filesystem.
-// In particular, probing `from pkg import Counter` must not load `counter.py`
-// again as `pkg.Counter`, hiding a class the package re-exports. Check directory
-// components too: a differently cased package must not alias its __init__.py.
-fn module_file(root: &Path, relative: &Path) -> Option<std::path::PathBuf> {
-    let mut path = root.to_path_buf();
-    // Path::parent("main.py") is empty, which joins like cwd but cannot be
-    // enumerated directly with read_dir. Preserve bare-script local imports.
-    if path.as_os_str().is_empty() {
-        path.push(".");
-    }
-    for component in relative.components() {
-        let exact = std::fs::read_dir(&path)
-            .ok()?
-            .any(|entry| entry.is_ok_and(|entry| entry.file_name() == component.as_os_str()));
-        if !exact {
-            return None;
-        }
-        path.push(component);
-    }
-    path.is_file().then_some(path)
+pub(super) struct ImportTarget {
+    pub(super) name: String,
+    pub(super) speculative: bool,
 }
 
 fn import_name(module: &str, package: bool, level: u32, name: &str) -> String {
@@ -131,12 +155,20 @@ fn import_name(module: &str, package: bool, level: u32, name: &str) -> String {
     parts.join(".")
 }
 
-fn collect_imports(body: &[ast::Stmt], module: &str, package: bool, out: &mut Vec<String>) {
+pub(super) fn collect_imports(
+    body: &[ast::Stmt],
+    module: &str,
+    package: bool,
+    out: &mut Vec<ImportTarget>,
+) {
     for stmt in body {
         match stmt {
             ast::Stmt::Import(s) => {
                 for alias in &s.names {
-                    out.push(alias.name.to_string());
+                    out.push(ImportTarget {
+                        name: alias.name.to_string(),
+                        speculative: false,
+                    });
                 }
             }
             ast::Stmt::ImportFrom(s) => {
@@ -146,9 +178,19 @@ fn collect_imports(body: &[ast::Stmt], module: &str, package: bool, out: &mut Ve
                     s.level,
                     s.module.as_ref().map(|s| s.as_str()).unwrap_or(""),
                 );
-                out.push(name.clone());
-                for alias in &s.names {
-                    out.push(format!("{name}.{}", alias.name));
+                if !name.is_empty() {
+                    out.push(ImportTarget {
+                        name: name.clone(),
+                        speculative: false,
+                    });
+                    for alias in &s.names {
+                        if alias.name.as_str() != "*" {
+                            out.push(ImportTarget {
+                                name: format!("{name}.{}", alias.name),
+                                speculative: true,
+                            });
+                        }
+                    }
                 }
             }
             ast::Stmt::FunctionDef(s) => collect_imports(&s.body, module, package, out),

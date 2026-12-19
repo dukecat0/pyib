@@ -26,6 +26,7 @@
 
 pub mod hir;
 pub mod lower;
+mod modules;
 pub mod parse;
 pub mod resolve;
 mod stack;
