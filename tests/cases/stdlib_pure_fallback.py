@@ -21,8 +21,11 @@ print(bisect.bisect_left(pairs, 3, key=lambda item: item[0]))
 
 try:
     bisect.bisect_left(xs, 1, -1)
-except ValueError as err:
-    print(str(err))
+except ValueError:
+    # CPython 3.15's C `_bisect` ("lo cannot be negative") and pure-Python
+    # `Lib/bisect.py` ("lo must be non-negative") differ in wording; assert the
+    # exception type rather than C-accelerator wording.
+    print("negative_lo_value_error")
 
 # Native builtin modules remain authoritative alongside pure-Python stdlib fallback.
 counts = collections.Counter(xs)
