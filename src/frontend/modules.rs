@@ -705,7 +705,10 @@ impl<'a> Visitor<'a> for BindingCollector {
 
 /// Fold `if TYPE_CHECKING:` and `if __name__ == "...":` branches before import
 /// discovery, mirroring `python_packages.py::erase_type_checking`.
-pub(super) fn erase_type_checking(body: &mut Vec<ast::Stmt>, module: &str) {
+pub(super) fn erase_type_checking<S>(body: &mut S, module: &str)
+where
+    S: Default + IntoIterator<Item = ast::Stmt> + From<Vec<ast::Stmt>> + std::ops::Deref<Target = [ast::Stmt]>,
+{
     let mut flags: HashMap<String, u32> = HashMap::new();
     let mut modules: HashMap<String, u32> = HashMap::new();
     for stmt in body.iter() {
@@ -754,7 +757,7 @@ pub(super) fn erase_type_checking(body: &mut Vec<ast::Stmt>, module: &str) {
         modules,
         invalid,
     };
-    *body = ctx.fold_stmts(std::mem::take(body));
+    *body = S::from(ctx.fold_stmts(std::mem::take(body)));
 }
 
 struct TypeCheckFold<'a> {
@@ -811,8 +814,8 @@ impl TypeCheckFold<'_> {
         }
     }
 
-    fn fold_stmts(&self, stmts: Vec<ast::Stmt>) -> Vec<ast::Stmt> {
-        let mut out = Vec::with_capacity(stmts.len());
+    fn fold_stmts(&self, stmts: impl IntoIterator<Item = ast::Stmt>) -> Vec<ast::Stmt> {
+        let mut out = Vec::new();
         for stmt in stmts {
             match stmt {
                 ast::Stmt::If(mut s) => {
@@ -832,43 +835,43 @@ impl TypeCheckFold<'_> {
                             }
                         }
                     } else {
-                        s.body = self.fold_stmts(s.body);
+                        s.body = self.fold_stmts(s.body).into();
                         for clause in &mut s.elif_else_clauses {
-                            clause.body = self.fold_stmts(std::mem::take(&mut clause.body));
+                            clause.body = self.fold_stmts(std::mem::take(&mut clause.body)).into();
                         }
                         out.push(ast::Stmt::If(s));
                     }
                 }
                 ast::Stmt::FunctionDef(mut s) => {
-                    s.body = self.fold_stmts(s.body);
+                    s.body = self.fold_stmts(s.body).into();
                     out.push(ast::Stmt::FunctionDef(s));
                 }
                 ast::Stmt::ClassDef(mut s) => {
-                    s.body = self.fold_stmts(s.body);
+                    s.body = self.fold_stmts(s.body).into();
                     out.push(ast::Stmt::ClassDef(s));
                 }
                 ast::Stmt::For(mut s) => {
-                    s.body = self.fold_stmts(s.body);
-                    s.orelse = self.fold_stmts(s.orelse);
+                    s.body = self.fold_stmts(s.body).into();
+                    s.orelse = self.fold_stmts(s.orelse).into();
                     out.push(ast::Stmt::For(s));
                 }
                 ast::Stmt::While(mut s) => {
-                    s.body = self.fold_stmts(s.body);
-                    s.orelse = self.fold_stmts(s.orelse);
+                    s.body = self.fold_stmts(s.body).into();
+                    s.orelse = self.fold_stmts(s.orelse).into();
                     out.push(ast::Stmt::While(s));
                 }
                 ast::Stmt::With(mut s) => {
-                    s.body = self.fold_stmts(s.body);
+                    s.body = self.fold_stmts(s.body).into();
                     out.push(ast::Stmt::With(s));
                 }
                 ast::Stmt::Try(mut s) => {
-                    s.body = self.fold_stmts(s.body);
+                    s.body = self.fold_stmts(s.body).into();
                     for handler in &mut s.handlers {
                         let ast::ExceptHandler::ExceptHandler(h) = handler;
-                        h.body = self.fold_stmts(std::mem::take(&mut h.body));
+                        h.body = self.fold_stmts(std::mem::take(&mut h.body)).into();
                     }
-                    s.orelse = self.fold_stmts(s.orelse);
-                    s.finalbody = self.fold_stmts(s.finalbody);
+                    s.orelse = self.fold_stmts(s.orelse).into();
+                    s.finalbody = self.fold_stmts(s.finalbody).into();
                     out.push(ast::Stmt::Try(s));
                 }
                 other => out.push(other),
@@ -1002,12 +1005,15 @@ fn import_fails(
 
 /// Statically fold `try/except (ImportError, ModuleNotFoundError)` blocks whose
 /// direct import resolves to an unavailable module or binary extension.
-pub(super) fn fold_import_errors(
-    body: &mut Vec<ast::Stmt>,
+pub(super) fn fold_import_errors<S>(
+    body: &mut S,
     module: &str,
     is_package: bool,
     resolver: &mut ModuleResolver,
-) -> Result<(), String> {
+) -> Result<(), String>
+where
+    S: Default + IntoIterator<Item = ast::Stmt> + From<Vec<ast::Stmt>> + std::ops::Deref<Target = [ast::Stmt]>,
+{
     let shadowed = BindingCollector::collect(body).bound;
     let folded = fold_try_stmts(
         std::mem::take(body),
@@ -1016,18 +1022,18 @@ pub(super) fn fold_import_errors(
         &shadowed,
         resolver,
     )?;
-    *body = folded;
+    *body = S::from(folded);
     Ok(())
 }
 
 fn fold_try_stmts(
-    stmts: Vec<ast::Stmt>,
+    stmts: impl IntoIterator<Item = ast::Stmt>,
     module: &str,
     is_package: bool,
     shadowed: &HashSet<String>,
     resolver: &mut ModuleResolver,
 ) -> Result<Vec<ast::Stmt>, String> {
-    let mut out = Vec::with_capacity(stmts.len());
+    let mut out = Vec::new();
     for stmt in stmts {
         match stmt {
             ast::Stmt::Try(mut s) => {
@@ -1061,7 +1067,8 @@ fn fold_try_stmts(
 
                 if let (Some(handler_idx), Some(fail_idx)) = (can_fold_handler, failing_index) {
                     if fail_idx == 0 || handler_idx == 0 {
-                        let prefix: Vec<ast::Stmt> = s.body.drain(..fail_idx).collect();
+                        let prefix: Vec<ast::Stmt> =
+                            std::mem::take(&mut s.body).into_iter().take(fail_idx).collect();
                         let ast::ExceptHandler::ExceptHandler(matched) =
                             s.handlers.swap_remove(handler_idx);
                         let mut combined =
@@ -1074,7 +1081,7 @@ fn fold_try_stmts(
                             resolver,
                         )?);
                         if !s.finalbody.is_empty() {
-                            s.body = combined;
+                            s.body = combined.into();
                             s.handlers.clear();
                             s.orelse.clear();
                             s.finalbody = fold_try_stmts(
@@ -1083,7 +1090,8 @@ fn fold_try_stmts(
                                 is_package,
                                 shadowed,
                                 resolver,
-                            )?;
+                            )?
+                            .into();
                             out.push(ast::Stmt::Try(s));
                         } else {
                             out.extend(combined);
@@ -1092,7 +1100,7 @@ fn fold_try_stmts(
                     }
                 }
 
-                s.body = fold_try_stmts(s.body, module, is_package, shadowed, resolver)?;
+                s.body = fold_try_stmts(s.body, module, is_package, shadowed, resolver)?.into();
                 for handler in &mut s.handlers {
                     let ast::ExceptHandler::ExceptHandler(h) = handler;
                     h.body = fold_try_stmts(
@@ -1101,22 +1109,25 @@ fn fold_try_stmts(
                         is_package,
                         shadowed,
                         resolver,
-                    )?;
+                    )?
+                    .into();
                 }
-                s.orelse = fold_try_stmts(s.orelse, module, is_package, shadowed, resolver)?;
-                s.finalbody = fold_try_stmts(s.finalbody, module, is_package, shadowed, resolver)?;
+                s.orelse =
+                    fold_try_stmts(s.orelse, module, is_package, shadowed, resolver)?.into();
+                s.finalbody =
+                    fold_try_stmts(s.finalbody, module, is_package, shadowed, resolver)?.into();
                 out.push(ast::Stmt::Try(s));
             }
             ast::Stmt::FunctionDef(mut s) => {
-                s.body = fold_try_stmts(s.body, module, is_package, shadowed, resolver)?;
+                s.body = fold_try_stmts(s.body, module, is_package, shadowed, resolver)?.into();
                 out.push(ast::Stmt::FunctionDef(s));
             }
             ast::Stmt::ClassDef(mut s) => {
-                s.body = fold_try_stmts(s.body, module, is_package, shadowed, resolver)?;
+                s.body = fold_try_stmts(s.body, module, is_package, shadowed, resolver)?.into();
                 out.push(ast::Stmt::ClassDef(s));
             }
             ast::Stmt::If(mut s) => {
-                s.body = fold_try_stmts(s.body, module, is_package, shadowed, resolver)?;
+                s.body = fold_try_stmts(s.body, module, is_package, shadowed, resolver)?.into();
                 for clause in &mut s.elif_else_clauses {
                     clause.body = fold_try_stmts(
                         std::mem::take(&mut clause.body),
@@ -1124,22 +1135,25 @@ fn fold_try_stmts(
                         is_package,
                         shadowed,
                         resolver,
-                    )?;
+                    )?
+                    .into();
                 }
                 out.push(ast::Stmt::If(s));
             }
             ast::Stmt::For(mut s) => {
-                s.body = fold_try_stmts(s.body, module, is_package, shadowed, resolver)?;
-                s.orelse = fold_try_stmts(s.orelse, module, is_package, shadowed, resolver)?;
+                s.body = fold_try_stmts(s.body, module, is_package, shadowed, resolver)?.into();
+                s.orelse =
+                    fold_try_stmts(s.orelse, module, is_package, shadowed, resolver)?.into();
                 out.push(ast::Stmt::For(s));
             }
             ast::Stmt::While(mut s) => {
-                s.body = fold_try_stmts(s.body, module, is_package, shadowed, resolver)?;
-                s.orelse = fold_try_stmts(s.orelse, module, is_package, shadowed, resolver)?;
+                s.body = fold_try_stmts(s.body, module, is_package, shadowed, resolver)?.into();
+                s.orelse =
+                    fold_try_stmts(s.orelse, module, is_package, shadowed, resolver)?.into();
                 out.push(ast::Stmt::While(s));
             }
             ast::Stmt::With(mut s) => {
-                s.body = fold_try_stmts(s.body, module, is_package, shadowed, resolver)?;
+                s.body = fold_try_stmts(s.body, module, is_package, shadowed, resolver)?.into();
                 out.push(ast::Stmt::With(s));
             }
             other => out.push(other),
@@ -1298,8 +1312,8 @@ except ImportError:
             .to_owned(),
         );
         let mut tree = super::super::parse::parse(&src).unwrap();
-        erase_type_checking(&mut tree.body, "bisect");
         fold_import_errors(&mut tree.body, "bisect", false, &mut resolver).unwrap();
+        erase_type_checking(&mut tree.body, "bisect");
 
         // Only the available `collections` try remains; `_bisect`, `_ext`, and
         // dead `TYPE_CHECKING` / `__main__` imports are all gone.

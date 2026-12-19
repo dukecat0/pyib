@@ -889,8 +889,8 @@ def load(module, file_path, is_package):
     tree = ast.parse(source, str(file_path))
     functools_lite = FunctoolsLite(tree)
     tree = ast.fix_missing_locations(functools_lite.finish(functools_lite.visit(tree)))
-    tree = erase_type_checking(tree, module)
     tree = fold_import_errors(tree, module, is_package, resolver)
+    tree = erase_type_checking(tree, module)
     try:
         tree, has_overloads = lower_overloads(tree, find_module)
         tree = lower_namedtuples(tree, find_module)

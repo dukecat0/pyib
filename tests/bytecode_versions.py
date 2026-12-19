@@ -158,6 +158,7 @@ CASES['numeric_edges'] = (ROOT / 'tests/cases/numeric_edges.py').read_text(encod
 CASES['dict_iteration_edges'] = (ROOT / 'tests/cases/dict_iteration_edges.py').read_text(encoding='utf-8')
 CASES['function_target_dispatch'] = (ROOT / 'tests/cases/function_target_dispatch.py').read_text(encoding='utf-8')
 CASES['kwargs_unpacking'] = (ROOT / 'tests/cases/kwargs_unpacking.py').read_text(encoding='utf-8')
+CASES['stdlib_pure_fallback'] = (ROOT / 'tests/cases/stdlib_pure_fallback.py').read_text(encoding='utf-8')
 CASES['del_globals'] = (ROOT / 'tests/cases/del_globals.py').read_text(encoding='utf-8')
 CASES['base_exception'] = (ROOT / 'tests/cases/base_exception.py').read_text(encoding='utf-8')
 

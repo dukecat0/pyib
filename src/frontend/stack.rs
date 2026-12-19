@@ -71,7 +71,6 @@ fn visit(
         message: e.to_string(),
     })?;
     let mut tree = super::parse::parse(&source)?;
-    super::modules::erase_type_checking(&mut tree.body, module);
     super::modules::fold_import_errors(&mut tree.body, module, package, resolver).map_err(
         |message| Diagnostic {
             path: file_path.to_owned(),
@@ -80,6 +79,7 @@ fn visit(
             message,
         },
     )?;
+    super::modules::erase_type_checking(&mut tree.body, module);
     let mut imports = Vec::new();
     collect_imports(&tree.body, module, package, &mut imports);
     let mut emitter = Emitter::new(&source, module, "<module>", package, false, Vec::new());

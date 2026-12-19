@@ -98,6 +98,64 @@ self.assertEqual(values, [1, 2])"""
         source = adapt(tree.body[2].body[0], tree.body[2], tree)
         self.assertIn("import collections.abc", source)
 
+    def test_scaffold_overrides_stdlib_and_falls_back_when_removed(self):
+        import importlib.util
+        import os
+        import tempfile
+        from unittest.mock import patch
+
+        root = Path(__file__).resolve().parents[2]
+        spec = importlib.util.spec_from_file_location(
+            "python_packages", root / "src/python_bridge/python_packages.py"
+        )
+        packages = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(packages)
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            local = base / "local"
+            scaffold = base / "scaffold"
+            stdlib = base / "stdlib"
+            local.mkdir()
+            for rel, text in (
+                ("unittest/__init__.py", "SOURCE = 'scaffold'\n"),
+                ("test/__init__.py", ""),
+                ("test/support/__init__.py", "SOURCE = 'scaffold'\n"),
+            ):
+                p = scaffold / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(text, encoding="utf-8")
+            for rel, text in (
+                ("unittest/__init__.py", "SOURCE = 'stdlib'\n"),
+                ("test/__init__.py", ""),
+                ("test/support/__init__.py", "SOURCE = 'stdlib'\n"),
+            ):
+                p = stdlib / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(text, encoding="utf-8")
+
+            env = {"PYIB_PACKAGE_PATH": str(scaffold), "PYIB_STDLIB_PATH": str(stdlib)}
+            with patch.dict(os.environ, env):
+                resolver = packages.PackageResolver(str(local), [])
+                self.assertEqual(resolver.find("unittest"), (str(scaffold / "unittest/__init__.py"), True))
+                self.assertEqual(
+                    resolver.find("test.support"),
+                    (str(scaffold / "test/support/__init__.py"), True),
+                )
+                # Removing the scaffold files falls back directly to upstream stdlib.
+                (scaffold / "unittest/__init__.py").unlink()
+                (scaffold / "unittest").rmdir()
+                (scaffold / "test/support/__init__.py").unlink()
+                (scaffold / "test/support").rmdir()
+                (scaffold / "test/__init__.py").unlink()
+                (scaffold / "test").rmdir()
+                fallback = packages.PackageResolver(str(local), [])
+                self.assertEqual(fallback.find("unittest"), (str(stdlib / "unittest/__init__.py"), True))
+                self.assertEqual(
+                    fallback.find("test.support"),
+                    (str(stdlib / "test/support/__init__.py"), True),
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

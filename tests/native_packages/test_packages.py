@@ -496,12 +496,10 @@ class NativePackages(unittest.TestCase):
             script = root / "main.py"
             script.write_text(
                 "import bisect\n"
-                "import colorsys\n"
                 "import accel_pkg\n"
                 "xs = [1, 3, 5, 7]\n"
                 "bisect.insort_right(xs, 4)\n"
-                "h, s, v = colorsys.rgb_to_hsv(0.2, 0.4, 0.6)\n"
-                "print(xs, bisect.bisect_left(xs, 4), bisect.bisect_right(xs, 4), round(h, 4), accel_pkg.MODE)\n",
+                "print(xs, bisect.bisect_left(xs, 4), bisect.bisect_right(xs, 4), accel_pkg.MODE)\n",
                 encoding="utf-8",
             )
             base_env = dict(os.environ, PYIB_PACKAGE_PATH=str(libraries), PYIB_PYTHON=sys.executable,
@@ -550,8 +548,8 @@ class NativePackages(unittest.TestCase):
                 "import collections\n"
                 "import collections.pyib_sub\n"
                 "import demo_std\n"
-                "d = collections.deque([1, 2])\n"
-                "print(len(d), collections.pyib_sub.TAG, demo_std.ORIGIN)\n",
+                "c = collections.Counter([1, 1, 2])\n"
+                "print(c[1], collections.pyib_sub.TAG, demo_std.ORIGIN)\n",
                 encoding="utf-8",
             )
             # Offline source-only with explicit PYIB_STDLIB_PATH needs no host Python.
