@@ -87,6 +87,22 @@ pub(crate) struct IntVariant<'ctx> {
     pub(crate) returns_bool: bool,
     /// Tag restored at the tagged call boundary; list results carry an id.
     pub(crate) return_tag: u64,
+    /// Whether this variant can overflow `i64` (or hit a zero range step) and
+    /// therefore returns `{ ret, i1 }` so the tagged call site can replay the
+    /// pure function on the tagged BigInt path.
+    pub(crate) fallible: bool,
+    /// Whether this variant (or any transitive callee) writes to a list or
+    /// invokes `pyib_deep_equal`. Impure variants are never fallible and keep
+    /// GC frame depth tracking when `state.function_gc` is enabled.
+    pub(crate) impure: bool,
+}
+
+/// Fixpoint result of [`plan`]: the units that receive an `i64` variant, plus
+/// which of them use the fallible `{ ret, i1 }` ABI and which are impure.
+pub(crate) struct IntPlan {
+    pub(crate) units: BTreeSet<String>,
+    pub(crate) fallible: BTreeSet<String>,
+    pub(crate) impure: BTreeSet<String>,
 }
 
 /// A callee name as the unit table keys it.
@@ -132,6 +148,47 @@ mod division_eligibility_tests {
             }
         }
     }
+
+    #[test]
+    fn checked_arithmetic_is_eligible_only_when_pure() {
+        for op in [BinOp::Add, BinOp::Sub, BinOp::Mul] {
+            let mut func = ir::Func::new("f");
+            let block = func.new_block(0);
+            let lhs = func.new_value();
+            let rhs = func.new_value();
+            let dst = func.new_value();
+            func.block_mut(block).insts = vec![
+                ir::Inst::Const { dst: lhs, value: ir::Const::Int(10) },
+                ir::Inst::Const { dst: rhs, value: ir::Const::Int(20) },
+                ir::Inst::Bin { dst, op, lhs, rhs, offset: 4 },
+            ];
+            func.block_mut(block).term = ir::Terminator::Return(dst);
+            let tags = ir::tags::infer_tags(&func);
+            assert!(eligible("__main__:f", &func, &tags, &BTreeSet::new(), false, true));
+            assert!(eligible("__main__:f", &func, &tags, &BTreeSet::new(), true, true));
+            assert!(has_direct_fallible(&func));
+        }
+
+        // A function that both mutates a list and performs checked arithmetic
+        // cannot safely replay on overflow, so it must be refused.
+        let mut impure = ir::Func::new("g");
+        impure.param_count = 1;
+        impure.locals = vec!["xs".to_owned()];
+        let block = impure.new_block(0);
+        let list = impure.new_value();
+        let idx = impure.new_value();
+        let sum = impure.new_value();
+        impure.block_mut(block).insts = vec![
+            ir::Inst::LoadLocal { dst: list, local: ir::types::LocalId(0) },
+            ir::Inst::Const { dst: idx, value: ir::Const::Int(0) },
+            ir::Inst::Bin { dst: sum, op: BinOp::Add, lhs: idx, rhs: idx, offset: 4 },
+            ir::Inst::SetSubscript { container: list, index: idx, value: sum },
+        ];
+        impure.block_mut(block).term = ir::Terminator::Return(sum);
+        let mut tags = ir::tags::infer_tags(&impure);
+        tags.seed(list, ir::tags::Tag::List);
+        assert!(!eligible("__main__:g", &impure, &tags, &BTreeSet::new(), false, true));
+    }
 }
 
 /// Whether every value this function computes is provably a Python `int`, and
@@ -162,14 +219,19 @@ fn eligible(
     // 50M-iteration accumulation in `tests/.codon/sum.py` folds to a constant
     // as an `i64` and runs every iteration as a `double`.
 
-    let is_int = |value: ir::ValueId| tags.tag(value) == ir::tags::Tag::Int;
+    let is_int = |value: ir::ValueId| {
+        matches!(tags.tag(value), ir::tags::Tag::Int | ir::tags::Tag::Integer)
+    };
     // A bool is an int here in everything but its tag: the subset carries it
     // as a 0/1 i64, `Cmp` widens the `i1` it makes, and a branch reads the
     // `i1` back. The distinction that survives is the return type -- a
     // function of only bool returns returns `i1` -- so the two are kept apart
     // in `return_kind` below.
     let is_int_or_bool = |value: ir::ValueId| {
-        matches!(tags.tag(value), ir::tags::Tag::Int | ir::tags::Tag::Bool)
+        matches!(
+            tags.tag(value),
+            ir::tags::Tag::Int | ir::tags::Tag::Integer | ir::tags::Tag::Bool
+        )
     };
     // A range iterator is not an int -- it has no i64 value -- but the subset
     // can carry one anyway: its bounds live in `flow`, so a block parameter
@@ -181,19 +243,27 @@ fn eligible(
     // be carried and passed, and every arm that computes still asks `is_int`.
     let is_list = |value: ir::ValueId| tags.tag(value) == ir::tags::Tag::List;
     let carried = |value: ir::ValueId| is_int_or_bool(value) || is_list(value);
-    // A subscript whose element type is known enters the ordinary i64 value
-    // domain. Only the unresolved ones stay tagged and need their uses limited
+    // A subscript whose element type is known inline `Int` or `Bool` enters
+    // the ordinary i64 value domain. Unresolved or potentially-BigInt ones
+    // (`Tag::Integer`, `Top`, etc.) stay tagged and have their uses limited
     // to equality.
     let dynamic_subscripts: HashSet<ir::ValueId> = func
         .blocks
         .iter()
         .flat_map(|block| block.insts.iter())
         .filter_map(|inst| match inst {
-            ir::Inst::Subscript { dst, .. } if !is_int_or_bool(*dst) => Some(*dst),
+            ir::Inst::Subscript { dst, .. }
+                if !matches!(tags.tag(*dst), ir::tags::Tag::Int | ir::tags::Tag::Bool) =>
+            {
+                Some(*dst)
+            }
             _ => None,
         })
         .collect();
     if !subscript_uses_ok(func, &dynamic_subscripts) {
+        return false;
+    }
+    if has_direct_side_effects(func, &dynamic_subscripts) && has_direct_fallible(func) {
         return false;
     }
     let mut return_kind: Option<ir::tags::Tag> = None;
@@ -217,11 +287,22 @@ fn eligible(
                 }
                 ir::Inst::LoadLocal { dst, .. } => carried(*dst),
                 ir::Inst::StoreLocal { val, .. } => carried(*val),
-                // No bounds proof exists here. Even // and % need tagged
-                // normalization for legacy wide inputs; MIN / -1 also exceeds
-                // i64. The i64 ABI has no way to return that promotion, and a
-                // trap/replay would not reproduce Python's operation.
-                ir::Inst::Bin { .. } => false,
+                // Checked `i64` arithmetic (`+`, `-`, `*`) for pure variants.
+                // Overflow signals the `{ ret, i1 }` flag and replays on the
+                // tagged BigInt path, preserving exact CPython semantics. `//`
+                // and `%` stay excluded because of zero-division exceptions
+                // and `MIN // -1`.
+                ir::Inst::Bin { dst, op, lhs, rhs, .. } => {
+                    matches!(op.base(), BinOp::Add | BinOp::Sub | BinOp::Mul)
+                        && is_int_or_bool(*lhs)
+                        && is_int_or_bool(*rhs)
+                        && is_int(*dst)
+                }
+                ir::Inst::Un { dst, op, val } => {
+                    matches!(op, ir::types::UnOp::Neg)
+                        && is_int_or_bool(*val)
+                        && is_int(*dst)
+                }
                 // A range with integer bounds: the loop the subset can emit.
                 // The result is `Range`, not an int, so the result tag is not
                 // checked -- the bounds are the part that has to be integral.
@@ -319,7 +400,11 @@ fn eligible(
                 }
                 // A variant's return type is one answer, so a function may not
                 // mix int, bool and list returns -- the boundary needs one tag.
-                let kind = tags.tag(*value);
+                // `Int` and `Integer` both return as Python `int`.
+                let kind = match tags.tag(*value) {
+                    ir::tags::Tag::Int | ir::tags::Tag::Integer => ir::tags::Tag::Int,
+                    other => other,
+                };
                 match return_kind {
                     Some(previous) if previous != kind => return false,
                     _ => return_kind = Some(kind),
@@ -402,6 +487,7 @@ fn subscript_uses_ok(func: &ir::Func, subscripts: &HashSet<ir::ValueId>) -> bool
                 ir::Inst::Cmp { lhs, rhs, .. } => untagged(lhs) && untagged(rhs),
                 ir::Inst::StoreLocal { val, .. } => untagged(val),
                 ir::Inst::Bin { lhs, rhs, .. } => untagged(lhs) && untagged(rhs),
+                ir::Inst::Un { val, .. } => untagged(val),
                 ir::Inst::MakeRange { start, end, step, .. } => {
                     untagged(start) && untagged(end) && untagged(step)
                 }
@@ -547,17 +633,89 @@ fn carries_range(
     flow.get(&value).is_some_and(|state| state.is_some())
 }
 
+/// Whether `func` directly performs an observable side effect (`SetSubscript`
+/// or dynamic list equality via `pyib_deep_equal`, which can invoke user
+/// `__eq__`). A function with side effects cannot replay on overflow.
+fn has_direct_side_effects(
+    func: &ir::Func,
+    dynamic_subscripts: &HashSet<ir::ValueId>,
+) -> bool {
+    !dynamic_subscripts.is_empty()
+        || func.blocks.iter().any(|block| {
+            block
+                .insts
+                .iter()
+                .any(|inst| matches!(inst, ir::Inst::SetSubscript { .. }))
+        })
+}
+
+/// Whether `func` directly contains checked `i64` arithmetic that can overflow
+/// and require a tagged BigInt replay.
+fn has_direct_fallible(func: &ir::Func) -> bool {
+    func.blocks.iter().any(|block| {
+        block.insts.iter().any(|inst| match inst {
+            ir::Inst::Bin { op, .. } => {
+                matches!(op.base(), BinOp::Add | BinOp::Sub | BinOp::Mul)
+            }
+            ir::Inst::Un { op, .. } => matches!(op, ir::types::UnOp::Neg),
+            _ => false,
+        })
+    })
+}
+
+/// Compute the transitive closure of `seed` backward along `CallStatic` edges
+/// within `callable`: if `caller` calls `callee` and `callee` is in the set,
+/// `caller` joins the set.
+fn propagate_over_calls(
+    program: &ir::Program,
+    callable: &BTreeSet<String>,
+    seed: BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut set = seed;
+    loop {
+        let mut changed = false;
+        for name in callable {
+            if set.contains(name) {
+                continue;
+            }
+            let Some(func) = program.func(name) else {
+                continue;
+            };
+            let calls_member = func.blocks.iter().any(|block| {
+                block.insts.iter().any(|inst| match inst {
+                    ir::Inst::CallStatic { func: callee, .. } => {
+                        set.contains(&qualify(name, callee))
+                    }
+                    _ => false,
+                })
+            });
+            if calls_member {
+                set.insert(name.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    set
+}
+
 /// Which units get a variant, as a fixpoint.
 ///
 /// A fixpoint because eligibility is mutually recursive: `fib` is eligible only
 /// if the call it makes to itself is to an eligible function. Starting with
 /// every candidate and removing the ones that fail converges, where starting
 /// empty and adding would never admit a recursive function at all.
+///
+/// Transitive purity is enforced in the same fixpoint: a variant that can
+/// overflow (`fallible`) replays from the tagged entry on failure, so neither
+/// it nor any transitive callee may mutate a list or invoke `pyib_deep_equal`.
 pub(crate) fn plan(
     program: &ir::Program,
     uses_exceptions: bool,
     new_optimizations: bool,
-) -> BTreeSet<String> {
+) -> IntPlan {
     let mut callable: BTreeSet<String> = program
         .units()
         .filter_map(|(name, lowered)| match lowered {
@@ -567,6 +725,35 @@ pub(crate) fn plan(
         .collect();
 
     loop {
+        let mut direct_fallible = BTreeSet::new();
+        let mut direct_impure = BTreeSet::new();
+        for name in &callable {
+            let (Some(func), Some(tags)) = (program.func(name), program.tags(name)) else {
+                continue;
+            };
+            let dynamic_subscripts: HashSet<ir::ValueId> = func
+                .blocks
+                .iter()
+                .flat_map(|block| block.insts.iter())
+                .filter_map(|inst| match inst {
+                    ir::Inst::Subscript { dst, .. }
+                        if !matches!(tags.tag(*dst), ir::tags::Tag::Int | ir::tags::Tag::Bool) =>
+                    {
+                        Some(*dst)
+                    }
+                    _ => None,
+                })
+                .collect();
+            if has_direct_fallible(func) {
+                direct_fallible.insert(name.clone());
+            }
+            if has_direct_side_effects(func, &dynamic_subscripts) {
+                direct_impure.insert(name.clone());
+            }
+        }
+        let mut fallible = propagate_over_calls(program, &callable, direct_fallible);
+        let mut impure = propagate_over_calls(program, &callable, direct_impure);
+
         let mut removed = false;
         for name in callable.clone() {
             let (Some(func), Some(tags)) = (program.func(&name), program.tags(&name)) else {
@@ -574,23 +761,26 @@ pub(crate) fn plan(
                 removed = true;
                 continue;
             };
-            if !eligible(
-                &name,
-                func,
-                tags,
-                &callable,
-                uses_exceptions,
-                new_optimizations,
-            ) {
+            if (fallible.contains(&name) && impure.contains(&name))
+                || !eligible(
+                    &name,
+                    func,
+                    tags,
+                    &callable,
+                    uses_exceptions,
+                    new_optimizations,
+                )
+            {
                 callable.remove(&name);
                 removed = true;
             }
         }
         if !removed {
-            break;
+            fallible.retain(|name| callable.contains(name));
+            impure.retain(|name| callable.contains(name));
+            return IntPlan { units: callable, fallible, impure };
         }
     }
-    callable
 }
 
 /// Declare the variants, so a body can call one that has not been emitted yet.
@@ -598,33 +788,38 @@ pub(crate) fn declare<'ctx>(
     context: &'ctx Context,
     module: &Module<'ctx>,
     program: &ir::Program,
-    names: &BTreeSet<String>,
+    plan: &IntPlan,
 ) -> StdHashMap<String, IntVariant<'ctx>> {
     let i64_type = context.i64_type();
+    let bool_type = context.bool_type();
     let mut declared = StdHashMap::new();
-    for name in names {
+    for name in &plan.units {
         let Some(func) = program.func(name) else {
             continue;
         };
         let params: Vec<inkwell::types::BasicMetadataTypeEnum> =
             (0..func.param_count).map(|_| i64_type.into()).collect();
         // A function whose returns join to `Bool` returns `i1`; `plan` has
-        // already kept every variant's returns to Int, Bool or List, so `Top`
-        // and `Number` cannot reach here. A list id returns as an i64.
+        // already kept every variant's returns to Int/Integer, Bool or List,
+        // so `Top` and `Number` cannot reach here. A list id returns as i64.
         let returns_bool = program.returns(name) == Some(ir::tags::Tag::Bool);
         let return_tag = match program.returns(name) {
             Some(ir::tags::Tag::Bool) => TAG_BOOL,
             Some(ir::tags::Tag::List) => TAG_LIST,
             _ => TAG_INT,
         };
-        let return_int = if returns_bool {
-            context.bool_type()
+        let fallible = plan.fallible.contains(name);
+        let impure = plan.impure.contains(name);
+        let return_int = if returns_bool { bool_type } else { i64_type };
+        let fn_type = if fallible {
+            let pair = context.struct_type(&[return_int.into(), bool_type.into()], false);
+            pair.fn_type(&params, false)
         } else {
-            i64_type
+            return_int.fn_type(&params, false)
         };
         let function = module.add_function(
             &format!("py_fn_{}_i64", sanitize_ident(name)),
-            return_int.fn_type(&params, false),
+            fn_type,
             None,
         );
         function.set_linkage(Linkage::Internal);
@@ -635,6 +830,8 @@ pub(crate) fn declare<'ctx>(
                 params: func.param_count,
                 returns_bool,
                 return_tag,
+                fallible,
+                impure,
             },
         );
     }
@@ -654,7 +851,13 @@ pub(crate) fn emit<'ctx>(
         .ok_or_else(|| format!("no i64 variant declared for {name}"))?;
     let function = variant.function;
     let returns_bool = variant.returns_bool;
+    let fallible = variant.fallible;
+    let impure = variant.impure;
     let i64_type = state.context.i64_type();
+    let bool_type = state.context.bool_type();
+    let return_int = if returns_bool { bool_type } else { i64_type };
+    let fallible_ret_type =
+        state.context.struct_type(&[return_int.into(), bool_type.into()], false);
 
     // The entry block first: LLVM takes a function's *first* block as its
     // entry, and an entry block may have no predecessors. Appending the IR's
@@ -669,10 +872,16 @@ pub(crate) fn emit<'ctx>(
                 .append_basic_block(function, &format!("i64_bb{index}"))
         })
         .collect();
+    let overflow_bb = if fallible {
+        Some(state.context.append_basic_block(function, "i64_overflow"))
+    } else {
+        None
+    };
     state.builder.position_at_end(entry);
     // Dynamic list equality can invoke user code even in an i64 variant.
-    // Count this suspended frame too, so a callback cannot collect through it.
-    let gc_depth = if state.function_gc {
+    // Pure variants never call into the runtime or allocate, so they cannot
+    // trigger collection and skip the depth counter.
+    let gc_depth = if state.function_gc && impure {
         Some(
             state
                 .builder
@@ -787,6 +996,7 @@ pub(crate) fn emit<'ctx>(
         }
     }
 
+    let mut end_blocks = blocks.clone();
     for (index, block) in func.blocks.iter().enumerate() {
         state.builder.position_at_end(blocks[index]);
         // Past the phis, which were appended first.
@@ -819,10 +1029,30 @@ pub(crate) fn emit<'ctx>(
                         .build_store(slots[local.0 as usize], value)
                         .map_err(builder_error)?;
                 }
-                ir::Inst::MakeRange { .. } => {
+                ir::Inst::MakeRange { step, .. } => {
                     // No runtime row to mint and no value to carry: the bounds
                     // are ordinary i64 values already in `values`, and `flow`
-                    // resolves this range to them for `ForIter`.
+                    // resolves this range to them for `ForIter`. In a fallible
+                    // variant, bail on `step == 0` so the tagged path raises
+                    // ValueError just like CPython.
+                    if let Some(bail_bb) = overflow_bb {
+                        let step_val = lookup_int(&values, *step, name)?;
+                        let step_zero = state
+                            .builder
+                            .build_int_compare(
+                                inkwell::IntPredicate::EQ,
+                                step_val,
+                                i64_type.const_zero(),
+                                "i64_range_step_zero",
+                            )
+                            .map_err(builder_error)?;
+                        let ok_bb = state.context.append_basic_block(function, "i64_range_ok");
+                        state
+                            .builder
+                            .build_conditional_branch(step_zero, bail_bb, ok_bb)
+                            .map_err(builder_error)?;
+                        state.builder.position_at_end(ok_bb);
+                    }
                 }
                 ir::Inst::GetIter { dst, iterable } => {
                     // Seed the loop's counter with the range's start. `GetIter`
@@ -842,121 +1072,47 @@ pub(crate) fn emit<'ctx>(
                         .map_err(builder_error)?;
                 }
                 ir::Inst::Bin { dst, op, lhs, rhs, .. } => {
-                    let op = &op.base();
+                    let bail_bb = overflow_bb.ok_or_else(|| {
+                        format!("{name}: binary op in non-fallible i64 variant")
+                    })?;
+                    let op = op.base();
                     let left = lookup_int(&values, *lhs, name)?;
                     let right = lookup_int(&values, *rhs, name)?;
-                    let mut overflow = state.context.bool_type().const_zero();
-                    let out = match op {
+                    let (out, flag) = match op {
                         BinOp::Add | BinOp::Sub | BinOp::Mul => {
-                            let (out, flag) = emit_i64_arithmetic(state, *op, left, right)?;
-                            overflow = flag;
-                            Ok(out)
-                        }
-                        // Python's floor division and modulo. `sdiv`/`srem`
-                        // truncate toward zero; Python floors, so when the
-                        // operands' signs differ and the remainder is nonzero,
-                        // the result is bumped by one. A zero divisor traps
-                        // with the tagged path's message -- the one correct
-                        // answer, because a variant containing division is only
-                        // built when the program has no exceptions.
-                        BinOp::FloorDiv | BinOp::Mod => {
-                            // Refuse unsupported large operands before sdiv/srem:
-                            // i64::MIN / -1 would otherwise be LLVM poison.
-                            emit_range_trap(state, function, left, overflow)?;
-                            emit_range_trap(state, function, right, overflow)?;
-                            emit_zero_divisor_trap_i64(state, function, right, *op)?;
-                            let truncated = match op {
-                                BinOp::FloorDiv => state
-                                    .builder
-                                    .build_int_signed_div(left, right, "i64_sdiv"),
-                                _ => state
-                                    .builder
-                                    .build_int_signed_rem(left, right, "i64_srem"),
-                            }
-                            .map_err(builder_error)?;
-                            let remainder = state
-                                .builder
-                                .build_int_signed_rem(left, right, "i64_srem")
-                                .map_err(builder_error)?;
-                            let nonzero = state
-                                .builder
-                                .build_int_compare(
-                                    inkwell::IntPredicate::NE,
-                                    remainder,
-                                    i64_type.const_zero(),
-                                    "i64_mod_nonzero",
-                                )
-                                .map_err(builder_error)?;
-                            let rem_negative = state
-                                .builder
-                                .build_int_compare(
-                                    inkwell::IntPredicate::SLT,
-                                    remainder,
-                                    i64_type.const_zero(),
-                                    "i64_mod_rem_neg",
-                                )
-                                .map_err(builder_error)?;
-                            let rhs_negative = state
-                                .builder
-                                .build_int_compare(
-                                    inkwell::IntPredicate::SLT,
-                                    right,
-                                    i64_type.const_zero(),
-                                    "i64_mod_rhs_neg",
-                                )
-                                .map_err(builder_error)?;
-                            let signs_differ = state
-                                .builder
-                                .build_xor(rem_negative, rhs_negative, "i64_mod_signs_differ")
-                                .map_err(builder_error)?;
-                            let adjust = state
-                                .builder
-                                .build_and(nonzero, signs_differ, "i64_mod_adjust")
-                                .map_err(builder_error)?;
-                            match op {
-                                // `a // b`: one less than the truncated
-                                // quotient when it rounded the wrong way.
-                                BinOp::FloorDiv => {
-                                    let one_down = state
-                                        .builder
-                                        .build_int_sub(
-                                            truncated,
-                                            i64_type.const_int(1, false),
-                                            "i64_floor_adj",
-                                        )
-                                        .map_err(builder_error)?;
-                                    state
-                                        .builder
-                                        .build_select(adjust, one_down, truncated, "i64_floor")
-                                        .map(|value| value.into_int_value())
-                                }
-                                // `a % b`: the remainder takes the divisor's
-                                // sign, so add the divisor back when it is
-                                // wrong.
-                                _ => {
-                                    let bumped = state
-                                        .builder
-                                        .build_int_add(remainder, right, "i64_mod_adj")
-                                        .map_err(builder_error)?;
-                                    state
-                                        .builder
-                                        .build_select(adjust, bumped, remainder, "i64_mod")
-                                        .map(|value| value.into_int_value())
-                                }
-                            }
+                            emit_i64_arithmetic(state, op, left, right)?
                         }
                         other => {
                             return Err(format!("{name}: {other:?} is not in the i64 subset"))
                         }
-                    }
-                    .map_err(builder_error)?;
-                    // The 2^53 boundary does **not** move to 2^63 just because
-                    // the value now fits one. pyib traps where a double stops
-                    // representing every integer exactly, and
-                    // `tests/fuzz_int_overflow.py` pins that behaviour; letting
-                    // an i64 variant run further would be a behaviour change
-                    // disguised as an optimisation.
-                    emit_range_trap(state, function, out, overflow)?;
+                    };
+                    let ok_bb = state.context.append_basic_block(function, "i64_bin_ok");
+                    state
+                        .builder
+                        .build_conditional_branch(flag, bail_bb, ok_bb)
+                        .map_err(builder_error)?;
+                    state.builder.position_at_end(ok_bb);
+                    values.insert(*dst, out);
+                }
+                ir::Inst::Un { dst, op, val } => {
+                    let bail_bb = overflow_bb.ok_or_else(|| {
+                        format!("{name}: unary op in non-fallible i64 variant")
+                    })?;
+                    let operand = lookup_int(&values, *val, name)?;
+                    let (out, flag) = match op {
+                        ir::types::UnOp::Neg => {
+                            emit_i64_arithmetic(state, BinOp::Sub, i64_type.const_zero(), operand)?
+                        }
+                        other => {
+                            return Err(format!("{name}: {other:?} is not in the i64 subset"))
+                        }
+                    };
+                    let ok_bb = state.context.append_basic_block(function, "i64_un_ok");
+                    state
+                        .builder
+                        .build_conditional_branch(flag, bail_bb, ok_bb)
+                        .map_err(builder_error)?;
+                    state.builder.position_at_end(ok_bb);
                     values.insert(*dst, out);
                 }
                 // An element on either side makes this the tagged comparison --
@@ -1051,6 +1207,43 @@ pub(crate) fn emit<'ctx>(
                         tags.tag(*dst),
                         ir::tags::Tag::Int | ir::tags::Tag::Bool
                     ) {
+                        if let Some(bail_bb) = overflow_bb {
+                            let limit = state
+                                .f64_type
+                                .const_float(crate::numeric::SMALL_INTEGER_MAX as f64);
+                            let low_limit = state
+                                .f64_type
+                                .const_float(-(crate::numeric::SMALL_INTEGER_MAX as f64));
+                            let le_high = state
+                                .builder
+                                .build_float_compare(
+                                    inkwell::FloatPredicate::OLE,
+                                    payload,
+                                    limit,
+                                    "i64_list_le_max",
+                                )
+                                .map_err(builder_error)?;
+                            let ge_low = state
+                                .builder
+                                .build_float_compare(
+                                    inkwell::FloatPredicate::OGE,
+                                    payload,
+                                    low_limit,
+                                    "i64_list_ge_min",
+                                )
+                                .map_err(builder_error)?;
+                            let bounded = state
+                                .builder
+                                .build_and(le_high, ge_low, "i64_list_bounded")
+                                .map_err(builder_error)?;
+                            let ok_bb =
+                                state.context.append_basic_block(function, "i64_list_elem_ok");
+                            state
+                                .builder
+                                .build_conditional_branch(bounded, ok_bb, bail_bb)
+                                .map_err(builder_error)?;
+                            state.builder.position_at_end(ok_bb);
+                        }
                         let value = state
                             .builder
                             .build_float_to_signed_int(payload, i64_type, "i64_list_int")
@@ -1130,21 +1323,47 @@ pub(crate) fn emit<'ctx>(
                         .get(&qualify(name, callee))
                         .ok_or_else(|| format!("{name}: no i64 variant for '{callee}'"))?;
                     let target = callee_variant.function;
+                    let callee_returns_bool = callee_variant.returns_bool;
+                    let callee_fallible = callee_variant.fallible;
                     let arguments: Vec<inkwell::values::BasicMetadataValueEnum> = args
                         .iter()
                         .map(|arg| lookup_int(&values, *arg, name).map(Into::into))
                         .collect::<Result<_, _>>()?;
-                    let out = state
+                    let raw = state
                         .builder
                         .build_call(target, &arguments, "i64_call")
                         .map_err(builder_error)?
                         .try_as_basic_value()
                         .basic()
-                        .ok_or_else(|| format!("{name}: i64 call returned void"))?
-                        .into_int_value();
+                        .ok_or_else(|| format!("{name}: i64 call returned void"))?;
+                    let out = if callee_fallible {
+                        let bail_bb = overflow_bb.ok_or_else(|| {
+                            format!("{name}: fallible call inside non-fallible i64 variant")
+                        })?;
+                        let pair = raw.into_struct_value();
+                        let val = state
+                            .builder
+                            .build_extract_value(pair, 0, "i64_call_val")
+                            .map_err(builder_error)?
+                            .into_int_value();
+                        let ovf = state
+                            .builder
+                            .build_extract_value(pair, 1, "i64_call_ovf")
+                            .map_err(builder_error)?
+                            .into_int_value();
+                        let ok_bb = state.context.append_basic_block(function, "i64_call_ok");
+                        state
+                            .builder
+                            .build_conditional_branch(ovf, bail_bb, ok_bb)
+                            .map_err(builder_error)?;
+                        state.builder.position_at_end(ok_bb);
+                        val
+                    } else {
+                        raw.into_int_value()
+                    };
                     // A bool-returning callee answers `i1`; as a value it is the
                     // 0/1 i64 every other bool is.
-                    if callee_variant.returns_bool {
+                    if callee_returns_bool {
                         let widened = state
                             .builder
                             .build_int_z_extend(out, i64_type, "i64_call_bool")
@@ -1158,19 +1377,38 @@ pub(crate) fn emit<'ctx>(
             }
         }
 
+        end_blocks[index] = state
+            .builder
+            .get_insert_block()
+            .ok_or_else(|| format!("{name}: lost insert block in i64 variant"))?;
+
         match &block.term {
             ir::Terminator::Return(value) => {
                 let out = lookup_int(&values, *value, name)?;
                 // A bool-returning variant answers `i1` -- the 0/1 i64 narrows
                 // back to it -- and a call site widens it again.
-                if returns_bool {
-                    let flag = state
+                let ret_val = if returns_bool {
+                    state
                         .builder
-                        .build_int_truncate(out, state.context.bool_type(), "i64_ret_bool")
-                        .map_err(builder_error)?;
-                    state.builder.build_return(Some(&flag)).map_err(builder_error)?;
+                        .build_int_truncate(out, bool_type, "i64_ret_bool")
+                        .map_err(builder_error)?
                 } else {
-                    state.builder.build_return(Some(&out)).map_err(builder_error)?;
+                    out
+                };
+                if fallible {
+                    let pair = state
+                        .builder
+                        .build_insert_value(fallible_ret_type.get_undef(), ret_val, 0, "i64_ret_val")
+                        .map_err(builder_error)?
+                        .into_struct_value();
+                    let pair = state
+                        .builder
+                        .build_insert_value(pair, bool_type.const_zero(), 1, "i64_ret_ok")
+                        .map_err(builder_error)?
+                        .into_struct_value();
+                    state.builder.build_return(Some(&pair)).map_err(builder_error)?;
+                } else {
+                    state.builder.build_return(Some(&ret_val)).map_err(builder_error)?;
                 }
             }
             ir::Terminator::Jump { target, .. } => {
@@ -1220,10 +1458,6 @@ pub(crate) fn emit<'ctx>(
                     .build_load(i64_type, current_ptr, "i64_iter_current")
                     .map_err(builder_error)?
                     .into_int_value();
-                let next = state
-                    .builder
-                    .build_int_add(current, step, "i64_iter_next")
-                    .map_err(builder_error)?;
                 // A range counts toward its end, up or down.
                 let step_positive = state
                     .builder
@@ -1258,25 +1492,49 @@ pub(crate) fn emit<'ctx>(
                     .map_err(builder_error)?
                     .into_int_value();
 
-                let function = state
-                    .builder
-                    .get_insert_block()
-                    .and_then(|block| block.get_parent())
-                    .ok_or_else(|| format!("{name}: no function while stepping a loop"))?;
                 let yield_bb = state.context.append_basic_block(function, "i64_iter_yield");
 
-                // The exhausted edge leaves from here, before the branch.
-                wire_i64_edge(&phis, &values, &flow, func, *exit, exit_args, blocks[index], name)?;
+                // The exhausted edge leaves from `end_blocks[index]`, before the branch.
+                wire_i64_edge(
+                    &phis,
+                    &values,
+                    &flow,
+                    func,
+                    *exit,
+                    exit_args,
+                    end_blocks[index],
+                    name,
+                )?;
                 state
                     .builder
                     .build_conditional_branch(has_next, yield_bb, blocks[exit.0 as usize])
                     .map_err(builder_error)?;
 
                 state.builder.position_at_end(yield_bb);
+                let next = if let Some(bail_bb) = overflow_bb {
+                    let (sum, ovf) = emit_i64_arithmetic(state, BinOp::Add, current, step)?;
+                    let step_ok_bb =
+                        state.context.append_basic_block(function, "i64_iter_step_ok");
+                    state
+                        .builder
+                        .build_conditional_branch(ovf, bail_bb, step_ok_bb)
+                        .map_err(builder_error)?;
+                    state.builder.position_at_end(step_ok_bb);
+                    sum
+                } else {
+                    state
+                        .builder
+                        .build_int_add(current, step, "i64_iter_next")
+                        .map_err(builder_error)?
+                };
                 state
                     .builder
                     .build_store(current_ptr, next)
                     .map_err(builder_error)?;
+                let yield_end = state
+                    .builder
+                    .get_insert_block()
+                    .ok_or_else(|| format!("{name}: lost yield block in i64 variant"))?;
                 // The element is the body's last parameter, produced by the
                 // step rather than carried by an edge.
                 values.insert(*element, current);
@@ -1289,7 +1547,7 @@ pub(crate) fn emit<'ctx>(
                     func,
                     *body,
                     &body_args_with_element,
-                    yield_bb,
+                    yield_end,
                     name,
                 )?;
                 state
@@ -1299,6 +1557,26 @@ pub(crate) fn emit<'ctx>(
             }
             other => return Err(format!("{name}: {other:?} is not in the i64 subset")),
         }
+    }
+
+    if let Some(bail_bb) = overflow_bb {
+        state.builder.position_at_end(bail_bb);
+        let pair = state
+            .builder
+            .build_insert_value(
+                fallible_ret_type.get_undef(),
+                return_int.const_zero(),
+                0,
+                "i64_ovf_val",
+            )
+            .map_err(builder_error)?
+            .into_struct_value();
+        let pair = state
+            .builder
+            .build_insert_value(pair, bool_type.const_int(1, false), 1, "i64_ovf_flag")
+            .map_err(builder_error)?
+            .into_struct_value();
+        state.builder.build_return(Some(&pair)).map_err(builder_error)?;
     }
 
     // Wire the phis, now that every block's values exist. `ForIter` is absent
@@ -1313,7 +1591,7 @@ pub(crate) fn emit<'ctx>(
             _ => Vec::new(),
         };
         for (target, args) in edges {
-            wire_i64_edge(&phis, &values, &flow, func, target, args, blocks[index], name)?;
+            wire_i64_edge(&phis, &values, &flow, func, target, args, end_blocks[index], name)?;
         }
     }
     if let Some(depth) = gc_depth {
@@ -1516,42 +1794,8 @@ fn emit_element_ptr<'ctx>(
     }
 }
 
-fn emit_zero_divisor_trap_i64<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    function: FunctionValue<'ctx>,
-    divisor: IntValue<'ctx>,
-    op: BinOp,
-) -> Result<(), String> {
-    let i64_type = state.context.i64_type();
-    let is_zero = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::EQ,
-            divisor,
-            i64_type.const_zero(),
-            "i64_div_zero",
-        )
-        .map_err(builder_error)?;
-    let trap_bb = state.context.append_basic_block(function, "i64_div_zero_trap");
-    let ok_bb = state.context.append_basic_block(function, "i64_div_zero_ok");
-    state
-        .builder
-        .build_conditional_branch(is_zero, trap_bb, ok_bb)
-        .map_err(builder_error)?;
-    state.builder.position_at_end(trap_bb);
-    let symbol = match op {
-        BinOp::Mod => "%",
-        _ => "//",
-    };
-    emit_trap(state, &format!("pyib: {}", zero_division_message(symbol)))?;
-    state.builder.position_at_end(ok_bb);
-    Ok(())
-}
-
-/// Trap when an integer leaves the range a double represents exactly.
+/// Checked signed 64-bit arithmetic via LLVM overflow intrinsics.
 ///
-/// The same boundary and the same message as `emit_integer_range_check` on the
-/// tagged path -- see the note at the call site for why it does not widen.
 /// Overflow intrinsics preserve a flag even when the wrapped result is small.
 /// Both native functions and loop regions must check that flag before reboxing.
 pub(crate) fn emit_i64_arithmetic<'ctx>(
@@ -1597,52 +1841,4 @@ pub(crate) fn emit_i64_arithmetic<'ctx>(
             .map_err(builder_error)?
             .into_int_value(),
     ))
-}
-
-pub(crate) fn emit_range_trap<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    function: FunctionValue<'ctx>,
-    value: IntValue<'ctx>,
-    overflow: IntValue<'ctx>,
-) -> Result<(), String> {
-    let i64_type = state.context.i64_type();
-    let limit = i64_type.const_int(1 << 53, false);
-    let negative_limit = state
-        .builder
-        .build_int_neg(limit, "i64_range_low")
-        .map_err(builder_error)?;
-    let above = state
-        .builder
-        .build_int_compare(inkwell::IntPredicate::SGE, value, limit, "i64_above")
-        .map_err(builder_error)?;
-    let below = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::SLE,
-            value,
-            negative_limit,
-            "i64_below",
-        )
-        .map_err(builder_error)?;
-    let out_of_range = state
-        .builder
-        .build_or(above, below, "i64_out_of_range")
-        .map_err(builder_error)?;
-    let out_of_range = state
-        .builder
-        .build_or(out_of_range, overflow, "i64_unsafe")
-        .map_err(builder_error)?;
-    let trap_bb = state.context.append_basic_block(function, "i64_range_trap");
-    let ok_bb = state.context.append_basic_block(function, "i64_range_ok");
-    state
-        .builder
-        .build_conditional_branch(out_of_range, trap_bb, ok_bb)
-        .map_err(builder_error)?;
-    state.builder.position_at_end(trap_bb);
-    emit_trap(
-        state,
-        "pyib: integer arithmetic exceeded 2**53, where a float stops representing every integer exactly",
-    )?;
-    state.builder.position_at_end(ok_bb);
-    Ok(())
 }

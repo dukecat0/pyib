@@ -101,6 +101,7 @@ TAG_SWITCHES = {
     'builtins/stdlib.rs::call_os_getenvb': 2,
     'builtins/tk.rs::emit_tcl_trace_dispatch': 1,
     'codegen/dispatch.rs::emit_attribute_store_protocol': 1,
+    'codegen/dispatch.rs::emit_int_variant_call': 2,  # default arm calls the tagged function
     'codegen/dispatch.rs::emit_lookup_with_getattr': 2,
     'codegen/dispatch.rs::emit_object_or_builtin_method': 3,
     'codegen/dispatch.rs::emit_raw_attribute_store': 1,

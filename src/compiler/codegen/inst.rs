@@ -3087,9 +3087,16 @@ pub(super) fn emit_inst<'ctx>(
             // variant then stays in `i64` -- including its recursive calls,
             // which is where the win is: converting per operation would cost
             // more than the double arithmetic it replaced.
-            if let Some(result) =
-                emit_int_variant_call(state, &qualname, args, kwnames, values, tags, &func.name)?
-            {
+            if let Some(result) = emit_int_variant_call(
+                state,
+                scratch,
+                &qualname,
+                args,
+                kwnames,
+                values,
+                tags,
+                &func.name,
+            )? {
                 values.insert(*dst, result);
                 return Ok(());
             }

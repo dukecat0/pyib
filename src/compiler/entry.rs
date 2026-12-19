@@ -1626,14 +1626,14 @@ fn compile_units_inner<'ctx>(
     // a variant calls other variants -- a recursive one calls itself -- and
     // `plan` is a fixpoint for exactly that reason. Emitted immediately after,
     // so a call site in a tagged body can find the function it redirects to.
-    let int_units = int_specialize::plan(
+    let int_plan = int_specialize::plan(
         &ir_program,
         state.uses_exceptions,
         options.new_optimizations,
     );
     state.int_functions =
-        int_specialize::declare(state.context, &state.module, &ir_program, &int_units);
-    for name in &int_units {
+        int_specialize::declare(state.context, &state.module, &ir_program, &int_plan);
+    for name in &int_plan.units {
         let (Some(func), Some(tags)) = (ir_program.func(name), ir_program.tags(name)) else {
             continue;
         };

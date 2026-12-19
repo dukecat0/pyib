@@ -1609,16 +1609,18 @@ pub(super) fn tagged_by<'ctx>(
 }
 
 /// Call the native-integer variant of `qualname`, when one exists and this site
-/// can prove every argument is an integer or a list handle.
+/// can prove every argument is an integer, bool, or list handle.
 ///
 /// `None` means "no variant applies here", and the caller falls through to the
-/// ordinary tagged call. The conversions are the price of the boundary: the
-/// caller holds doubles, the variant wants `i64`s, and one `fptosi` per
-/// argument plus one `sitofp` on the result buys native arithmetic for the
-/// whole callee -- including, for a recursive function, every call beneath it.
+/// ordinary tagged call. When the variant is fallible (checked `i64` arithmetic)
+/// or any argument has tag `Tag::Integer` (may be a heap `BigInt`), we guard
+/// the incoming arguments at runtime and replay on the tagged function if any
+/// guard fails, if the `i64` variant signals overflow, or if an `int` return
+/// exceeds the exact `double` small-integer domain.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_int_variant_call<'ctx>(
     state: &mut CompilerState<'ctx>,
+    scratch: &mut UnitState<'ctx>,
     qualname: &str,
     args: &[ir::ValueId],
     kwnames: &[String],
@@ -1629,7 +1631,12 @@ pub(super) fn emit_int_variant_call<'ctx>(
     let Some(variant) = state.int_functions.get(qualname) else {
         return Ok(None);
     };
-    if !kwnames.is_empty() || args.len() != variant.params {
+    let function = variant.function;
+    let params = variant.params;
+    let returns_bool = variant.returns_bool;
+    let return_tag = variant.return_tag;
+    let fallible = variant.fallible;
+    if !kwnames.is_empty() || args.len() != params {
         return Ok(None);
     }
     // A list argument travels as its id, which is an integer under 2^53 -- the
@@ -1637,15 +1644,149 @@ pub(super) fn emit_int_variant_call<'ctx>(
     // no second parameter kind. `plan` has already established this callee
     // treats that parameter as a list and nothing else.
     if !args.iter().all(|arg| {
-        matches!(tags.tag(*arg), ir::tags::Tag::Int | ir::tags::Tag::List)
+        matches!(
+            tags.tag(*arg),
+            ir::tags::Tag::Int
+                | ir::tags::Tag::Integer
+                | ir::tags::Tag::Bool
+                | ir::tags::Tag::List
+        )
     }) {
         return Ok(None);
     }
-    let function = variant.function;
     let i64_type = state.context.i64_type();
-    let mut arguments: Vec<inkwell::values::BasicMetadataValueEnum> = Vec::new();
+    let has_integer_arg = args
+        .iter()
+        .any(|arg| tags.tag(*arg) == ir::tags::Tag::Integer);
+    let needs_fallback = fallible || has_integer_arg;
+
+    if !needs_fallback {
+        let mut arguments: Vec<inkwell::values::BasicMetadataValueEnum> = Vec::new();
+        for arg in args {
+            let value = lookup(values, *arg, unit)?;
+            arguments.push(
+                state
+                    .builder
+                    .build_float_to_signed_int(value.payload(), i64_type, "int_arg")
+                    .map_err(builder_error)?
+                    .into(),
+            );
+        }
+        let raw = state
+            .builder
+            .build_call(function, &arguments, "int_call")
+            .map_err(builder_error)?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| format!("{qualname}'s i64 variant returned void"))?
+            .into_int_value();
+        let raw = if returns_bool {
+            state
+                .builder
+                .build_int_z_extend(raw, i64_type, "int_result")
+                .map_err(builder_error)?
+        } else {
+            raw
+        };
+        let payload = state
+            .builder
+            .build_signed_int_to_float(raw, state.f64_type, "int_result")
+            .map_err(builder_error)?;
+        return Ok(Some(RuntimeValue::new(payload, tag_const(state, return_tag))));
+    }
+
+    let caller_fn = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| format!("{unit}: no parent function for i64 variant call"))?;
+    let fast_bb = state.context.append_basic_block(caller_fn, "i64_call_fast");
+    let box_bb = state.context.append_basic_block(caller_fn, "i64_call_box");
+    let fallback_bb = state
+        .context
+        .append_basic_block(caller_fn, "i64_call_fallback");
+    let merge_bb = state.context.append_basic_block(caller_fn, "i64_call_merge");
+
+    // Guard every non-list argument: must be an inline small int or bool within
+    // `[-SMALL_INTEGER_MAX, SMALL_INTEGER_MAX]` so `fptosi` is exact and never
+    // sees a BigInt handle, legacy wide double, or NaN/inf.
+    let small_max_f = state
+        .f64_type
+        .const_float(crate::numeric::SMALL_INTEGER_MAX as f64);
+    let small_min_f = state
+        .f64_type
+        .const_float(-(crate::numeric::SMALL_INTEGER_MAX as f64));
+    let mut args_ok = state.context.bool_type().const_int(1, false);
+    let mut arg_values = Vec::with_capacity(args.len());
     for arg in args {
         let value = lookup(values, *arg, unit)?;
+        arg_values.push(value);
+        if tags.tag(*arg) == ir::tags::Tag::List {
+            continue;
+        }
+        let is_int = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                value.tag(),
+                tag_const(state, TAG_INT),
+                "i64_arg_is_int",
+            )
+            .map_err(builder_error)?;
+        let is_bool = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                value.tag(),
+                tag_const(state, TAG_BOOL),
+                "i64_arg_is_bool",
+            )
+            .map_err(builder_error)?;
+        let tag_ok = state
+            .builder
+            .build_or(is_int, is_bool, "i64_arg_tag_ok")
+            .map_err(builder_error)?;
+        let le_max = state
+            .builder
+            .build_float_compare(
+                inkwell::FloatPredicate::OLE,
+                value.payload(),
+                small_max_f,
+                "i64_arg_le_max",
+            )
+            .map_err(builder_error)?;
+        let ge_min = state
+            .builder
+            .build_float_compare(
+                inkwell::FloatPredicate::OGE,
+                value.payload(),
+                small_min_f,
+                "i64_arg_ge_min",
+            )
+            .map_err(builder_error)?;
+        let range_ok = state
+            .builder
+            .build_and(le_max, ge_min, "i64_arg_range_ok")
+            .map_err(builder_error)?;
+        let ok = state
+            .builder
+            .build_and(tag_ok, range_ok, "i64_arg_ok")
+            .map_err(builder_error)?;
+        args_ok = state
+            .builder
+            .build_and(args_ok, ok, "i64_args_ok")
+            .map_err(builder_error)?;
+    }
+    state
+        .builder
+        .build_conditional_branch(args_ok, fast_bb, fallback_bb)
+        .map_err(builder_error)?;
+
+    // Fast path: convert arguments to i64 and invoke the specialized variant.
+    state.builder.position_at_end(fast_bb);
+    let mut arguments: Vec<inkwell::values::BasicMetadataValueEnum> =
+        Vec::with_capacity(arg_values.len());
+    for value in &arg_values {
         arguments.push(
             state
                 .builder
@@ -1654,17 +1795,56 @@ pub(super) fn emit_int_variant_call<'ctx>(
                 .into(),
         );
     }
-    let raw = state
+    let call_val = state
         .builder
         .build_call(function, &arguments, "int_call")
         .map_err(builder_error)?
         .try_as_basic_value()
         .basic()
-        .ok_or_else(|| format!("{qualname}'s i64 variant returned void"))?
-        .into_int_value();
-    // A bool-returning variant answers `i1`; widen it to the 0/1 i64 the
-    // tagged path's bools are, and tag the result `bool`.
-    let raw = if variant.returns_bool {
+        .ok_or_else(|| format!("{qualname}'s i64 variant returned void"))?;
+    let (raw, mut failed) = if fallible {
+        let pair = call_val.into_struct_value();
+        let val = state
+            .builder
+            .build_extract_value(pair, 0, "int_call_val")
+            .map_err(builder_error)?
+            .into_int_value();
+        let ovf = state
+            .builder
+            .build_extract_value(pair, 1, "int_call_ovf")
+            .map_err(builder_error)?
+            .into_int_value();
+        (val, ovf)
+    } else {
+        (call_val.into_int_value(), state.context.bool_type().const_zero())
+    };
+    if !returns_bool && return_tag == TAG_INT {
+        let high = i64_type.const_int(crate::numeric::SMALL_INTEGER_MAX as u64, false);
+        let low = i64_type.const_int((-crate::numeric::SMALL_INTEGER_MAX) as u64, true);
+        let above = state
+            .builder
+            .build_int_compare(inkwell::IntPredicate::SGT, raw, high, "int_ret_above")
+            .map_err(builder_error)?;
+        let below = state
+            .builder
+            .build_int_compare(inkwell::IntPredicate::SLT, raw, low, "int_ret_below")
+            .map_err(builder_error)?;
+        let outside = state
+            .builder
+            .build_or(above, below, "int_ret_outside")
+            .map_err(builder_error)?;
+        failed = state
+            .builder
+            .build_or(failed, outside, "int_call_failed")
+            .map_err(builder_error)?;
+    }
+    state
+        .builder
+        .build_conditional_branch(failed, fallback_bb, box_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(box_bb);
+    let raw_i64 = if returns_bool {
         state
             .builder
             .build_int_z_extend(raw, i64_type, "int_result")
@@ -1672,15 +1852,54 @@ pub(super) fn emit_int_variant_call<'ctx>(
     } else {
         raw
     };
-    let payload = state
+    let fast_payload = state
         .builder
-        .build_signed_int_to_float(raw, state.f64_type, "int_result")
+        .build_signed_int_to_float(raw_i64, state.f64_type, "int_result")
         .map_err(builder_error)?;
-    // Nothing in the subset raises -- no handlers, no allocation, no calls out
-    // of it -- so there is no propagation check to emit here.
+    let fast_tag = tag_const(state, return_tag);
+    state
+        .builder
+        .build_unconditional_branch(merge_bb)
+        .map_err(builder_error)?;
 
-    let tag = variant.return_tag;
-    Ok(Some(RuntimeValue::new(payload, tag_const(state, tag))))
+    // Fallback path: call the ordinary tagged function (exact BigInt / exception semantics).
+    state.builder.position_at_end(fallback_bb);
+    let bound: Vec<StackValueInfo<'ctx>> = arg_values.into_iter().map(tagged).collect();
+    let instruction = placeholder_instruction("CALL", 0);
+    let fb_result = emit_direct_call(
+        state,
+        scratch,
+        &instruction,
+        qualname,
+        &bound,
+        keywords(kwnames),
+    )?;
+    emit_propagation_check(state, scratch, &instruction)?;
+    let fallback_end = state
+        .builder
+        .get_insert_block()
+        .ok_or_else(|| format!("{unit}: lost fallback block for i64 variant call"))?;
+    state
+        .builder
+        .build_unconditional_branch(merge_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(merge_bb);
+    let merged_payload = state
+        .builder
+        .build_phi(state.f64_type, "i64_merged_payload")
+        .map_err(builder_error)?;
+    merged_payload.add_incoming(&[(&fast_payload, box_bb), (&fb_result.payload(), fallback_end)]);
+    let merged_tag = state
+        .builder
+        .build_phi(state.i32_type, "i64_merged_tag")
+        .map_err(builder_error)?;
+    merged_tag.add_incoming(&[(&fast_tag, box_bb), (&fb_result.tag(), fallback_end)]);
+
+    Ok(Some(RuntimeValue::new(
+        merged_payload.as_basic_value().into_float_value(),
+        merged_tag.as_basic_value().into_int_value(),
+    )))
 }
 
 /// Fill in the constant string id `tagged_by` cannot know about.
