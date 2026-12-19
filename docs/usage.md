@@ -40,7 +40,9 @@ Set these when compiling, e.g. `PYIB_STRICT=1 ./target/release/pyib app.py app`.
 | --- | --- |
 | `PYIB_STRICT=1` | Fail the build on any unsupported function, instead of compiling it to an error stub |
 | `PYIB_FRONTEND=source` | Parse Python source in Rust; falls back to bytecode when needed. `source-only` fails instead of falling back |
-| `PYIB_PYTHON=/path/to/python3.12` | Which Python (3.12–3.15) pyib reads bytecode with |
+| `PYIB_PYTHON=/path/to/python3.12` | Which Python (3.12–3.15) pyib uses to extract bytecode and locate pure-Python stdlib/site-packages source |
+| `PYIB_PACKAGE_PATH=/dir1:/dir2` | Extra build-time source search directories (takes precedence over pure-Python stdlib fallback and `site-packages`) |
+| `PYIB_STDLIB_PATH=/path/to/Lib` | Override the pure-Python stdlib source directory (keeps `source-only` builds offline with no host Python lookup) |
 | `PYIB_FAST_MATH=1` | Faster `np.exp` (macOS). Results may differ from NumPy in the last digit |
 | `PYIB_PGO=1` | Executable mode: run the program once to collect a profile, then rebuild with it. Only use with programs that are safe to run |
 | `PYIB_TIMINGS=1` | Print compile-phase timings to stderr |

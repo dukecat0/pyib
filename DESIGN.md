@@ -1126,11 +1126,36 @@ control and cannot be relabeled as a headless pass.
 
 ## Standard library
 
-`src/compiler/stdlib.rs::build_registry` is the source of module/member names,
-arity, keyword support, result tags, required tables, platform constraints and
-emitter selection. A registered name alone does not prove Python semantics.
-Keep byte scans and ordinary data processing in the C runtime and make the
-Rust emitter an ABI adapter.
+`src/compiler/builtins/stdlib.rs::build_registry` is the source of native
+module/member names, arity, keyword support, result tags, required tables,
+platform constraints and emitter selection. A registered name alone does not
+prove Python semantics. Keep byte scans and ordinary data processing in the C
+runtime and make the Rust emitter an ABI adapter.
+
+### Pure-Python stdlib fallback
+
+For stdlib modules not registered natively, both frontends (`src/python_bridge/python_packages.py`
+and `src/frontend/modules.rs`) fall back by default to compiling pure-Python
+source from `PYIB_STDLIB_PATH` when set, or from the host `PYIB_PYTHON`
+installation's `sysconfig.get_paths()["stdlib"]` (enforcing the CPython 3.12–3.15
+version fence in both frontends whenever `PYIB_PYTHON` is consulted; setting
+`PYIB_STDLIB_PATH` keeps `PYIB_FRONTEND=source-only` completely offline).
+
+Resolution follows a 5-tier precedence in both frontends:
+1. Local script directory.
+2. Exact-name native builtin modules (never loading a native ancestor package
+   from source, while allowing unregistered submodules of partially native
+   packages to resolve from pure-Python source).
+3. Explicit overrides (`PYIB_PACKAGE_PATH`, `PYTHONPATH`).
+4. Pure-Python stdlib (`PYIB_STDLIB_PATH` or host `PYIB_PYTHON` stdlib).
+5. Installed `site-packages` (user site, virtual environment, system site-packages).
+
+During import discovery, `try/except (ImportError, ModuleNotFoundError)` blocks
+whose direct import resolves to an unavailable module or a binary extension
+statically fold to their matching `except` handler so optional C accelerators
+(such as `_bisect` or `_stat`) cleanly take their pure-Python path. Unguarded
+imports of binary extensions or missing modules remain hard compile errors, and
+no partial placeholder stdlib entries are registered.
 
 | Member kind | Example | Registration |
 | --- | --- | --- |

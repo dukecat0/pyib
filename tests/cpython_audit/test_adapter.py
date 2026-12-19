@@ -99,24 +99,20 @@ self.assertEqual(values, [1, 2])"""
         self.assertIn("import collections.abc", source)
 
     def test_scaffold_overrides_stdlib_and_falls_back_when_removed(self):
-        import importlib.util
         import os
+        import shutil
+        import subprocess
         import tempfile
-        from unittest.mock import patch
 
         root = Path(__file__).resolve().parents[2]
-        spec = importlib.util.spec_from_file_location(
-            "python_packages", root / "src/python_bridge/python_packages.py"
-        )
-        packages = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(packages)
+        pyib = Path(os.environ.get("PYIB_TEST_BINARY", str(root / "target/release/pyib")))
+        if not pyib.exists() or sys.platform == "win32":
+            self.skipTest("requires a Linux/macOS pyib build")
 
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(prefix="pyib-audit-scaffold-") as directory:
             base = Path(directory)
-            local = base / "local"
             scaffold = base / "scaffold"
             stdlib = base / "stdlib"
-            local.mkdir()
             for rel, text in (
                 ("unittest/__init__.py", "SOURCE = 'scaffold'\n"),
                 ("test/__init__.py", ""),
@@ -134,27 +130,52 @@ self.assertEqual(values, [1, 2])"""
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text(text, encoding="utf-8")
 
-            env = {"PYIB_PACKAGE_PATH": str(scaffold), "PYIB_STDLIB_PATH": str(stdlib)}
-            with patch.dict(os.environ, env):
-                resolver = packages.PackageResolver(str(local), [])
-                self.assertEqual(resolver.find("unittest"), (str(scaffold / "unittest/__init__.py"), True))
-                self.assertEqual(
-                    resolver.find("test.support"),
-                    (str(scaffold / "test/support/__init__.py"), True),
-                )
-                # Removing the scaffold files falls back directly to upstream stdlib.
-                (scaffold / "unittest/__init__.py").unlink()
-                (scaffold / "unittest").rmdir()
-                (scaffold / "test/support/__init__.py").unlink()
-                (scaffold / "test/support").rmdir()
-                (scaffold / "test/__init__.py").unlink()
-                (scaffold / "test").rmdir()
-                fallback = packages.PackageResolver(str(local), [])
-                self.assertEqual(fallback.find("unittest"), (str(stdlib / "unittest/__init__.py"), True))
-                self.assertEqual(
-                    fallback.find("test.support"),
-                    (str(stdlib / "test/support/__init__.py"), True),
-                )
+            script = base / "check_audit_imports.py"
+            script.write_text(
+                "import unittest\n"
+                "import test.support\n"
+                "print(unittest.SOURCE, test.support.SOURCE)\n",
+                encoding="utf-8",
+            )
+
+            phases = (
+                ("scaffold_override", "scaffold scaffold\n"),
+                ("stdlib_fallback", "stdlib stdlib\n"),
+            )
+            for phase, expected in phases:
+                if phase == "stdlib_fallback":
+                    shutil.rmtree(scaffold / "unittest")
+                    shutil.rmtree(scaffold / "test")
+                for frontend in ("bytecode", "source-only"):
+                    env = dict(
+                        os.environ,
+                        PYIB_FRONTEND=frontend,
+                        PYIB_STRICT="1",
+                        PYIB_PACKAGE_PATH=str(scaffold),
+                        PYIB_STDLIB_PATH=str(stdlib),
+                        PYIB_PYTHON=sys.executable if frontend == "bytecode" else "/nonexistent/offline-source-only",
+                    )
+                    with self.subTest(phase=phase, frontend=frontend):
+                        binary = base / f"audit_{phase}_{frontend}"
+                        built = subprocess.run(
+                            [str(pyib), str(script), str(binary)],
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            timeout=60,
+                        )
+                        self.assertEqual(built.returncode, 0, built.stderr)
+                        aot = subprocess.run([str(binary)], capture_output=True, text=True, timeout=15)
+                        self.assertEqual((aot.returncode, aot.stdout, aot.stderr), (0, expected, ""))
+                        if os.environ.get("PYIB_SANITIZE") != "1":
+                            jit = subprocess.run(
+                                [str(pyib), "--jit", str(script)],
+                                env=env,
+                                capture_output=True,
+                                text=True,
+                                timeout=60,
+                            )
+                            self.assertEqual((jit.returncode, jit.stdout, jit.stderr), (0, expected, ""))
 
 
 if __name__ == "__main__":

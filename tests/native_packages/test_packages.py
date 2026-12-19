@@ -496,10 +496,11 @@ class NativePackages(unittest.TestCase):
             script = root / "main.py"
             script.write_text(
                 "import bisect\n"
+                "import stat\n"
                 "import accel_pkg\n"
                 "xs = [1, 3, 5, 7]\n"
                 "bisect.insort_right(xs, 4)\n"
-                "print(xs, bisect.bisect_left(xs, 4), bisect.bisect_right(xs, 4), accel_pkg.MODE)\n",
+                "print(xs, bisect.bisect_left(xs, 4), bisect.bisect_right(xs, 4), stat.filemode(0o100755), accel_pkg.MODE)\n",
                 encoding="utf-8",
             )
             base_env = dict(os.environ, PYIB_PACKAGE_PATH=str(libraries), PYIB_PYTHON=sys.executable,
@@ -552,28 +553,41 @@ class NativePackages(unittest.TestCase):
                 "print(c[1], collections.pyib_sub.TAG, demo_std.ORIGIN)\n",
                 encoding="utf-8",
             )
-            # Offline source-only with explicit PYIB_STDLIB_PATH needs no host Python.
-            offline_env = dict(
-                os.environ,
-                PYIB_FRONTEND="source-only",
-                PYIB_STRICT="1",
-                PYIB_PACKAGE_PATH=str(overrides),
-                PYIB_STDLIB_PATH=str(stdlib),
-                PYIB_PYTHON="/nonexistent/must-not-run-python",
-            )
+            # Verify all four configurations (bytecode / source-only x AOT / JIT),
+            # with source-only staying completely offline when PYIB_STDLIB_PATH is set.
             for label, expected_out in (("override", "2 stdlib-sub override\n"), ("fallback", "2 stdlib-sub stdlib\n")):
                 if label == "fallback":
                     (overrides / "demo_std.py").unlink()
-                with self.subTest(phase=label):
-                    jit = run_jit(script, offline_env, timeout=60, text=True)
-                    self.assertEqual((jit.returncode, jit.stdout, jit.stderr), (0, expected_out, ""))
+                for frontend in ("bytecode", "source-only"):
+                    env = dict(
+                        os.environ,
+                        PYIB_FRONTEND=frontend,
+                        PYIB_STRICT="1",
+                        PYIB_PACKAGE_PATH=str(overrides),
+                        PYIB_STDLIB_PATH=str(stdlib),
+                        PYIB_PYTHON=sys.executable if frontend == "bytecode" else "/nonexistent/must-not-run-python",
+                    )
+                    with self.subTest(phase=label, frontend=frontend):
+                        binary = root / f"precedence_{label}_{frontend}"
+                        built = subprocess.run(
+                            [str(PYIB), str(script), str(binary)],
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            timeout=60,
+                        )
+                        self.assertEqual(built.returncode, 0, built.stderr)
+                        aot = subprocess.run([str(binary)], capture_output=True, text=True, timeout=15)
+                        self.assertEqual((aot.returncode, aot.stdout, aot.stderr), (0, expected_out, ""))
+                        jit = run_jit(script, env, timeout=60, text=True)
+                        self.assertEqual((jit.returncode, jit.stdout, jit.stderr), (0, expected_out, ""))
 
             # Also verify real host Lib/ works offline via PYIB_STDLIB_PATH.
             host_stdlib = sysconfig.get_paths().get("stdlib")
             if host_stdlib:
                 bisect_script = root / "use_bisect.py"
                 bisect_script.write_text(
-                    "import bisect\nprint(bisect.bisect_left([10, 20, 30], 20))\n",
+                    "import bisect\nimport stat\nprint(bisect.bisect_left([10, 20, 30], 20), stat.S_ISREG(0o100644))\n",
                     encoding="utf-8",
                 )
                 bisect_env = dict(
@@ -585,32 +599,34 @@ class NativePackages(unittest.TestCase):
                 )
                 bisect_env.pop("PYIB_PACKAGE_PATH", None)
                 jit = run_jit(bisect_script, bisect_env, timeout=60, text=True)
-                self.assertEqual((jit.returncode, jit.stdout, jit.stderr), (0, "1\n", ""))
+                self.assertEqual((jit.returncode, jit.stdout, jit.stderr), (0, "1 True\n", ""))
 
-            # Unsupported PYIB_PYTHON outside 3.12-3.15 must be rejected by the version fence.
+            # Unsupported PYIB_PYTHON outside 3.12-3.15 must be rejected in both frontends.
             fake_py = root / "fake_py311.sh"
             fake_py.write_text("#!/bin/sh\necho 'PYIB_VERSION_MISMATCH 3.11.9' >&2\nexit 1\n", encoding="utf-8")
             fake_py.chmod(fake_py.stat().st_mode | stat.S_IXUSR)
             fence_script = root / "fence.py"
             fence_script.write_text("import bisect\nprint(bisect.bisect_left([1, 2], 2))\n", encoding="utf-8")
-            fence_env = dict(
-                os.environ,
-                PYIB_FRONTEND="source-only",
-                PYIB_STRICT="1",
-                PYIB_PYTHON=str(fake_py),
-            )
-            fence_env.pop("PYIB_STDLIB_PATH", None)
-            fence_env.pop("PYIB_PACKAGE_PATH", None)
-            rejected = subprocess.run(
-                [str(PYIB), str(fence_script), str(root / "fence_bin")],
-                env=fence_env,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            self.assertNotEqual(rejected.returncode, 0)
-            self.assertIn("3.12", rejected.stderr)
-            self.assertIn("3.11.9", rejected.stderr)
+            for frontend in ("bytecode", "source-only"):
+                with self.subTest(version_fence_frontend=frontend):
+                    fence_env = dict(
+                        os.environ,
+                        PYIB_FRONTEND=frontend,
+                        PYIB_STRICT="1",
+                        PYIB_PYTHON=str(fake_py),
+                    )
+                    fence_env.pop("PYIB_STDLIB_PATH", None)
+                    fence_env.pop("PYIB_PACKAGE_PATH", None)
+                    rejected = subprocess.run(
+                        [str(PYIB), str(fence_script), str(root / f"fence_bin_{frontend}")],
+                        env=fence_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertNotEqual(rejected.returncode, 0)
+                    self.assertIn("3.12", rejected.stderr)
+                    self.assertIn("3.11.9", rejected.stderr)
 
 
 if __name__ == "__main__":

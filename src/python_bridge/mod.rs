@@ -991,7 +991,11 @@ pub fn extract_code_units(script_path: &Path) -> Result<Vec<CodeUnit>, Box<dyn E
         {
             use std::io::Write;
             let mut stdin = child.stdin.take().ok_or("python stdin was not captured")?;
-            stdin.write_all(EXTRACT_SCRIPT.as_bytes())?;
+            if let Err(err) = stdin.write_all(EXTRACT_SCRIPT.as_bytes()) {
+                if err.kind() != io::ErrorKind::BrokenPipe {
+                    return Err(err.into());
+                }
+            }
         }
         let output = child.wait_with_output()?;
 

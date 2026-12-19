@@ -53,7 +53,10 @@ Python script, but in binary
   Other BigInt operations remain staged; see the [integer limits](docs/python-support.md#staged-arbitrary-precision-integers).
 - Branches, loops, comprehensions, functions, closures and iteration-driven generators.
 - Classes, inheritance, properties, decorators, dataclasses and named tuples within the supported subset.
-- Exceptions, local/pure-Python package imports, selected standard-library APIs, native NumPy and Tcl/Tk.
+- Exceptions, local/pure-Python package imports, selected native standard-library
+  APIs with default-on pure-Python stdlib fallback (including static folding of
+  optional `ImportError` C-accelerator guards and `PYIB_STDLIB_PATH` override in
+  both frontends), native NumPy and Tcl/Tk.
 - Opt-in source compatibility for rebuilt C extensions through
   [`pyib_capi.call`](DESIGN.md#c-api-compatibility); the full upstream NumPy
   core and prebuilt CPython wheels remain unsupported. Rebuilt LAPACK real/complex QR and least-squares calls

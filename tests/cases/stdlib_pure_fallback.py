@@ -1,8 +1,9 @@
-# Pure-Python stdlib fallback: unmodified CPython Lib/bisect.py (which guards
-# optional C accelerator `from _bisect import *` with `try/except ImportError`)
-# compiles and matches CPython alongside native builtin modules.
+# Pure-Python stdlib fallback: unmodified CPython Lib/bisect.py and Lib/stat.py
+# (both guarding optional C accelerators `_bisect` / `_stat` with
+# `try/except ImportError`) compile and match CPython alongside native builtins.
 import bisect
 import collections
+import stat
 
 
 xs = [1, 3, 5, 7, 9]
@@ -26,6 +27,15 @@ except ValueError:
     # `Lib/bisect.py` ("lo must be non-negative") differ in wording; assert the
     # exception type rather than C-accelerator wording.
     print("negative_lo_value_error")
+
+# Unmodified upstream Lib/stat.py (guards `from _stat import *`).
+print(
+    stat.S_ISREG(0o100644),
+    stat.S_ISDIR(0o040755),
+    stat.S_IMODE(0o100755),
+    stat.S_IFMT(0o100644) == stat.S_IFREG,
+    stat.filemode(0o100755),
+)
 
 # Native builtin modules remain authoritative alongside pure-Python stdlib fallback.
 counts = collections.Counter(xs)

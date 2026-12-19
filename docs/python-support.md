@@ -104,10 +104,18 @@ and [backend setup](../DESIGN.md#numpy).
   Exception)` is False and a class deriving from `BaseException` directly is
   not caught by `except Exception`. `issubclass` accepts exception classes,
   including `type(e)` of a caught exception.
-- **Imports**: local and installed pure-Python modules and packages compiled
-  into one binary, with aliases, transitive imports, and namespace packages.
-  `PYIB_PACKAGE_PATH` adds build-time source search directories. Packages must
-  stay within the supported Python subset; see [Rich status](#implemented-prerequisites).
+- **Imports**: local modules, installed pure-Python packages, and non-native
+  pure-Python standard-library modules compiled into one binary, with aliases,
+  transitive imports, and namespace packages. Resolution order is: local script
+  directory, exact-name native builtin modules (allowing unregistered submodules
+  of partially native packages to resolve from pure-Python source without loading
+  their native parent), `PYIB_PACKAGE_PATH` / `PYTHONPATH`, pure-Python stdlib
+  (`PYIB_STDLIB_PATH` or the host `PYIB_PYTHON` `Lib/` directory), and installed
+  `site-packages`. Optional C-accelerator guards (`try/except ImportError` or
+  `ModuleNotFoundError`) statically fold to their pure-Python fallback branch in
+  both frontends; unguarded binary-extension imports remain hard compile errors.
+  Packages and pure-Python stdlib modules must stay within the supported Python
+  subset; see [Rich status](#implemented-prerequisites).
 - **Standard library** ([extension guide](../DESIGN.md#standard-library)): selected `os`/`os.path`/
   `sys`/`string` members, `os.environ`, `pathlib.Path` (construction, `/`,
   `.name`, `.parent`, `mkdir`, `exists`, `open`), `readline` behind `input()`,
@@ -223,14 +231,23 @@ compatibility.
 
 ## Implemented prerequisites
 
-- Pure-Python source discovery from the script directory, `PYIB_PACKAGE_PATH`,
-  `PYTHONPATH`, user packages, and the build interpreter's site-package paths.
+- Pure-Python source discovery across both the bytecode frontend and the Rust
+  `source-only` frontend from the script directory, `PYIB_PACKAGE_PATH`,
+  `PYTHONPATH`, pure-Python stdlib (`PYIB_STDLIB_PATH` or the host `PYIB_PYTHON`
+  stdlib directory, enforcing the CPython 3.12–3.15 version fence whenever
+  `PYIB_PYTHON` is consulted), user packages, and the build interpreter's
+  site-package paths. When `PYIB_STDLIB_PATH` is explicitly set, `source-only`
+  needs no host Python lookup.
   The extractor runs with `-S`; package initializers, site startup hooks, and
   executable `.pth` lines are not executed during compilation. Declarative `.pth`
   paths are read. Virtual environments honor `pyvenv.cfg`, including isolation
   from system and user packages when the selected Python runs with `-S`.
-  Native registry modules such as NumPy retain their native
-  implementation instead of loading an installed extension package.
+  Native registry modules such as NumPy and native stdlib modules retain their
+  native implementation per exact module name instead of loading an installed or
+  `Lib/` copy, while unregistered submodules of partially native packages can
+  still resolve from pure-Python source. Optional C-accelerator imports guarded
+  by `try/except (ImportError, ModuleNotFoundError)` statically fold to their
+  pure-Python branch during import discovery.
 - Regular and namespace packages, relative imports, source encoding cookies, and
   `from package import submodule`, including retaining that submodule's native
   initializer and dependencies. Binary extension modules and sourceless bytecode
