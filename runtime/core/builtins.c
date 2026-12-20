@@ -1029,7 +1029,7 @@ double pyib_int_convert(double value, int32_t tag, int32_t has_base,
         }
         int32_t base = (int32_t)base_val;
         int32_t ok = 0;
-        double res = pyib_bigint_parse_int(value, base, out_tag, &ok);
+        double res = pyib_bigint_parse_int(pyib_str_buffer(value), pyib_str_length(value), base, out_tag, &ok);
         if (ok < 0) {
             const char *m = "int() base must be >= 2 and <= 36, or 0";
             *out_status = -1;
@@ -1055,7 +1055,7 @@ double pyib_int_convert(double value, int32_t tag, int32_t has_base,
         return pyib_bigint_from_double(value, out_tag);
     case PYIB_TAG_STRING: {
         int32_t ok = 0;
-        double res = pyib_bigint_parse_int(value, 10, out_tag, &ok);
+        double res = pyib_bigint_parse_int(pyib_str_buffer(value), pyib_str_length(value), 10, out_tag, &ok);
         if (ok == 0) {
             *out_status = -1;
             *out_message = int_invalid_literal_msg(value, 10);

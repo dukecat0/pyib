@@ -561,6 +561,9 @@ f()
             ('d={"x":9007199254740991}\nd["x"]=d["x"]+2\nprint(d["x"])\n', ('bytecode',)),
             ('xs=[9007199254740991]\nprint(xs[0]+2)\n', ('bytecode', 'source-only')),
             ('class Box:\n    def __init__(self):\n        self.x=9007199254740991\nb=Box()\nprint(b.x+2)\n', ('bytecode',)),
+            ('print(int(1e300))\n', ('bytecode', 'source-only')),
+            ("print(int('9007199254740993'))\n", ('bytecode', 'source-only')),
+            ("print(int('999999999999999999999999999999'))\n", ('bytecode', 'source-only')),
         )
         for source, frontends in cases:
             with tempfile.TemporaryDirectory() as directory:
@@ -592,12 +595,6 @@ f()
             ("print(int(float('nan')))\n", b"int()", ("bytecode", "source-only")),
             ("print(int(float('inf')))\n", b"int()", ("bytecode", "source-only")),
             ("print(int(float('-inf')))\n", b"int()", ("bytecode", "source-only")),
-            ("print(int(1e300))\n", b"2**53", ("bytecode", "source-only")),
-            ("print(int('9007199254740993'))\n", b"integer", ("bytecode", "source-only")),
-            ("print(int('999999999999999999999999999999'))\n", b"integer", ("bytecode", "source-only")),
-
-
-
             ("class Box:\n    def __init__(self):\n        self.x=[]\nb=Box()\nprint(int(b.x))\n", b"unsupported operand type", ("bytecode",)),
         )
         for source, diagnostic, frontends in cases:

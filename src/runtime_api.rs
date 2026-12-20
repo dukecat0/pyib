@@ -209,7 +209,7 @@ runtime_api! {
     fn pyib_bigint_powmod(a: F64, a_tag: I32, b: F64, b_tag: I32, m: F64, m_tag: I32,
                           out_tag: Ptr, status: Ptr, message: Ptr) -> F64;
     fn pyib_bigint_hex(handle: F64) -> F64;
-    fn pyib_bigint_parse_int(str_id: F64, base: I32, out_tag: Ptr, out_ok: Ptr) -> F64;
+    fn pyib_bigint_parse_int(raw: Ptr, length: I32, base: I32, out_tag: Ptr, out_ok: Ptr) -> F64;
     // String table.
     fn pyib_str_table_init(data: Ptr, lengths: Ptr, count: I32) -> Void;
     fn pyib_str_new(data: Ptr, length: I32) -> F64;

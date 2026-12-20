@@ -348,7 +348,7 @@ double pyib_bigint_to_double(double value, int32_t tag) {
 
 double pyib_bigint_from_double(double value, int32_t *out_tag) {
     if (!out_tag || !isfinite(value))
-        pyib_trap_math("cannot convert non-finite float to integer");
+        pyib_trap_math("int(): cannot convert non-finite float to integer");
     mp_int result;
     check(mp_init(&result));
     check(mp_set_double(&result, trunc(value)));
@@ -617,16 +617,15 @@ double pyib_bigint_hex(double handle) {
     return result;
 }
 
-double pyib_bigint_parse_int(double str_id, int32_t base, int32_t *out_tag,
-                             int32_t *out_ok) {
+double pyib_bigint_parse_int(const char *raw, int32_t n, int32_t base,
+                             int32_t *out_tag, int32_t *out_ok) {
     *out_tag = PYIB_TAG_INT;
     *out_ok = 0;
     if (base != 0 && (base < 2 || base > 36)) {
         *out_ok = -1;
         return 0.0;
     }
-    const char *raw = pyib_str_buffer(str_id);
-    int32_t n = pyib_str_length(str_id);
+    if (!raw || n <= 0) return 0.0;
     int32_t lo = 0, hi = n;
     while (lo < hi && (raw[lo] == ' ' || raw[lo] == '\t' || raw[lo] == '\n' ||
                        raw[lo] == '\r' || raw[lo] == '\v' || raw[lo] == '\f')) lo++;
