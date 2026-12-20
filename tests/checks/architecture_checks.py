@@ -166,7 +166,6 @@ TAG_SWITCHES = {
     'emit/ops.rs::emit_instance_dunder_with': 1,
     'emit/ops.rs::emit_numeric_result_tag': 2,
     'emit/ops.rs::emit_refuse_bigint_operands': 2,
-    'emit/ops.rs::emit_shift_value': 2,
     'emit/printing.rs::emit_percent_arg_dispatch': 1,
     'emit/runtime_methods.rs::emit_install_runtime_method': 1,
     'emit/runtime_methods.rs::emit_method_call_branches': 1,

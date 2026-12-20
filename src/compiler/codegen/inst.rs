@@ -1832,7 +1832,6 @@ pub(super) fn emit_inst<'ctx>(
                 if dunder || arrays {
                     let missing = if *op == ir::UnOp::Neg { "bad operand type for unary -" } else { "bad operand type for unary ~" };
                     let negate = *op == ir::UnOp::Neg;
-                    if !negate { refuse_bigint(state, operand, "bitwise inversion")?; }
                     let fallback = |state: &mut CompilerState<'ctx>, scratch: &mut UnitState<'ctx>| {
                             let scalar = |state: &mut CompilerState<'ctx>, scratch: &mut UnitState<'ctx>| {
                                 emit_unary_number(state, scratch, operand, negate)
@@ -1910,7 +1909,6 @@ pub(super) fn emit_inst<'ctx>(
             // `~flag` inverts within the bits the class claims, folding to a
             // composite (DESIGN.md#enums Stage 4): `~P.R` is `<P.W|X: 6>`.
             if *op == ir::UnOp::Invert {
-                refuse_bigint(state, operand, "bitwise inversion")?;
                 if let Some((qual, bits)) = enum_flag_const(state, operand) {
                     let claimed = enum_flag_claimed_bits(state, &qual);
                     let mask = claimed & !bits;
@@ -1963,7 +1961,9 @@ pub(super) fn emit_inst<'ctx>(
         // Pushed onto the scratch stack and handed to the emitter's own
         // builders, so the allocation and growth policy stay in one place.
         ir::Inst::Subscript { dst, container, index } => {
-            refuse_bigint(state, lookup(values, *index, &func.name)?, "indexing")?;
+            if !matches!(tags.tag(*container), ir::tags::Tag::Dict | ir::tags::Tag::Object | ir::tags::Tag::Top | ir::tags::Tag::Bottom) {
+                refuse_bigint(state, lookup(values, *index, &func.name)?, "indexing")?;
+            }
             // An index loop's unpacking subscript: the container is the loop
             // *counter*, not a container at all, and the constant position
             // selects what it stands for. `enumerate(xs)` unpacks to
@@ -2080,7 +2080,9 @@ pub(super) fn emit_inst<'ctx>(
             values.insert(*dst, result);
         }
         ir::Inst::SetSubscript { container, index, value } => {
-            refuse_bigint(state, lookup(values, *index, &func.name)?, "index assignment")?;
+            if !matches!(tags.tag(*container), ir::tags::Tag::Dict | ir::tags::Tag::Object | ir::tags::Tag::Top | ir::tags::Tag::Bottom) {
+                refuse_bigint(state, lookup(values, *index, &func.name)?, "index assignment")?;
+            }
             let value_v = lookup(values, *value, &func.name)?;
             let container_value = lookup(values, *container, &func.name)?;
             let index_value = lookup(values, *index, &func.name)?;
@@ -3538,9 +3540,7 @@ pub(super) fn emit_inst<'ctx>(
                     lookup(values, *arg, &func.name).map(|value| tagged_by(value, tags, *arg))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            if matches!(builtin, ir::Builtin::Int | ir::Builtin::Float | ir::Builtin::Round
-                | ir::Builtin::Pow | ir::Builtin::Hex | ir::Builtin::Chr
-                | ir::Builtin::Complex) {
+            if matches!(builtin, ir::Builtin::Round | ir::Builtin::Chr | ir::Builtin::Complex) {
                 for value in &bound { refuse_bigint(state, value.runtime, "numeric builtin conversion")?; }
             }
             // A set argument to anything that walks a sequence becomes a list
@@ -3559,12 +3559,12 @@ pub(super) fn emit_inst<'ctx>(
             // out to be -- a list passed through a parameter, most often --
             // into the fresh list these emitters read. A generator reaching it
             // traps: draining one needs emitted code.
-            // A two-argument `max(a, b)` compares scalars; it walks nothing,
+            // A multi-argument `max(a, b, ...)` compares scalars; it walks nothing,
             // so its arguments are exempt from every conversion below --
             // dispatching them to the materialiser trapped on plain ints.
             let walks = walks_a_sequence(builtin)
                 && !(matches!(builtin, ir::Builtin::Min | ir::Builtin::Max)
-                    && bound.len() == 2);
+                    && bound.len() >= 2);
             // A value that already is a list is walked where it lies. Every
             // builtin below only *reads* what it walks -- `sorted` and
             // `list`/`tuple`/`reversed` copy on their own, the rest never write
@@ -3599,48 +3599,28 @@ pub(super) fn emit_inst<'ctx>(
             };
             let bound = match walks {
                 false => bound,
-                true => args
-                    .iter()
-                    .zip(bound.into_iter())
-                    .enumerate()
-                    .map(|(position, (arg_id, arg))| {
+                true => {
+                    let mut result = Vec::with_capacity(bound.len());
+                    let mut zip_limit: Option<IntValue<'ctx>> = None;
+                    for (position, (arg_id, arg)) in args.iter().zip(bound.into_iter()).enumerate() {
                         if !walked_position(position) {
-                            return Ok(arg);
+                            result.push(arg);
+                            continue;
                         }
-                        // Only *unsettled* converts: `Top`/`Bottom` mean the
-                        // lattice has no answer, and the value could be any
-                        // iterable. An abstract `Number` also has no known
-                        // tag, but a number is provably not a sequence -- the
-                        // two-argument `max(a, b)` taught that the hard way.
-                        //
-                        // A settled `Range` converts too, for the same reason
-                        // a set does: its payload is a row of the *range*
-                        // table, so handing it to an emitter that reads list
-                        // tables read that row id as a list id -- a trap in a
-                        // program with no lists yet (`list(range(1, 6))` was
-                        // "list id 0 is out of range (0 live)") and whatever
-                        // list row 0 held once one existed. `set_partition`
-                        // opened on `list(range(1, 8))`, which is how its
-                        // partitions came out corrupted.
+                        let limit = if matches!(builtin, ir::Builtin::Zip) { zip_limit } else { None };
                         let unsettled = matches!(
                             tags.tag(*arg_id),
                             ir::tags::Tag::Top | ir::tags::Tag::Bottom
                         );
-                        match (arg.known_tag, unsettled) {
+                        let converted = match (arg.known_tag, unsettled) {
                             (Some(TAG_SET), _) => {
-                                emit_set_to_list(state, arg.runtime).map(|list| StackValueInfo {
+                                let list = emit_set_to_list(state, arg.runtime)?;
+                                StackValueInfo {
                                     runtime: list,
                                     known_tag: Some(TAG_LIST),
                                     ..arg
-                                })
+                                }
                             }
-                            // A settled string converts like anything else:
-                            // its payload indexes the *string* table, so
-                            // handing it straight to an emitter that reads
-                            // list tables read string ids as list ids -- the
-                            // same shape that made a settled range convert.
-                            // `pyib_iterable_to_list` yields one character per
-                            // element, which is what CPython iterates too.
                             (Some(TAG_STRING), _) => {
                                 let list = state
                                     .builder
@@ -3659,67 +3639,54 @@ pub(super) fn emit_inst<'ctx>(
                                         "pyib_iterable_to_list returned void".to_owned()
                                     })?
                                     .into_float_value();
-                                Ok(StackValueInfo {
+                                StackValueInfo {
                                     runtime: RuntimeValue::new(
                                         list,
                                         tag_const(state, TAG_LIST),
                                     ),
                                     known_tag: Some(TAG_LIST),
                                     ..arg
-                                })
+                                }
                             }
                             (Some(TAG_GENERATOR), _) => {
-                                emit_drain_generator(state, scratch, arg.runtime).map(|list| {
-                                    StackValueInfo {
-                                        runtime: list,
-                                        known_tag: Some(TAG_LIST),
-                                        ..arg
-                                    }
-                                })
+                                let list = emit_drain_generator_limit(state, scratch, arg.runtime, limit)?;
+                                StackValueInfo {
+                                    runtime: list,
+                                    known_tag: Some(TAG_LIST),
+                                    ..arg
+                                }
                             }
-                            // Settled as something that is not iterable at
-                            // all -- None, a number, an instance: the
-                            // protocol raises CPython's TypeError.
-                            // An ndarray walks its leading axis as NumPy
-                            // scalars or rows, which is what CPython's
-                            // builtins see -- not the raw values.
                             (Some(TAG_NONE | TAG_INT | TAG_FLOAT | TAG_BOOL | TAG_OBJECT | TAG_BIGINT | TAG_ARRAY | TAG_BYTES), _) => {
                                 let list = emit_protocol_call(state, scratch, "pyib_value_iter_list", arg.runtime)?;
-                                Ok(StackValueInfo {
+                                StackValueInfo {
                                     runtime: RuntimeValue::new(list, tag_const(state, TAG_LIST)),
                                     known_tag: Some(TAG_LIST),
                                     ..arg
-                                })
+                                }
                             }
                             (Some(TAG_RANGE | TAG_DICT), _) | (_, true) => {
-                                let list = emit_dynamic_iterable(state, scratch, arg.runtime, materialiser, None)?;
-                                Ok(StackValueInfo {
+                                let list = emit_dynamic_iterable(state, scratch, arg.runtime, materialiser, None, limit)?;
+                                StackValueInfo {
                                     runtime: RuntimeValue::new(
                                         list,
                                         tag_const(state, TAG_LIST),
                                     ),
                                     known_tag: Some(TAG_LIST),
                                     ..arg
-                                })
+                                }
                             }
-                            // An enum class walked by any of these builtins
-                            // (`list(Color)`, `sorted(Color)`, `sum(...)`)
-                            // materialises its canonical members first -- the
-                            // same list `GetIter` builds (DESIGN.md#enums Stage 2).
                             (Some(TAG_CLASS), _)
                                 if enum_receiver_class(state, func, *arg_id).is_some() =>
                             {
                                 let cls = enum_receiver_class(state, func, *arg_id)
                                     .ok_or_else(|| "enum class vanished".to_owned())?;
                                 let list = emit_enum_members_list(state, &cls)?;
-                                Ok(StackValueInfo {
+                                StackValueInfo {
                                     runtime: list,
                                     known_tag: Some(TAG_LIST),
                                     ..arg
-                                })
+                                }
                             }
-                            // An enum *value* — a composite, usually — walks
-                            // as its set-bit singles (DESIGN.md#enums Stage 4).
                             (Some(TAG_ENUM), _) => {
                                 let list = state
                                     .builder
@@ -3735,32 +3702,42 @@ pub(super) fn emit_inst<'ctx>(
                                         "pyib_enum_members_of returned void".to_owned()
                                     })?
                                     .into_float_value();
-                                Ok(StackValueInfo {
+                                StackValueInfo {
                                     runtime: RuntimeValue::new(
                                         list,
                                         tag_const(state, TAG_LIST),
                                     ),
                                     known_tag: Some(TAG_LIST),
                                     ..arg
-                                })
+                                }
                             }
-                            // A list or tuple is walked where it lies.
-                            (Some(TAG_LIST | TAG_TUPLE), false) => Ok(arg),
-                            // Settled as any other kind -- a function, a
-                            // class, an exception, a path, a complex: the
-                            // protocol's list, or its TypeError. Passing it
-                            // through read its payload as a list row.
+                            (Some(TAG_LIST | TAG_TUPLE), false) => arg,
                             (_, false) => {
                                 let list = emit_protocol_call(state, scratch, materialiser, arg.runtime)?;
-                                Ok(StackValueInfo {
+                                StackValueInfo {
                                     runtime: RuntimeValue::new(list, tag_const(state, TAG_LIST)),
                                     known_tag: Some(TAG_LIST),
                                     ..arg
-                                })
+                                }
                             }
+                        };
+                        if matches!(builtin, ir::Builtin::Zip) {
+                            let cur_len = emit_list_length(state, scratch, converted.runtime)?;
+                            zip_limit = Some(match zip_limit {
+                                None => cur_len,
+                                Some(prev) => {
+                                    let lt = state.builder.build_int_compare(
+                                        inkwell::IntPredicate::SLT, cur_len, prev, "zip_len_lt",
+                                    ).map_err(builder_error)?;
+                                    state.builder.build_select(lt, cur_len, prev, "zip_len_min")
+                                        .map_err(builder_error)?.into_int_value()
+                                }
+                            });
                         }
-                    })
-                    .collect::<Result<Vec<_>, String>>()?,
+                        result.push(converted);
+                    }
+                    result
+                }
             };
             // Each of these reaches the same helper the emitter's `CallTarget`
             // arm does, so the two paths cannot disagree about a corner. Arity
@@ -3962,60 +3939,94 @@ pub(super) fn emit_inst<'ctx>(
                     emit_list_sum(state, scratch, bound[0].runtime)?
                 }
                 ir::Builtin::Min | ir::Builtin::Max if sorted_key.is_some() => {
-                    // `min(xs, key=f)`: the keys are one `map` call, as a keyed
-                    // `sorted` builds them, and the runtime picks the first
-                    // element whose key is strictly best -- CPython's answer
-                    // among ties.
+                    // `min(xs, key=f[, default=d])`: the keys are one `map` call,
+                    // as a keyed `sorted` builds them, and the runtime picks the
+                    // first element whose key is strictly best.
                     let want_max = matches!(builtin, ir::Builtin::Max);
                     let instruction = placeholder_instruction("CALL", 0);
                     let k = sorted_key.expect("guarded");
                     let callee = tagged_by(lookup(values, k, &func.name)?, tags, k);
-                    let items = bound[0].runtime;
-                    let keys = emit_map_call(state, scratch, &instruction, callee, items)?;
-                    let tag_slot = entry_alloca(state, state.i32_type, "min_max_by_tag")?;
-                    let value = state
-                        .builder
-                        .build_call(
-                            state.rt.get("pyib_list_min_max_by"),
-                            &[
-                                items.payload().into(),
-                                keys.payload().into(),
-                                state.context.bool_type().const_int(want_max as u64, false).into(),
-                                tag_slot.into(),
-                            ],
-                            "min_max_by",
-                        )
-                        .map_err(builder_error)?
-                        .try_as_basic_value()
-                        .basic()
-                        .ok_or_else(|| "pyib_list_min_max_by returned void".to_owned())?
-                        .into_float_value();
-                    let tag = state
-                        .builder
-                        .build_load(state.i32_type, tag_slot, "min_max_by_tag_load")
-                        .map_err(builder_error)?
-                        .into_int_value();
-                    let empty = state
-                        .builder
-                        .build_int_compare(inkwell::IntPredicate::SLT, tag, state.i32_type.const_zero(), "min_max_by_empty")
-                        .map_err(builder_error)?;
-                    let status = state
-                        .builder
-                        .build_int_z_extend(empty, state.i32_type, "min_max_by_status")
-                        .map_err(builder_error)?;
-                    let message = if want_max { "max() iterable argument is empty" } else { "min() iterable argument is empty" };
-                    emit_runtime_status_check(state, scratch, &instruction, status, 1, EXC_CODE_VALUE, message)?;
-                    RuntimeValue::new(value, tag)
+                    let items = if bound.len() >= 2 {
+                        let elements: Vec<_> = bound.iter().map(|v| v.runtime).collect();
+                        emit_build_sequence_value(state, scratch, &elements, TAG_LIST)?
+                    } else {
+                        bound[0].runtime
+                    };
+                    let compute_keyed = |state: &mut CompilerState<'ctx>, scratch: &mut UnitState<'ctx>| -> Result<RuntimeValue<'ctx>, String> {
+                        let keys = emit_map_call(state, scratch, &instruction, callee, items)?;
+                        let tag_slot = entry_alloca(state, state.i32_type, "min_max_by_tag")?;
+                        let value = state
+                            .builder
+                            .build_call(
+                                state.rt.get("pyib_list_min_max_by"),
+                                &[
+                                    items.payload().into(),
+                                    keys.payload().into(),
+                                    state.context.bool_type().const_int(want_max as u64, false).into(),
+                                    tag_slot.into(),
+                                ],
+                                "min_max_by",
+                            )
+                            .map_err(builder_error)?
+                            .try_as_basic_value()
+                            .basic()
+                            .ok_or_else(|| "pyib_list_min_max_by returned void".to_owned())?
+                            .into_float_value();
+                        let tag = state
+                            .builder
+                            .build_load(state.i32_type, tag_slot, "min_max_by_tag_load")
+                            .map_err(builder_error)?
+                            .into_int_value();
+                        let empty = state
+                            .builder
+                            .build_int_compare(inkwell::IntPredicate::SLT, tag, state.i32_type.const_zero(), "min_max_by_empty")
+                            .map_err(builder_error)?;
+                        let status = state
+                            .builder
+                            .build_int_z_extend(empty, state.i32_type, "min_max_by_status")
+                            .map_err(builder_error)?;
+                        let message = if want_max { "max() iterable argument is empty" } else { "min() iterable argument is empty" };
+                        emit_runtime_status_check(state, scratch, &instruction, status, 1, EXC_CODE_VALUE, message)?;
+                        Ok(RuntimeValue::new(value, tag))
+                    };
+                    if let Some(default_id) = *print_end {
+                        let default_val = lookup(values, default_id, &func.name)?;
+                        let len = emit_list_length(state, scratch, items)?;
+                        let is_empty = state
+                            .builder
+                            .build_int_compare(inkwell::IntPredicate::EQ, len, state.i32_type.const_zero(), "min_max_is_empty")
+                            .map_err(builder_error)?;
+                        emit_branch_value(state, scratch, is_empty, |_, _| Ok(default_val), compute_keyed)?
+                    } else {
+                        compute_keyed(state, scratch)?
+                    }
                 }
                 ir::Builtin::Min | ir::Builtin::Max => {
                     let want_max = matches!(builtin, ir::Builtin::Max);
-                    if args.len() == 2 {
-                        emit_pair_min_max(
+                    if args.len() >= 2 {
+                        let mut best = bound[0].runtime;
+                        for next in &bound[1..] {
+                            best = emit_pair_min_max(state, scratch, best, next.runtime, want_max)?;
+                        }
+                        best
+                    } else if let Some(default_id) = *print_end {
+                        let default_val = lookup(values, default_id, &func.name)?;
+                        let items = RuntimeValue::new(bound[0].runtime.payload(), tag_const(state, TAG_LIST));
+                        let len = emit_list_length(state, scratch, items)?;
+                        let is_empty = state
+                            .builder
+                            .build_int_compare(inkwell::IntPredicate::EQ, len, state.i32_type.const_zero(), "min_max_is_empty")
+                            .map_err(builder_error)?;
+                        emit_branch_value(
                             state,
                             scratch,
-                            bound[0].runtime,
-                            bound[1].runtime,
-                            want_max,
+                            is_empty,
+                            |_, _| Ok(default_val),
+                            |state, scratch| {
+                                let check = if want_max { "pyib_value_max_check" } else { "pyib_value_min_check" };
+                                emit_protocol_call(state, scratch, check, items)?;
+                                emit_list_min_max(state, scratch, bound[0].runtime, want_max)
+                            },
                         )?
                     } else {
                         let items = RuntimeValue::new(bound[0].runtime.payload(), tag_const(state, TAG_LIST));
@@ -4100,19 +4111,50 @@ pub(super) fn emit_inst<'ctx>(
                     emit_list_copy(state, scratch, bound[0].runtime, reverse, tag)?;
                     pop_value(state, scratch)?
                 }
-                ir::Builtin::Int | ir::Builtin::Float => {
-                    let want_int = matches!(builtin, ir::Builtin::Int);
-                    // Takes an instruction only to build the ValueError a bad
-                    // literal raises. The lowerer refuses any unit with an
-                    // exception table, so that raise always propagates to the
-                    // caller, which is what the emitter does here too.
+                ir::Builtin::Int => {
                     let instruction = placeholder_instruction("CALL", 0);
-                    let out =
-                        emit_numeric_conversion(state, scratch, &instruction, bound[0], want_int)?;
-                    RuntimeValue::new(
-                        out,
-                        tag_const(state, if want_int { TAG_INT } else { TAG_FLOAT }),
-                    )
+                    let arg0 = bound[0];
+                    let (has_base, base_val, base_tag) = if bound.len() == 2 {
+                        (1u64, bound[1].runtime.payload(), bound[1].runtime.tag())
+                    } else {
+                        (0u64, state.f64_type.const_float(10.0), tag_const(state, TAG_INT))
+                    };
+                    let known = arg0.known_tag.or_else(|| arg0.runtime.tag().get_zero_extended_constant());
+                    if has_base == 0 && matches!(known, Some(TAG_INT | TAG_BOOL)) {
+                        RuntimeValue::new(arg0.runtime.payload(), tag_const(state, TAG_INT))
+                    } else if has_base == 0 && known == Some(TAG_BIGINT) {
+                        arg0.runtime
+                    } else {
+                        let out_tag = entry_alloca(state, state.i32_type, "int_conv_tag")?;
+                        let out_status = entry_alloca(state, state.i32_type, "int_conv_status")?;
+                        let out_message = entry_alloca(state, state.f64_type, "int_conv_message")?;
+                        let val = state.builder.build_call(
+                            state.rt.get("pyib_int_convert"),
+                            &[
+                                arg0.runtime.payload().into(),
+                                arg0.runtime.tag().into(),
+                                state.i32_type.const_int(has_base, false).into(),
+                                base_val.into(),
+                                base_tag.into(),
+                                out_tag.into(),
+                                out_status.into(),
+                                out_message.into(),
+                            ],
+                            "int_convert",
+                        ).map_err(builder_error)?.try_as_basic_value().basic()
+                            .ok_or("pyib_int_convert returned void")?.into_float_value();
+                        let status = state.builder.build_load(state.i32_type, out_status, "int_conv_status_load")
+                            .map_err(builder_error)?.into_int_value();
+                        let tag = state.builder.build_load(state.i32_type, out_tag, "int_conv_tag_load")
+                            .map_err(builder_error)?.into_int_value();
+                        emit_negative_status_raise(state, scratch, &instruction, status, out_message, "ValueError")?;
+                        RuntimeValue::new(val, tag)
+                    }
+                }
+                ir::Builtin::Float => {
+                    let instruction = placeholder_instruction("CALL", 0);
+                    let out = emit_numeric_conversion(state, scratch, &instruction, bound[0], false)?;
+                    RuntimeValue::new(out, tag_const(state, TAG_FLOAT))
                 }
                 // `complex(re, im)`: a fresh row. The one-argument form was
                 // refused at lowering, so exactly two arguments arrive.
@@ -4138,53 +4180,67 @@ pub(super) fn emit_inst<'ctx>(
                 }
                 ir::Builtin::Abs => {
                     // `abs(v)` on an instance is its `__abs__`.
-                    let plain = |state: &mut CompilerState<'ctx>, _: &mut UnitState<'ctx>| -> Result<RuntimeValue<'ctx>, String> {
+                    let plain = |state: &mut CompilerState<'ctx>, _scratch: &mut UnitState<'ctx>| -> Result<RuntimeValue<'ctx>, String> {
                         let operand = crate::compiler::emit::ops::emit_capi_scalar_operand(state, bound[0])?;
-                        refuse_bigint(state, operand.runtime, "abs()")?;
                         // `abs(z)` is the magnitude -- a plain number, hypot of the
                         // two parts.
-                        let scalar = if known_tag_of(tags.tag(args[0])) == Some(TAG_COMPLEX) {
-                            let id = state
-                                .builder
-                                .build_call(
-                                    state.rt.get("pyib_complex_abs"),
-                                    &[bound[0].runtime.payload().into()],
-                                    "complex_abs",
+                        let scalar = match known_tag_of(tags.tag(args[0])) {
+                            Some(TAG_COMPLEX) => {
+                                let id = state
+                                    .builder
+                                    .build_call(
+                                        state.rt.get("pyib_complex_abs"),
+                                        &[bound[0].runtime.payload().into()],
+                                        "complex_abs",
+                                    )
+                                    .map_err(builder_error)?
+                                    .try_as_basic_value()
+                                    .basic()
+                                    .ok_or_else(|| "pyib_complex_abs returned void".to_owned())?
+                                    .into_float_value();
+                                RuntimeValue::new(id, tag_const(state, TAG_FLOAT))
+                            }
+                            Some(TAG_INT | TAG_BOOL) | Some(TAG_FLOAT) => {
+                                let kind = if known_tag_of(tags.tag(args[0])) == Some(TAG_FLOAT) {
+                                    tag_const(state, TAG_FLOAT)
+                                } else {
+                                    tag_const(state, TAG_INT)
+                                };
+                                let value = operand.runtime.payload();
+                                let neg = state
+                                    .builder
+                                    .build_float_neg(value, "ir_abs_neg")
+                                    .map_err(builder_error)?;
+                                let is_negative = state
+                                    .builder
+                                    .build_float_compare(
+                                        FloatPredicate::OLT,
+                                        value,
+                                        state.f64_type.const_float(0.0),
+                                        "ir_abs_is_negative",
+                                    )
+                                    .map_err(builder_error)?;
+                                RuntimeValue::new(
+                                    state
+                                        .builder
+                                        .build_select(is_negative, neg, value, "ir_abs")
+                                        .map_err(builder_error)?
+                                        .into_float_value(),
+                                    kind,
                                 )
-                                .map_err(builder_error)?
-                                .try_as_basic_value()
-                                .basic()
-                                .ok_or_else(|| "pyib_complex_abs returned void".to_owned())?
-                                .into_float_value();
-                            RuntimeValue::new(id, tag_const(state, TAG_FLOAT))
-                        } else {
-                            let kind = match known_tag_of(tags.tag(args[0])) {
-                                Some(TAG_INT) | Some(TAG_BOOL) => tag_const(state, TAG_INT),
-                                Some(TAG_FLOAT) => tag_const(state, TAG_FLOAT),
-                                _ => operand.runtime.tag(),
-                            };
-                            let value = operand.runtime.payload();
-                            let neg = state
-                                .builder
-                                .build_float_neg(value, "ir_abs_neg")
-                                .map_err(builder_error)?;
-                            let is_negative = state
-                                .builder
-                                .build_float_compare(
-                                    FloatPredicate::OLT,
-                                    value,
-                                    state.f64_type.const_float(0.0),
-                                    "ir_abs_is_negative",
-                                )
-                                .map_err(builder_error)?;
-                            RuntimeValue::new(
-                                state
-                                .builder
-                                .build_select(is_negative, neg, value, "ir_abs")
-                                .map_err(builder_error)?
-                                .into_float_value(),
-                                kind,
-                            )
+                            }
+                            _ => {
+                                let out_tag = entry_alloca(state, state.i32_type, "abs_tag")?;
+                                let val = state.builder.build_call(
+                                    state.rt.get("pyib_abs_tagged"),
+                                    &[operand.runtime.payload().into(), operand.runtime.tag().into(), out_tag.into()],
+                                    "abs_tagged",
+                                ).map_err(builder_error)?.try_as_basic_value().basic()
+                                    .ok_or("pyib_abs_tagged returned void")?.into_float_value();
+                                let tag = state.builder.build_load(state.i32_type, out_tag, "abs_tag_load")
+                                    .map_err(builder_error)?.into_int_value();
+                                RuntimeValue::new(val, tag)
+                            }
                         };
                         // An array argument is elementwise `np.absolute`. Without
                         // this the scalar select above read the array's table id
@@ -4400,31 +4456,42 @@ pub(super) fn emit_inst<'ctx>(
                 // ints *and* the exponent is non-negative, which is a fact
                 // about the exponent's value, not its tag.
                 ir::Builtin::Pow => {
-                    let tag_slot = entry_alloca(state, state.i32_type, "pow_tag")?;
-                    let out = state
-                        .builder
-                        .build_call(
-                            state.rt.get("pyib_pow_value"),
-                            &[
-                                bound[0].runtime.payload().into(),
-                                bound[0].runtime.tag().into(),
-                                bound[1].runtime.payload().into(),
-                                bound[1].runtime.tag().into(),
-                                tag_slot.into(),
-                            ],
-                            "pow_value",
-                        )
-                        .map_err(builder_error)?
-                        .try_as_basic_value()
-                        .basic()
-                        .ok_or_else(|| "pyib_pow_value returned void".to_owned())?
-                        .into_float_value();
-                    let tag = state
-                        .builder
-                        .build_load(state.i32_type, tag_slot, "pow_tag_load")
-                        .map_err(builder_error)?
-                        .into_int_value();
-                    RuntimeValue::new(out, tag)
+                    if bound.len() == 3 {
+                        emit_protocol_tagged(state, scratch, "pyib_bigint_powmod", &[
+                            bound[0].runtime.payload().into(),
+                            bound[0].runtime.tag().into(),
+                            bound[1].runtime.payload().into(),
+                            bound[1].runtime.tag().into(),
+                            bound[2].runtime.payload().into(),
+                            bound[2].runtime.tag().into(),
+                        ])?
+                    } else {
+                        let tag_slot = entry_alloca(state, state.i32_type, "pow_tag")?;
+                        let out = state
+                            .builder
+                            .build_call(
+                                state.rt.get("pyib_pow_value"),
+                                &[
+                                    bound[0].runtime.payload().into(),
+                                    bound[0].runtime.tag().into(),
+                                    bound[1].runtime.payload().into(),
+                                    bound[1].runtime.tag().into(),
+                                    tag_slot.into(),
+                                ],
+                                "pow_value",
+                            )
+                            .map_err(builder_error)?
+                            .try_as_basic_value()
+                            .basic()
+                            .ok_or_else(|| "pyib_pow_value returned void".to_owned())?
+                            .into_float_value();
+                        let tag = state
+                            .builder
+                            .build_load(state.i32_type, tag_slot, "pow_tag_load")
+                            .map_err(builder_error)?
+                            .into_int_value();
+                        RuntimeValue::new(out, tag)
+                    }
                 }
                 // `divmod(a, b)`: a fresh `(quotient, remainder)` tuple, with
                 // the same floor-division semantics `//` and `%` have.
@@ -4647,13 +4714,18 @@ pub(super) fn emit_inst<'ctx>(
                     RuntimeValue::new(out, tag_const(state, if is_chr { TAG_STRING } else { TAG_INT }))
                 }
                 ir::Builtin::Hex => {
+                    let val = bound[0].runtime;
                     let out = state
                         .builder
-                        .build_call(state.rt.get("pyib_hex_value"), &[bound[0].runtime.payload().into()], "hex_value")
+                        .build_call(
+                            state.rt.get("pyib_hex_tagged"),
+                            &[val.payload().into(), val.tag().into()],
+                            "hex_tagged",
+                        )
                         .map_err(builder_error)?
                         .try_as_basic_value()
                         .basic()
-                        .ok_or_else(|| "pyib_hex_value returned void".to_owned())?
+                        .ok_or_else(|| "pyib_hex_tagged returned void".to_owned())?
                         .into_float_value();
                     RuntimeValue::new(out, tag_const(state, TAG_STRING))
                 }
@@ -4820,7 +4892,7 @@ pub(super) fn emit_inst<'ctx>(
                     if let Some(list) = emit_dunder_iter_list(state, scratch, value)? {
                         value = list;
                     }
-                    let list = emit_dynamic_iterable(state, scratch, value, "pyib_value_iter_list", None)?;
+                    let list = emit_dynamic_iterable(state, scratch, value, "pyib_value_iter_list", None, None)?;
                     RuntimeValue::new(list, tag_const(state, TAG_LIST))
                 }
                 ir::Builtin::Hash => {
@@ -4843,6 +4915,30 @@ pub(super) fn emit_inst<'ctx>(
                     ], "value_id").map_err(builder_error)?.try_as_basic_value().basic()
                         .ok_or("pyib_value_id returned void")?.into_float_value();
                     RuntimeValue::new(id, tag_const(state, TAG_INT))
+                }
+                ir::Builtin::Object => {
+                    if !bound.is_empty() {
+                        return Err(format!("object() takes no arguments ({} given)", bound.len()));
+                    }
+                    let id = state
+                        .builder
+                        .build_call(
+                            state.rt.get("pyib_object_new"),
+                            &[
+                                state
+                                    .i32_type
+                                    .const_int(ir::builtin_types::BuiltinType::Object.index(), false)
+                                    .into(),
+                                state.i32_type.const_zero().into(),
+                            ],
+                            "object_new",
+                        )
+                        .map_err(builder_error)?
+                        .try_as_basic_value()
+                        .basic()
+                        .ok_or("pyib_object_new returned void")?
+                        .into_float_value();
+                    RuntimeValue::new(id, tag_const(state, TAG_OBJECT))
                 }
                 // `slice(stop)`, `slice(start, stop)`, `slice(start, stop,
                 // step)`: the slice object a subscript with that key would

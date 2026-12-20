@@ -347,7 +347,7 @@ pub(crate) fn emit_dynamic_truediv<'ctx>(
     // CPython's TypeError for the rest. This arm used to divide any two
     // payloads, so `z / 2` on an untyped complex divided its table id.
     state.builder.position_at_end(numeric_bb);
-    const NUMBERS: [u64; 3] = [TAG_INT, TAG_FLOAT, TAG_BOOL];
+    const NUMBERS: [u64; 4] = [TAG_INT, TAG_FLOAT, TAG_BOOL, TAG_BIGINT];
     let lhs_number = crate::compiler::emit::protocol::emit_tag_in(state, lhs.tag(), &NUMBERS)?;
     let rhs_number = crate::compiler::emit::protocol::emit_tag_in(state, rhs.tag(), &NUMBERS)?;
     let numbers = state.builder.build_and(lhs_number, rhs_number, "div_numbers").map_err(builder_error)?;
@@ -355,13 +355,7 @@ pub(crate) fn emit_dynamic_truediv<'ctx>(
         state,
         unit,
         numbers,
-        |state, _| {
-            let quotient = state
-                .builder
-                .build_float_div(lhs.payload(), rhs.payload(), "div_numeric_result")
-                .map_err(builder_error)?;
-            Ok(RuntimeValue::new(quotient, tag_const(state, TAG_FLOAT)))
-        },
+        |state, unit| crate::compiler::emit::ops::emit_numeric_truediv(state, unit, lhs, rhs),
         |state, unit| crate::compiler::emit::protocol::emit_protocol_binary_fallback(state, unit, lhs, rhs, "/"),
     )?;
     state

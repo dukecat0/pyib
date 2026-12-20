@@ -75,12 +75,18 @@ def _build_synthetic_corpus(corpus: Path) -> None:
         encoding="utf-8",
     )
 
-    # 2. Bytecode-only whole-module file with @cpython_only decorator (bytecode passes,
-    #    source-only rejects custom method decorator and falls back to strict probe!).
+    # 2. Bytecode-only whole-module file with a construct source-only still refuses
+    #    (nested class inside a function), so bytecode runs whole-module while
+    #    source-only falls back to strict probe!
     (corpus / "Lib/test/test_mixed.py").write_text(
         "import sys\n"
         "import unittest\n"
         "from test.support import cpython_only\n"
+        "\n"
+        "def _nested_class_helper():\n"
+        "    class Inner:\n"
+        "        pass\n"
+        "    return Inner\n"
         "\n"
         "class MixedCases(unittest.TestCase):\n"
         "    def test_probe_eligible(self):\n"

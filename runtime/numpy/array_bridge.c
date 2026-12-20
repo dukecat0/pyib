@@ -212,6 +212,7 @@ double pyib_numpy_unary(double value, int32_t tag, int32_t op,
 
 double pyib_numpy_scalar_number(double value, int32_t tag) {
     if (tag == PYIB_TAG_ARRAY) return pyib_array_scalar_value(value);
+    if (tag == PYIB_TAG_BIGINT) return pyib_bigint_to_double(value, tag);
     if (tag != PYIB_TAG_INT && tag != PYIB_TAG_FLOAT && tag != PYIB_TAG_BOOL)
         pyib_array_trap("numpy: scalar conversion needs a numeric value");
     return value;

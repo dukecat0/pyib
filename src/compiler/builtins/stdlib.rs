@@ -1870,6 +1870,20 @@ pub(crate) fn builtin_module_names() -> Vec<&'static str> {
     registry().iter().map(|module| module.name).collect()
 }
 
+/// Public (non-underscore) available member names of a native builtin module,
+/// used for static `from mod import *` expansion.
+pub(crate) fn builtin_module_exports(name: &str) -> Option<Vec<&'static str>> {
+    let module = lookup_module(name)?;
+    Some(
+        module
+            .members
+            .iter()
+            .filter(|m| m.is_available() && !m.name.starts_with('_'))
+            .map(|m| m.name)
+            .collect(),
+    )
+}
+
 /// Every available member of every builtin module, in the shape the IR's
 /// lowerer reads: `("os.path.join", Callable(Tag::Str))`.
 ///

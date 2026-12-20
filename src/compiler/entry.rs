@@ -1485,12 +1485,58 @@ fn compile_units_inner<'ctx>(
     if crate::snapshot::ir_snapshot::capture_lowered(&units, &state.symbols, source.map(|s| &s.funcs)) {
         return Err(crate::snapshot::ir_snapshot::CAPTURED.into());
     }
-    let ir_program = crate::ir::Program::lower_with_optimizations(
+    let mut ir_program = crate::ir::Program::lower_with_optimizations(
         &units,
         &state.symbols,
         source.map(|source| &source.funcs),
         options.new_optimizations,
     );
+    let bound_builtin_methods = ir_program.rewrite_bound_builtin_methods();
+    let mut next_fn_index = state.function_indices.len() as u64;
+    let mut bound_method_units: Vec<CodeUnit> = Vec::with_capacity(bound_builtin_methods.len());
+    for bm in &bound_builtin_methods {
+        let mut params_ty: Vec<inkwell::types::BasicMetadataTypeEnum> = Vec::with_capacity(bm.arity * 2);
+        let mut param_names: Vec<String> = Vec::with_capacity(bm.arity);
+        for i in 0..bm.arity {
+            params_ty.push(f64_type.into());
+            params_ty.push(i32_type.into());
+            param_names.push(format!("a{i}"));
+        }
+        let fn_name = format!("py_fn_{}", sanitize_ident(&bm.qualname));
+        let llvm_fn = state.module.add_function(&fn_name, tagged_type.fn_type(&params_ty, false), None);
+        llvm_fn.set_linkage(Linkage::Internal);
+        state.functions.insert(bm.qualname.clone(), llvm_fn);
+        state.function_indices.insert(bm.qualname.clone(), next_fn_index);
+        next_fn_index += 1;
+        state.function_params.insert(bm.qualname.clone(), param_names.clone());
+        state.function_positional_counts.insert(bm.qualname.clone(), bm.arity);
+        state.function_posonly_counts.insert(bm.qualname.clone(), 0);
+        if bm.default_none {
+            state.function_defaults.insert(bm.qualname.clone(), vec![serde_json::Value::Null]);
+        }
+        bound_method_units.push(CodeUnit {
+            name: bm.qualname.clone(),
+            module: "$bound".to_owned(),
+            simple_name: bm.method_name.clone(),
+            is_module_body: false,
+            is_package: false,
+            arg_count: bm.arity,
+            positional_count: bm.arity,
+            posonly_count: 0,
+            method_default_globals: HashMap::new(),
+            method_default_error: None,
+            method_decorator_global: None,
+            runtime_class_bindings: Vec::new(),
+            vararg_name: None,
+            kwarg_name: None,
+            is_generator: false,
+            stack_size: 16,
+            varnames: param_names,
+            freevars: Vec::new(),
+            instructions: Vec::new(),
+            exception_table: Vec::new(),
+        });
+    }
     drop(ir_timer);
     let codegen_facts = CodegenFacts::new(&ir_program);
     state.function_gc = options.new_optimizations
@@ -1622,15 +1668,58 @@ fn compile_units_inner<'ctx>(
             .unwrap_or_default(),
     };
 
+    let tree_shake = std::env::var_os("PYIB_NO_TREE_SHAKE").map_or(true, |v| v != "1");
+    let reachable = if tree_shake {
+        compute_reachable_units(&state, units, &ir_program, &bound_method_units)
+    } else {
+        units
+            .iter()
+            .chain(bound_method_units.iter())
+            .map(|u| u.name.clone())
+            .collect()
+    };
+    if tree_shake {
+        for unit in units {
+            if unit.is_module_body || state.classes.contains_key(&unit.name) || reachable.contains(&unit.name) {
+                continue;
+            }
+            state.function_indices.remove(&unit.name);
+            state.generators.remove(&unit.name);
+            if let Some(llvm_fn) = state.functions.remove(&unit.name) {
+                // SAFETY: `llvm_fn` has no body yet and is unreachable from any
+                // emitted module body, function, generator, or live class.
+                unsafe { llvm_fn.delete(); }
+            }
+        }
+        // Re-index remaining callable functions and generators densely (0..N)
+        // in deterministic sorted order.
+        let mut live_fn_names: Vec<String> = state.function_indices.keys().cloned().collect();
+        live_fn_names.sort();
+        state.function_indices.clear();
+        for (idx, name) in live_fn_names.into_iter().enumerate() {
+            state.function_indices.insert(name, idx as u64);
+        }
+        let mut live_gen_names: Vec<String> = state.generators.keys().cloned().collect();
+        live_gen_names.sort();
+        for (idx, name) in live_gen_names.into_iter().enumerate() {
+            if let Some(info) = state.generators.get_mut(&name) {
+                info.index = idx as u64;
+            }
+        }
+    }
+
     // The native-integer variants. Declared before any body is emitted, because
     // a variant calls other variants -- a recursive one calls itself -- and
     // `plan` is a fixpoint for exactly that reason. Emitted immediately after,
     // so a call site in a tagged body can find the function it redirects to.
-    let int_plan = int_specialize::plan(
+    let mut int_plan = int_specialize::plan(
         &ir_program,
         state.uses_exceptions,
         options.new_optimizations,
     );
+    if tree_shake {
+        int_plan.units.retain(|name| reachable.contains(name));
+    }
     state.int_functions =
         int_specialize::declare(state.context, &state.module, &ir_program, &int_plan);
     for name in &int_plan.units {
@@ -1646,6 +1735,9 @@ fn compile_units_inner<'ctx>(
         // read what matters, and its instructions (`LOAD_NAME __name__`) have no
         // native meaning, so it is never emitted.
         if state.classes.contains_key(&unit.name) {
+            continue;
+        }
+        if !unit.is_module_body && !reachable.contains(&unit.name) {
             continue;
         }
         let mut spec = unit_specializations
@@ -1680,6 +1772,12 @@ fn compile_units_inner<'ctx>(
             }
         }
     }
+    for unit in &bound_method_units {
+        let spec = SpecializationInfo::default();
+        if let Some(reason) = try_emit_from_ir(&mut state, unit, &spec, &ir_program, &codegen_facts)? {
+            return Err(format!("bound builtin method '{}': {reason}", unit.name));
+        }
+    }
 
     // Allocations that outlive the loop that made them, named at compile time.
     //
@@ -1693,6 +1791,9 @@ fn compile_units_inner<'ctx>(
     // Compiler stderr is not part of what `run_compare.py` diffs -- that
     // compares the *program's* -- so this is free to be chatty.
     for (name, lowered) in ir_program.units() {
+        if !reachable.contains(name) {
+            continue;
+        }
         let crate::ir::program::Lowered::Ok { func, tags, .. } = lowered else {
             continue;
         };
@@ -2500,4 +2601,98 @@ fn display_qualname(qual: &str) -> String {
         }
     }
     text
+}
+
+/// Pre-LLVM whole-program reachability rooted at module initializers, class
+/// methods, and decorated definitions. Standalone functions and generators that
+/// are only ever bound by a static `def` (a no-op `StoreGlobal` with no
+/// module-global storage) and never called or referenced as values are pruned
+/// before LLVM IR emission.
+fn compute_reachable_units(
+    state: &CompilerState<'_>,
+    units: &[CodeUnit],
+    ir_program: &crate::ir::Program,
+    bound_method_units: &[CodeUnit],
+) -> HashSet<String> {
+    let mut reachable: HashSet<String> = HashSet::new();
+    let mut worklist: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mark = |name: &str, reachable: &mut HashSet<String>, worklist: &mut std::collections::VecDeque<String>| {
+        if reachable.insert(name.to_owned()) {
+            worklist.push_back(name.to_owned());
+        }
+    };
+    for unit in units {
+        if unit.is_module_body || unit.method_decorator_global.is_some() {
+            mark(&unit.name, &mut reachable, &mut worklist);
+        }
+    }
+    // Keep all class methods, properties, accessors, and dunders alive so
+    // whole-program object dispatch tables (`__str__`, `__eq__`, `__hash__`,
+    // `getattr`, etc.) never reference a pruned LLVM function.
+    for info in state.classes.values() {
+        for q in info.methods.values() {
+            mark(q, &mut reachable, &mut worklist);
+        }
+        for q in info.properties.values() {
+            mark(q, &mut reachable, &mut worklist);
+        }
+    }
+    // Any synthetic bound builtin method thunk is already reachable by
+    // construction (it was synthesized only because a lowered unit referenced it),
+    // but mark it explicitly in case its referencing unit is walked later.
+    for unit in bound_method_units {
+        mark(&unit.name, &mut reachable, &mut worklist);
+    }
+
+    while let Some(unit_name) = worklist.pop_front() {
+        let Some(func) = ir_program.func(&unit_name) else {
+            continue;
+        };
+        let module = unit_name.split_once(':').map_or("__main__", |(m, _)| m);
+        // Determine which `MakeFunction` results actually escape beyond a
+        // no-op `StoreGlobal` for a static `def` (a global with no storage).
+        let mut live_values: HashSet<crate::ir::ValueId> = HashSet::new();
+        for block in &func.blocks {
+            for inst in &block.insts {
+                if let crate::ir::Inst::StoreGlobal { name, val } = inst {
+                    let key = state.resolve_symbol(module, name);
+                    if !state.module_globals.contains_key(&key) {
+                        continue;
+                    }
+                    live_values.insert(*val);
+                    continue;
+                }
+                for u in inst.used_values() {
+                    live_values.insert(u);
+                }
+            }
+            for u in block.term.used_values() {
+                live_values.insert(u);
+            }
+        }
+        for block in &func.blocks {
+            for inst in &block.insts {
+                match inst {
+                    crate::ir::Inst::CallStatic { func: target, .. }
+                    | crate::ir::Inst::CallStar { callee: crate::ir::StarCallee::Static(target), .. }
+                    | crate::ir::Inst::FunctionRef { func: target, .. }
+                    | crate::ir::Inst::MakeClosure { func: target, .. }
+                    | crate::ir::Inst::MakeGenerator { func: target, .. } => {
+                        let resolved = state.resolve_symbol(module, target);
+                        mark(&resolved, &mut reachable, &mut worklist);
+                        mark(target, &mut reachable, &mut worklist);
+                    }
+                    crate::ir::Inst::MakeFunction { dst, func: target, .. } => {
+                        if live_values.contains(dst) {
+                            let resolved = state.resolve_symbol(module, target);
+                            mark(&resolved, &mut reachable, &mut worklist);
+                            mark(target, &mut reachable, &mut worklist);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    reachable
 }

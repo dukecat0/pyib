@@ -227,15 +227,18 @@ static int32_t sequence_cmp(double lhs_id, double rhs_id) {
  * number orders their payloads, which is meaningless but is what the emitted
  * version did, and CPython raises TypeError there rather than defining one. */
 int32_t pyib_value_cmp(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag) {
-    if (lhs_tag == PYIB_TAG_BIGINT || rhs_tag == PYIB_TAG_BIGINT)
-        pyib_trap_math("BigInt ordering is not supported yet");
+    if (lhs_tag == PYIB_TAG_BIGINT || rhs_tag == PYIB_TAG_BIGINT) {
+        return pyib_bigint_compare(lhs, lhs_tag, rhs, rhs_tag);
+    }
     if (lhs_tag == PYIB_TAG_STRING && rhs_tag == PYIB_TAG_STRING) {
-        return pyib_string_cmp(lhs, rhs);
+        int32_t c = pyib_string_cmp(lhs, rhs);
+        return c < 0 ? -1 : c > 0 ? 1 : 0;
     }
     /* A Path's payload is a string id, so text is the comparison -- the same
      * arm its equality takes. */
     if (lhs_tag == PYIB_TAG_PATH && rhs_tag == PYIB_TAG_PATH) {
-        return pyib_string_cmp(lhs, rhs);
+        int32_t c = pyib_string_cmp(lhs, rhs);
+        return c < 0 ? -1 : c > 0 ? 1 : 0;
     }
     if (lhs_tag == PYIB_TAG_BYTES && rhs_tag == PYIB_TAG_BYTES) {
         return sequence_cmp(lhs, rhs);
@@ -251,6 +254,9 @@ int32_t pyib_value_cmp(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag)
      * `pyib_value_order_check` has refused anything larger already. */
     if (lhs_tag == PYIB_TAG_ARRAY) lhs = pyib_array_scalar_value(lhs);
     if (rhs_tag == PYIB_TAG_ARRAY) rhs = pyib_array_scalar_value(rhs);
+    if (isnan(lhs) || isnan(rhs)) {
+        return 2;
+    }
     if (lhs < rhs) {
         return -1;
     }
@@ -382,7 +388,7 @@ static uint32_t hash_sequence(double id, int32_t tag, int32_t depth) {
 static uint32_t hash_at(double value, int32_t tag, int32_t depth) {
     if (pyib_exception_pending()) return 0;
     if (tag == PYIB_TAG_BIGINT)
-        pyib_trap_math("BigInt dictionary/set keys are not supported yet");
+        return (uint32_t)pyib_bigint_hash(value);
     if (depth >= PYIB_HASH_MAX_DEPTH) {
         return 0;
     }

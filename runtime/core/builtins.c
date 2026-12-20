@@ -206,57 +206,48 @@ double pyib_round_value(double value, double ndigits, int32_t ndigits_some) {
 
 /* ------------------------------------------------------------------- pow */
 
-/* One integer multiplication with the 2^53 check the emitter applies to every
- * integer arithmetic result -- `>=`, because the check sees the *rounded*
- * product, and `2**53 + 1` rounds down to exactly 2^53. Shared by both
- * operands of the squaring loop below. */
-static double int_pow_checked(double value, double factor) {
-    double product = value * factor;
-    if (product >= 9007199254740992.0 || product <= -9007199254740992.0) {
-        pyib_trap_math("integer arithmetic exceeded 2**53, where a float stops "
-                       "representing every integer exactly");
-    }
-    return product;
-}
-
 /* `pow(a, b)`. The result tag comes back through `out_tag`: both int-like
- * arguments with a non-negative exponent is an int, anything else a float.
- *
- * The int case is exponentiation by squaring, O(log b) multiplications, each
- * through `int_pow_checked` -- so `pow(2, 1000)` traps at the first
- * intermediate that passes 2^53 rather than taking the thousand
- * multiplications of a naive loop (and then trapping anyway). The two
- * float-only refusals are the ones CPython answers with something pyib cannot
- * build: a complex number, or an exception for `0.0 ** negative`. */
+ * arguments with a non-negative exponent is an int or BigInt, anything else a float. */
 double pyib_pow_value(double a, int32_t a_tag, double b, int32_t b_tag,
                       int32_t *out_tag) {
-    if (a_tag == PYIB_TAG_BIGINT || b_tag == PYIB_TAG_BIGINT)
-        pyib_trap_math("BigInt power is not supported yet");
+    if (a_tag == PYIB_TAG_BIGINT || b_tag == PYIB_TAG_BIGINT) {
+        return pyib_bigint_pow(a, a_tag, b, b_tag, out_tag);
+    }
     bool a_int = a_tag == PYIB_TAG_INT || a_tag == PYIB_TAG_BOOL;
     bool b_int = b_tag == PYIB_TAG_INT || b_tag == PYIB_TAG_BOOL;
     if (a_int && b_int && b >= 0.0) {
-        uint64_t e = (uint64_t)b;
-        double result = 1.0;
-        double base = a;
-        while (e > 0) {
-            if (e & 1) {
-                result = int_pow_checked(result, base);
+        /* Fast path for small integer powers that fit within 2^53-1;
+         * promote seamlessly to arbitrary-precision BigInt on overflow. */
+        if (b < 9007199254740992.0) {
+            uint64_t e = (uint64_t)b;
+            double result = 1.0;
+            double base = a;
+            bool overflow = false;
+            while (e > 0) {
+                if (e & 1) {
+                    double prod = result * base;
+                    if (prod >= 9007199254740992.0 || prod <= -9007199254740992.0) {
+                        overflow = true;
+                        break;
+                    }
+                    result = prod;
+                }
+                e >>= 1;
+                if (e > 0) {
+                    double sq = base * base;
+                    if (sq >= 9007199254740992.0 || sq <= -9007199254740992.0) {
+                        overflow = true;
+                        break;
+                    }
+                    base = sq;
+                }
             }
-            e >>= 1;
-            /* Only square while there are bits left to consume. Squaring
-             * unconditionally computes one base the loop never multiplies in,
-             * and that unused base is the *square* of the largest one that is
-             * used -- so `pow(2, 52)` built 2^64 and trapped on it, for an
-             * answer of 2^52 that is comfortably inside the range. Guarded this
-             * way every base is `a**(2**k)` for some `2**k <= e`, hence never
-             * larger than the result itself, so the check can only fire on an
-             * answer that really is out of range. */
-            if (e > 0) {
-                base = int_pow_checked(base, base);
+            if (!overflow) {
+                *out_tag = PYIB_TAG_INT;
+                return result;
             }
         }
-        *out_tag = PYIB_TAG_INT;
-        return result;
+        return pyib_bigint_pow(a, a_tag, b, b_tag, out_tag);
     }
 
     *out_tag = PYIB_TAG_FLOAT;
@@ -615,6 +606,7 @@ double pyib_class_is(double value, int32_t tag, double class_payload) {
     case PYIB_TYPE_BYTES: return tag == PYIB_TAG_BYTES;
     case PYIB_TYPE_RANGE: return tag == PYIB_TAG_RANGE;
     case PYIB_TYPE_SLICE: return tag == PYIB_TAG_SLICE;
+    case PYIB_TYPE_OBJECT: return 1.0;
     case PYIB_TYPE_COMPLEX: return tag == PYIB_TAG_COMPLEX;
     case PYIB_TYPE_NONE: return tag == PYIB_TAG_NONE;
     case PYIB_TYPE_NDARRAY: return tag == PYIB_TAG_ARRAY && !pyib_array_is_scalar(value);
@@ -666,6 +658,7 @@ const char *pyib_builtin_type_name(double class_payload) {
     case PYIB_TYPE_BYTES: return "bytes";
     case PYIB_TYPE_RANGE: return "range";
     case PYIB_TYPE_SLICE: return "slice";
+    case PYIB_TYPE_OBJECT: return "object";
     case PYIB_TYPE_COMPLEX: return "complex";
     case PYIB_TYPE_NONE: return "NoneType";
     case PYIB_TYPE_NDARRAY: return "ndarray";
@@ -923,6 +916,7 @@ double pyib_bytes_decode_utf8(double bytes, int32_t mode, int32_t *status, doubl
 static bool subclass_of(double cls, double base) {
     int32_t have = (int32_t)cls, want = (int32_t)base;
     if (have == want) return true;
+    if (want == PYIB_TYPE_OBJECT) return true;
     if (have == PYIB_TYPE_BOOL && want == PYIB_TYPE_INT) return true;
     if (have >= PYIB_BUILTIN_TYPE_BASE) return false;
     return class_has_base(have, want);
@@ -938,6 +932,7 @@ static bool exception_subclass_of(double cls, double base) {
 }
 
 static bool subclass_matches(double cls, int32_t tag, double base, int32_t base_tag) {
+    if (base_tag == PYIB_TAG_CLASS && (int32_t)base == PYIB_TYPE_OBJECT) return true;
     if (base_tag != tag) return false;
     return tag == PYIB_TAG_EXC_CLASS ? exception_subclass_of(cls, base) : subclass_of(cls, base);
 }
@@ -975,4 +970,138 @@ double pyib_math_isclose(double a, double b, double rel_tol, double abs_tol) {
     if (isinf(a) || isinf(b)) return 0.0;
     double diff = fabs(b - a);
     return (diff <= fabs(rel_tol * b) || diff <= fabs(rel_tol * a) || diff <= abs_tol) ? 1.0 : 0.0;
+}
+
+extern double pyib_array_scalar_value(double value);
+
+double pyib_hex_tagged(double value, int32_t tag) {
+    if (tag == PYIB_TAG_BIGINT) return pyib_bigint_hex(value);
+    return pyib_hex_value(value);
+}
+
+double pyib_abs_tagged(double value, int32_t tag, int32_t *out_tag) {
+    if (tag == PYIB_TAG_BIGINT) return pyib_bigint_abs(value, tag, out_tag);
+    if (tag == PYIB_TAG_COMPLEX) {
+        *out_tag = PYIB_TAG_FLOAT;
+        return pyib_complex_abs(value);
+    }
+    if (tag == PYIB_TAG_FLOAT) {
+        *out_tag = PYIB_TAG_FLOAT;
+        return fabs(value);
+    }
+    *out_tag = PYIB_TAG_INT;
+    return fabs(value);
+}
+
+static double int_invalid_literal_msg(double str_id, int32_t base) {
+    double quoted = pyib_repr_of(str_id, PYIB_TAG_STRING);
+    const char *qbuf = pyib_str_buffer(quoted);
+    int32_t qlen = pyib_str_length(quoted);
+    char prefix[64];
+    int plen = snprintf(prefix, sizeof prefix, "invalid literal for int() with base %d: ", base);
+    size_t total = (size_t)plen + (size_t)qlen;
+    char *buf = malloc(total + 1);
+    if (!buf) pyib_trap_math("out of memory");
+    memcpy(buf, prefix, (size_t)plen);
+    memcpy(buf + plen, qbuf, (size_t)qlen);
+    buf[total] = '\0';
+    double msg = pyib_str_new(buf, (int32_t)total);
+    free(buf);
+    return msg;
+}
+
+double pyib_int_convert(double value, int32_t tag, int32_t has_base,
+                        double base_val, int32_t base_tag,
+                        int32_t *out_tag, int32_t *out_status,
+                        double *out_message) {
+    *out_tag = PYIB_TAG_INT;
+    *out_status = 0;
+    *out_message = 0.0;
+    if (has_base) {
+        if (tag != PYIB_TAG_STRING) {
+            const char *m = "int() can't convert non-string with explicit base";
+            *out_status = -2;
+            *out_message = pyib_str_new(m, (int32_t)strlen(m));
+            return 0.0;
+        }
+        if (base_tag != PYIB_TAG_INT && base_tag != PYIB_TAG_BOOL) {
+            pyib_trap_math("int() base must be an integer");
+        }
+        int32_t base = (int32_t)base_val;
+        int32_t ok = 0;
+        double res = pyib_bigint_parse_int(value, base, out_tag, &ok);
+        if (ok < 0) {
+            const char *m = "int() base must be >= 2 and <= 36, or 0";
+            *out_status = -1;
+            *out_message = pyib_str_new(m, (int32_t)strlen(m));
+            return 0.0;
+        }
+        if (ok == 0) {
+            *out_status = -1;
+            *out_message = int_invalid_literal_msg(value, base);
+            return 0.0;
+        }
+        return res;
+    }
+    switch (tag) {
+    case PYIB_TAG_BIGINT:
+        *out_tag = PYIB_TAG_BIGINT;
+        return value;
+    case PYIB_TAG_INT:
+    case PYIB_TAG_BOOL:
+        *out_tag = PYIB_TAG_INT;
+        return value;
+    case PYIB_TAG_FLOAT:
+        return pyib_bigint_from_double(value, out_tag);
+    case PYIB_TAG_STRING: {
+        int32_t ok = 0;
+        double res = pyib_bigint_parse_int(value, 10, out_tag, &ok);
+        if (ok == 0) {
+            *out_status = -1;
+            *out_message = int_invalid_literal_msg(value, 10);
+            return 0.0;
+        }
+        return res;
+    }
+    case PYIB_TAG_ARRAY: {
+        double scalar = pyib_array_scalar_value(value);
+        return pyib_bigint_from_double(scalar, out_tag);
+    }
+    default:
+        pyib_trap_math("int(): unsupported operand type or conversion hook");
+    }
+}
+
+double pyib_int_bitwise_checked(double lhs, int32_t lhs_tag,
+                                double rhs, int32_t rhs_tag,
+                                int32_t op, int32_t *out_tag,
+                                int32_t *out_status) {
+    *out_tag = PYIB_TAG_INT;
+    *out_status = 0;
+    bool lhs_int = lhs_tag == PYIB_TAG_INT || lhs_tag == PYIB_TAG_BOOL || lhs_tag == PYIB_TAG_BIGINT;
+    bool rhs_int = rhs_tag == PYIB_TAG_INT || rhs_tag == PYIB_TAG_BOOL || rhs_tag == PYIB_TAG_BIGINT;
+    if (!lhs_int || !rhs_int) {
+        *out_status = 1;
+        return 0.0;
+    }
+    if (op == 5 || op == 6) {
+        bool neg = (rhs_tag == PYIB_TAG_BIGINT)
+            ? (pyib_bigint_compare(rhs, rhs_tag, 0.0, PYIB_TAG_INT) < 0)
+            : (rhs < 0.0);
+        if (neg) {
+            *out_status = 2;
+            return 0.0;
+        }
+    }
+    if (lhs_tag != PYIB_TAG_BIGINT && rhs_tag != PYIB_TAG_BIGINT) {
+        if (op == 7) return (double)((int64_t)lhs & (int64_t)rhs);
+        if (op == 8) return (double)((int64_t)lhs | (int64_t)rhs);
+        if (op == 9) return (double)((int64_t)lhs ^ (int64_t)rhs);
+        if (op == 6) return pyib_shift_value(lhs, rhs, true);
+        if (op == 5 && rhs < 53.0) {
+            double shifted = pyib_shift_value(lhs, rhs, false);
+            if (fabs(shifted) <= 9007199254740991.0) return shifted;
+        }
+    }
+    return pyib_int_binary(lhs, lhs_tag, rhs, rhs_tag, op, out_tag);
 }

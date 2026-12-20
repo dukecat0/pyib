@@ -1743,6 +1743,15 @@ pub(crate) fn emit_numeric_conversion<'ctx>(
                 .try_as_basic_value().basic().ok_or_else(|| "missing scalar value".to_owned())?.into_float_value();
             truncate(state, payload)
         }
+        Some(TAG_BIGINT) if !want_int => {
+            state.builder.build_call(
+                state.rt.get("pyib_bigint_to_double"),
+                &[arg.runtime.payload().into(), arg.runtime.tag().into()],
+                "float_from_bigint",
+            ).map_err(builder_error)?.try_as_basic_value().basic()
+                .ok_or_else(|| "pyib_bigint_to_double returned void".to_owned())
+                .map(|v| v.into_float_value())
+        }
         Some(TAG_INT | TAG_BOOL) if want_int => Ok(arg.runtime.payload()),
         Some(tag) if is_numeric_tag(tag) => truncate(state, arg.runtime.payload()),
         Some(_) => Err(error_at(
@@ -1791,7 +1800,7 @@ pub(crate) fn emit_numeric_conversion<'ctx>(
 
             state.builder.position_at_end(number_bb);
             let mut numeric = state.context.bool_type().const_zero();
-            for tag in [TAG_FLOAT, TAG_INT, TAG_BOOL, TAG_ARRAY] {
+            for tag in [TAG_FLOAT, TAG_INT, TAG_BOOL, TAG_ARRAY, TAG_BIGINT] {
                 let matches = state
                     .builder
                     .build_int_compare(

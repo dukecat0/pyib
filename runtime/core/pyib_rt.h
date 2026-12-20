@@ -1221,6 +1221,7 @@ double pyib_class_is(double value, int32_t tag, double class_payload);
 #define PYIB_TYPE_COUNTER (PYIB_BUILTIN_TYPE_BASE + 16)
 #define PYIB_TYPE_ORDEREDDICT (PYIB_BUILTIN_TYPE_BASE + 17)
 #define PYIB_TYPE_SLICE (PYIB_BUILTIN_TYPE_BASE + 18)
+#define PYIB_TYPE_OBJECT (PYIB_BUILTIN_TYPE_BASE + 19)
 
 /* runtime/collections.c: defaultdict, Counter and OrderedDict as dict rows
  * with a kind beside them. */
@@ -1266,6 +1267,16 @@ double pyib_isinstance(double value, int32_t tag, double cls, int32_t cls_tag);
 
 /* `hex(i)`: the lowercase `0x`-prefixed rendering, as a fresh string id. */
 double pyib_hex_value(double value);
+double pyib_hex_tagged(double value, int32_t tag);
+double pyib_abs_tagged(double value, int32_t tag, int32_t *out_tag);
+double pyib_int_convert(double value, int32_t tag, int32_t has_base,
+                        double base_val, int32_t base_tag,
+                        int32_t *out_tag, int32_t *out_status,
+                        double *out_message);
+double pyib_int_bitwise_checked(double lhs, int32_t lhs_tag,
+                                double rhs, int32_t rhs_tag,
+                                int32_t op, int32_t *out_tag,
+                                int32_t *out_status);
 
 /* `ord(s)` / `chr(i)`, in strings.c where the UTF-8 helpers live. */
 double pyib_str_ord(double id);

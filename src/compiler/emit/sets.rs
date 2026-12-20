@@ -467,6 +467,11 @@ pub(crate) fn emit_set_method<'ctx>(
                 .ok_or_else(|| error_at(instruction, "unreachable set operator"))?;
             copied
         }
+        "__contains__" => {
+            arity(1)?;
+            let bit = emit_set_contains(state, receiver, args[0].runtime)?;
+            bool_value(state, bit, "set_contains_f64")?
+        }
         other => {
             return Err(error_at(
                 instruction,

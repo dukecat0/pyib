@@ -1,4 +1,4 @@
-.PHONY: test-compact-ir test test-tools bench bench-jit bench-numpy compare compare-all compare-mem compare-mem-all bench-runtime cpython-fetch cpython-gate cpython-audit python-compat
+.PHONY: test-compact-ir test test-tools bench bench-jit bench-numpy compare compare-all compare-mem compare-mem-all bench-runtime cpython-fetch cpython-gate cpython-audit stdlib-pack python-compat
 
 # Override with e.g. make python-compat PYTHON=python3.14.
 PYTHON ?= python3.15
@@ -24,6 +24,15 @@ test-tools:
 # Downloads and verifies the checksummed CPython 3.12.3 upstream corpus into the local cache.
 cpython-fetch:
 	python3.12 tests/checks/cpython_compat.py fetch
+
+# Installs the pinned CPython 3.12.3 pure-Python Lib/ into the user's offline stdlib pack cache
+# for zero-Python PYIB_FRONTEND=source-only builds.
+stdlib-pack: cpython-fetch
+	@dest="$${XDG_CACHE_HOME:-$$HOME/.cache}/pyib/stdlib-3.12.3/Lib"; \
+	mkdir -p "$$(dirname "$$dest")"; \
+	rm -rf "$$dest"; \
+	cp -R tests/.pyib_artifacts/Python-3.12.3/Lib "$$dest"; \
+	echo "Installed offline stdlib pack at $$dest"
 
 # Offline ratcheting regression gate against checked-in bytecode and source-only baselines.
 cpython-gate:

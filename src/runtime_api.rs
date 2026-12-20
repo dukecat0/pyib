@@ -200,6 +200,16 @@ runtime_api! {
     fn pyib_int_binary(lhs: F64, lhs_tag: I32, rhs: F64, rhs_tag: I32, op: I32, out_tag: Ptr) -> F64;
     fn pyib_int_divmod(lhs: F64, lhs_tag: I32, rhs: F64, rhs_tag: I32,
                        out_q_tag: Ptr, out_remainder: Ptr, out_r_tag: Ptr) -> F64;
+    fn pyib_bigint_invert(value: F64, tag: I32, out_tag: Ptr) -> F64;
+    fn pyib_bigint_abs(value: F64, tag: I32, out_tag: Ptr) -> F64;
+    fn pyib_bigint_to_double(value: F64, tag: I32) -> F64;
+    fn pyib_bigint_from_double(value: F64, out_tag: Ptr) -> F64;
+    fn pyib_int_truediv(lhs: F64, lhs_tag: I32, rhs: F64, rhs_tag: I32) -> F64;
+    fn pyib_bigint_pow(a: F64, a_tag: I32, b: F64, b_tag: I32, out_tag: Ptr) -> F64;
+    fn pyib_bigint_powmod(a: F64, a_tag: I32, b: F64, b_tag: I32, m: F64, m_tag: I32,
+                          out_tag: Ptr, status: Ptr, message: Ptr) -> F64;
+    fn pyib_bigint_hex(handle: F64) -> F64;
+    fn pyib_bigint_parse_int(str_id: F64, base: I32, out_tag: Ptr, out_ok: Ptr) -> F64;
     // String table.
     fn pyib_str_table_init(data: Ptr, lengths: Ptr, count: I32) -> Void;
     fn pyib_str_new(data: Ptr, length: I32) -> F64;
@@ -830,6 +840,10 @@ runtime_api! {
     fn pyib_builtin_type_attr(class_payload: F64, attribute: I32) -> F64;
     fn pyib_builtin_str(value: F64, tag: I32) -> F64;
     fn pyib_hex_value(value: F64) -> F64;
+    fn pyib_hex_tagged(value: F64, tag: I32) -> F64;
+    fn pyib_abs_tagged(value: F64, tag: I32, out_tag: Ptr) -> F64;
+    fn pyib_int_convert(value: F64, tag: I32, has_base: I32, base_val: F64, base_tag: I32, out_tag: Ptr, out_status: Ptr, out_message: Ptr) -> F64;
+    fn pyib_int_bitwise_checked(lhs: F64, lhs_tag: I32, rhs: F64, rhs_tag: I32, op: I32, out_tag: Ptr, out_status: Ptr) -> F64;
     fn pyib_str_ord(id: F64) -> F64;
     fn pyib_char_checked(value: F64, tag: I32, chr: I32, error: Ptr) -> F64;
     fn pyib_path_read_bytes(path: F64, error: Ptr) -> F64;

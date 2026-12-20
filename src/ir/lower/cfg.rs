@@ -87,6 +87,9 @@ pub(super) fn lower_module_member(
             lowering.func.block_mut(block).insts.push(Inst::CheckBound { val: dst, name: qualified });
         }
         lowering.push(dst);
+        if method_form {
+            lowering.push_callee(Callee::Unresolved);
+        }
         return Ok(());
     }
     match lowering.symbols.builtin_member(&nested) {

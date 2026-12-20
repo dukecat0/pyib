@@ -114,6 +114,34 @@ struct Entry {
     lowered: Lowered,
 }
 
+/// A synthetic closure thunk backing a bound builtin method value
+/// (e.g. `frozenset(kwlist).__contains__`, `h.append`, `scores.get`).
+#[derive(Clone, Debug)]
+pub struct BoundBuiltinMethod {
+    pub qualname: String,
+    pub receiver_tag: Tag,
+    pub method_name: String,
+    pub arity: usize,
+    pub default_none: bool,
+}
+
+fn bound_builtin_method_arity(tag: Tag, name: &str) -> Option<(usize, bool)> {
+    match (tag, name) {
+        (Tag::Set, "__contains__" | "add" | "discard" | "remove" | "issubset" | "issuperset"
+            | "union" | "intersection" | "difference" | "symmetric_difference") => Some((1, false)),
+        (Tag::Set, "copy" | "clear") => Some((0, false)),
+        (Tag::List, "append" | "extend" | "remove" | "count") => Some((1, false)),
+        (Tag::List, "copy" | "clear" | "reverse") => Some((0, false)),
+        (Tag::Dict, "get" | "setdefault") => Some((2, true)),
+        (Tag::Dict, "keys" | "values" | "items" | "copy" | "clear") => Some((0, false)),
+        (Tag::Str, "lower" | "upper" | "strip" | "lstrip" | "rstrip" | "title" | "capitalize"
+            | "casefold" | "swapcase" | "isdigit" | "isalpha" | "isalnum" | "isspace"
+            | "islower" | "isupper") => Some((0, false)),
+        (Tag::Str, "startswith" | "endswith" | "join" | "count" | "find" | "rfind") => Some((1, false)),
+        _ => None,
+    }
+}
+
 /// Method names that no implementation of keeps its receiver.
 ///
 /// By bare name, because that is what `CallMethod` dispatches on: two classes
@@ -1022,6 +1050,119 @@ impl Program {
         self.entries
             .iter()
             .map(|entry| (entry.name.as_str(), &entry.lowered))
+    }
+
+    /// Rewrite bound builtin container/string method reads (`frozenset(xs).__contains__`,
+    /// `h.append`, `scores.get`, ...) into closures over tiny synthetic thunks.
+    /// Returns the descriptors of newly added thunk units so `entry.rs` can declare
+    /// and emit them alongside user functions.
+    pub fn rewrite_bound_builtin_methods(&mut self) -> Vec<BoundBuiltinMethod> {
+        let mut needed: std::collections::BTreeMap<(String, String), BoundBuiltinMethod> =
+            std::collections::BTreeMap::new();
+        for entry in &mut self.entries {
+            let Lowered::Ok { func, tags, .. } = &mut entry.lowered else {
+                continue;
+            };
+            let mut refined: HashMap<super::types::ValueId, Tag> = HashMap::new();
+            for block_idx in 0..func.blocks.len() {
+                let mut rewritten = Vec::with_capacity(func.blocks[block_idx].insts.len());
+                let old_insts = std::mem::take(&mut func.blocks[block_idx].insts);
+                for inst in old_insts {
+                    if let Inst::GetAttr { dst, obj, ref name } = inst {
+                        let recv_tag = tags.tag(obj);
+                        if let Some((arity, default_none)) = bound_builtin_method_arity(recv_tag, name) {
+                            let tag_label = format!("{recv_tag:?}");
+                            let qualname = format!("$bound:{tag_label}:{name}");
+                            needed.entry((tag_label, name.clone())).or_insert_with(|| {
+                                BoundBuiltinMethod {
+                                    qualname: qualname.clone(),
+                                    receiver_tag: recv_tag,
+                                    method_name: name.clone(),
+                                    arity,
+                                    default_none,
+                                }
+                            });
+                            let cells = func.new_value();
+                            rewritten.push(Inst::BuildSeq {
+                                dst: cells,
+                                items: vec![obj],
+                                tuple: true,
+                            });
+                            rewritten.push(Inst::MakeClosure {
+                                dst,
+                                func: qualname,
+                                cells,
+                            });
+                            refined.insert(cells, Tag::Tuple);
+                            refined.insert(dst, Tag::Closure);
+                            continue;
+                        }
+                    }
+                    rewritten.push(inst);
+                }
+                func.blocks[block_idx].insts = rewritten;
+            }
+            if !refined.is_empty() {
+                tags.refine(refined);
+            }
+        }
+        let specs: Vec<BoundBuiltinMethod> = needed.into_values().collect();
+        for spec in &specs {
+            let mut func = Func::new(spec.qualname.clone());
+            func.param_count = spec.arity;
+            for i in 0..spec.arity {
+                func.locals.push(format!("a{i}"));
+            }
+            let entry_block = func.new_block(0);
+            let closure = func.new_value();
+            let one = func.new_value();
+            let recv = func.new_value();
+            let mut insts = vec![
+                Inst::BindClosure { dst: closure },
+                Inst::Const { dst: one, value: super::types::Const::Int(1) },
+                Inst::Subscript { dst: recv, container: closure, index: one },
+            ];
+            let mut call_args = Vec::with_capacity(spec.arity);
+            for i in 0..spec.arity {
+                let v = func.new_value();
+                insts.push(Inst::LoadLocal { dst: v, local: super::types::LocalId(i as u32) });
+                call_args.push(v);
+            }
+            let result = func.new_value();
+            insts.push(Inst::CallMethod {
+                dst: result,
+                obj: recv,
+                name: spec.method_name.clone(),
+                args: call_args.clone(),
+                kwnames: Vec::new(),
+                generator: false,
+            });
+            func.block_mut(entry_block).insts = insts;
+            func.block_mut(entry_block).term = super::types::Terminator::Return(result);
+
+            let mut tags = TagInfo::default();
+            let mut facts = HashMap::new();
+            facts.insert(closure, Tag::Tuple);
+            facts.insert(one, Tag::Int);
+            facts.insert(recv, spec.receiver_tag);
+            for v in call_args {
+                facts.insert(v, Tag::Top);
+            }
+            facts.insert(result, Tag::Top);
+            tags.refine(facts);
+            self.index.insert(spec.qualname.clone(), self.entries.len());
+            self.entries.push(Entry {
+                name: spec.qualname.clone(),
+                module: "$bound".to_owned(),
+                lowered: Lowered::Ok {
+                    func,
+                    tags,
+                    degen: None,
+                    stale_blockers: BTreeSet::new(),
+                },
+            });
+        }
+        specs
     }
 
     /// Why each unit that is not in the IR is not in it.

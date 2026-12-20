@@ -293,13 +293,10 @@ pub(super) fn builtin_can_allocate(builtin: ir::Builtin) -> bool {
     !matches!(
         builtin,
         ir::Builtin::Len
-            | ir::Builtin::Abs
             | ir::Builtin::Min
             | ir::Builtin::Max
-            | ir::Builtin::Int
             | ir::Builtin::Float
             | ir::Builtin::Round
-            | ir::Builtin::Pow
             | ir::Builtin::IsInstance
             | ir::Builtin::Ord
             // `next` steps a generator when its argument is one, running the

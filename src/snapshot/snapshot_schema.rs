@@ -218,6 +218,7 @@ Self::Iter => { w.push(41);  },
 Self::Hash => { w.push(42);  },
 Self::Slice => { w.push(43);  },
 Self::Id => { w.push(44);  },
+Self::Object => { w.push(45);  },
 } Ok(()) }
 fn get(r: &mut Reader) -> Result<Self, Error> { Ok(match r.byte()? {
 0 => Self::Print,
@@ -265,6 +266,7 @@ fn get(r: &mut Reader) -> Result<Self, Error> { Ok(match r.byte()? {
 42 => Self::Hash,
 43 => Self::Slice,
 44 => Self::Id,
+45 => Self::Object,
 _ => return Err(Error::Tag), }) }
 fn skip(r: &mut Reader) -> Result<(), Error> { match r.byte()? {
 0 => {  },
@@ -312,6 +314,7 @@ fn skip(r: &mut Reader) -> Result<(), Error> { match r.byte()? {
 42 => {  },
 43 => {  },
 44 => {  },
+45 => {  },
 _ => return Err(Error::Tag), } Ok(()) }
 }
 impl Wire for Tag {
@@ -835,6 +838,7 @@ Builtin::Iter,
 Builtin::Hash,
 Builtin::Slice,
 Builtin::Id,
+Builtin::Object,
 ] }
 #[cfg(test)]
 pub fn samples_tag()->Vec<Tag> { vec![

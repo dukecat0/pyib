@@ -244,6 +244,29 @@ fn dedup_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     out
 }
 
+/// Locate an optionally installed pinned CPython 3.12.3 pure-Python stdlib pack
+/// (`make stdlib-pack`) for offline zero-Python `PYIB_FRONTEND=source-only` builds.
+fn find_cached_stdlib_pack() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(xdg).join("pyib/stdlib-3.12.3/Lib"));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(home).join(".cache/pyib/stdlib-3.12.3/Lib"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("stdlib/Lib"));
+            if let Some(parent) = dir.parent() {
+                candidates.push(parent.join("share/pyib/stdlib/Lib"));
+            }
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|dir| dir.is_dir() && dir.join("colorsys.py").is_file())
+}
+
 enum DirHit {
     Source {
         path: PathBuf,
@@ -451,6 +474,10 @@ impl ModuleResolver {
         }
     }
 
+    pub(super) fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub(super) fn is_known_builtin_member(&self, qualified: &str) -> bool {
         self.builtin_members.contains(qualified)
     }
@@ -486,12 +513,39 @@ impl ModuleResolver {
             paths.extend(stdlib.iter().cloned());
             return Ok(dedup_paths(paths));
         }
+        let prefer_pack = std::env::var_os("PYIB_STDLIB_PACK").is_some_and(|v| v == "1")
+            || std::env::var_os("PYIB_OFFLINE").is_some_and(|v| v == "1");
+        if prefer_pack {
+            if let Some(pack) = find_cached_stdlib_pack() {
+                paths.push(pack);
+                return Ok(dedup_paths(paths));
+            }
+        }
         if self.host_paths.is_none() {
-            self.host_paths = Some(probe_host_python_paths().map(|(stdlib, site)| {
-                let mut combined = stdlib;
-                combined.extend(expand_pth_paths(&site));
-                dedup_paths(combined)
-            }));
+            self.host_paths = Some(match probe_host_python_paths() {
+                Ok((stdlib, site)) => {
+                    let mut combined = stdlib;
+                    combined.extend(expand_pth_paths(&site));
+                    Ok(dedup_paths(combined))
+                }
+                Err(err) => {
+                    // Offline zero-Python fallback: only when PYIB_PYTHON was
+                    // NOT explicitly requested and no wrong-version interpreter
+                    // tripped the 3.12–3.15 version fence.
+                    let explicit_python = std::env::var_os("PYIB_PYTHON")
+                        .is_some_and(|v| !v.is_empty());
+                    let version_fenced = err.contains("3.12") || err.contains("version");
+                    if !explicit_python && !version_fenced {
+                        if let Some(pack) = find_cached_stdlib_pack() {
+                            Ok(vec![pack])
+                        } else {
+                            Err(err)
+                        }
+                    } else {
+                        Err(err)
+                    }
+                }
+            });
         }
         match self.host_paths.as_ref().expect("initialized above") {
             Ok(host) => {

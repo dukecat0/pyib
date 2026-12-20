@@ -969,6 +969,8 @@ pub enum Builtin {
     /// `id(x)`: an int that is equal for two values exactly when `is` says
     /// they are the same object.
     Id,
+    /// `object()`: a unique base object instance (commonly used as a sentinel).
+    Object,
 }
 
 impl Builtin {
@@ -1019,6 +1021,7 @@ impl Builtin {
             Builtin::Hash => "hash",
             Builtin::Slice => "slice",
             Builtin::Id => "id",
+            Builtin::Object => "object",
         }
     }
 
@@ -1079,6 +1082,7 @@ impl Builtin {
             "hash" => Some(Builtin::Hash),
             "slice" => Some(Builtin::Slice),
             "id" => Some(Builtin::Id),
+            "object" => Some(Builtin::Object),
             _ => None,
         }
     }

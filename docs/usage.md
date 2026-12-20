@@ -43,6 +43,10 @@ Set these when compiling, e.g. `PYIB_STRICT=1 ./target/release/pyib app.py app`.
 | `PYIB_PYTHON=/path/to/python3.12` | Which Python (3.12–3.15) pyib uses to extract bytecode and locate pure-Python stdlib/site-packages source |
 | `PYIB_PACKAGE_PATH=/dir1:/dir2` | Extra build-time source search directories (takes precedence over pure-Python stdlib fallback and `site-packages`) |
 | `PYIB_STDLIB_PATH=/path/to/Lib` | Override the pure-Python stdlib source directory (keeps `source-only` builds offline with no host Python lookup) |
+| `PYIB_OFFLINE=1` / `PYIB_STDLIB_PACK=1` | Prefer the cached pinned CPython 3.12.3 stdlib pack installed by `make stdlib-pack` without invoking host Python |
+| `PYIB_CACHE_DIR=/path` | Override the on-disk stdlib `CodeUnit` cache directory (default: `$XDG_CACHE_HOME/pyib/stdlib_v1`) |
+| `PYIB_NO_CACHE=1` | Disable the on-disk stdlib `CodeUnit` cache |
+| `PYIB_NO_TREE_SHAKE=1` | Disable pre-LLVM reachability pruning of unreachable functions and generators |
 | `PYIB_FAST_MATH=1` | Faster `np.exp` (macOS). Results may differ from NumPy in the last digit |
 | `PYIB_PGO=1` | Executable mode: run the program once to collect a profile, then rebuild with it. Only use with programs that are safe to run |
 | `PYIB_TIMINGS=1` | Print compile-phase timings to stderr |

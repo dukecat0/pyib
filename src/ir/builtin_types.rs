@@ -26,23 +26,24 @@ pub enum BuiltinType {
     Counter,
     OrderedDict,
     Slice,
+    Object,
 }
 
 impl BuiltinType {
     /// Constructible and subclassable through a class value.
     pub const ALL: [Self; 5] = [Self::Str, Self::Int, Self::Float, Self::Bool, Self::Tuple];
     /// Callable through a class value (`t = list; t(xs)`, `type(x)()`): the
-    /// five above, the containers and the `collections` kinds.
-    pub const CALLABLE: [Self; 11] = [
+    /// five above, the containers, the `collections` kinds, and `object`.
+    pub const CALLABLE: [Self; 12] = [
         Self::Str, Self::Int, Self::Float, Self::Bool, Self::Tuple, Self::List, Self::Dict,
-        Self::Set, Self::DefaultDict, Self::Counter, Self::OrderedDict,
+        Self::Set, Self::DefaultDict, Self::Counter, Self::OrderedDict, Self::Object,
     ];
     /// Every identity, the five above first.
-    pub const IDENTITIES: [Self; 19] = [
+    pub const IDENTITIES: [Self; 20] = [
         Self::Str, Self::Int, Self::Float, Self::Bool, Self::Tuple, Self::List, Self::Dict,
         Self::Set, Self::Frozenset, Self::Bytes, Self::Range, Self::Complex, Self::NoneType,
         Self::NdArray, Self::Function, Self::DefaultDict, Self::Counter, Self::OrderedDict,
-        Self::Slice,
+        Self::Slice, Self::Object,
     ];
     pub const BASE: u64 = 1 << 30;
 
@@ -86,6 +87,7 @@ impl BuiltinType {
             Self::Counter => "Counter",
             Self::OrderedDict => "OrderedDict",
             Self::Slice => "slice",
+            Self::Object => "object",
         }
     }
 

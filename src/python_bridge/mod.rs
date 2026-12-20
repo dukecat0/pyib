@@ -40,7 +40,7 @@ mod bigint_tests {
     }
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, serde::Serialize, Deserialize, Clone)]
 pub struct PyInstruction {
     pub opname: String,
     pub arg: Option<i64>,
@@ -49,7 +49,7 @@ pub struct PyInstruction {
     pub offset: usize,
 }
 
-#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[derive(Debug, serde::Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct ExceptionEntry {
     pub start: usize,
     pub end: usize,
@@ -367,7 +367,7 @@ class EraseAnnotations(ast.NodeTransformer):
 # Types (`str`, `int`, `list`, ...) are not here: they are values already, and
 # `isinstance(x, list)` must keep receiving the type.
 BUILTIN_VALUES = ("len", "abs", "repr", "ord", "chr", "hex", "sorted", "reversed", "sum", "any",
-                  "all", "min", "max", "round")
+                  "all", "min", "max", "round", "iter", "hash", "id", "next")
 
 
 class WrapBuiltinValues(ast.NodeTransformer):
@@ -844,7 +844,87 @@ def import_targets(tree, module, is_package):
 path = os.path.realpath(sys.argv[1])
 root = os.path.dirname(path)
 main_module = "__main__"
+builtin_exports = json.loads(sys.argv[3]) if len(sys.argv) > 3 else {}
 resolver = PackageResolver(root, json.loads(sys.argv[2]))
+
+
+def _extract_star_exports(tree):
+    for stmt in tree.body:
+        target_ok = (
+            isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name) and stmt.targets[0].id == "__all__"
+        ) or (
+            isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)
+            and stmt.target.id == "__all__" and stmt.value is not None
+        )
+        if target_ok and isinstance(stmt.value, (ast.List, ast.Tuple)):
+            if all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in stmt.value.elts):
+                out = []
+                for e in stmt.value.elts:
+                    if e.value not in out:
+                        out.append(e.value)
+                return out
+    out = []
+    def push(name):
+        if name and not name.startswith("_") and name not in out:
+            out.append(name)
+    def walk_body(stmts):
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                push(stmt.name)
+            elif isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    if isinstance(t, ast.Name):
+                        push(t.id)
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+                push(stmt.target.id)
+            elif isinstance(stmt, ast.Import):
+                for a in stmt.names:
+                    push((a.asname or a.name).split(".")[0])
+            elif isinstance(stmt, ast.ImportFrom):
+                for a in stmt.names:
+                    if a.name != "*":
+                        push(a.asname or a.name)
+            elif isinstance(stmt, ast.If):
+                walk_body(stmt.body)
+                walk_body(stmt.orelse)
+            elif isinstance(stmt, ast.Try):
+                walk_body(stmt.body)
+                walk_body(stmt.orelse)
+                walk_body(stmt.finalbody)
+                for h in stmt.handlers:
+                    walk_body(h.body)
+    walk_body(tree.body)
+    return out
+
+
+class ExpandStarImports(ast.NodeTransformer):
+    def __init__(self, module, is_package):
+        self.module = module
+        self.is_package = is_package
+
+    def visit_ImportFrom(self, node):
+        if not any(a.name == "*" for a in node.names):
+            return node
+        prefix = package_prefix(self.module, self.is_package, node.level)
+        target = prefix + (node.module or "")
+        names = None
+        found = find_module(target)
+        if found is not None:
+            file_path, sub_pkg = found
+            if file_path is not None:
+                import tokenize
+                with tokenize.open(file_path) as stream:
+                    sub_src = stream.read()
+                sub_tree = ast.parse(sub_src, str(file_path))
+                sub_tree = fold_import_errors(sub_tree, target, sub_pkg, resolver)
+                sub_tree = erase_type_checking(sub_tree, target)
+                names = _extract_star_exports(sub_tree)
+        elif target in builtin_exports:
+            names = builtin_exports[target]
+        if names is not None:
+            node.names = [ast.alias(name=n, asname=None) for n in names]
+        return node
 
 # Walk the import graph depth-first, emitting a module's units only after
 # everything it imports, so `main` can run the initialisers in list order.
@@ -922,6 +1002,7 @@ def load(module, file_path, is_package, in_stdlib=False):
     tree = ast.fix_missing_locations(functools_lite.finish(functools_lite.visit(tree)))
     tree = fold_import_errors(tree, module, is_package, resolver)
     tree = erase_type_checking(tree, module)
+    tree = ExpandStarImports(module, is_package).visit(tree)
     try:
         tree, has_overloads = lower_overloads(tree, find_module)
         tree = lower_namedtuples(tree, find_module)
@@ -1014,6 +1095,15 @@ pub fn extract_code_units(script_path: &Path) -> Result<Vec<CodeUnit>, Box<dyn E
             .arg("-")
             .arg(script_path)
             .arg(serde_json::to_string(&crate::compiler::builtin_module_names())?)
+            .arg(serde_json::to_string(&{
+                let mut exports = std::collections::HashMap::new();
+                for name in crate::compiler::builtin_module_names() {
+                    if let Some(members) = crate::compiler::builtin_module_exports(name) {
+                        exports.insert(name, members);
+                    }
+                }
+                exports
+            })?)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())

@@ -456,7 +456,7 @@ impl ClassInfo {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct CodeUnit {
     /// `co_qualname`: `f`, `Greeter.hello`, `outer.<locals>.inner`. Unique
     /// within a module, unlike `co_name`.

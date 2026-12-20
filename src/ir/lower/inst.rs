@@ -2100,9 +2100,11 @@ pub(super) fn lower_inst(
                 };
                 let named: Vec<ValueId> = args.split_off(args.len() - kwnames.len());
                 let mut key: Option<ValueId> = None;
+                let mut default: Option<ValueId> = None;
                 for (name, value) in kwnames.iter().zip(named.iter()) {
                     match name.as_str() {
                         "key" if key.is_none() => key = Some(*value),
+                        "default" if default.is_none() => default = Some(*value),
                         other => {
                             return Err(lowering.refuse(
                                 Some(instruction),
@@ -2110,6 +2112,12 @@ pub(super) fn lower_inst(
                             ));
                         }
                     }
+                }
+                if default.is_some() && args.len() > 1 {
+                    return Err(lowering.refuse(
+                        Some(instruction),
+                        format!("Cannot specify a default for {}() with multiple positional arguments", builtin.name()),
+                    ));
                 }
                 let iterable = match args.len() {
                     0 => {
@@ -2137,7 +2145,7 @@ pub(super) fn lower_inst(
                     key,
                     reverse: None,
                     sep: None,
-                    end: None,
+                    end: default,
                 });
                 lowering.push(dst);
                 return Ok(());

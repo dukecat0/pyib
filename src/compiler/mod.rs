@@ -32,6 +32,7 @@ pub(crate) mod testing;
 mod types;
 
 pub(crate) use builtins::stdlib::builtin_module_names;
+pub(crate) use builtins::stdlib::builtin_module_exports;
 pub(crate) use builtins::stdlib::member_shapes as builtin_member_shapes;
 pub(crate) use entry::compile;
 pub use types::CodeUnit;

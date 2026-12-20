@@ -17,6 +17,7 @@ use ruff_text_size::Ranged;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::rc::Rc;
 
 type Result<T> = std::result::Result<T, Diagnostic>;
 
@@ -59,7 +60,7 @@ fn visit(
         // PEP 420 namespace package: emit an empty module initializer.
         let virtual_path = std::path::PathBuf::from(format!("<namespace {module}>"));
         let source = Source::new(virtual_path, String::new());
-        let mut emitter = Emitter::new(&source, module, "<module>", true, false, Vec::new());
+        let mut emitter = Emitter::new(&source, module, "<module>", true, false, Vec::new(), Rc::default(), Rc::default(), Rc::default());
         emitter.emit("RETURN_CONST", None, Value::Null, "");
         units.push(emitter.unit);
         return Ok(());
@@ -70,22 +71,62 @@ fn visit(
         column: 1,
         message: e.to_string(),
     })?;
-    let mut tree = super::parse::parse(&source)?;
-    super::modules::fold_import_errors(&mut tree.body, module, package, resolver).map_err(
-        |message| Diagnostic {
-            path: file_path.to_owned(),
-            line: 1,
-            column: 1,
-            message,
-        },
-    )?;
-    super::modules::erase_type_checking(&mut tree.body, module);
-    let mut imports = Vec::new();
-    collect_imports(&tree.body, module, package, &mut imports);
-    let mut emitter = Emitter::new(&source, module, "<module>", package, false, Vec::new());
-    emitter.body(&tree.body)?;
-    emitter.emit("RETURN_CONST", None, Value::Null, "");
-    let children = std::mem::take(&mut emitter.children);
+    let cache_key = if module != "__main__" && !file_path.starts_with(resolver.root()) {
+        stdlib_cache_key(file_path, module, package, &source.text)
+    } else {
+        None
+    };
+    let (imports, module_unit, children) = if let Some(cached) = cache_key.as_deref().and_then(read_stdlib_cache) {
+        (cached.imports, cached.unit, cached.children)
+    } else {
+        let mut tree = super::parse::parse(&source)?;
+        let folded = super::modules::fold_import_errors(&mut tree.body, module, package, resolver).map_err(
+            |message| Diagnostic {
+                path: file_path.to_owned(),
+                line: 1,
+                column: 1,
+                message,
+            },
+        )?;
+        super::modules::erase_type_checking(&mut tree.body, module);
+        let mut imports = Vec::new();
+        collect_imports(&tree.body, module, package, &mut imports);
+        let star_exports = Rc::new(resolve_star_exports(&tree.body, module, package, resolver, file_path)?);
+        let mut bound = collect_module_bound(&tree.body);
+        for names in star_exports.values() {
+            bound.extend(names.iter().cloned());
+        }
+        let imported_modules = Rc::new(collect_imported_modules(&tree.body));
+        let module_bound = Rc::new(bound);
+        let mut emitter = Emitter::new(
+            &source,
+            module,
+            "<module>",
+            package,
+            false,
+            Vec::new(),
+            module_bound,
+            star_exports.clone(),
+            imported_modules,
+        );
+        emitter.body(&tree.body)?;
+        emitter.emit("RETURN_CONST", None, Value::Null, "");
+        let children = std::mem::take(&mut emitter.children);
+        let _ = folded;
+        if star_exports.is_empty() {
+            if let Some(key) = cache_key.as_deref() {
+                write_stdlib_cache(
+                    key,
+                    &CachedModule {
+                        imports: imports.clone(),
+                        unit: emitter.unit.clone(),
+                        children: children.clone(),
+                    },
+                );
+            }
+        }
+        (imports, emitter.unit, children)
+    };
     for target in imports {
         if target.name.is_empty() {
             continue;
@@ -132,14 +173,105 @@ fn visit(
     }
     // Runtime module initializers run in unit order, so a module's dependencies
     // must precede its own body (definitions alone would hide an ordering bug).
-    units.push(emitter.unit);
+    units.push(module_unit);
     units.extend(children);
     Ok(())
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct ImportTarget {
     pub(super) name: String,
     pub(super) speculative: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedModule {
+    imports: Vec<ImportTarget>,
+    unit: CodeUnit,
+    children: Vec<CodeUnit>,
+}
+
+fn stdlib_cache_dir() -> Option<std::path::PathBuf> {
+    if std::env::var_os("PYIB_NO_CACHE").is_some_and(|v| v == "1") {
+        return None;
+    }
+    if let Some(dir) = std::env::var_os("PYIB_CACHE_DIR").filter(|v| !v.is_empty()) {
+        return Some(std::path::PathBuf::from(dir).join("stdlib_v1"));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return Some(std::path::PathBuf::from(xdg).join("pyib/stdlib_v1"));
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|home| std::path::PathBuf::from(home).join(".cache/pyib/stdlib_v1"))
+}
+
+fn fnv1a_128(parts: &[&[u8]]) -> (u64, u64) {
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    for part in parts {
+        for &b in *part {
+            h1 ^= u64::from(b);
+            h1 = h1.wrapping_mul(0x100000001b3);
+            h2 = h2.wrapping_mul(0x100000001b3);
+            h2 ^= u64::from(b);
+        }
+        h1 ^= 0xff;
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 ^= 0x55;
+        h2 = h2.wrapping_mul(0x100000001b3);
+    }
+    (h1, h2)
+}
+
+fn compiler_fingerprint() -> String {
+    let Ok(exe) = std::env::current_exe() else {
+        return env!("CARGO_PKG_VERSION").to_owned();
+    };
+    let Ok(meta) = std::fs::metadata(&exe) else {
+        return env!("CARGO_PKG_VERSION").to_owned();
+    };
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    format!("{}:{}:{mtime}", env!("CARGO_PKG_VERSION"), meta.len())
+}
+
+fn stdlib_cache_key(path: &Path, module: &str, package: bool, text: &str) -> Option<String> {
+    stdlib_cache_dir()?;
+    let fp = compiler_fingerprint();
+    let path_str = path.to_string_lossy();
+    let pkg_byte = [u8::from(package)];
+    let (h1, h2) = fnv1a_128(&[
+        b"source_stdlib_v1",
+        fp.as_bytes(),
+        module.as_bytes(),
+        &pkg_byte,
+        path_str.as_bytes(),
+        text.as_bytes(),
+    ]);
+    Some(format!("{h1:016x}{h2:016x}.json"))
+}
+
+fn read_stdlib_cache(key: &str) -> Option<CachedModule> {
+    let path = stdlib_cache_dir()?.join(key);
+    let bytes = std::fs::read(&path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn write_stdlib_cache(key: &str, entry: &CachedModule) {
+    let Some(dir) = stdlib_cache_dir() else { return };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec(entry) else { return };
+    let target = dir.join(key);
+    let tmp = dir.join(format!("{key}.tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, &target);
+    }
 }
 
 fn import_name(module: &str, package: bool, level: u32, name: &str) -> String {
@@ -271,7 +403,28 @@ struct Emitter<'a> {
     /// In a class body: the module globals holding each method's hoisted
     /// defaults, by method name and then parameter (see `class_def`).
     method_defaults: HashMap<String, HashMap<String, String>>,
+    /// In a class body: the module global holding each decorated method's
+    /// definition-time wrapper (matching `python_defaults.py`).
+    method_decorators: HashMap<String, String>,
+    /// Active only while evaluating hoisted class-prelude expressions in the
+    /// enclosing module body: maps earlier class attributes to their literal
+    /// value or hoisted module global.
+    class_subst: HashMap<String, ClassAttrBinding>,
+    /// Names bound at module scope (assignments, defs, imports, `global`s)
+    /// so shadowed builtins are loaded normally instead of wrapped.
+    module_bound: Rc<HashSet<String>>,
+    /// Resolved export lists for `from mod import *` statements in this module.
+    star_exports: Rc<HashMap<String, Vec<String>>>,
+    /// Top-level module alias names introduced by `import ...` (for `key=obj.method`).
+    imported_modules: Rc<HashSet<String>>,
 }
+
+#[derive(Clone)]
+enum ClassAttrBinding {
+    Literal(Value),
+    Global(String),
+}
+
 impl<'a> Emitter<'a> {
     fn new(
         source: &'a Source,
@@ -280,6 +433,9 @@ impl<'a> Emitter<'a> {
         package: bool,
         function: bool,
         params: Vec<String>,
+        module_bound: Rc<HashSet<String>>,
+        star_exports: Rc<HashMap<String, Vec<String>>>,
+        imported_modules: Rc<HashSet<String>>,
     ) -> Self {
         Self {
             source,
@@ -317,6 +473,11 @@ impl<'a> Emitter<'a> {
             comprehension_scope: false,
             with_loops: Vec::new(),
             method_defaults: HashMap::new(),
+            method_decorators: HashMap::new(),
+            class_subst: HashMap::new(),
+            module_bound,
+            star_exports,
+            imported_modules,
             cleanups: Vec::new(),
             regions: Vec::new(),
             breaks: HashMap::new(),
@@ -388,6 +549,18 @@ impl<'a> Emitter<'a> {
         }
     }
     fn load_name(&mut self, name: &str) {
+        if let Some(binding) = self.class_subst.get(name).cloned() {
+            match binding {
+                ClassAttrBinding::Literal(value) => {
+                    self.constant(value);
+                    return;
+                }
+                ClassAttrBinding::Global(global) => {
+                    self.emit("LOAD_NAME", Some(0), json!(global.as_str()), &global);
+                    return;
+                }
+            }
+        }
         let name = self.scoped_name(name);
         if self.capture_params.contains_key(&name) {
             self.load_cell(&name);
@@ -840,31 +1013,54 @@ impl<'a> Emitter<'a> {
                 }
             }
             ast::Stmt::ImportFrom(s) => {
-                if s.names.iter().any(|a| a.name.as_str() == "*") {
-                    return self.error(s, "source star imports are unsupported");
-                }
-                self.constant(json!(s.level));
-                self.constant(json!(s
-                    .names
-                    .iter()
-                    .map(|a| a.name.as_str())
-                    .collect::<Vec<_>>()));
-                self.emit(
-                    "IMPORT_NAME",
-                    None,
-                    json!(s.module.as_ref().map(|s| s.as_str()).unwrap_or("")),
-                    "",
-                );
-                for a in &s.names {
-                    self.emit("IMPORT_FROM", None, json!(a.name.as_str()), "");
-                    self.store_name(
-                        a.asname
-                            .as_ref()
-                            .map(|n| n.as_str())
-                            .unwrap_or(a.name.as_str()),
+                let is_star = s.names.iter().any(|a| a.name.as_str() == "*");
+                if is_star {
+                    let target = import_name(
+                        &self.unit.module,
+                        self.unit.is_package,
+                        s.level,
+                        s.module.as_ref().map(|m| m.as_str()).unwrap_or(""),
                     );
+                    let Some(exported) = self.star_exports.get(&target).cloned() else {
+                        return self.error(s, "source star imports are unsupported");
+                    };
+                    self.constant(json!(s.level));
+                    self.constant(json!(exported));
+                    self.emit(
+                        "IMPORT_NAME",
+                        None,
+                        json!(s.module.as_ref().map(|m| m.as_str()).unwrap_or("")),
+                        "",
+                    );
+                    for name in &exported {
+                        self.emit("IMPORT_FROM", None, json!(name.as_str()), "");
+                        self.store_name(name);
+                    }
+                    self.op("POP_TOP");
+                } else {
+                    self.constant(json!(s.level));
+                    self.constant(json!(s
+                        .names
+                        .iter()
+                        .map(|a| a.name.as_str())
+                        .collect::<Vec<_>>()));
+                    self.emit(
+                        "IMPORT_NAME",
+                        None,
+                        json!(s.module.as_ref().map(|s| s.as_str()).unwrap_or("")),
+                        "",
+                    );
+                    for a in &s.names {
+                        self.emit("IMPORT_FROM", None, json!(a.name.as_str()), "");
+                        self.store_name(
+                            a.asname
+                                .as_ref()
+                                .map(|n| n.as_str())
+                                .unwrap_or(a.name.as_str()),
+                        );
+                    }
+                    self.op("POP_TOP");
                 }
-                self.op("POP_TOP");
             }
             ast::Stmt::Try(s) => self.try_stmt(s)?,
             ast::Stmt::With(s) => {
@@ -1005,19 +1201,21 @@ impl<'a> Emitter<'a> {
                 "nested source functions require scalar constant defaults",
             );
         }
+        let in_class_body = !self.function && !self.unit.is_module_body;
+        let mut emitted_decorators = 0usize;
         for decorator in &s.decorator_list {
-            let supported = match &decorator.expression {
-                ast::Expr::Name(n) => matches!(
-                    n.id.as_str(),
-                    "property" | "staticmethod" | "classmethod" | "abstractmethod"
-                ),
-                ast::Expr::Attribute(a) => matches!(a.attr.as_str(), "property" | "abstractmethod"),
-                _ => false,
-            };
-            if !self.function && !self.unit.is_module_body && !supported {
+            let structural = is_structural_method_decorator(&decorator.expression);
+            if in_class_body && !structural {
+                if self.method_decorators.contains_key(s.name.as_str()) {
+                    // Custom method decorator was hoisted into the module
+                    // prelude (`method_decorator_global`); skip emitting it
+                    // inside the class body.
+                    continue;
+                }
                 return self.error(decorator, "this source function decorator is unsupported");
             }
             self.expr(&decorator.expression)?;
+            emitted_decorators += 1;
         }
         let scope = self.unit.name.split_once(':').unwrap().1;
         let mut qual = if scope == "<module>" {
@@ -1047,11 +1245,17 @@ impl<'a> Emitter<'a> {
             self.unit.is_package,
             true,
             params,
+            self.module_bound.clone(),
+            self.star_exports.clone(),
+            self.imported_modules.clone(),
         );
         if let Some(mapping) = self.method_defaults.get(s.name.as_str()) {
             child.unit.method_default_globals = mapping.clone();
             defaults.clear();
             keyword_defaults.clear();
+        }
+        if let Some(dec_global) = self.method_decorators.get(s.name.as_str()) {
+            child.unit.method_decorator_global = Some(dec_global.clone());
         }
         child.unit.positional_count = positional;
         child.unit.posonly_count = s.parameters.posonlyargs.len();
@@ -1183,7 +1387,7 @@ impl<'a> Emitter<'a> {
         }
         self.constant(json!(format!("<code object {code_name} at source>")));
         self.number("MAKE_FUNCTION", flags);
-        for _ in &s.decorator_list {
+        for _ in 0..emitted_decorators {
             self.number("CALL", 0);
         }
         if bind {
@@ -1192,29 +1396,27 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
     fn class_def(&mut self, s: &ast::StmtClassDef) -> Result<()> {
-        if self.function || !self.unit.is_module_body || !s.decorator_list.is_empty() {
+        if self.function || !self.unit.is_module_body {
             return self.error(s, "nested or decorated source classes are unsupported");
         }
-        let mut child = Self::new(
-            self.source,
-            &self.unit.module,
-            s.name.as_str(),
-            self.unit.is_package,
-            false,
-            Vec::new(),
-        );
+        if let Some(args) = &s.arguments {
+            if !args.keywords.is_empty() {
+                return self.error(s, "source metaclass keywords are unsupported");
+            }
+        }
+        // Validate every statement in the class body before emitting prelude
+        // work. Methods, `pass`, docstrings/`...`, and name-target `Assign` /
+        // `AnnAssign` statements are supported; anything requiring a live
+        // runtime class frame (loops, conditionals, nested classes) refuses.
         for stmt in &s.body {
             match stmt {
                 ast::Stmt::FunctionDef(_) | ast::Stmt::Pass(_) => {}
-                ast::Stmt::Expr(e) if matches!(&*e.value, ast::Expr::StringLiteral(_)) => {}
+                ast::Stmt::Expr(e)
+                    if literal(&e.value).is_some()
+                        || matches!(&*e.value, ast::Expr::EllipsisLiteral(_)) => {}
                 ast::Stmt::Assign(a)
-                    if (literal(&a.value).is_some()
-                        || matches!(&*a.value, ast::Expr::Name(_))
-                        || matches!(&*a.value, ast::Expr::Call(c)
-                            if c.arguments.args.is_empty() && c.arguments.keywords.is_empty()
-                            && (matches!(&*c.func, ast::Expr::Name(n) if n.id.as_str() == "auto")
-                                || matches!(&*c.func, ast::Expr::Attribute(a) if a.attr.as_str() == "auto"))))
-                        && a.targets.iter().all(|t| matches!(t, ast::Expr::Name(_))) => {}
+                    if a.targets.iter().all(|t| matches!(t, ast::Expr::Name(_))) => {}
+                ast::Stmt::AnnAssign(a) if matches!(&*a.target, ast::Expr::Name(_)) => {}
                 _ => {
                     return self.error(
                         stmt,
@@ -1223,53 +1425,274 @@ impl<'a> Emitter<'a> {
                 }
             }
         }
-        // A method with keyword-only defaults has its defaults -- all of
-        // them, so they still evaluate in source order -- evaluated in the
-        // module body before the class and kept in module globals, which the
-        // call binder reads (`method_default_globals`). The bytecode
-        // frontend's `lower_method_defaults` does the same: a class body is
-        // never lowered, so a default map built there would go unread.
+        // Evaluate class decorators before the class body and its prelude,
+        // matching CPython's evaluation order and `python_defaults.py`.
+        let mut class_decorator_globals = Vec::new();
+        if !s.decorator_list.is_empty() {
+            for decorator in &s.decorator_list {
+                let global = format!("$pyib$class_decorator${}", self.temp);
+                self.temp += 1;
+                self.expr(&decorator.expression)?;
+                self.store_name(&global);
+                class_decorator_globals.push(global);
+            }
+            if !self.unit.runtime_class_bindings.iter().any(|n| n == s.name.as_str()) {
+                self.unit.runtime_class_bindings.push(s.name.to_string());
+            }
+        }
+        let mut child = Self::new(
+            self.source,
+            &self.unit.module,
+            s.name.as_str(),
+            self.unit.is_package,
+            false,
+            Vec::new(),
+            self.module_bound.clone(),
+            self.star_exports.clone(),
+            self.imported_modules.clone(),
+        );
+        // Walk the class body in source order, hoisting computed class
+        // attributes, custom method decorators, and method defaults into the
+        // enclosing module body (matching `python_defaults.py`).
+        let mut child_body: Vec<ClassBodyItem<'_>> = Vec::new();
+        let mut bound_methods: HashSet<String> = HashSet::new();
+        let mut properties: HashSet<String> = HashSet::new();
         let class_names: HashSet<String> = s.body.iter().flat_map(|stmt| match stmt {
             ast::Stmt::FunctionDef(f) => vec![f.name.to_string()],
             ast::Stmt::Assign(a) => a.targets.iter().filter_map(|t| match t {
                 ast::Expr::Name(n) => Some(n.id.to_string()),
                 _ => None,
             }).collect(),
+            ast::Stmt::AnnAssign(a) => match &*a.target {
+                ast::Expr::Name(n) => vec![n.id.to_string()],
+                _ => Vec::new(),
+            },
             _ => Vec::new(),
         }).collect();
+        let prev_subst = std::mem::take(&mut self.class_subst);
         for stmt in &s.body {
-            let ast::Stmt::FunctionDef(method) = stmt else { continue };
-            if method.parameters.kwonlyargs.iter().all(|p| p.default.is_none()) {
-                continue;
-            }
-            let mut mapping = HashMap::new();
-            for p in method.parameters.posonlyargs.iter()
-                .chain(&method.parameters.args)
-                .chain(&method.parameters.kwonlyargs)
-            {
-                let Some(default) = &p.default else { continue };
-                let mut reads = NameReads::default();
-                reads.visit_expr(default);
-                if reads.names.iter().any(|name| class_names.contains(name)) {
-                    return self.error(
-                        &**default,
-                        "a method default reading the class namespace is unsupported",
-                    );
+            match stmt {
+                ast::Stmt::Pass(_) => {}
+                ast::Stmt::Expr(_) => {}
+                ast::Stmt::Assign(a) => {
+                    let targets: Vec<&str> = a.targets.iter().filter_map(|t| match t {
+                        ast::Expr::Name(n) => Some(n.id.as_str()),
+                        _ => None,
+                    }).collect();
+                    let simple_literal = literal(&a.value)
+                        .filter(|v| !v.is_array() && (!v.is_object() || crate::numeric::bigint_decimal(v).is_some()));
+                    let is_auto = matches!(&*a.value, ast::Expr::Call(c)
+                        if c.arguments.args.is_empty() && c.arguments.keywords.is_empty()
+                        && (matches!(&*c.func, ast::Expr::Name(n) if n.id.as_str() == "auto")
+                            || matches!(&*c.func, ast::Expr::Attribute(attr) if attr.attr.as_str() == "auto")));
+                    let is_plain_name = matches!(&*a.value, ast::Expr::Name(n) if !self.class_subst.contains_key(n.id.as_str()));
+                    if let Some(lit) = simple_literal {
+                        for t in &targets {
+                            bound_methods.remove(*t);
+                            properties.remove(*t);
+                            self.class_subst.insert((*t).to_owned(), ClassAttrBinding::Literal(lit.clone()));
+                        }
+                        child_body.push(ClassBodyItem::Stmt(stmt));
+                    } else if is_auto || is_plain_name {
+                        for t in &targets {
+                            bound_methods.remove(*t);
+                            properties.remove(*t);
+                        }
+                        child_body.push(ClassBodyItem::Stmt(stmt));
+                    } else {
+                        let global = format!("$pyib$class_value${}", self.temp);
+                        self.temp += 1;
+                        self.expr(&a.value)?;
+                        self.store_name(&global);
+                        for t in targets {
+                            bound_methods.remove(t);
+                            properties.remove(t);
+                            self.class_subst.insert(t.to_owned(), ClassAttrBinding::Global(global.clone()));
+                            child_body.push(ClassBodyItem::HoistedAttr {
+                                target: t.to_owned(),
+                                global: global.clone(),
+                            });
+                        }
+                    }
                 }
-                let global = format!("$pyib$method_default${}", self.temp);
-                self.temp += 1;
-                self.expr(default)?;
-                self.store_name(&global);
-                mapping.insert(p.parameter.name.to_string(), global);
+                ast::Stmt::AnnAssign(a) => {
+                    let ast::Expr::Name(target) = &*a.target else { continue };
+                    let Some(val) = &a.value else { continue };
+                    let simple_literal = literal(val)
+                        .filter(|v| !v.is_array() && (!v.is_object() || crate::numeric::bigint_decimal(v).is_some()));
+                    if let Some(lit) = simple_literal {
+                        bound_methods.remove(target.id.as_str());
+                        self.class_subst.insert(target.id.to_string(), ClassAttrBinding::Literal(lit.clone()));
+                        child_body.push(ClassBodyItem::LiteralAttr {
+                            target: target.id.to_string(),
+                            value: lit,
+                        });
+                    } else {
+                        let global = format!("$pyib$class_value${}", self.temp);
+                        self.temp += 1;
+                        self.expr(val)?;
+                        self.store_name(&global);
+                        bound_methods.remove(target.id.as_str());
+                        self.class_subst.insert(target.id.to_string(), ClassAttrBinding::Global(global.clone()));
+                        child_body.push(ClassBodyItem::HoistedAttr {
+                            target: target.id.to_string(),
+                            global,
+                        });
+                    }
+                }
+                ast::Stmt::FunctionDef(method) => {
+                    // Match `python_descriptors.py`: `@name.setter` / `@name.deleter`
+                    // on a previously declared `@property` renames to `$pyib$set$name`
+                    // / `$pyib$del$name` with no decorator so `collect_classes` binds it.
+                    let is_prop = method
+                        .decorator_list
+                        .iter()
+                        .any(|d| matches!(&d.expression, ast::Expr::Name(n) if n.id.as_str() == "property"));
+                    if is_prop {
+                        properties.insert(method.name.to_string());
+                    }
+                    let prop_accessor = if method.decorator_list.len() == 1 {
+                        match &method.decorator_list[0].expression {
+                            ast::Expr::Attribute(a)
+                                if matches!(a.attr.as_str(), "setter" | "deleter")
+                                    && matches!(&*a.value, ast::Expr::Name(n) if n.id.as_str() == method.name.as_str())
+                                    && properties.contains(method.name.as_str()) =>
+                            {
+                                let op = if a.attr.as_str() == "setter" { "set" } else { "del" };
+                                Some(format!("$pyib${op}${}", method.name))
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(renamed) = prop_accessor {
+                        child_body.push(ClassBodyItem::PropertyAccessor {
+                            method,
+                            renamed,
+                        });
+                        continue;
+                    }
+                    if !is_prop {
+                        properties.remove(method.name.as_str());
+                    }
+                    let custom_decs: Vec<&ast::Decorator> = method
+                        .decorator_list
+                        .iter()
+                        .filter(|d| !is_structural_method_decorator(&d.expression))
+                        .collect();
+                    let mut dec_globals = Vec::new();
+                    if !custom_decs.is_empty() {
+                        let outer_structural: Vec<_> = method
+                            .decorator_list
+                            .iter()
+                            .filter(|d| is_structural_method_decorator(&d.expression))
+                            .collect();
+                        let allowed_structural = outer_structural.is_empty()
+                            || (outer_structural.len() == 1
+                                && std::ptr::eq(outer_structural[0], &method.decorator_list[0])
+                                && matches!(&outer_structural[0].expression,
+                                    ast::Expr::Name(n) if matches!(n.id.as_str(), "staticmethod" | "classmethod")));
+                        if method.name.as_str().starts_with("__") || !allowed_structural {
+                            self.class_subst = prev_subst;
+                            return self.error(custom_decs[0], "this source function decorator is unsupported");
+                        }
+                        for dec in &custom_decs {
+                            let global = format!("$pyib$decorator${}", self.temp);
+                            self.temp += 1;
+                            self.expr(&dec.expression)?;
+                            self.store_name(&global);
+                            dec_globals.push(global);
+                        }
+                    }
+                    let hoist_defaults = !s.decorator_list.is_empty()
+                        || !custom_decs.is_empty()
+                        || method.parameters.kwonlyargs.iter().any(|p| p.default.is_some());
+                    if hoist_defaults
+                        && method
+                            .parameters
+                            .iter_non_variadic_params()
+                            .any(|p| p.default.is_some())
+                    {
+                        let mut mapping = HashMap::new();
+                        for p in method
+                            .parameters
+                            .posonlyargs
+                            .iter()
+                            .chain(&method.parameters.args)
+                            .chain(&method.parameters.kwonlyargs)
+                        {
+                            let Some(default) = &p.default else { continue };
+                            let mut reads = NameReads::default();
+                            reads.visit_expr(default);
+                            if reads
+                                .names
+                                .iter()
+                                .any(|name| class_names.contains(name) && !self.class_subst.contains_key(name))
+                            {
+                                self.class_subst = prev_subst;
+                                return self.error(
+                                    &**default,
+                                    "a method default reading the class namespace is unsupported",
+                                );
+                            }
+                            let global = format!("$pyib$method_default${}", self.temp);
+                            self.temp += 1;
+                            self.expr(default)?;
+                            self.store_name(&global);
+                            mapping.insert(p.parameter.name.to_string(), global);
+                        }
+                        child.method_defaults.insert(method.name.to_string(), mapping);
+                    }
+                    if !dec_globals.is_empty() {
+                        for g in &dec_globals {
+                            self.load_name(g);
+                        }
+                        let raw_name = format!("$pyib$raw_method${}.{}", s.name, method.name);
+                        self.emit("LOAD_NAME", Some(0), json!(raw_name.as_str()), &raw_name);
+                        for _ in &dec_globals {
+                            self.number("CALL", 0);
+                        }
+                        let method_global = format!("$pyib$method${}", self.temp);
+                        self.temp += 1;
+                        self.store_name(&method_global);
+                        child.method_decorators.insert(method.name.to_string(), method_global);
+                    }
+                    bound_methods.insert(method.name.to_string());
+                    self.class_subst.remove(method.name.as_str());
+                    child_body.push(ClassBodyItem::Stmt(stmt));
+                }
+                _ => unreachable!("checked above"),
             }
-            child.method_defaults.insert(method.name.to_string(), mapping);
         }
+        self.class_subst = prev_subst;
         child.constant(json!(s.name.as_str()));
         child.store_name("__qualname__");
-        child.body(&s.body)?;
+        for item in child_body {
+            match item {
+                ClassBodyItem::Stmt(stmt) => child.stmt(stmt)?,
+                ClassBodyItem::HoistedAttr { target, global } => {
+                    child.load_name(&global);
+                    child.store_name(&target);
+                }
+                ClassBodyItem::LiteralAttr { target, value } => {
+                    child.constant(value);
+                    child.store_name(&target);
+                }
+                ClassBodyItem::PropertyAccessor { method, renamed } => {
+                    let mut cloned = method.clone();
+                    cloned.name = ast::Identifier::new(renamed, method.name.range());
+                    cloned.decorator_list.clear();
+                    child.emit_function(&cloned, true)?;
+                }
+            }
+        }
         child.emit("RETURN_CONST", None, Value::Null, "");
         self.children.push(child.unit);
         self.children.extend(child.children);
+        for dec_global in &class_decorator_globals {
+            self.load_name(dec_global);
+        }
         self.op("PUSH_NULL");
         self.op("LOAD_BUILD_CLASS");
         self.constant(json!(format!("<code object {} at source>", s.name)));
@@ -1277,15 +1700,15 @@ impl<'a> Emitter<'a> {
         self.constant(json!(s.name.as_str()));
         let mut count = 2;
         if let Some(args) = &s.arguments {
-            if !args.keywords.is_empty() {
-                return self.error(s, "source metaclass keywords are unsupported");
-            }
             for base in &args.args {
                 self.expr(base)?;
                 count += 1;
             }
         }
         self.number("CALL", count);
+        for _ in &class_decorator_globals {
+            self.number("CALL", 0);
+        }
         self.store_name(s.name.as_str());
         Ok(())
     }
@@ -1496,6 +1919,9 @@ impl<'a> Emitter<'a> {
             self.unit.is_package,
             true,
             vec![".0".to_owned()],
+            self.module_bound.clone(),
+            self.star_exports.clone(),
+            self.imported_modules.clone(),
         );
         for generator in &s.generators {
             child.bind_target(&generator.target);
@@ -1690,6 +2116,131 @@ impl<'a> Emitter<'a> {
         self.emit_function(&function, false)
     }
 
+    /// Wrap an unbound builtin used as a value (`sorted(xs, key=len)`,
+    /// `_iter = iter`) in a 1-arg lambda, matching `WrapBuiltinValues` in
+    /// `src/python_bridge/mod.rs`.
+    fn emit_builtin_wrapper(&mut self, name: &str, range: ruff_text_size::TextRange) -> Result<()> {
+        let code_name = format!("<lambda{}>", self.temp);
+        self.temp += 1;
+        let scope = self.unit.name.split_once(':').map_or("<module>", |(_, s)| s);
+        let qual = if scope == "<module>" {
+            code_name.clone()
+        } else if self.function {
+            format!("{scope}.<locals>.{code_name}")
+        } else {
+            format!("{scope}.{code_name}")
+        };
+        let mut child = Self::new(
+            self.source,
+            &self.unit.module,
+            &qual,
+            self.unit.is_package,
+            true,
+            vec!["_pyib_value".to_owned()],
+            self.module_bound.clone(),
+            self.star_exports.clone(),
+            self.imported_modules.clone(),
+        );
+        if name == "iter" {
+            let param = ast::Expr::Name(ast::ExprName {
+                node_index: Default::default(),
+                range,
+                id: ast::name::Name::new("_pyib_value"),
+                ctx: ast::ExprContext::Load,
+            });
+            let item = ast::Expr::Name(ast::ExprName {
+                node_index: Default::default(),
+                range,
+                id: ast::name::Name::new("__pyib_iter_item"),
+                ctx: ast::ExprContext::Load,
+            });
+            let target = ast::Expr::Name(ast::ExprName {
+                node_index: Default::default(),
+                range,
+                id: ast::name::Name::new("__pyib_iter_item"),
+                ctx: ast::ExprContext::Store,
+            });
+            let generator = ast::ExprGenerator {
+                node_index: Default::default(),
+                range,
+                elt: Box::new(item),
+                generators: vec![ast::Comprehension {
+                    range,
+                    node_index: Default::default(),
+                    target,
+                    iter: param,
+                    ifs: Vec::new(),
+                    is_async: false,
+                }],
+                parenthesized: true,
+            };
+            child.generator_expression(&generator)?;
+        } else {
+            child.op("PUSH_NULL");
+            child.load_name(name);
+            child.load_name("_pyib_value");
+            child.number("CALL", 1);
+        }
+        child.op("RETURN_VALUE");
+        self.children.push(child.unit);
+        self.children.extend(child.children);
+        self.constant(json!(format!("<code object {code_name} at source>")));
+        self.number("MAKE_FUNCTION", 0);
+        Ok(())
+    }
+
+    /// Lower `key=obj.method` (where `obj` is a local or global name, not a
+    /// module or builtin type) to a 1-arg lambda `lambda _pyib_key: obj.method(_pyib_key)`,
+    /// matching `BoundMethodKeys` in `src/python_bridge/mod.rs`.
+    fn emit_bound_method_key(&mut self, receiver: &str, attr: &str) -> Result<()> {
+        let code_name = format!("<lambda{}>", self.temp);
+        self.temp += 1;
+        let scope = self.unit.name.split_once(':').map_or("<module>", |(_, s)| s);
+        let qual = if scope == "<module>" {
+            code_name.clone()
+        } else if self.function {
+            format!("{scope}.<locals>.{code_name}")
+        } else {
+            format!("{scope}.{code_name}")
+        };
+        let mut child = Self::new(
+            self.source,
+            &self.unit.module,
+            &qual,
+            self.unit.is_package,
+            true,
+            vec!["_pyib_key".to_owned()],
+            self.module_bound.clone(),
+            self.star_exports.clone(),
+            self.imported_modules.clone(),
+        );
+        let capture = self.cells.contains(receiver)
+            || self.unit.freevars.iter().any(|v| v == receiver);
+        if capture {
+            child.unit.freevars.push(receiver.to_owned());
+            child.number("COPY_FREE_VARS", 1);
+            child.emit("LOAD_DEREF", None, json!(receiver), "");
+        } else {
+            child.load_name(receiver);
+        }
+        child.emit("LOAD_METHOD", Some(1), json!(attr), "");
+        child.load_name("_pyib_key");
+        child.number("CALL", 1);
+        child.op("RETURN_VALUE");
+        self.children.push(child.unit);
+        self.children.extend(child.children);
+        let flags = if capture {
+            self.load_cell(receiver);
+            self.number("BUILD_TUPLE", 1);
+            8
+        } else {
+            0
+        };
+        self.constant(json!(format!("<code object {code_name} at source>")));
+        self.number("MAKE_FUNCTION", flags);
+        Ok(())
+    }
+
     fn expr(&mut self, expr: &ast::Expr) -> Result<()> {
         if let Some(v) = literal(expr) {
             self.constant(v);
@@ -1774,15 +2325,15 @@ impl<'a> Emitter<'a> {
                 self.store(&s.target)?;
             }
             ast::Expr::Name(n) => {
-                // A builtin used as a value (`sorted(xs, key=len)`): the
-                // bytecode bridge rewrites it into a lambda, and this frontend
-                // has no lambdas, so it declines and the JIT falls back.
+                // A builtin used as a value (`sorted(xs, key=len)`, `_iter = iter`):
+                // synthesize a 1-arg wrapper lambda, matching `WrapBuiltinValues`.
                 let name = n.id.as_str();
-                let local = self.cells.contains(name)
+                let bound = self.module_bound.contains(name)
+                    || self.cells.contains(name)
                     || self.unit.freevars.iter().any(|v| v == name)
                     || (self.function && self.unit.varnames.iter().any(|v| v == name));
-                if !local && BUILTIN_VALUES.contains(&name) {
-                    return self.error(expr, format!("builtin '{name}' used as a value"));
+                if !bound && BUILTIN_VALUES.contains(&name) {
+                    return self.emit_builtin_wrapper(name, n.range());
                 }
                 self.load_name(name)
             }
@@ -1845,14 +2396,26 @@ impl<'a> Emitter<'a> {
                 }
             }
             ast::Expr::Dict(s) => {
-                for pair in &s.items {
-                    let Some(k) = &pair.key else {
-                        return self.error(s, "source dictionary unpacking is unsupported");
-                    };
-                    self.expr(k)?;
-                    self.expr(&pair.value)?;
+                if !s.items.iter().any(|item| item.key.is_none()) {
+                    for pair in &s.items {
+                        let Some(k) = &pair.key else { unreachable!() };
+                        self.expr(k)?;
+                        self.expr(&pair.value)?;
+                    }
+                    self.number("BUILD_MAP", s.items.len());
+                } else {
+                    self.number("BUILD_MAP", 0);
+                    for pair in &s.items {
+                        if let Some(k) = &pair.key {
+                            self.expr(k)?;
+                            self.expr(&pair.value)?;
+                            self.number("MAP_ADD", 1);
+                        } else {
+                            self.expr(&pair.value)?;
+                            self.number("DICT_UPDATE", 1);
+                        }
+                    }
                 }
-                self.number("BUILD_MAP", s.items.len());
             }
             ast::Expr::Call(s) => {
                 // `iter(x)` as `(v for v in x)`, the bytecode bridge's
@@ -1981,6 +2544,19 @@ impl<'a> Emitter<'a> {
                         unreachable!("a `**` mapping takes the CALL_FUNCTION_EX path above");
                     };
                     names.push(n.to_string());
+                    if n.as_str() == "key" {
+                        if let ast::Expr::Attribute(a) = &k.value {
+                            if let ast::Expr::Name(obj_name) = &*a.value {
+                                let id = obj_name.id.as_str();
+                                if !self.imported_modules.contains(id)
+                                    && !BOUND_METHOD_KEY_TYPES.contains(&id)
+                                {
+                                    self.emit_bound_method_key(id, a.attr.as_str())?;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     self.expr(&k.value)?;
                 }
                 if !names.is_empty() {
@@ -2403,6 +2979,21 @@ impl<'a> Visitor<'a> for LexicalFacts {
                     self.bound.insert(n.id.to_string());
                 }
             }
+            ast::Expr::Call(call) => {
+                for k in &call.arguments.keywords {
+                    if k.arg.as_deref() == Some("key") {
+                        if let ast::Expr::Attribute(a) = &k.value {
+                            if let ast::Expr::Name(obj_name) = &*a.value {
+                                let id = obj_name.id.as_str();
+                                if !BOUND_METHOD_KEY_TYPES.contains(&id) {
+                                    self.captured.insert(id.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+                ast::visitor::walk_expr(self, expr);
+            }
             ast::Expr::Lambda(s) => {
                 let mut child = Self::default();
                 if let Some(params) = &s.parameters {
@@ -2634,7 +3225,9 @@ mod tests {
     fn module(text: &str) -> Vec<CodeUnit> {
         let source = Source::new("native.py".into(), text.to_owned());
         let tree = super::super::parse::parse(&source).unwrap();
-        let mut emitter = Emitter::new(&source, "__main__", "<module>", false, false, Vec::new());
+        let module_bound = Rc::new(collect_module_bound(&tree.body));
+        let imported_modules = Rc::new(collect_imported_modules(&tree.body));
+        let mut emitter = Emitter::new(&source, "__main__", "<module>", false, false, Vec::new(), module_bound, Rc::default(), imported_modules);
         emitter.body(&tree.body).unwrap();
         emitter.emit("RETURN_CONST", None, Value::Null, "");
         let mut units = vec![emitter.unit];
@@ -2780,12 +3373,120 @@ mod tests {
     }
 }
 
-/// Builtins the bytecode bridge turns into lambdas when they are used as
-/// values (`WrapBuiltinValues` in src/python_bridge.rs); kept in step with it.
+/// Builtins wrapped into 1-arg lambdas when used as values; kept in step with
+/// `WrapBuiltinValues` in `src/python_bridge/mod.rs`.
 const BUILTIN_VALUES: &[&str] = &[
     "len", "abs", "repr", "ord", "chr", "hex", "sorted", "reversed", "sum", "any", "all", "min",
-    "max", "round",
+    "max", "round", "iter", "hash", "id", "next",
 ];
+
+const BOUND_METHOD_KEY_TYPES: &[&str] = &[
+    "str", "int", "float", "bool", "list", "dict", "set", "tuple", "bytes", "object",
+];
+
+fn collect_imported_modules(body: &[ast::Stmt]) -> HashSet<String> {
+    struct Collector(HashSet<String>);
+    impl<'a> Visitor<'a> for Collector {
+        fn visit_stmt(&mut self, stmt: &'a ast::Stmt) {
+            if let ast::Stmt::Import(s) = stmt {
+                for alias in &s.names {
+                    let bound = alias
+                        .asname
+                        .as_ref()
+                        .map(|a| a.as_str())
+                        .unwrap_or_else(|| alias.name.as_str());
+                    if let Some(root) = bound.split('.').next() {
+                        self.0.insert(root.to_owned());
+                    }
+                }
+            }
+            ast::visitor::walk_stmt(self, stmt);
+        }
+    }
+    let mut c = Collector(HashSet::new());
+    for stmt in body {
+        c.visit_stmt(stmt);
+    }
+    c.0
+}
+
+fn collect_module_bound(body: &[ast::Stmt]) -> HashSet<String> {
+    struct Collector {
+        names: HashSet<String>,
+        in_scope: bool,
+    }
+    impl<'a> Visitor<'a> for Collector {
+        fn visit_stmt(&mut self, stmt: &'a ast::Stmt) {
+            match stmt {
+                ast::Stmt::Global(s) => {
+                    self.names.extend(s.names.iter().map(ToString::to_string));
+                }
+                ast::Stmt::FunctionDef(s) => {
+                    if !self.in_scope {
+                        self.names.insert(s.name.to_string());
+                    }
+                    let prev = self.in_scope;
+                    self.in_scope = true;
+                    ast::visitor::walk_stmt(self, stmt);
+                    self.in_scope = prev;
+                }
+                ast::Stmt::ClassDef(s) => {
+                    if !self.in_scope {
+                        self.names.insert(s.name.to_string());
+                    }
+                    let prev = self.in_scope;
+                    self.in_scope = true;
+                    ast::visitor::walk_stmt(self, stmt);
+                    self.in_scope = prev;
+                }
+                ast::Stmt::Import(s) if !self.in_scope => {
+                    for alias in &s.names {
+                        let bound = alias
+                            .asname
+                            .as_ref()
+                            .map(|a| a.as_str())
+                            .unwrap_or_else(|| alias.name.as_str().split('.').next().unwrap_or(""));
+                        if !bound.is_empty() {
+                            self.names.insert(bound.to_owned());
+                        }
+                    }
+                }
+                ast::Stmt::ImportFrom(s) if !self.in_scope => {
+                    for alias in &s.names {
+                        if alias.name.as_str() == "*" {
+                            continue;
+                        }
+                        let bound = alias
+                            .asname
+                            .as_ref()
+                            .map(|a| a.as_str())
+                            .unwrap_or_else(|| alias.name.as_str());
+                        self.names.insert(bound.to_owned());
+                    }
+                }
+                _ => ast::visitor::walk_stmt(self, stmt),
+            }
+        }
+        fn visit_expr(&mut self, expr: &'a ast::Expr) {
+            if !self.in_scope {
+                if let ast::Expr::Name(n) = expr {
+                    if matches!(n.ctx, ast::ExprContext::Store | ast::ExprContext::Del) {
+                        self.names.insert(n.id.to_string());
+                    }
+                }
+            }
+            if !matches!(expr, ast::Expr::Lambda(_)) {
+                ast::visitor::walk_expr(self, expr);
+            }
+        }
+    }
+    let mut collector = Collector {
+        names: HashSet::new(),
+        in_scope: false,
+    };
+    collector.visit_body(body);
+    collector.names
+}
 
 /// The names an expression reads.
 #[derive(Default)]
@@ -2800,4 +3501,221 @@ impl<'a> Visitor<'a> for NameReads {
         }
         ast::visitor::walk_expr(self, expr);
     }
+}
+
+enum ClassBodyItem<'a> {
+    Stmt(&'a ast::Stmt),
+    HoistedAttr { target: String, global: String },
+    LiteralAttr { target: String, value: Value },
+    PropertyAccessor { method: &'a ast::StmtFunctionDef, renamed: String },
+}
+
+fn is_structural_method_decorator(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::Name(n) => matches!(
+            n.id.as_str(),
+            "property" | "staticmethod" | "classmethod" | "abstractmethod"
+        ),
+        ast::Expr::Attribute(a) => matches!(
+            a.attr.as_str(),
+            "property" | "abstractmethod" | "setter" | "deleter"
+        ),
+        _ => false,
+    }
+}
+
+fn collect_star_targets(body: &[ast::Stmt], module: &str, package: bool, out: &mut Vec<String>) {
+    for stmt in body {
+        match stmt {
+            ast::Stmt::ImportFrom(s) if s.names.iter().any(|a| a.name.as_str() == "*") => {
+                let target = import_name(
+                    module,
+                    package,
+                    s.level,
+                    s.module.as_ref().map(|m| m.as_str()).unwrap_or(""),
+                );
+                if !target.is_empty() && !out.contains(&target) {
+                    out.push(target);
+                }
+            }
+            ast::Stmt::If(s) => {
+                collect_star_targets(&s.body, module, package, out);
+                for c in &s.elif_else_clauses {
+                    collect_star_targets(&c.body, module, package, out);
+                }
+            }
+            ast::Stmt::Try(s) => {
+                collect_star_targets(&s.body, module, package, out);
+                collect_star_targets(&s.orelse, module, package, out);
+                collect_star_targets(&s.finalbody, module, package, out);
+                for h in &s.handlers {
+                    let ast::ExceptHandler::ExceptHandler(h) = h;
+                    collect_star_targets(&h.body, module, package, out);
+                }
+            }
+            ast::Stmt::With(s) => collect_star_targets(&s.body, module, package, out),
+            _ => {}
+        }
+    }
+}
+
+fn extract_module_exports(body: &[ast::Stmt]) -> Vec<String> {
+    // Prefer an explicit literal `__all__ = [...]` / `(...)` if present.
+    for stmt in body {
+        let value = match stmt {
+            ast::Stmt::Assign(a)
+                if a.targets.len() == 1
+                    && matches!(&a.targets[0], ast::Expr::Name(n) if n.id.as_str() == "__all__") =>
+            {
+                Some(&*a.value)
+            }
+            ast::Stmt::AnnAssign(a)
+                if matches!(&*a.target, ast::Expr::Name(n) if n.id.as_str() == "__all__") =>
+            {
+                a.value.as_deref()
+            }
+            _ => None,
+        };
+        if let Some(expr) = value {
+            let elts = match expr {
+                ast::Expr::List(l) => Some(l.elts.as_slice()),
+                ast::Expr::Tuple(t) => Some(t.elts.as_slice()),
+                _ => None,
+            };
+            if let Some(elts) = elts {
+                let mut names = Vec::new();
+                let mut all_str = true;
+                for item in elts {
+                    if let ast::Expr::StringLiteral(s) = item {
+                        let name = s.value.to_str().to_owned();
+                        if !names.contains(&name) {
+                            names.push(name);
+                        }
+                    } else {
+                        all_str = false;
+                        break;
+                    }
+                }
+                if all_str {
+                    return names;
+                }
+            }
+        }
+    }
+    // Otherwise collect top-level non-underscore bindings in source order.
+    fn push_public(out: &mut Vec<String>, name: &str) {
+        if !name.is_empty() && !name.starts_with('_') && !out.iter().any(|n| n == name) {
+            out.push(name.to_owned());
+        }
+    }
+    fn collect_public(stmts: &[ast::Stmt], out: &mut Vec<String>) {
+        for stmt in stmts {
+            match stmt {
+                ast::Stmt::FunctionDef(s) => push_public(out, s.name.as_str()),
+                ast::Stmt::ClassDef(s) => push_public(out, s.name.as_str()),
+                ast::Stmt::Assign(a) => {
+                    for target in &a.targets {
+                        if let ast::Expr::Name(n) = target {
+                            push_public(out, n.id.as_str());
+                        }
+                    }
+                }
+                ast::Stmt::AnnAssign(a) => {
+                    if let ast::Expr::Name(n) = &*a.target {
+                        if a.value.is_some() {
+                            push_public(out, n.id.as_str());
+                        }
+                    }
+                }
+                ast::Stmt::Import(s) => {
+                    for alias in &s.names {
+                        let bound = alias
+                            .asname
+                            .as_ref()
+                            .map(|a| a.as_str())
+                            .unwrap_or_else(|| alias.name.as_str().split('.').next().unwrap_or(""));
+                        push_public(out, bound);
+                    }
+                }
+                ast::Stmt::ImportFrom(s) => {
+                    for alias in &s.names {
+                        if alias.name.as_str() == "*" {
+                            continue;
+                        }
+                        let bound = alias
+                            .asname
+                            .as_ref()
+                            .map(|a| a.as_str())
+                            .unwrap_or_else(|| alias.name.as_str());
+                        push_public(out, bound);
+                    }
+                }
+                ast::Stmt::If(s) => {
+                    collect_public(&s.body, out);
+                    for c in &s.elif_else_clauses {
+                        collect_public(&c.body, out);
+                    }
+                }
+                ast::Stmt::Try(s) => {
+                    collect_public(&s.body, out);
+                    collect_public(&s.orelse, out);
+                    collect_public(&s.finalbody, out);
+                    for h in &s.handlers {
+                        let ast::ExceptHandler::ExceptHandler(h) = h;
+                        collect_public(&h.body, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    collect_public(body, &mut out);
+    out
+}
+
+fn resolve_star_exports(
+    body: &[ast::Stmt],
+    module: &str,
+    package: bool,
+    resolver: &mut super::modules::ModuleResolver,
+    file_path: &Path,
+) -> Result<HashMap<String, Vec<String>>> {
+    let mut targets = Vec::new();
+    collect_star_targets(body, module, package, &mut targets);
+    let mut resolved = HashMap::new();
+    for target in targets {
+        let found = resolver.find(&target).map_err(|message| Diagnostic {
+            path: file_path.to_owned(),
+            line: 1,
+            column: 1,
+            message,
+        })?;
+        if let Some(found) = found {
+            if let Some(path) = found.path {
+                let source = Source::read(&path).map_err(|e| Diagnostic {
+                    path: path.clone(),
+                    line: 1,
+                    column: 1,
+                    message: e.to_string(),
+                })?;
+                let mut tree = super::parse::parse(&source)?;
+                super::modules::fold_import_errors(&mut tree.body, &target, found.is_package, resolver)
+                    .map_err(|message| Diagnostic {
+                        path: path.clone(),
+                        line: 1,
+                        column: 1,
+                        message,
+                    })?;
+                super::modules::erase_type_checking(&mut tree.body, &target);
+                resolved.insert(target, extract_module_exports(&tree.body));
+            }
+        } else if let Some(members) = crate::compiler::builtin_module_exports(&target) {
+            resolved.insert(
+                target,
+                members.into_iter().map(str::to_owned).collect(),
+            );
+        }
+    }
+    Ok(resolved)
 }

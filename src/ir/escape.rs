@@ -678,7 +678,9 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
         Inst::Bin { dst, op, .. } if op.is_inplace() && tags.tag(*dst) == Tag::List => None,
         Inst::Bin { op, lhs, rhs, .. }
             if matches!(op.base(), super::types::BinOp::Add | super::types::BinOp::Sub | super::types::BinOp::Mul
-                | super::types::BinOp::FloorDiv | super::types::BinOp::Mod)
+                | super::types::BinOp::FloorDiv | super::types::BinOp::Mod
+                | super::types::BinOp::Pow | super::types::BinOp::Shl | super::types::BinOp::Shr
+                | super::types::BinOp::BitAnd | super::types::BinOp::BitOr | super::types::BinOp::BitXor)
                 && matches!(tags.tag(*lhs), Tag::Int | Tag::Bool | Tag::BigInt | Tag::Integer)
                 && matches!(tags.tag(*rhs), Tag::Int | Tag::Bool | Tag::BigInt | Tag::Integer) => Some("bigint"),
         Inst::Bin { dst, .. } => match tags.tag(*dst) {
@@ -704,7 +706,7 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
         Inst::CallBuiltin { builtin, args, .. } => match builtin {
             Builtin::Str => (tags.tag(args[0]).is_number()
                 || matches!(tags.tag(args[0]), Tag::BigInt | Tag::Integer)).then_some("string"),
-            Builtin::Sum => Some("bigint"),
+            Builtin::Sum | Builtin::Pow | Builtin::Abs | Builtin::Int => Some("bigint"),
             Builtin::List | Builtin::Reversed => Some("list"),
             // Exact tuple inputs are returned unchanged; an unsettled input
             // may therefore alias storage owned by another frame.
@@ -729,6 +731,7 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
             // `chr`/`hex` build a string
             // too, and `input()` copies the line into the string table.
             Builtin::Chr | Builtin::Hex | Builtin::Input => Some("string"),
+            Builtin::Object => Some("instance"),
             // `any`/`all`/`round`/`pow`/`ord`/`isinstance` answer a number or a
             // bool, and `min`/`max` hand back an element, so those allocate
             // nothing here.

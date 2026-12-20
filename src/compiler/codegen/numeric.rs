@@ -480,18 +480,68 @@ pub(super) fn emit_unary_number<'ctx>(
     operand: RuntimeValue<'ctx>,
     negate: bool,
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let numbers: &[u64] = if negate { &[TAG_INT, TAG_BOOL, TAG_FLOAT, TAG_BIGINT] } else { &[TAG_INT, TAG_BOOL] };
+    let numbers: &[u64] = if negate { &[TAG_INT, TAG_BOOL, TAG_FLOAT, TAG_BIGINT] } else { &[TAG_INT, TAG_BOOL, TAG_BIGINT] };
     let inline = |state: &mut CompilerState<'ctx>, _: &mut UnitState<'ctx>| {
         if negate {
             return emit_scalar_neg(state, operand);
         }
-        // `~n` on an int is `-n - 1`, exactly representable in the same double.
+        // `~n` on an integer is `-n - 1`. BigInts and `2**53 - 1` (whose
+        // inversion is `-2**53`) go through `pyib_bigint_invert`.
+        let is_inline_const = operand
+            .tag()
+            .get_zero_extended_constant()
+            .is_some_and(|tag| tag == TAG_INT || tag == TAG_BOOL);
+        if !is_inline_const {
+            let out_tag = entry_alloca(state, state.i32_type, "inv_big_tag")?;
+            let big_val = state.builder.build_call(
+                state.rt.get("pyib_bigint_invert"),
+                &[operand.payload().into(), operand.tag().into(), out_tag.into()],
+                "inv_big_val",
+            ).map_err(builder_error)?.try_as_basic_value().basic()
+                .ok_or("pyib_bigint_invert returned void")?.into_float_value();
+            let big_tag = state.builder.build_load(state.i32_type, out_tag, "inv_big_tag_load")
+                .map_err(builder_error)?.into_int_value();
+            return Ok(RuntimeValue::new(big_val, big_tag));
+        }
+        let function = state.builder.get_insert_block().and_then(|b| b.get_parent())
+            .ok_or_else(|| "missing function for bitwise invert".to_owned())?;
+        let at_max = state.builder.build_float_compare(
+            FloatPredicate::OGE,
+            operand.payload(),
+            state.f64_type.const_float(crate::numeric::SMALL_INTEGER_MAX as f64),
+            "inv_at_max",
+        ).map_err(builder_error)?;
+        let slow_bb = state.context.append_basic_block(function, "inv_bigint");
+        let fast_bb = state.context.append_basic_block(function, "inv_fast");
+        let after_bb = state.context.append_basic_block(function, "inv_after");
+        state.builder.build_conditional_branch(at_max, slow_bb, fast_bb).map_err(builder_error)?;
+        state.builder.position_at_end(slow_bb);
+        let out_tag = entry_alloca(state, state.i32_type, "inv_big_tag")?;
+        let big_val = state.builder.build_call(
+            state.rt.get("pyib_bigint_invert"),
+            &[operand.payload().into(), operand.tag().into(), out_tag.into()],
+            "inv_big_val",
+        ).map_err(builder_error)?.try_as_basic_value().basic()
+            .ok_or("pyib_bigint_invert returned void")?.into_float_value();
+        let big_tag = state.builder.build_load(state.i32_type, out_tag, "inv_big_tag_load")
+            .map_err(builder_error)?.into_int_value();
+        state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+        state.builder.position_at_end(fast_bb);
         let negated = state.builder.build_float_neg(operand.payload(), "ir_invert_neg").map_err(builder_error)?;
-        let result = state
+        let fast_val = state
             .builder
             .build_float_sub(negated, state.f64_type.const_float(1.0), "ir_invert")
             .map_err(builder_error)?;
-        Ok(RuntimeValue::new(result, tag_const(state, TAG_INT)))
+        state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+        state.builder.position_at_end(after_bb);
+        let payload = state.builder.build_phi(state.f64_type, "inv_payload").map_err(builder_error)?;
+        payload.add_incoming(&[(&big_val, slow_bb), (&fast_val, fast_bb)]);
+        let tag = state.builder.build_phi(state.i32_type, "inv_tag").map_err(builder_error)?;
+        tag.add_incoming(&[(&big_tag, slow_bb), (&tag_const(state, TAG_INT), fast_bb)]);
+        Ok(RuntimeValue::new(
+            payload.as_basic_value().into_float_value(),
+            tag.as_basic_value().into_int_value(),
+        ))
     };
     match operand.tag().get_zero_extended_constant() {
         Some(tag) if numbers.contains(&tag) => inline(state, scratch),

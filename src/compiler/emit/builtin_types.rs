@@ -234,6 +234,28 @@ pub(crate) fn emit_builtin_type_call<'ctx>(
     args: &[StackValueInfo<'ctx>],
     keywords: Option<&[String]>,
 ) -> Result<Option<RuntimeValue<'ctx>>, String> {
+    if ty == BuiltinType::Object {
+        if !args.is_empty() || keywords.is_some_and(|names| !names.is_empty()) {
+            emit_trap(state, "pyib: object() takes no arguments")?;
+            return Ok(None);
+        }
+        let id = state
+            .builder
+            .build_call(
+                state.rt.get("pyib_object_new"),
+                &[
+                    state.i32_type.const_int(BuiltinType::Object.index(), false).into(),
+                    state.i32_type.const_zero().into(),
+                ],
+                "object_type_call",
+            )
+            .map_err(builder_error)?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| "pyib_object_new returned void".to_owned())?
+            .into_float_value();
+        return Ok(Some(RuntimeValue::new(id, tag_const(state, TAG_OBJECT))));
+    }
     if matches!(ty, BuiltinType::List | BuiltinType::Set | BuiltinType::Dict
         | BuiltinType::DefaultDict | BuiltinType::Counter | BuiltinType::OrderedDict)
     {
@@ -289,7 +311,7 @@ pub(crate) fn emit_builtin_type_call<'ctx>(
             let known = arg.known_tag
                 .or_else(|| arg.runtime.tag().get_zero_extended_constant());
             if known.is_some_and(|tag| {
-                !matches!(tag, TAG_STRING | TAG_INT | TAG_FLOAT | TAG_BOOL | TAG_ARRAY)
+                !matches!(tag, TAG_STRING | TAG_INT | TAG_FLOAT | TAG_BOOL | TAG_ARRAY | TAG_BIGINT)
             }) {
                 emit_trap(
                     state,
@@ -298,11 +320,26 @@ pub(crate) fn emit_builtin_type_call<'ctx>(
                 return Ok(None);
             }
             let want_int = ty == BuiltinType::Int;
-            let value = emit_numeric_conversion(state, unit, instruction, arg, want_int)?;
-            RuntimeValue::new(
-                value,
-                tag_const(state, if want_int { TAG_INT } else { TAG_FLOAT }),
-            )
+            if known == Some(TAG_BIGINT) {
+                if want_int {
+                    arg.runtime
+                } else {
+                    let v = state.builder.build_call(
+                        state.rt.get("pyib_bigint_to_double"),
+                        &[arg.runtime.payload().into(), arg.runtime.tag().into()],
+                        "builtin_float_bigint",
+                    ).map_err(builder_error)?.try_as_basic_value().basic()
+                        .ok_or_else(|| "pyib_bigint_to_double returned void".to_owned())?
+                        .into_float_value();
+                    RuntimeValue::new(v, tag_const(state, TAG_FLOAT))
+                }
+            } else {
+                let value = emit_numeric_conversion(state, unit, instruction, arg, want_int)?;
+                RuntimeValue::new(
+                    value,
+                    tag_const(state, if want_int { TAG_INT } else { TAG_FLOAT }),
+                )
+            }
         }
         BuiltinType::Bool => {
             let truth = emit_truthy(state, unit, arg)?;
@@ -316,7 +353,7 @@ pub(crate) fn emit_builtin_type_call<'ctx>(
             // emitted stepping code before their result is canonicalized; and
             // the protocol raises TypeError for what is not iterable.
             let value = emit_dynamic_iterable(state, unit, arg.runtime,
-                "pyib_value_tuple_of", Some("pyib_tuple_finish"))?;
+                "pyib_value_tuple_of", Some("pyib_tuple_finish"), None)?;
             RuntimeValue::new(value, tag_const(state, TAG_TUPLE))
         }
         _ => unreachable!("only the constructible types reach here"),
@@ -354,7 +391,7 @@ fn emit_container_type_call<'ctx>(
     let items = |state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>| -> Result<RuntimeValue<'ctx>, String> {
         match args.get(source_at) {
             Some(arg) => {
-                let list = emit_dynamic_iterable(state, unit, arg.runtime, "pyib_value_iter_copy", None)?;
+                let list = emit_dynamic_iterable(state, unit, arg.runtime, "pyib_value_iter_copy", None, None)?;
                 Ok(RuntimeValue::new(list, tag_const(state, TAG_LIST)))
             }
             None => Ok(none_value(state)),

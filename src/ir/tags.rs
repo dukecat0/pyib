@@ -839,12 +839,13 @@ fn const_tag(value: &Const) -> Tag {
 
 fn builtin_tag(builtin: Builtin) -> Tag {
     match builtin {
-        // Both return a Python int for anything they accept.
-        Builtin::Len | Builtin::Int => Tag::Int,
+        // `len` always fits in an inline int; `int(...)` may produce a BigInt.
+        Builtin::Len => Tag::Int,
+        Builtin::Int => Tag::Integer,
         Builtin::Float => Tag::Float,
         Builtin::Str => Tag::Str,
-        // Both follow their argument, which is not modelled here.
-        Builtin::Abs => Tag::Number,
+        // `abs(x)` can produce an inline int, float, or BigInt.
+        Builtin::Abs => Tag::Top,
         Builtin::Sum => Tag::Top,
         // `min`/`max` return an element, which may be a string.
         Builtin::Min | Builtin::Max => Tag::Top,
@@ -866,9 +867,8 @@ fn builtin_tag(builtin: Builtin) -> Tag {
         // `round(x)` is an int; `round(x, n)` follows the argument, so the
         // wider claim covers both.
         Builtin::Round => Tag::Number,
-        // int ** int is an int only when the exponent is non-negative, which
-        // the lattice cannot see -- `Number` is the widest sound claim.
-        Builtin::Pow => Tag::Number,
+        // `pow(a, b[, mod])` can return an inline int, BigInt, or float.
+        Builtin::Pow => Tag::Top,
         Builtin::DivMod => Tag::Tuple,
         Builtin::Dict => Tag::Dict,
         // The same set table; frozenness is a row flag the runtime reads, so
@@ -890,6 +890,7 @@ fn builtin_tag(builtin: Builtin) -> Tag {
             Builtin::Hash => Tag::Int,
             Builtin::Id => Tag::Int,
             Builtin::Slice => Tag::Top,
+            Builtin::Object => Tag::Object,
     }
 }
 
@@ -1037,8 +1038,10 @@ pub(crate) fn binary_tag(op: BinOp, lhs: Tag, rhs: Tag) -> Tag {
         // `Number`, which is reserved for raw numeric payloads. A `Number`
         // operand may be a float at runtime, so that result stays `Top`.
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::FloorDiv | BinOp::Mod
+        | BinOp::Shl | BinOp::Shr | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor
             if matches!(lhs, Tag::Int | Tag::Bool | Tag::BigInt | Tag::Integer)
                 && matches!(rhs, Tag::Int | Tag::Bool | Tag::BigInt | Tag::Integer) => Tag::Integer,
+        BinOp::Pow => Tag::Top,
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::FloorDiv | BinOp::Mod
             if matches!(lhs, Tag::Int | Tag::Bool | Tag::BigInt | Tag::Integer | Tag::Number)
                 && matches!(rhs, Tag::Int | Tag::Bool | Tag::BigInt | Tag::Integer | Tag::Number) => Tag::Top,
@@ -1563,11 +1566,11 @@ pub fn infer_tags_full_with_symbols(
                                 match values.get(val).copied().unwrap_or(Tag::Bottom) {
                                     Tag::Array => Tag::Array,
                                     Tag::Complex => Tag::Complex,
-                                    // `-x` can promote the one inline value
-                                    // whose negation leaves the small range.
-                                    Tag::Int | Tag::Integer if *op == UnOp::Neg => Tag::Integer,
+                                    // `-x` and `~x` can promote inline integers
+                                    // out of the small range (e.g. `~(2**53-1)`).
+                                    Tag::Int | Tag::Bool | Tag::Integer => Tag::Integer,
                                     Tag::Number if *op == UnOp::Neg => Tag::Top,
-                                    Tag::BigInt if *op == UnOp::Neg => Tag::BigInt,
+                                    Tag::BigInt => Tag::Integer,
                                     other if other.is_number() => other,
                                     Tag::Bottom => Tag::Bottom,
                                     _ => Tag::Top,

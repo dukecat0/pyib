@@ -352,6 +352,49 @@ pub(crate) fn emit_dynamic_add<'ctx>(
 }
 
 /// Refuse unsupported BigInt consumers before reading a heap handle as a number.
+fn emit_to_double_if_bigint<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    value: RuntimeValue<'ctx>,
+) -> Result<FloatValue<'ctx>, String> {
+    if value.tag().get_zero_extended_constant().is_some_and(|tag| tag != TAG_BIGINT) {
+        return Ok(value.payload());
+    }
+    state
+        .builder
+        .build_call(
+            state.rt.get("pyib_bigint_to_double"),
+            &[value.payload().into(), value.tag().into()],
+            "bigint_as_f64",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_bigint_to_double returned void".to_owned())
+        .map(|v| v.into_float_value())
+}
+
+pub(crate) fn emit_numeric_truediv<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    lhs: RuntimeValue<'ctx>,
+    rhs: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let lhs_non_big = lhs.tag().get_zero_extended_constant().is_some_and(|t| t != TAG_BIGINT);
+    let rhs_non_big = rhs.tag().get_zero_extended_constant().is_some_and(|t| t != TAG_BIGINT);
+    let q = if lhs_non_big && rhs_non_big {
+        state.builder.build_float_div(lhs.payload(), rhs.payload(), "fdiv")
+            .map_err(builder_error)?
+    } else {
+        state.builder.build_call(
+            state.rt.get("pyib_int_truediv"),
+            &[lhs.payload().into(), lhs.tag().into(), rhs.payload().into(), rhs.tag().into()],
+            "bigint_truediv",
+        ).map_err(builder_error)?.try_as_basic_value().basic()
+            .ok_or("pyib_int_truediv returned void")?.into_float_value()
+    };
+    Ok(RuntimeValue::new(q, tag_const(state, TAG_FLOAT)))
+}
+
 fn emit_refuse_bigint_operands<'ctx>(
     state: &mut CompilerState<'ctx>,
     lhs: RuntimeValue<'ctx>,
@@ -413,19 +456,22 @@ pub(crate) fn emit_checked_scalar_arithmetic<'ctx>(
     let right_int = state.builder.build_or(is_tag(rhs, TAG_INT)?, is_tag(rhs, TAG_BOOL)?,
         "arith_rhs_integral").map_err(builder_error)?;
     let both = state.builder.build_and(left_int, right_int, "arith_both_small").map_err(builder_error)?;
-    let bigint = state.builder.build_or(is_tag(lhs, TAG_BIGINT)?, is_tag(rhs, TAG_BIGINT)?,
-        "arith_either_bigint").map_err(builder_error)?;
-    let left_numeric = state.builder.build_or(left_int, is_tag(lhs, TAG_FLOAT)?,
+    let left_big = is_tag(lhs, TAG_BIGINT)?;
+    let right_big = is_tag(rhs, TAG_BIGINT)?;
+    let left_int_any = state.builder.build_or(left_int, left_big, "arith_lhs_int_any").map_err(builder_error)?;
+    let right_int_any = state.builder.build_or(right_int, right_big, "arith_rhs_int_any").map_err(builder_error)?;
+    let both_int_any = state.builder.build_and(left_int_any, right_int_any, "arith_both_int_any").map_err(builder_error)?;
+    let left_numeric = state.builder.build_or(left_int_any, is_tag(lhs, TAG_FLOAT)?,
         "arith_lhs_numeric").map_err(builder_error)?;
-    let right_numeric = state.builder.build_or(right_int, is_tag(rhs, TAG_FLOAT)?,
+    let right_numeric = state.builder.build_or(right_int_any, is_tag(rhs, TAG_FLOAT)?,
         "arith_rhs_numeric").map_err(builder_error)?;
     let numeric = state.builder.build_and(left_numeric, right_numeric, "arith_numeric").map_err(builder_error)?;
     state.builder.build_conditional_branch(both, small, classify).map_err(builder_error)?;
 
     state.builder.position_at_end(classify);
-    // The native helper explicitly refuses BigInt/float, without interpreting
-    // either payload in the wrong domain.
-    state.builder.build_conditional_branch(bigint, native, float).map_err(builder_error)?;
+    // Exact integer pairs (with at least one BigInt) go to native integer
+    // arithmetic; mixed BigInt/float goes to the float arm via conversion.
+    state.builder.build_conditional_branch(both_int_any, native, float).map_err(builder_error)?;
 
     state.builder.position_at_end(small);
     // The fast path: both operands and the result within the small range
@@ -546,21 +592,24 @@ pub(crate) fn emit_checked_scalar_arithmetic<'ctx>(
         }
     };
     state.builder.position_at_end(calculate);
+    let lhs_f = emit_to_double_if_bigint(state, lhs)?;
+    let rhs_f = emit_to_double_if_bigint(state, rhs)?;
     let float_payload = match op {
-        BinOp::Add => state.builder.build_float_add(lhs.payload(), rhs.payload(), "arith_fadd"),
-        BinOp::Sub => state.builder.build_float_sub(lhs.payload(), rhs.payload(), "arith_fsub"),
-        BinOp::Mul => state.builder.build_float_mul(lhs.payload(), rhs.payload(), "arith_fmul"),
+        BinOp::Add => state.builder.build_float_add(lhs_f, rhs_f, "arith_fadd"),
+        BinOp::Sub => state.builder.build_float_sub(lhs_f, rhs_f, "arith_fsub"),
+        BinOp::Mul => state.builder.build_float_mul(lhs_f, rhs_f, "arith_fmul"),
         _ => unreachable!(),
     }.map_err(builder_error)?;
+    let calculate_end = state.builder.get_insert_block().ok_or("missing calculate block")?;
     state.builder.build_unconditional_branch(after).map_err(builder_error)?;
 
     state.builder.position_at_end(after);
     let payload = state.builder.build_phi(state.f64_type, "arith_payload").map_err(builder_error)?;
     payload.add_incoming(&[(&exact, fast_block), (&small_payload, boxed_small),
-        (&native_payload, native), (&float_payload, calculate)]);
+        (&native_payload, native), (&float_payload, calculate_end)]);
     let tag = state.builder.build_phi(state.i32_type, "arith_result_tag").map_err(builder_error)?;
     tag.add_incoming(&[(&tag_const(state, TAG_INT), fast_block), (&tag_const(state, TAG_INT), boxed_small),
-        (&native_tag, native), (&tag_const(state, TAG_FLOAT), calculate)]);
+        (&native_tag, native), (&tag_const(state, TAG_FLOAT), calculate_end)]);
     if let Some((value, end)) = fallback {
         payload.add_incoming(&[(&value.payload(), end)]);
         tag.add_incoming(&[(&value.tag(), end)]);
@@ -603,18 +652,8 @@ fn emit_divmod_operand_checks<'ctx>(
     let bad_type = state.builder.build_not(numeric, "divmod_bad_type").map_err(builder_error)?;
     let both_integer = state.builder.build_and(left_int, right_int, "divmod_both_integer")
         .map_err(builder_error)?;
-    let bigint = state.builder.build_or(is_tag(lhs, TAG_BIGINT)?, is_tag(rhs, TAG_BIGINT)?,
-        "divmod_either_bigint").map_err(builder_error)?;
-    let float = state.builder.build_or(left_float, right_float, "divmod_either_float")
-        .map_err(builder_error)?;
-    let bigint_float = state.builder.build_and(bigint, float, "divmod_bigint_float")
-        .map_err(builder_error)?;
     emit_condition_error_check(state, unit, instruction, bad_type, EXC_CODE_TYPE,
         &format!("unsupported numeric operands for {symbol}"))?;
-    let unsupported = state.exc_classes.builtin_code("NotImplementedError")
-        .ok_or("missing NotImplementedError")?;
-    emit_condition_error_check(state, unit, instruction, bigint_float, unsupported,
-        &format!("BigInt/float operator {symbol} is not supported"))?;
     Ok(both_integer)
 }
 
@@ -747,7 +786,9 @@ pub(crate) fn emit_checked_scalar_division<'ctx>(
     state.builder.build_unconditional_branch(after).map_err(builder_error)?;
 
     state.builder.position_at_end(float);
-    let float_payload = emit_float_divmod(state, lhs.payload(), rhs.payload(), code == 3)?;
+    let lhs_f = emit_to_double_if_bigint(state, lhs)?;
+    let rhs_f = emit_to_double_if_bigint(state, rhs)?;
+    let float_payload = emit_float_divmod(state, lhs_f, rhs_f, code == 3)?;
     let float = state.builder.get_insert_block().ok_or("no block after float division")?;
     state.builder.build_unconditional_branch(after).map_err(builder_error)?;
 
@@ -1564,36 +1605,87 @@ fn emit_operand_refusal<'ctx>(
     Ok(())
 }
 
-/// Shared by settled and dynamic operands; counts never reach an unchecked
-/// machine shift. The binary-op wrapper applies the integer result boundary.
-fn emit_shift_value<'ctx>(
+/// Arbitrary-precision integer bitwise (`&`, `|`, `^`) and shifts (`<<`, `>>`).
+/// Validates integer tags (INT/BOOL/BIGINT) and non-negative shift counts; uses
+/// inline i64 on the fast path when both operands are small inline integers and
+/// the operation cannot exceed 53 bits, and promotes seamlessly to `pyib_int_binary`.
+fn emit_checked_integer_bitwise<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     instruction: &PyInstruction,
     symbol: &str,
     lhs: RuntimeValue<'ctx>,
     rhs: RuntimeValue<'ctx>,
-) -> Result<FloatValue<'ctx>, String> {
-    for operand in [lhs, rhs] {
-        let int = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
-            operand.tag(), tag_const(state, TAG_INT), "shift_int").map_err(builder_error)?;
-        let boolean = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
-            operand.tag(), tag_const(state, TAG_BOOL), "shift_bool").map_err(builder_error)?;
-        let integral = state.builder.build_or(int, boolean, "shift_integral").map_err(builder_error)?;
-        let bad = state.builder.build_not(integral, "shift_bad_type").map_err(builder_error)?;
-        emit_condition_error_check(state, unit, instruction, bad, EXC_CODE_TYPE,
-            "shift operands must be integers")?;
+) -> Result<RuntimeValue<'ctx>, String> {
+    let op_code: u64 = match symbol.trim().trim_end_matches('=') {
+        "<<" => 5,
+        ">>" => 6,
+        "&" => 7,
+        "|" => 8,
+        "^" => 9,
+        _ => return Err(format!("not integer bitwise/shift operator: {symbol}")),
+    };
+    let is_shift = op_code == 5 || op_code == 6;
+    let lhs_small = lhs.tag().get_zero_extended_constant().is_some_and(|t| t == TAG_INT || t == TAG_BOOL);
+    let rhs_small = rhs.tag().get_zero_extended_constant().is_some_and(|t| t == TAG_INT || t == TAG_BOOL);
+    if !is_shift && lhs_small && rhs_small {
+        let i64t = state.context.i64_type();
+        let lhs_i = state.builder.build_float_to_signed_int(lhs.payload(), i64t, "bit_lhs").map_err(builder_error)?;
+        let rhs_i = state.builder.build_float_to_signed_int(rhs.payload(), i64t, "bit_rhs").map_err(builder_error)?;
+        let res_i = match op_code {
+            7 => state.builder.build_and(lhs_i, rhs_i, "bit_and"),
+            8 => state.builder.build_or(lhs_i, rhs_i, "bit_or"),
+            9 => state.builder.build_xor(lhs_i, rhs_i, "bit_xor"),
+            _ => unreachable!(),
+        }.map_err(builder_error)?;
+        let out = state.builder.build_signed_int_to_float(res_i, state.f64_type, "bit_to_float").map_err(builder_error)?;
+        return Ok(RuntimeValue::new(out, tag_const(state, TAG_INT)));
     }
-    let negative = state.builder.build_float_compare(FloatPredicate::OLT,
-        rhs.payload(), state.f64_type.const_zero(), "shift_negative").map_err(builder_error)?;
-    emit_condition_error_check(state, unit, instruction, negative, EXC_CODE_VALUE,
-        "negative shift count")?;
-    state.builder.build_call(state.rt.get("pyib_shift_value"), &[
-        lhs.payload().into(), rhs.payload().into(),
-        state.context.bool_type().const_int(u64::from(symbol.starts_with('>')), false).into(),
-    ], "shift_value").map_err(builder_error)?.try_as_basic_value().basic()
-        .ok_or_else(|| "pyib_shift_value returned void".to_owned())
-        .map(|value| value.into_float_value())
+    let out_tag = entry_alloca(state, state.i32_type, "bit_out_tag")?;
+    let out_status = entry_alloca(state, state.i32_type, "bit_out_status")?;
+    let val = state.builder.build_call(
+        state.rt.get("pyib_int_bitwise_checked"),
+        &[
+            lhs.payload().into(),
+            lhs.tag().into(),
+            rhs.payload().into(),
+            rhs.tag().into(),
+            state.i32_type.const_int(op_code, false).into(),
+            out_tag.into(),
+            out_status.into(),
+        ],
+        "bit_checked",
+    ).map_err(builder_error)?.try_as_basic_value().basic()
+        .ok_or("pyib_int_bitwise_checked returned void")?.into_float_value();
+    let status = state.builder.build_load(state.i32_type, out_status, "bit_status_load")
+        .map_err(builder_error)?.into_int_value();
+    let tag = state.builder.build_load(state.i32_type, out_tag, "bit_tag_load")
+        .map_err(builder_error)?.into_int_value();
+    emit_runtime_status_check(
+        state,
+        unit,
+        instruction,
+        status,
+        1,
+        EXC_CODE_TYPE,
+        if is_shift {
+            "shift operands must be integers"
+        } else {
+            "bitwise operands must be integers"
+        },
+    )?;
+    if is_shift {
+        emit_runtime_status_check(
+            state,
+            unit,
+            instruction,
+            status,
+            2,
+            EXC_CODE_VALUE,
+            "negative shift count",
+        )?;
+    }
+    Ok(RuntimeValue::new(val, tag))
 }
 
 fn emit_tuple_repeat<'ctx>(
@@ -1666,15 +1758,16 @@ fn emit_binary_op_settled<'ctx>(
             lhs.runtime, rhs.runtime, symbol)?;
         return push_value(state, unit, value);
     }
-    if !is_magnitude_growing_op(symbol) {
+    if !is_magnitude_growing_op(symbol)
+        && !matches!(
+            symbol,
+            "/" | "/=" | "**" | "**=" | "&" | "&=" | "|" | "|=" | "^" | "^=" | "<<" | "<<=" | ">>" | ">>="
+        )
+    {
         emit_refuse_bigint_operands(state, lhs.runtime, rhs.runtime, symbol)?;
     }
     if is_division_symbol(symbol) {
-        if state.uses_exceptions {
-            emit_zero_division_check(state, unit, rhs.runtime.payload(), symbol)?;
-        } else {
-            emit_zero_division_trap(state, rhs.runtime.payload(), symbol)?;
-        }
+        emit_divmod_divisor_check(state, unit, instruction, rhs.runtime, symbol)?;
     }
 
     // Tuple repetition preserves exact tuple identity for a count of one.
@@ -1724,7 +1817,7 @@ fn emit_binary_op_settled<'ctx>(
     if matches!(symbol, "**" | "**=") {
         for (info, name) in [(lhs, "left"), (rhs, "right")] {
             if let Some(tag) = known_tag_of(info) {
-                if !is_numeric_tag(tag) {
+                if !is_numeric_tag(tag) && tag != TAG_BIGINT {
                     return Err(format!(
                         "'**' needs numbers; the {name} operand is a tag-{tag} value"
                     ));
@@ -1765,51 +1858,22 @@ fn emit_binary_op_settled<'ctx>(
             let out = emit_checked_scalar_arithmetic(state, Some(&mut *unit), lhs.runtime, rhs.runtime, symbol)?;
             return push_value(state, unit, out);
         }
+        if matches!(symbol, "^" | "^=" | "|" | "|=" | "&" | "&=" | "<<" | "<<=" | ">>" | ">>=") {
+            let out = emit_checked_integer_bitwise(state, unit, instruction, symbol, lhs.runtime, rhs.runtime)?;
+            return push_value(state, unit, out);
+        }
         let tag = numeric_result_tag(
             symbol,
             numeric(lhs).unwrap_or(TAG_FLOAT),
             numeric(rhs).unwrap_or(TAG_FLOAT),
         );
         let out = match symbol {
-
             "/" | "/=" => state
                 .builder
                 .build_float_div(lhs.runtime.payload(), rhs.runtime.payload(), "fdiv")
                 .map_err(builder_error)?,
             "//" | "//=" => emit_float_divmod(state, lhs.runtime.payload(), rhs.runtime.payload(), true)?,
             "%" | "%=" => emit_float_divmod(state, lhs.runtime.payload(), rhs.runtime.payload(), false)?,
-            "^" | "^=" | "|" | "|=" | "&" | "&=" => {
-                let i64t = state.context.i64_type();
-                let lhs_i = state
-                    .builder
-                    .build_float_to_signed_int(lhs.runtime.payload(), i64t, "bit_lhs")
-                    .map_err(builder_error)?;
-                let rhs_i = state
-                    .builder
-                    .build_float_to_signed_int(rhs.runtime.payload(), i64t, "bit_rhs")
-                    .map_err(builder_error)?;
-                let res_i = match symbol {
-                    "^" | "^=" => state
-                        .builder
-                        .build_xor(lhs_i, rhs_i, "bit_xor")
-                        .map_err(builder_error)?,
-                    "|" | "|=" => state
-                        .builder
-                        .build_or(lhs_i, rhs_i, "bit_or")
-                        .map_err(builder_error)?,
-                    "&" | "&=" => state
-                        .builder
-                        .build_and(lhs_i, rhs_i, "bit_and")
-                        .map_err(builder_error)?,
-                    _ => unreachable!(),
-                };
-                state
-                    .builder
-                    .build_signed_int_to_float(res_i, state.f64_type, "bit_to_float")
-                    .map_err(builder_error)?
-            }
-            "<<" | "<<=" | ">>" | ">>=" =>
-                emit_shift_value(state, unit, instruction, symbol, lhs.runtime, rhs.runtime)?,
             // `@` reaches the number path only for an operand that turned out
             // to be neither an array nor an instance answering it.
             "@" | "@=" => emit_matmul_refusal(state, unit, instruction)?,
@@ -2182,56 +2246,22 @@ fn emit_binary_op_settled<'ctx>(
         return push_value(state, unit, out);
     }
     let numbers = |state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>| -> Result<RuntimeValue<'ctx>, String> {
-    let out = match symbol {
-
-        "/" | "/=" => state
-            .builder
-            .build_float_div(lhs.runtime.payload(), rhs.runtime.payload(), "fdiv")
-            .map_err(builder_error)?,
-        "//" | "//=" => emit_float_divmod(state, lhs.runtime.payload(), rhs.runtime.payload(), true)?,
-        "%" | "%=" => emit_float_divmod(state, lhs.runtime.payload(), rhs.runtime.payload(), false)?,
-        "^" | "^=" | "|" | "|=" | "&" | "&=" => {
-            let i64t = state.context.i64_type();
-            let lhs_i = state
-                .builder
-                .build_float_to_signed_int(lhs.runtime.payload(), i64t, "bit_lhs")
-                .map_err(builder_error)?;
-            let rhs_i = state
-                .builder
-                .build_float_to_signed_int(rhs.runtime.payload(), i64t, "bit_rhs")
-                .map_err(builder_error)?;
-            let res_i = match symbol {
-                "^" | "^=" => state
-                    .builder
-                    .build_xor(lhs_i, rhs_i, "bit_xor")
-                    .map_err(builder_error)?,
-                "|" | "|=" => state
-                    .builder
-                    .build_or(lhs_i, rhs_i, "bit_or")
-                    .map_err(builder_error)?,
-                "&" | "&=" => state
-                    .builder
-                    .build_and(lhs_i, rhs_i, "bit_and")
-                    .map_err(builder_error)?,
-                _ => unreachable!(),
-            };
-            state
-                .builder
-                .build_signed_int_to_float(res_i, state.f64_type, "bit_to_float")
-                .map_err(builder_error)?
+        if matches!(symbol, "/" | "/=") {
+            return emit_numeric_truediv(state, unit, lhs.runtime, rhs.runtime);
         }
-        "<<" | "<<=" | ">>" | ">>=" =>
-            emit_shift_value(state, unit, instruction, symbol, lhs.runtime, rhs.runtime)?,
-        // `@` reaches the number path only for an operand that turned out
-        // to be neither an array nor an instance answering it.
-        "@" | "@=" => emit_matmul_refusal(state, unit, instruction)?,
-        _ => return Err(format!("binary operator '{symbol}' is not supported")),
-    };
-    // The operands' tags never settled, so neither does the result's: `a + b`
-    // is an int when both are and a float as soon as one is not. Decided here
-    // rather than assumed, which is what a single number tag let it be.
-    let tag = emit_numeric_result_tag(state, symbol, lhs.runtime, rhs.runtime)?;
-    Ok(RuntimeValue::new(out, tag))
+        if matches!(symbol, "^" | "^=" | "|" | "|=" | "&" | "&=" | "<<" | "<<=" | ">>" | ">>=") {
+            return emit_checked_integer_bitwise(state, unit, instruction, symbol, lhs.runtime, rhs.runtime);
+        }
+        let out = match symbol {
+            "//" | "//=" => emit_float_divmod(state, lhs.runtime.payload(), rhs.runtime.payload(), true)?,
+            "%" | "%=" => emit_float_divmod(state, lhs.runtime.payload(), rhs.runtime.payload(), false)?,
+            // `@` reaches the number path only for an operand that turned out
+            // to be neither an array nor an instance answering it.
+            "@" | "@=" => emit_matmul_refusal(state, unit, instruction)?,
+            _ => return Err(format!("binary operator '{symbol}' is not supported")),
+        };
+        let tag = emit_numeric_result_tag(state, symbol, lhs.runtime, rhs.runtime)?;
+        Ok(RuntimeValue::new(out, tag))
     };
     // The arms above take numbers only. A settled operand of another kind --
     // `[1] / 2`, `None % 3` -- is CPython's TypeError from the protocol, and
@@ -2349,7 +2379,16 @@ pub(crate) fn emit_compare_op_with<'ctx>(
                 .basic()
                 .ok_or_else(|| "pyib_value_cmp returned void".to_owned())?
                 .into_int_value();
-            state
+            let ordered = state
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::NE,
+                    order,
+                    state.i32_type.const_int(2, false),
+                    "order_not_nan",
+                )
+                .map_err(builder_error)?;
+            let cmp_bit = state
                 .builder
                 .build_int_compare(
                     string_order_predicate(symbol),
@@ -2357,6 +2396,10 @@ pub(crate) fn emit_compare_op_with<'ctx>(
                     state.i32_type.const_zero(),
                     "order_bit",
                 )
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_and(ordered, cmp_bit, "order_ok")
                 .map_err(builder_error)?
         }
     };

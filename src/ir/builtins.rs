@@ -167,6 +167,7 @@ static SET: BuiltinType = BuiltinType {
         method("issubset", Tag::Bool),
         method("issuperset", Tag::Bool),
         method("copy", Tag::Set),
+        method("__contains__", Tag::Bool),
     ],
     attributes: &[],
 };

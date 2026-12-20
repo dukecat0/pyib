@@ -137,6 +137,10 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
         "division by zero",
         "negative shift count",
         "shift operands must be integers",
+        "bitwise operands must be integers",
+        "int() base must be >= 2 and <= 36, or 0",
+        "invalid literal for int()",
+        "int() can't convert non-string with explicit base",
         "write() argument must be str",
         "property requires an object",
         "property has no setter",
@@ -1351,93 +1355,6 @@ pub(crate) fn emit_condition_error_check<'ctx>(
         emit_trap(state, &format!("pyib: {message}"))?;
     }
     state.builder.position_at_end(ok);
-    Ok(())
-}
-
-/// Set ZeroDivisionError on a zero divisor; the binary-op wrapper propagates
-/// before using the result. Allocate the exception only in the failing branch.
-pub(crate) fn emit_zero_division_check<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
-    divisor: FloatValue<'ctx>,
-    symbol: &str,
-) -> Result<(), String> {
-    let function = state
-        .builder
-        .get_insert_block()
-        .and_then(|block| block.get_parent())
-        .ok_or_else(|| "missing function while checking for division by zero".to_owned())?;
-    let is_zero = state
-        .builder
-        .build_float_compare(
-            FloatPredicate::OEQ,
-            divisor,
-            state.f64_type.const_float(0.0),
-            "div_zero",
-        )
-        .map_err(builder_error)?;
-    let raise_bb = state.context.append_basic_block(function, "div_zero_raise");
-    let after_bb = state.context.append_basic_block(function, "div_zero_after");
-    state
-        .builder
-        .build_conditional_branch(is_zero, raise_bb, after_bb)
-        .map_err(builder_error)?;
-
-    state.builder.position_at_end(raise_bb);
-    let code = state.i32_type.const_int(EXC_CODE_ZERO_DIVISION, false);
-    let message = zero_division_message(symbol);
-    let message_id = state.f64_type.const_float(string_id(state, message)? as f64);
-    let args_id = allocate_list(state, unit)?;
-    let args_tuple = RuntimeValue::new(args_id, tag_const(state, TAG_TUPLE));
-    let text = runtime_string_value(state, string_id(state, message)?)?;
-    emit_list_append_value(state, unit, args_tuple, text)?;
-    let instance = emit_new_exception_call(state, code, message_id, args_tuple.payload())?;
-    store_raised(state, code, instance)?;
-    state
-        .builder
-        .build_unconditional_branch(after_bb)
-        .map_err(builder_error)?;
-
-    state.builder.position_at_end(after_bb);
-    Ok(())
-}
-
-/// Trap on a zero divisor, for a program that models no exceptions.
-///
-/// The mirror of `emit_zero_division_check` for a program whose raise machinery
-/// is compiled out: the divisor is still checked, and a zero one stops the
-/// program with a message instead of computing `inf` -- which is what it did
-/// before the unguarded-check traps landed; `tests/unguarded_errors.py` pins it.
-pub(crate) fn emit_zero_division_trap<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    divisor: FloatValue<'ctx>,
-    symbol: &str,
-) -> Result<(), String> {
-    let function = state
-        .builder
-        .get_insert_block()
-        .and_then(|block| block.get_parent())
-        .ok_or_else(|| "missing function while checking for division by zero".to_owned())?;
-    let is_zero = state
-        .builder
-        .build_float_compare(
-            FloatPredicate::OEQ,
-            divisor,
-            state.f64_type.const_float(0.0),
-            "div_zero",
-        )
-        .map_err(builder_error)?;
-    let trap_bb = state.context.append_basic_block(function, "div_zero_trap");
-    let after_bb = state.context.append_basic_block(function, "div_zero_after");
-    state
-        .builder
-        .build_conditional_branch(is_zero, trap_bb, after_bb)
-        .map_err(builder_error)?;
-
-    state.builder.position_at_end(trap_bb);
-    emit_trap(state, &format!("pyib: {}", zero_division_message(symbol)))?;
-
-    state.builder.position_at_end(after_bb);
     Ok(())
 }
 

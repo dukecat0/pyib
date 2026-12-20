@@ -1774,7 +1774,7 @@ pub(crate) fn emit_iterable_as_list<'ctx>(
         // raises CPython's TypeError for what cannot be iterated. A generator
         // that arrives untyped is drained first, in programs that have one.
         _ => {
-            let list = emit_dynamic_iterable(state, unit, value.runtime, "pyib_value_iter_list", None)?;
+            let list = emit_dynamic_iterable(state, unit, value.runtime, "pyib_value_iter_list", None, None)?;
             Ok(RuntimeValue::new(list, tag_const(state, TAG_LIST)))
         }
     }

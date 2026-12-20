@@ -85,11 +85,18 @@ and [backend setup](../DESIGN.md#numpy).
   Single-inheritance `threading.local` subclasses use per-thread native storage
   and retain constructor arguments. Native thread creation and locks remain
   unfinished; see [Rich status](#implemented-prerequisites).
-- **Built-in type values**: `str`, `int`, `float`, and `bool` can be stored,
-  passed, used as keys or callbacks, and called with zero or one positional
-  argument using native conversions. `isinstance` supports these types, user
-  and exception classes, and nested tuples. Broader type-object support remains
-  incomplete; see [docs/python-support.md](#implemented-prerequisites).
+- **Built-in type values & callables**: `str`, `int`, `float`, `bool`, `tuple`,
+  and `object` (`object()` sentinels, `isinstance(x, object)`, `issubclass(C, object)`,
+  `type(object()) is object`) can be stored, passed, used as keys or callbacks, and
+  called using native conversions. Common builtins (`len`, `abs`, `repr`, `ord`,
+  `chr`, `hex`, `sorted`, `reversed`, `sum`, `any`, `all`, `min`, `max`, `round`,
+  `iter`, `hash`, `id`, `next`) and bound builtin methods (e.g.
+  `frozenset(kwlist).__contains__`, `xs.append`, `d.get`) can be passed and called
+  as first-class values in both frontends. `min`/`max` support 3+ positional
+  arguments as well as `key=` and `default=`; `zip()` drains generators bounded by
+  earlier finite iterables. `isinstance` supports these types, user and exception
+  classes, and nested tuples. Broader type-object support remains incomplete; see
+  [docs/python-support.md](#implemented-prerequisites).
 - **Exceptions**: full `try`/`except`/`else`/`finally`, typed and bare clauses,
   user subclasses of `Exception`, `raise X from Y`, `assert`, and bare re-raise
   with nested handler state restored on exit. A read of a local that no
@@ -106,14 +113,22 @@ and [backend setup](../DESIGN.md#numpy).
   including `type(e)` of a caught exception.
 - **Imports**: local modules, installed pure-Python packages, and non-native
   pure-Python standard-library modules compiled into one binary, with aliases,
-  transitive imports, and namespace packages. Resolution order is: local script
+  star imports (`from mod import *` honoring `__all__`), transitive imports, and
+  namespace packages. Resolution order is: local script
   directory, exact-name native builtin modules (allowing unregistered submodules
   of partially native packages to resolve from pure-Python source without loading
   their native parent), `PYIB_PACKAGE_PATH` / `PYTHONPATH`, pure-Python stdlib
-  (`PYIB_STDLIB_PATH` or the host `PYIB_PYTHON` `Lib/` directory), and installed
-  `site-packages`. Optional C-accelerator guards (`try/except ImportError` or
-  `ModuleNotFoundError`) statically fold to their pure-Python fallback branch in
-  both frontends; unguarded binary-extension imports remain hard compile errors.
+  (`PYIB_STDLIB_PATH`, optional cached pinned CPython 3.12.3 pack via
+  `make stdlib-pack` / `PYIB_OFFLINE=1`, or the host `PYIB_PYTHON` `Lib/`
+  directory), and installed `site-packages`. Optional C-accelerator guards
+  (`try/except ImportError` or `ModuleNotFoundError`) statically fold to their
+  pure-Python fallback branch in both frontends; unguarded binary-extension
+  imports remain hard compile errors. Unmodified pure-Python stdlib modules such
+  as `colorsys`, `heapq`, `keyword`, `bisect`, and `stat` compile directly across
+  both frontends and AOT/JIT. Pre-LLVM reachability tree-shaking prunes
+  unreachable functions/generators before codegen (`PYIB_NO_TREE_SHAKE=1`
+  disables it), and `source-only` caches parsed stdlib units on disk
+  (`PYIB_CACHE_DIR`, `PYIB_NO_CACHE=1`).
   Packages and pure-Python stdlib modules must stay within the supported Python
   subset; see [Rich status](#implemented-prerequisites).
 - **Standard library** ([extension guide](../DESIGN.md#standard-library)): selected `os`/`os.path`/
@@ -174,15 +189,15 @@ raise catchable `ZeroDivisionError`. Discarded pairs release their freshly
 created heap elements when the existing escape analysis proves none outlive
 the region; returning or retaining an element disables that deep release.
 
-This is **not complete Python integer support**. Heap integers in true division
-(`/`), powers, shifts/bitwise operations, ordering, dict/set
-keys, general conversions, mixed-float arithmetic, indexing/range bounds and
-other unimplemented consumers receive named refusals rather than numeric
-operations on their handle. Their existing inline-value behavior and limits
-remain; in particular, general large `int(str)` conversion is not added.
-`int(float)` still truncates finite values within `[-2**53, 2**53]`; NaN,
-infinity and larger values receive an explicit unsupported-domain diagnostic.
-Conversion hooks such as `__int__` remain unsupported.
+Heap integers also support ordering (`<`, `<=`, `>`, `>=`, including `NaN`,
+sorting, and `min`/`max`), bitwise operations (`&`, `|`, `^`, `~`, `<<`, `>>`
+with exact infinite two's complement and arithmetic right shift), powers
+(`**`, 2-arg and 3-arg `pow(a, b, mod)` including modular inverses and negative
+moduli), true division (`/`), mixed `BigInt`/`float` arithmetic, `abs`, `hex`,
+`int(str[, base])` (bases 0 and 2..36), `float(bigint)`, `int(float)`,
+`hash(bigint)`, and dict/set keys. Indexing/range bounds, `round`/`chr`/
+`complex`, and `__int__` conversion hooks remain unsupported on heap integers
+and receive named refusals.
 
 See [BigInt verification](../tests/README.md#staged-bigint-support) for the
 production AOT/JIT, linkage, GC and sanitizer checks.
@@ -191,10 +206,13 @@ Inline integer shifts handle counts beyond the machine word width; negative coun
 raise `ValueError`, and left-shift results retain the arithmetic domain limit.
 The source frontend also supports `<<`, `>>`, `<<=`, and `>>=` through the same
 checked IR path.
-Its native subset also includes list/set/dict comprehensions, f-strings with
+Its native subset also includes list/set/dict comprehensions, `{**d}`
+dictionary unpacking, `from mod import *` star imports, f-strings with
 literal format specs, generators and `yield from`, generator expressions with
 captured locals, nested functions and lambdas, `nonlocal`, function decorators,
-variadic parameters, starred unpacking, supported method decorators, file context
+class body annotations and computed attributes, module-level class decorators,
+custom method decorators, `@prop.setter`/`@prop.deleter`,
+variadic parameters, starred unpacking, file context
 managers, exception cleanup and chaining, ordinary slice assignment, assignment
 expressions outside comprehensions, constant tuple repetition, and `global` declarations.
 For measured source-only coverage and remaining gaps, see [the frontend worklist](../DESIGN.md#frontends) for remaining gaps.

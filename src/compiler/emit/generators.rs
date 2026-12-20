@@ -881,6 +881,18 @@ pub(crate) fn emit_drain_generator<'ctx>(
     unit: &mut UnitState<'ctx>,
     generator: RuntimeValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
+    emit_drain_generator_limit(state, unit, generator, None)
+}
+
+/// Drain at most `limit` items from a generator (unbounded when `limit` is `None`).
+/// Stops *before* stepping once `limit` items have been collected, so a caller
+/// like `zip(range(n), it)` leaves `it` positioned at element `n`.
+pub(crate) fn emit_drain_generator_limit<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    generator: RuntimeValue<'ctx>,
+    limit: Option<IntValue<'ctx>>,
+) -> Result<RuntimeValue<'ctx>, String> {
     let function = state
         .builder
         .get_insert_block()
@@ -888,8 +900,19 @@ pub(crate) fn emit_drain_generator<'ctx>(
         .ok_or_else(|| "missing function while draining a generator".to_owned())?;
 
     let payload = allocate_list(state, unit)?;
+    let count_ptr = if limit.is_some() {
+        let ptr = entry_alloca(state, state.i32_type, "drain_count")?;
+        state
+            .builder
+            .build_store(ptr, state.i32_type.const_zero())
+            .map_err(builder_error)?;
+        Some(ptr)
+    } else {
+        None
+    };
 
     let loop_bb = state.context.append_basic_block(function, "drain_loop");
+    let step_bb = state.context.append_basic_block(function, "drain_step");
     let item_bb = state.context.append_basic_block(function, "drain_item");
     let after_bb = state.context.append_basic_block(function, "drain_done");
     state
@@ -898,6 +921,28 @@ pub(crate) fn emit_drain_generator<'ctx>(
         .map_err(builder_error)?;
 
     state.builder.position_at_end(loop_bb);
+    if let (Some(max_count), Some(ptr)) = (limit, count_ptr) {
+        let current = state
+            .builder
+            .build_load(state.i32_type, ptr, "drain_cur")
+            .map_err(builder_error)?
+            .into_int_value();
+        let reached = state
+            .builder
+            .build_int_compare(inkwell::IntPredicate::SGE, current, max_count, "drain_at_limit")
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_conditional_branch(reached, after_bb, step_bb)
+            .map_err(builder_error)?;
+    } else {
+        state
+            .builder
+            .build_unconditional_branch(step_bb)
+            .map_err(builder_error)?;
+    }
+
+    state.builder.position_at_end(step_bb);
     let item = emit_generator_step(state, generator, StepSent::NoValue)?;
     emit_propagation_check(state, unit, &placeholder_instruction("CALL", 0))?;
     let done = emit_generator_done(state)?;
@@ -918,6 +963,18 @@ pub(crate) fn emit_drain_generator<'ctx>(
     state.builder.position_at_end(item_bb);
     let list = RuntimeValue::new(payload, tag_const(state, TAG_LIST));
     emit_list_append_value(state, unit, list, item)?;
+    if let Some(ptr) = count_ptr {
+        let current = state
+            .builder
+            .build_load(state.i32_type, ptr, "drain_cur_inc")
+            .map_err(builder_error)?
+            .into_int_value();
+        let next = state
+            .builder
+            .build_int_add(current, state.i32_type.const_int(1, false), "drain_next")
+            .map_err(builder_error)?;
+        state.builder.build_store(ptr, next).map_err(builder_error)?;
+    }
     state
         .builder
         .build_unconditional_branch(loop_bb)
@@ -935,6 +992,7 @@ pub(crate) fn emit_dynamic_iterable<'ctx>(
     iterable: RuntimeValue<'ctx>,
     materialiser: &str,
     generator_finalizer: Option<&str>,
+    limit: Option<IntValue<'ctx>>,
 ) -> Result<FloatValue<'ctx>, String> {
     // A protocol materialiser (`pyib_value_*`) reports a non-iterable as a
     // TypeError, raised here; the older ones take two arguments and stop.
@@ -987,7 +1045,7 @@ pub(crate) fn emit_dynamic_iterable<'ctx>(
         .build_conditional_branch(is_generator, generator_bb, ordinary_bb)
         .map_err(builder_error)?;
     state.builder.position_at_end(generator_bb);
-    let mut generated = emit_drain_generator(state, unit, iterable)?.payload();
+    let mut generated = emit_drain_generator_limit(state, unit, iterable, limit)?.payload();
     if let Some(finalizer) = generator_finalizer {
         generated = state.builder.build_call(state.rt.get(finalizer), &[generated.into()], "generator_result")
             .map_err(builder_error)?.try_as_basic_value().basic()

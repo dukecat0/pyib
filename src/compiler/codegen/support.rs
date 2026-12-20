@@ -673,9 +673,21 @@ ir::Inst::GetIter { iterable, .. } => {
                             args.len()
                         ));
                     }
+                    if matches!(builtin, ir::Builtin::Int) && !(1..=2).contains(&args.len()) {
+                        return Err(format!(
+                            "int takes one or two arguments, got {}",
+                            args.len()
+                        ));
+                    }
+                    if matches!(builtin, ir::Builtin::Pow) && !(2..=3).contains(&args.len()) {
+                        return Err(format!(
+                            "pow takes two or three arguments, got {}",
+                            args.len()
+                        ));
+                    }
                     if matches!(
                         builtin,
-                        ir::Builtin::Pow | ir::Builtin::DivMod | ir::Builtin::Zip | ir::Builtin::Map
+                        ir::Builtin::DivMod | ir::Builtin::Zip | ir::Builtin::Map
                     ) && args.len() != 2
                     {
                         return Err(format!(
@@ -696,16 +708,19 @@ ir::Inst::GetIter { iterable, .. } => {
                             args.len()
                         ));
                     }
-                    // `min`/`max` take a sequence or two values, and the two
-                    // forms emit differently (`emit_pair_min_max` vs
+                    // `min`/`max` take a sequence or two or more values, and the
+                    // two forms emit differently (`emit_pair_min_max` vs
                     // `emit_list_min_max`), so the arity is checked and then
                     // branched on at emission.
-                    if matches!(builtin, ir::Builtin::Min | ir::Builtin::Max)
-                        && !(1..=2).contains(&args.len())
-                    {
+                    if matches!(builtin, ir::Builtin::Min | ir::Builtin::Max) && args.is_empty() {
                         return Err(format!(
-                            "{} takes one or two arguments, got {}",
+                            "{} expected at least 1 argument, got 0",
                             builtin.name(),
+                        ));
+                    }
+                    if matches!(builtin, ir::Builtin::Object) && !args.is_empty() {
+                        return Err(format!(
+                            "object() takes no arguments ({} given)",
                             args.len()
                         ));
                     }
@@ -722,6 +737,7 @@ ir::Inst::GetIter { iterable, .. } => {
                             | ir::Builtin::Frozenset
                             | ir::Builtin::Bytes
                             | ir::Builtin::Round
+                            | ir::Builtin::Int
                             | ir::Builtin::Pow
                             | ir::Builtin::DivMod
                             | ir::Builtin::Zip
@@ -736,6 +752,7 @@ ir::Inst::GetIter { iterable, .. } => {
                             | ir::Builtin::IsSubclass
                             | ir::Builtin::Tuple
                             | ir::Builtin::Slice
+                            | ir::Builtin::Object
                             // `complex(re, im)`: the two-argument form only.
                             | ir::Builtin::Complex
                     ) && args.len() != 1
@@ -865,7 +882,7 @@ ir::Inst::GetIter { iterable, .. } => {
                     // (`pyib_value_round_operand`).
                     let number = |tag: ir::tags::Tag| number(tag)
                         || (matches!(builtin, ir::Builtin::Round) && known_tag_of(tag).is_none());
-                    if matches!(builtin, ir::Builtin::Round | ir::Builtin::Pow)
+                    if matches!(builtin, ir::Builtin::Round)
                         && (!number(tags.tag(args[0]))
                             || (args.len() == 2 && !number(tags.tag(args[1]))))
                     {
@@ -880,6 +897,23 @@ ir::Inst::GetIter { iterable, .. } => {
                             bad
                         ));
                     }
+                    if matches!(builtin, ir::Builtin::Pow) {
+                        for arg in args {
+                            if !matches!(
+                                tags.tag(*arg),
+                                ir::tags::Tag::Int
+                                    | ir::tags::Tag::Bool
+                                    | ir::tags::Tag::BigInt
+                                    | ir::tags::Tag::Integer
+                                    | ir::tags::Tag::Float
+                                    | ir::tags::Tag::Number
+                                    | ir::tags::Tag::Top
+                                    | ir::tags::Tag::Bottom
+                            ) {
+                                return Err(format!("pow() of a {:?}", tags.tag(*arg)));
+                            }
+                        }
+                    }
                     if matches!(builtin, ir::Builtin::DivMod) {
                         for arg in args {
                             if !matches!(tags.tag(*arg), ir::tags::Tag::Int | ir::tags::Tag::Bool
@@ -890,7 +924,15 @@ ir::Inst::GetIter { iterable, .. } => {
                         }
                     }
                     if matches!(builtin, ir::Builtin::Hex)
-                        && !matches!(tags.tag(args[0]), ir::tags::Tag::Int | ir::tags::Tag::Bool)
+                        && !matches!(
+                            tags.tag(args[0]),
+                            ir::tags::Tag::Int
+                                | ir::tags::Tag::Bool
+                                | ir::tags::Tag::BigInt
+                                | ir::tags::Tag::Integer
+                                | ir::tags::Tag::Top
+                                | ir::tags::Tag::Bottom
+                        )
                     {
                         return Err(format!(
                             "{}() of a {:?}",
