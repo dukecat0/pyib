@@ -76,12 +76,13 @@ print(a - 1)
 """,
 }
 
-# General nonexact int(str) conversion is a later stage; exact legacy inputs
-# remain accepted and participate in the checked promotion path.
-MUST_TRAP = {"nonexact int string conversion remains deferred": '''
+# Exact BigInt int(str) conversion is now supported (Wave 0, #41); wide inputs
+# promote cleanly instead of trapping.
+MUST_TRAP: dict[str, str] = {}
+MUST_PROMOTE["nonexact wide int() feeding arithmetic"] = '''
 n = int("9007199254740993")
 print(n + 1)
-'''}
+'''
 MUST_PROMOTE["exact wide int() feeding arithmetic"] = '''
 n = int("9007199254740992")
 print(n + 1)
