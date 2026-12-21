@@ -410,6 +410,7 @@ pub(super) struct ModuleResolver {
     builtin_members: HashSet<String>,
     override_paths: Vec<PathBuf>,
     explicit_stdlib: Option<Vec<PathBuf>>,
+    stdlib_roots: Vec<PathBuf>,
     host_paths: Option<Result<Vec<PathBuf>, String>>,
     local_cache: HashMap<String, Located>,
     full_cache: HashMap<String, Located>,
@@ -446,6 +447,7 @@ impl ModuleResolver {
             builtin_members,
             override_paths,
             explicit_stdlib,
+            stdlib_roots: Vec::new(),
             host_paths: None,
             local_cache: HashMap::new(),
             full_cache: HashMap::new(),
@@ -460,7 +462,8 @@ impl ModuleResolver {
         stdlib_paths: Vec<PathBuf>,
         site_paths: Vec<PathBuf>,
     ) -> Self {
-        let mut combined = dedup_paths(stdlib_paths);
+        let stdlib_roots = dedup_paths(stdlib_paths);
+        let mut combined = stdlib_roots.clone();
         combined.extend(expand_pth_paths(&site_paths));
         Self {
             root,
@@ -468,6 +471,7 @@ impl ModuleResolver {
             builtin_members: HashSet::new(),
             override_paths: dedup_paths(expand_pth_paths(&override_paths)),
             explicit_stdlib: None,
+            stdlib_roots,
             host_paths: Some(Ok(dedup_paths(combined))),
             local_cache: HashMap::new(),
             full_cache: HashMap::new(),
@@ -476,6 +480,21 @@ impl ModuleResolver {
 
     pub(super) fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub(super) fn is_stdlib_source(&self, path: Option<&Path>) -> bool {
+        let Some(path) = path else { return false };
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let check = |roots: &[PathBuf]| {
+            roots.iter().any(|root| {
+                let croot = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+                canonical.starts_with(&croot) || path.starts_with(root)
+            })
+        };
+        if let Some(ref explicit) = self.explicit_stdlib {
+            return check(explicit);
+        }
+        check(&self.stdlib_roots)
     }
 
     pub(super) fn is_known_builtin_member(&self, qualified: &str) -> bool {
@@ -524,6 +543,7 @@ impl ModuleResolver {
         if self.host_paths.is_none() {
             self.host_paths = Some(match probe_host_python_paths() {
                 Ok((stdlib, site)) => {
+                    self.stdlib_roots = dedup_paths(stdlib.clone());
                     let mut combined = stdlib;
                     combined.extend(expand_pth_paths(&site));
                     Ok(dedup_paths(combined))
@@ -537,6 +557,7 @@ impl ModuleResolver {
                     let version_fenced = err.contains("3.12") || err.contains("version");
                     if !explicit_python && !version_fenced {
                         if let Some(pack) = find_cached_stdlib_pack() {
+                            self.stdlib_roots = vec![pack.clone()];
                             Ok(vec![pack])
                         } else {
                             Err(err)

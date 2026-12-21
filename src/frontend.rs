@@ -24,6 +24,8 @@
 //! * `source-only` -- parse in Rust and fail rather than fall back, which is
 //!   what the frontend's own tests want.
 
+mod ast_passes;
+mod dataclasses;
 pub mod hir;
 pub mod lower;
 mod modules;

@@ -31,9 +31,23 @@ pub const WITH_ENTER_ONLY: usize = 2;
 pub fn load(path: &Path) -> Result<Loaded> {
     let mut units = Vec::new();
     let mut visited = HashSet::new();
+    let mut failed_stdlib = HashSet::new();
+    let mut class_specs = super::dataclasses::ClassSpecRegistry::new();
+    let strict_mode = std::env::var_os("PYIB_STRICT").is_some_and(|v| v == "1");
     let root = path.parent().unwrap_or(Path::new("."));
     let mut resolver = super::modules::ModuleResolver::new(root);
-    visit(Some(path), "__main__", false, &mut resolver, &mut visited, &mut units)?;
+    visit(
+        Some(path),
+        "__main__",
+        false,
+        false,
+        strict_mode,
+        &mut resolver,
+        &mut visited,
+        &mut failed_stdlib,
+        &mut class_specs,
+        &mut units,
+    )?;
     // CPython's LOAD_FAST_CHECK, which the bytecode frontend gets for free.
     for unit in &mut units {
         crate::ir::lower::mark_unbound_checks(unit);
@@ -49,8 +63,12 @@ fn visit(
     path: Option<&Path>,
     module: &str,
     package: bool,
+    in_stdlib: bool,
+    strict_mode: bool,
     resolver: &mut super::modules::ModuleResolver,
     visited: &mut HashSet<String>,
+    failed_stdlib: &mut HashSet<String>,
+    class_specs: &mut super::dataclasses::ClassSpecRegistry,
     units: &mut Vec<CodeUnit>,
 ) -> Result<()> {
     if !visited.insert(module.to_owned()) {
@@ -80,6 +98,9 @@ fn visit(
         (cached.imports, cached.unit, cached.children)
     } else {
         let mut tree = super::parse::parse(&source)?;
+        let mut top_body: Vec<ast::Stmt> = std::mem::take(&mut tree.body).into_iter().collect();
+        super::ast_passes::lower_functools_lite(&mut top_body);
+        tree.body = top_body.into();
         let folded = super::modules::fold_import_errors(&mut tree.body, module, package, resolver).map_err(
             |message| Diagnostic {
                 path: file_path.to_owned(),
@@ -89,10 +110,174 @@ fn visit(
             },
         )?;
         super::modules::erase_type_checking(&mut tree.body, module);
+        let is_stdlib_typing = |r: &mut super::modules::ModuleResolver| {
+            match r.find("typing") {
+                Ok(Some(found)) => r.is_stdlib_source(found.path.as_deref()),
+                Ok(None) => true,
+                Err(_) => false,
+            }
+        };
+        let mut top_body: Vec<ast::Stmt> = std::mem::take(&mut tree.body).into_iter().collect();
+        let has_overloads = super::ast_passes::lower_overloads(&mut top_body, || is_stdlib_typing(resolver))
+            .map_err(|message| Diagnostic {
+                path: file_path.to_owned(),
+                line: 1,
+                column: 1,
+                message,
+            })?;
+        let namedtuple_classes = super::ast_passes::lower_namedtuples(&mut top_body, || is_stdlib_typing(resolver))
+            .map_err(|message| Diagnostic {
+                path: file_path.to_owned(),
+                line: 1,
+                column: 1,
+                message,
+            })?;
+        super::ast_passes::lower_zip_star(&mut top_body);
+        tree.body = top_body.into();
+        if has_overloads && visited.insert(super::ast_passes::OVERLOAD_MODULE.to_owned()) {
+            let dummy_src = Source::new(
+                std::path::PathBuf::from("<native typing.overload>"),
+                String::new(),
+            );
+            let mut rt = Emitter::new(
+                &dummy_src,
+                super::ast_passes::OVERLOAD_MODULE,
+                "<module>",
+                false,
+                false,
+                Vec::new(),
+                Rc::default(),
+                Rc::default(),
+                Rc::default(),
+            );
+            let dummy_stmt = super::ast_passes::overload_dummy_stmt();
+            rt.stmt(&dummy_stmt)?;
+            rt.emit("RETURN_CONST", None, Value::Null, "");
+            let rt_children = std::mem::take(&mut rt.children);
+            units.push(rt.unit);
+            units.extend(rt_children);
+        }
+        let mut pre_imports = Vec::new();
+        collect_imports(&tree.body, module, package, &mut pre_imports);
+        let is_stdlib_dataclasses = |r: &mut super::modules::ModuleResolver| {
+            match r.find("dataclasses") {
+                Ok(Some(found)) => r.is_stdlib_source(found.path.as_deref()),
+                Ok(None) => true,
+                Err(_) => false,
+            }
+        };
+        // Pre-load non-dataclass imports so base class specs are registered
+        // before lowering `@dataclass` subclasses (matching python_bridge).
+        for target in &pre_imports {
+            if target.name.is_empty() {
+                continue;
+            }
+            if target.speculative && resolver.is_known_builtin_member(&target.name) {
+                continue;
+            }
+            if target.speculative {
+                if let Some((parent, _)) = target.name.rsplit_once('.') {
+                    if resolver.is_native_single_file_module(parent) {
+                        continue;
+                    }
+                }
+            }
+            let components: Vec<_> = target.name.split('.').collect();
+            for count in 1..=components.len() {
+                let name = components[..count].join(".");
+                if failed_stdlib.contains(&name) {
+                    if in_stdlib && !strict_mode {
+                        return Err(Diagnostic {
+                            path: file_path.to_owned(),
+                            line: 1,
+                            column: 1,
+                            message: format!("failed stdlib dependency '{name}'"),
+                        });
+                    }
+                    break;
+                }
+                if count == components.len()
+                    && target.speculative
+                    && resolver.is_known_builtin_member(&name)
+                {
+                    continue;
+                }
+                let found = resolver.find(&name).map_err(|message| Diagnostic {
+                    path: file_path.to_owned(),
+                    line: 1,
+                    column: 1,
+                    message,
+                })?;
+                if let Some(found) = found {
+                    let is_stdlib = resolver.is_stdlib_source(found.path.as_deref());
+                    if name == "dataclasses" && is_stdlib {
+                        continue;
+                    }
+                    if is_stdlib && !in_stdlib && !strict_mode {
+                        let saved_units = units.len();
+                        let saved_visited = visited.clone();
+                        let saved_specs = class_specs.clone_snapshot();
+                        if visit(
+                            found.path.as_deref(),
+                            &name,
+                            found.is_package,
+                            true,
+                            strict_mode,
+                            resolver,
+                            visited,
+                            failed_stdlib,
+                            class_specs,
+                            units,
+                        )
+                        .is_err()
+                        {
+                            units.truncate(saved_units);
+                            *visited = saved_visited;
+                            *class_specs = saved_specs;
+                            failed_stdlib.insert(name);
+                            break;
+                        }
+                    } else {
+                        visit(
+                            found.path.as_deref(),
+                            &name,
+                            found.is_package,
+                            in_stdlib || is_stdlib,
+                            strict_mode,
+                            resolver,
+                            visited,
+                            failed_stdlib,
+                            class_specs,
+                            units,
+                        )?;
+                    }
+                }
+            }
+        }
+        let mut top_body: Vec<ast::Stmt> = std::mem::take(&mut tree.body).into_iter().collect();
+        let dataclass_classes = super::dataclasses::lower_dataclasses(
+            &mut top_body,
+            module,
+            package,
+            &namedtuple_classes,
+            || is_stdlib_dataclasses(resolver),
+            class_specs,
+        )
+        .map_err(|message| Diagnostic {
+            path: file_path.to_owned(),
+            line: 1,
+            column: 1,
+            message,
+        })?;
+        super::ast_passes::lower_abstract_instantiation(&mut top_body);
+        tree.body = top_body.into();
         let mut imports = Vec::new();
         collect_imports(&tree.body, module, package, &mut imports);
         let star_exports = Rc::new(resolve_star_exports(&tree.body, module, package, resolver, file_path)?);
         let mut bound = collect_module_bound(&tree.body);
+        if has_overloads {
+            bound.insert(super::ast_passes::OVERLOAD_DUMMY.to_owned());
+        }
         for names in star_exports.values() {
             bound.extend(names.iter().cloned());
         }
@@ -109,6 +294,16 @@ fn visit(
             star_exports.clone(),
             imported_modules,
         );
+        emitter.namedtuple_classes = namedtuple_classes;
+        emitter.dataclass_classes = dataclass_classes;
+        if has_overloads {
+            emitter.number("LOAD_CONST", 0);
+            emitter.constant(json!([super::ast_passes::OVERLOAD_DUMMY]));
+            emitter.emit("IMPORT_NAME", Some(0), json!(super::ast_passes::OVERLOAD_MODULE), "");
+            emitter.emit("IMPORT_FROM", Some(0), json!(super::ast_passes::OVERLOAD_DUMMY), "");
+            emitter.store_name(super::ast_passes::OVERLOAD_DUMMY);
+            emitter.op("POP_TOP");
+        }
         emitter.body(&tree.body)?;
         emitter.emit("RETURN_CONST", None, Value::Null, "");
         let children = std::mem::take(&mut emitter.children);
@@ -145,27 +340,74 @@ fn visit(
         let components: Vec<_> = target.name.split('.').collect();
         for count in 1..=components.len() {
             let name = components[..count].join(".");
+            if failed_stdlib.contains(&name) {
+                if in_stdlib && !strict_mode {
+                    return Err(Diagnostic {
+                        path: file_path.to_owned(),
+                        line: 1,
+                        column: 1,
+                        message: format!("failed stdlib dependency '{name}'"),
+                    });
+                }
+                break;
+            }
             if count == components.len()
                 && target.speculative
                 && resolver.is_known_builtin_member(&name)
             {
                 continue;
             }
-            let found = resolver.find(&name).map_err(|message| Diagnostic {
-                path: file_path.to_owned(),
-                line: 1,
-                column: 1,
-                message,
-            })?;
+            let found = match resolver.find(&name) {
+                Ok(found) => found,
+                Err(message) => {
+                    return Err(Diagnostic {
+                        path: file_path.to_owned(),
+                        line: 1,
+                        column: 1,
+                        message,
+                    });
+                }
+            };
             if let Some(found) = found {
-                visit(
-                    found.path.as_deref(),
-                    &name,
-                    found.is_package,
-                    resolver,
-                    visited,
-                    units,
-                )?;
+                let is_stdlib = resolver.is_stdlib_source(found.path.as_deref());
+                if is_stdlib && !in_stdlib && !strict_mode {
+                    let saved_units = units.len();
+                    let saved_visited = visited.clone();
+                    let saved_specs = class_specs.clone_snapshot();
+                    if visit(
+                        found.path.as_deref(),
+                        &name,
+                        found.is_package,
+                        true,
+                        strict_mode,
+                        resolver,
+                        visited,
+                        failed_stdlib,
+                        class_specs,
+                        units,
+                    )
+                    .is_err()
+                    {
+                        units.truncate(saved_units);
+                        *visited = saved_visited;
+                        *class_specs = saved_specs;
+                        failed_stdlib.insert(name);
+                        break;
+                    }
+                } else {
+                    visit(
+                        found.path.as_deref(),
+                        &name,
+                        found.is_package,
+                        in_stdlib || is_stdlib,
+                        strict_mode,
+                        resolver,
+                        visited,
+                        failed_stdlib,
+                        class_specs,
+                        units,
+                    )?;
+                }
             }
             // Otherwise this is a builtin (or unavailable) module, resolved by
             // the same registry the bytecode frontend uses. Never import it here.
@@ -417,6 +659,12 @@ struct Emitter<'a> {
     star_exports: Rc<HashMap<String, Vec<String>>>,
     /// Top-level module alias names introduced by `import ...` (for `key=obj.method`).
     imported_modules: Rc<HashSet<String>>,
+    /// Classes lowered from `typing.NamedTuple` in this module.
+    namedtuple_classes: HashSet<String>,
+    /// Classes lowered from `@dataclass` in this module.
+    dataclass_classes: HashSet<String>,
+    /// Enclosing class name for PEP 8 private name mangling (`__x` -> `_Cls__x`).
+    mangle_class: Option<String>,
 }
 
 #[derive(Clone)]
@@ -478,6 +726,9 @@ impl<'a> Emitter<'a> {
             module_bound,
             star_exports,
             imported_modules,
+            namedtuple_classes: HashSet::new(),
+            dataclass_classes: HashSet::new(),
+            mangle_class: None,
             cleanups: Vec::new(),
             regions: Vec::new(),
             breaks: HashMap::new(),
@@ -548,6 +799,9 @@ impl<'a> Emitter<'a> {
             self.emit("LOAD_CLOSURE", None, json!(name), name);
         }
     }
+    fn mangle(&self, name: &str) -> String {
+        mangle_ident(self.mangle_class.as_deref(), name)
+    }
     fn load_name(&mut self, name: &str) {
         if let Some(binding) = self.class_subst.get(name).cloned() {
             match binding {
@@ -561,7 +815,8 @@ impl<'a> Emitter<'a> {
                 }
             }
         }
-        let name = self.scoped_name(name);
+        let mangled = self.mangle(name);
+        let name = self.scoped_name(&mangled);
         if self.capture_params.contains_key(&name) {
             self.load_cell(&name);
             self.constant(json!(0));
@@ -581,7 +836,8 @@ impl<'a> Emitter<'a> {
         self.emit(op, Some(0), json!(name), name);
     }
     fn store_name(&mut self, name: &str) {
-        let name = self.scoped_name(name);
+        let mangled = self.mangle(name);
+        let name = self.scoped_name(&mangled);
         if self.capture_params.contains_key(&name) {
             self.load_cell(&name);
             self.constant(json!(0));
@@ -1073,18 +1329,26 @@ impl<'a> Emitter<'a> {
             // container, the key (a slice builds one), DELETE_SUBSCR.
             ast::Stmt::Delete(s) => {
                 for target in &s.targets {
-                    if let ast::Expr::Name(n) = target {
-                        if !self.delete_name(n.id.as_str()) {
-                            return self.error(target, "source `del` of a captured or class-body name is unsupported");
+                    match target {
+                        ast::Expr::Name(n) => {
+                            if !self.delete_name(n.id.as_str()) {
+                                return self.error(target, "source `del` of a captured or class-body name is unsupported");
+                            }
                         }
-                        continue;
+                        ast::Expr::Subscript(subscript) => {
+                            self.expr(&subscript.value)?;
+                            self.expr(&subscript.slice)?;
+                            self.op("DELETE_SUBSCR");
+                        }
+                        ast::Expr::Attribute(attr) => {
+                            self.expr(&attr.value)?;
+                            let attr_name = self.mangle(attr.attr.as_str());
+                            self.emit("DELETE_ATTR", None, json!(attr_name), "");
+                        }
+                        _ => {
+                            return self.error(target, "source `del` of this target is unsupported");
+                        }
                     }
-                    let ast::Expr::Subscript(subscript) = target else {
-                        return self.error(target, "source `del` of an attribute is unsupported");
-                    };
-                    self.expr(&subscript.value)?;
-                    self.expr(&subscript.slice)?;
-                    self.op("DELETE_SUBSCR");
                 }
             }
             _ => return self.error(stmt, "this statement is outside the native source subset"),
@@ -1096,7 +1360,8 @@ impl<'a> Emitter<'a> {
             ast::Expr::Name(n) => self.store_name(n.id.as_str()),
             ast::Expr::Attribute(a) => {
                 self.expr(&a.value)?;
-                self.emit("STORE_ATTR", None, json!(a.attr.as_str()), "");
+                let attr_name = self.mangle(a.attr.as_str());
+                self.emit("STORE_ATTR", None, json!(attr_name), "");
             }
             ast::Expr::Subscript(s) => {
                 self.expr(&s.value)?;
@@ -1169,7 +1434,7 @@ impl<'a> Emitter<'a> {
             .iter()
             .chain(s.parameters.args.iter())
         {
-            params.push(p.parameter.name.to_string());
+            params.push(self.mangle(p.parameter.name.as_str()));
             if let Some(d) = &p.default {
                 defaults.push(d.as_ref());
             }
@@ -1182,9 +1447,10 @@ impl<'a> Emitter<'a> {
         let positional = params.len();
         let mut keyword_defaults = Vec::new();
         for p in &s.parameters.kwonlyargs {
-            params.push(p.parameter.name.to_string());
+            let pname = self.mangle(p.parameter.name.as_str());
+            params.push(pname.clone());
             if let Some(d) = &p.default {
-                keyword_defaults.push((p.parameter.name.to_string(), d.as_ref()));
+                keyword_defaults.push((pname, d.as_ref()));
             }
         }
         if self.function && !keyword_defaults.is_empty() {
@@ -1249,6 +1515,7 @@ impl<'a> Emitter<'a> {
             self.star_exports.clone(),
             self.imported_modules.clone(),
         );
+        child.mangle_class = self.mangle_class.clone();
         if let Some(mapping) = self.method_defaults.get(s.name.as_str()) {
             child.unit.method_default_globals = mapping.clone();
             defaults.clear();
@@ -1451,6 +1718,7 @@ impl<'a> Emitter<'a> {
             self.star_exports.clone(),
             self.imported_modules.clone(),
         );
+        child.mangle_class = Some(s.name.to_string());
         // Walk the class body in source order, hoisting computed class
         // attributes, custom method decorators, and method defaults into the
         // enclosing module body (matching `python_defaults.py`).
@@ -1469,6 +1737,19 @@ impl<'a> Emitter<'a> {
             },
             _ => Vec::new(),
         }).collect();
+        let class_participates = !s.decorator_list.is_empty()
+            || self.namedtuple_classes.contains(s.name.as_str())
+            || self.dataclass_classes.contains(s.name.as_str())
+            || s.body.iter().any(|stmt| match stmt {
+                ast::Stmt::FunctionDef(f) => {
+                    f.name.as_str().starts_with("$pyib$overload_stub$")
+                        || f.parameters.kwonlyargs.iter().any(|p| p.default.is_some())
+                        || f.decorator_list
+                            .iter()
+                            .any(|d| !is_structural_method_decorator(&d.expression))
+                }
+                _ => false,
+            });
         let prev_subst = std::mem::take(&mut self.class_subst);
         for stmt in &s.body {
             match stmt {
@@ -1479,13 +1760,28 @@ impl<'a> Emitter<'a> {
                         ast::Expr::Name(n) => Some(n.id.as_str()),
                         _ => None,
                     }).collect();
-                    let simple_literal = literal(&a.value)
+                    let is_tuple_default = targets
+                        .iter()
+                        .any(|t| t.starts_with(super::ast_passes::NAMEDTUPLE_PREFIX));
+                    let is_dc_factory = targets
+                        .iter()
+                        .any(|t| t.starts_with(super::dataclasses::FACTORY_PREFIX));
+                    let is_hoisted_only = is_tuple_default || is_dc_factory;
+                    let is_overload_binding = matches!(
+                        &*a.value,
+                        ast::Expr::Name(n) if n.id.as_str() == super::ast_passes::OVERLOAD_DUMMY
+                    );
+                    let simple_literal = (!is_hoisted_only)
+                        .then(|| literal(&a.value))
+                        .flatten()
                         .filter(|v| !v.is_array() && (!v.is_object() || crate::numeric::bigint_decimal(v).is_some()));
                     let is_auto = matches!(&*a.value, ast::Expr::Call(c)
                         if c.arguments.args.is_empty() && c.arguments.keywords.is_empty()
                         && (matches!(&*c.func, ast::Expr::Name(n) if n.id.as_str() == "auto")
                             || matches!(&*c.func, ast::Expr::Attribute(attr) if attr.attr.as_str() == "auto")));
-                    let is_plain_name = matches!(&*a.value, ast::Expr::Name(n) if !self.class_subst.contains_key(n.id.as_str()));
+                    let is_plain_name = !is_hoisted_only
+                        && !is_overload_binding
+                        && matches!(&*a.value, ast::Expr::Name(n) if !self.class_subst.contains_key(n.id.as_str()));
                     if let Some(lit) = simple_literal {
                         for t in &targets {
                             bound_methods.remove(*t);
@@ -1500,18 +1796,30 @@ impl<'a> Emitter<'a> {
                         }
                         child_body.push(ClassBodyItem::Stmt(stmt));
                     } else {
-                        let global = format!("$pyib$class_value${}", self.temp);
-                        self.temp += 1;
+                        let global = if is_dc_factory && targets.len() == 1 {
+                            targets[0].to_owned()
+                        } else {
+                            let prefix = if is_overload_binding {
+                                "$pyib$overload_binding$"
+                            } else {
+                                "$pyib$class_value$"
+                            };
+                            let g = format!("{prefix}{}", self.temp);
+                            self.temp += 1;
+                            g
+                        };
                         self.expr(&a.value)?;
                         self.store_name(&global);
                         for t in targets {
                             bound_methods.remove(t);
                             properties.remove(t);
                             self.class_subst.insert(t.to_owned(), ClassAttrBinding::Global(global.clone()));
-                            child_body.push(ClassBodyItem::HoistedAttr {
-                                target: t.to_owned(),
-                                global: global.clone(),
-                            });
+                            if !is_hoisted_only {
+                                child_body.push(ClassBodyItem::HoistedAttr {
+                                    target: t.to_owned(),
+                                    global: global.clone(),
+                                });
+                            }
                         }
                     }
                 }
@@ -1605,9 +1913,7 @@ impl<'a> Emitter<'a> {
                             dec_globals.push(global);
                         }
                     }
-                    let hoist_defaults = !s.decorator_list.is_empty()
-                        || !custom_decs.is_empty()
-                        || method.parameters.kwonlyargs.iter().any(|p| p.default.is_some());
+                    let hoist_defaults = class_participates;
                     if hoist_defaults
                         && method
                             .parameters
@@ -1640,7 +1946,7 @@ impl<'a> Emitter<'a> {
                             self.temp += 1;
                             self.expr(default)?;
                             self.store_name(&global);
-                            mapping.insert(p.parameter.name.to_string(), global);
+                            mapping.insert(mangle_ident(Some(s.name.as_str()), p.parameter.name.as_str()), global);
                         }
                         child.method_defaults.insert(method.name.to_string(), mapping);
                     }
@@ -2339,7 +2645,8 @@ impl<'a> Emitter<'a> {
             }
             ast::Expr::Attribute(a) => {
                 self.expr(&a.value)?;
-                self.emit("LOAD_ATTR", Some(0), json!(a.attr.as_str()), "");
+                let attr_name = self.mangle(a.attr.as_str());
+                self.emit("LOAD_ATTR", Some(0), json!(attr_name), "");
             }
             ast::Expr::Slice(s) => {
                 for bound in [&s.lower, &s.upper] {
@@ -2425,6 +2732,185 @@ impl<'a> Emitter<'a> {
                     let local = self.cells.contains(name)
                         || self.unit.freevars.iter().any(|v| v == name)
                         || (self.function && self.unit.varnames.iter().any(|v| v == name));
+                    if name == "enumerate"
+                        && !local
+                        && !self.module_bound.contains(name)
+                        && !s.arguments.args.is_empty()
+                        && !matches!(s.arguments.args[0], ast::Expr::Starred(_))
+                    {
+                        let start = if s.arguments.args.len() == 2 && s.arguments.keywords.is_empty() {
+                            Some(&s.arguments.args[1])
+                        } else if s.arguments.args.len() == 1
+                            && s.arguments.keywords.len() == 1
+                            && s.arguments.keywords[0]
+                                .arg
+                                .as_ref()
+                                .is_some_and(|a| a.as_str() == "start")
+                        {
+                            Some(&s.arguments.keywords[0].value)
+                        } else {
+                            None
+                        };
+                        let simple = start.is_some_and(|expr| {
+                            matches!(expr, ast::Expr::Name(_))
+                                || literal(expr).is_some()
+                                || matches!(expr, ast::Expr::UnaryOp(u) if literal(&u.operand).is_some())
+                        });
+                        if let Some(start_expr) = start.filter(|_| simple) {
+                            let range = s.range();
+                            let make_name = |id: &str, ctx: ast::ExprContext| {
+                                ast::Expr::Name(ast::ExprName {
+                                    node_index: Default::default(),
+                                    range,
+                                    id: ast::name::Name::new(id),
+                                    ctx,
+                                })
+                            };
+                            let inner = ast::Expr::Call(ast::ExprCall {
+                                node_index: Default::default(),
+                                range_start: range.start(),
+                                func: Box::new(make_name("enumerate", ast::ExprContext::Load)),
+                                arguments: ast::Arguments {
+                                    node_index: Default::default(),
+                                    range,
+                                    args: Box::new([s.arguments.args[0].clone()]),
+                                    keywords: Default::default(),
+                                },
+                            });
+                            let elt = ast::Expr::Tuple(ast::ExprTuple {
+                                node_index: Default::default(),
+                                range,
+                                elts: vec![
+                                    ast::Expr::BinOp(ast::ExprBinOp {
+                                        node_index: Default::default(),
+                                        range,
+                                        left: Box::new(make_name("_pyib_index", ast::ExprContext::Load)),
+                                        op: ast::Operator::Add,
+                                        right: Box::new(start_expr.clone()),
+                                    }),
+                                    make_name("_pyib_item", ast::ExprContext::Load),
+                                ],
+                                ctx: ast::ExprContext::Load,
+                                parenthesized: true,
+                            });
+                            let target = ast::Expr::Tuple(ast::ExprTuple {
+                                node_index: Default::default(),
+                                range,
+                                elts: vec![
+                                    make_name("_pyib_index", ast::ExprContext::Store),
+                                    make_name("_pyib_item", ast::ExprContext::Store),
+                                ],
+                                ctx: ast::ExprContext::Store,
+                                parenthesized: true,
+                            });
+                            let generator = ast::ExprGenerator {
+                                node_index: Default::default(),
+                                range,
+                                elt: Box::new(elt),
+                                generators: vec![ast::Comprehension {
+                                    range,
+                                    node_index: Default::default(),
+                                    target,
+                                    iter: inner,
+                                    ifs: Vec::new(),
+                                    is_async: false,
+                                }],
+                                parenthesized: true,
+                            };
+                            return self.generator_expression(&generator);
+                        }
+                    }
+                    if name == "print"
+                        && !local
+                        && !self.module_bound.contains("print")
+                        && !self.module_bound.contains("str")
+                        && !self.module_bound.contains("map")
+                        && s.arguments.args.len() == 1
+                        && s.arguments.keywords.iter().all(|k| {
+                            k.arg.as_ref().is_some_and(|a| matches!(a.as_str(), "sep" | "end"))
+                        })
+                    {
+                        if let ast::Expr::Starred(starred_arg) = &s.arguments.args[0] {
+                            let sep_kw = s.arguments.keywords.iter().find(|k| {
+                                k.arg.as_ref().is_some_and(|a| a.as_str() == "sep")
+                            });
+                            let sep_value = match sep_kw {
+                                None => Some(" ".to_owned()),
+                                Some(k) => literal(&k.value).and_then(|v| v.as_str().map(str::to_owned)),
+                            };
+                            if let Some(sep_str) = sep_value {
+                                let range = s.range();
+                                let sep_expr = ast::Expr::StringLiteral(ast::ExprStringLiteral {
+                                    node_index: Default::default(),
+                                    range,
+                                    value: ast::StringLiteralValue::single(ast::StringLiteral {
+                                        node_index: Default::default(),
+                                        range,
+                                        value: sep_str.into_boxed_str(),
+                                        flags: ast::StringLiteralFlags::empty(),
+                                    }),
+                                });
+                                let make_name = |id: &str| {
+                                    ast::Expr::Name(ast::ExprName {
+                                        node_index: Default::default(),
+                                        range,
+                                        id: ast::name::Name::new(id),
+                                        ctx: ast::ExprContext::Load,
+                                    })
+                                };
+                                let mapped = ast::Expr::Call(ast::ExprCall {
+                                    node_index: Default::default(),
+                                    range_start: range.start(),
+                                    func: Box::new(make_name("map")),
+                                    arguments: ast::Arguments {
+                                        node_index: Default::default(),
+                                        range,
+                                        args: Box::new([
+                                            make_name("str"),
+                                            (*starred_arg.value).clone(),
+                                        ]),
+                                        keywords: Default::default(),
+                                    },
+                                });
+                                let joined = ast::Expr::Call(ast::ExprCall {
+                                    node_index: Default::default(),
+                                    range_start: range.start(),
+                                    func: Box::new(ast::Expr::Attribute(ast::ExprAttribute {
+                                        node_index: Default::default(),
+                                        range,
+                                        value: Box::new(sep_expr),
+                                        attr: ast::Identifier::new("join", range),
+                                        ctx: ast::ExprContext::Load,
+                                    })),
+                                    arguments: ast::Arguments {
+                                        node_index: Default::default(),
+                                        range,
+                                        args: Box::new([mapped]),
+                                        keywords: Default::default(),
+                                    },
+                                });
+                                let end_kws: Vec<_> = s
+                                    .arguments
+                                    .keywords
+                                    .iter()
+                                    .filter(|k| k.arg.as_ref().is_some_and(|a| a.as_str() == "end"))
+                                    .cloned()
+                                    .collect();
+                                let rewritten = ast::Expr::Call(ast::ExprCall {
+                                    node_index: Default::default(),
+                                    range_start: range.start(),
+                                    func: Box::new(make_name("print")),
+                                    arguments: ast::Arguments {
+                                        node_index: Default::default(),
+                                        range,
+                                        args: Box::new([joined]),
+                                        keywords: end_kws.into(),
+                                    },
+                                });
+                                return self.expr(&rewritten);
+                            }
+                        }
+                    }
                     if name == "iter"
                         && !local
                         && s.arguments.args.len() == 1
@@ -2487,7 +2973,8 @@ impl<'a> Emitter<'a> {
                             self.emit("LOAD_SUPER_ATTR", Some(1), json!(a.attr.as_str()), "");
                         } else {
                             self.expr(&a.value)?;
-                            self.emit("LOAD_METHOD", Some(1), json!(a.attr.as_str()), "");
+                            let attr_name = self.mangle(a.attr.as_str());
+                            self.emit("LOAD_METHOD", Some(1), json!(attr_name), "");
                         }
                     }
                     // A name as the callee is a call, never a builtin value.
@@ -3508,6 +3995,18 @@ enum ClassBodyItem<'a> {
     HoistedAttr { target: String, global: String },
     LiteralAttr { target: String, value: Value },
     PropertyAccessor { method: &'a ast::StmtFunctionDef, renamed: String },
+}
+
+fn mangle_ident(class_name: Option<&str>, name: &str) -> String {
+    if let Some(cls) = class_name {
+        if name.starts_with("__") && !name.ends_with("__") {
+            let stripped = cls.trim_start_matches('_');
+            if !stripped.is_empty() {
+                return format!("_{stripped}{name}");
+            }
+        }
+    }
+    name.to_owned()
 }
 
 fn is_structural_method_decorator(expr: &ast::Expr) -> bool {
