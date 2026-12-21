@@ -105,15 +105,12 @@ SHAPES = [
         "def f(n):\n    return 1 >> n\nprint(f(-1))\n",
         "negative shift count",
     ),
+    # Left shifts exceeding 2**53 now promote to exact BigInt (covered in
+    # cases/wave0_bigint_ops.py); only negative and oversized counts trap.
     (
-        "left_shift_range",
-        "def f(n):\n    return 1 << n\nprint(f(64))\n",
-        "integer arithmetic exceeded 2**53",
-    ),
-    (
-        "left_shift_wraparound",
-        "def f(x):\n    return x << 63\nprint(f(2))\n",
-        "integer arithmetic exceeded 2**53",
+        "left_shift_too_large",
+        "def f(n):\n    return 1 << n\nprint(f(100000001))\n",
+        "shift count too large",
     ),
     (
         "shift_non_integer",
