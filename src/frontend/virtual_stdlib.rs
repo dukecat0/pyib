@@ -2577,6 +2577,286 @@ BufferedIOBase = _BufferedIOBase
 TextIOBase = _TextIOBase
 "#;
 
+const MMAP_SRC: &str = r#"import _mmap
+
+PROT_READ = _mmap.PROT_READ
+PROT_WRITE = _mmap.PROT_WRITE
+PROT_EXEC = _mmap.PROT_EXEC
+PROT_NONE = _mmap.PROT_NONE
+MAP_SHARED = _mmap.MAP_SHARED
+MAP_PRIVATE = _mmap.MAP_PRIVATE
+MAP_ANONYMOUS = _mmap.MAP_ANONYMOUS
+MAP_ANON = _mmap.MAP_ANON
+MAP_POPULATE = _mmap.MAP_POPULATE
+PAGESIZE = _mmap.PAGESIZE
+ALLOCATIONGRANULARITY = _mmap.ALLOCATIONGRANULARITY
+ACCESS_DEFAULT = _mmap.ACCESS_DEFAULT
+ACCESS_READ = _mmap.ACCESS_READ
+ACCESS_WRITE = _mmap.ACCESS_WRITE
+ACCESS_COPY = _mmap.ACCESS_COPY
+
+error = OSError
+
+
+def _slice_bounds(key, n):
+    step = key.step
+    if step is None:
+        step = 1
+    if step == 0:
+        raise ValueError("slice step cannot be zero")
+    start = key.start
+    stop = key.stop
+    if step > 0:
+        if start is None:
+            start = 0
+        elif start < 0:
+            start += n
+            if start < 0:
+                start = 0
+        elif start > n:
+            start = n
+        if stop is None:
+            stop = n
+        elif stop < 0:
+            stop += n
+            if stop < 0:
+                stop = 0
+        elif stop > n:
+            stop = n
+    else:
+        if start is None:
+            start = n - 1
+        elif start < 0:
+            start += n
+            if start < -1:
+                start = -1
+        elif start >= n:
+            start = n - 1
+        if stop is None:
+            stop = -1
+        elif stop < 0:
+            stop += n
+            if stop < -1:
+                stop = -1
+        elif stop >= n:
+            stop = n - 1
+    return start, stop, step
+
+
+class mmap:
+    def __init__(self, fileno, length, flags=None, prot=None, access=None, offset=0):
+        if flags is None:
+            flags = MAP_SHARED
+        if prot is None:
+            prot = PROT_READ | PROT_WRITE
+        if access is None:
+            access = ACCESS_DEFAULT
+        if length < 0:
+            raise ValueError("memory mapped length must be positive")
+        if offset < 0:
+            raise ValueError("memory mapped offset must be positive")
+        try:
+            self._handle = _mmap.open(fileno, length, flags, prot, access, offset)
+        except OSError:
+            if length == 0 and fileno >= 0:
+                raise ValueError("cannot mmap an empty file")
+            raise
+        self._pos = 0
+
+    def _check_open(self):
+        if _mmap.is_closed(self._handle):
+            raise ValueError("mmap closed or invalid")
+
+    @property
+    def closed(self):
+        return _mmap.is_closed(self._handle)
+
+    def close(self):
+        _mmap.close(self._handle)
+
+    def __enter__(self):
+        self._check_open()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def __len__(self):
+        self._check_open()
+        return _mmap.length(self._handle)
+
+    def size(self):
+        self._check_open()
+        return _mmap.size(self._handle)
+
+    def tell(self):
+        self._check_open()
+        return self._pos
+
+    def seek(self, pos, whence=0):
+        self._check_open()
+        n = _mmap.length(self._handle)
+        if whence == 0:
+            target = pos
+        elif whence == 1:
+            target = self._pos + pos
+        elif whence == 2:
+            target = n + pos
+        else:
+            raise ValueError("unknown seek type")
+        if target < 0 or target > n:
+            raise ValueError("seek out of range")
+        self._pos = target
+
+    def read(self, n=-1):
+        self._check_open()
+        if n is None:
+            n = -1
+        data = _mmap.read(self._handle, self._pos, n)
+        self._pos += len(data)
+        return data
+
+    def read_byte(self):
+        self._check_open()
+        n = _mmap.length(self._handle)
+        if self._pos >= n:
+            raise ValueError("read byte out of range")
+        val = _mmap.get_byte(self._handle, self._pos)
+        self._pos += 1
+        return val
+
+    def readline(self):
+        self._check_open()
+        n = _mmap.length(self._handle)
+        if self._pos >= n:
+            return b""
+        nl = _mmap.find(self._handle, b"\n", self._pos, n, 0)
+        if nl < 0:
+            end = n
+        else:
+            end = nl + 1
+        data = _mmap.read(self._handle, self._pos, end - self._pos)
+        self._pos = end
+        return data
+
+    def write(self, data):
+        self._check_open()
+        n = _mmap.length(self._handle)
+        if self._pos + len(data) > n:
+            raise ValueError("data out of range")
+        written = _mmap.write(self._handle, self._pos, data)
+        self._pos += written
+        return written
+
+    def write_byte(self, byte):
+        self._check_open()
+        n = _mmap.length(self._handle)
+        if self._pos >= n:
+            raise ValueError("write byte out of range")
+        _mmap.set_byte(self._handle, self._pos, byte)
+        self._pos += 1
+
+    def flush(self, offset=0, size=None):
+        self._check_open()
+        if size is None:
+            size = -1
+        _mmap.flush(self._handle, offset, size)
+
+    def resize(self, newsize):
+        self._check_open()
+        if newsize <= 0:
+            raise ValueError("new size out of range")
+        _mmap.resize(self._handle, newsize)
+        if self._pos > newsize:
+            self._pos = newsize
+
+    def find(self, sub, start=None, end=None):
+        self._check_open()
+        if start is None:
+            start = self._pos
+        if end is None:
+            end = -1
+        return _mmap.find(self._handle, sub, start, end, 0)
+
+    def rfind(self, sub, start=None, end=None):
+        self._check_open()
+        if start is None:
+            start = self._pos
+        if end is None:
+            end = -1
+        return _mmap.find(self._handle, sub, start, end, 1)
+
+    def move(self, dest, src, count):
+        self._check_open()
+        _mmap.move(self._handle, dest, src, count)
+
+    def __getitem__(self, key):
+        self._check_open()
+        n = _mmap.length(self._handle)
+        if isinstance(key, slice):
+            start, stop, step = _slice_bounds(key, n)
+            if step == 1:
+                if stop <= start:
+                    return b""
+                return _mmap.read(self._handle, start, stop - start)
+            out = bytearray()
+            i = start
+            if step > 0:
+                while i < stop:
+                    out.append(_mmap.get_byte(self._handle, i))
+                    i += step
+            else:
+                while i > stop:
+                    out.append(_mmap.get_byte(self._handle, i))
+                    i += step
+            return bytes(out)
+        if key < -n or key >= n:
+            raise IndexError("mmap index out of range")
+        return _mmap.get_byte(self._handle, key)
+
+    def __setitem__(self, key, value):
+        self._check_open()
+        n = _mmap.length(self._handle)
+        if isinstance(key, slice):
+            start, stop, step = _slice_bounds(key, n)
+            if step == 1:
+                span = stop - start
+                if span < 0:
+                    span = 0
+                if len(value) != span:
+                    raise ValueError("mmap slice assignment is wrong size")
+                if span > 0:
+                    _mmap.write(self._handle, start, value)
+                return
+            idxs = []
+            i = start
+            if step > 0:
+                while i < stop:
+                    idxs.append(i)
+                    i += step
+            else:
+                while i > stop:
+                    idxs.append(i)
+                    i += step
+            if len(value) != len(idxs):
+                raise ValueError("mmap slice assignment is wrong size")
+            for k in range(len(idxs)):
+                _mmap.set_byte(self._handle, idxs[k], value[k])
+            return
+        if key < -n or key >= n:
+            raise IndexError("mmap index out of range")
+        _mmap.set_byte(self._handle, key, value)
+
+    def __iter__(self):
+        self._check_open()
+        n = _mmap.length(self._handle)
+        i = 0
+        while i < n:
+            yield _mmap.read(self._handle, i, 1)
+            i += 1
+"#;
+
 pub(crate) const VIRTUAL_STDLIB: &[(&str, &str)] = &[
     ("itertools", ITERTOOLS_SRC),
     ("_collections", _COLLECTIONS_SRC),
@@ -2586,6 +2866,7 @@ pub(crate) const VIRTUAL_STDLIB: &[(&str, &str)] = &[
     ("_collections_abc", _COLLECTIONS_ABC_SRC),
     ("_io", _IO_SRC),
     ("io", IO_SRC),
+    ("mmap", MMAP_SRC),
 ];
 
 pub(crate) fn lookup(name: &str) -> Option<&'static str> {

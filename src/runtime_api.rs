@@ -1109,6 +1109,36 @@ runtime_api! {
     fn pyib_posix_stat_tuple(path: F64, follow_symlinks: I32, fd: I32, is_fd: I32, out_errno: Ptr) -> F64;
     fn pyib_posix_putenv(key: F64, val: F64, out_errno: Ptr) -> I32;
     fn pyib_posix_unsetenv(key: F64, out_errno: Ptr) -> I32;
+    fn pyib_posix_execv(path: F64, args: F64, args_tag: I32, use_path: I32, env: F64, has_env: I32, out_errno: Ptr) -> I32;
+    fn pyib_posix_scandir_entries(path: F64, out_errno: Ptr) -> F64;
+    fn pyib_fcntl_const(name: Ptr, found: Ptr) -> I32;
+    fn pyib_fcntl_int(fd: I32, cmd: I32, arg: I32, out_errno: Ptr) -> I32;
+    fn pyib_fcntl_buf(fd: I32, req: F64, buf: F64, buf_tag: I32, is_ioctl: I32, mutate_flag: I32, out_errno: Ptr, out_tag: Ptr) -> F64;
+    fn pyib_ioctl_int(fd: I32, req: F64, arg: I32, out_errno: Ptr) -> I32;
+    fn pyib_fcntl_flock(fd: I32, op: I32, out_errno: Ptr) -> I32;
+    fn pyib_fcntl_lockf(fd: I32, cmd: I32, length: F64, start: F64, whence: I32, out_errno: Ptr) -> I32;
+    fn pyib_signal_const(name: Ptr, found: Ptr) -> I32;
+    fn pyib_signal_getsignal(sig: I32, out_errno: Ptr, out_kind: Ptr) -> I32;
+    fn pyib_signal_set_simple(sig: I32, handler_code: I32, out_errno: Ptr, out_prev_kind: Ptr) -> I32;
+    fn pyib_signal_raise(sig: I32, out_errno: Ptr) -> I32;
+    fn pyib_signal_alarm(seconds: I32) -> I32;
+    fn pyib_signal_pause() -> I32;
+    fn pyib_signal_strsignal(sig: I32, found: Ptr) -> F64;
+    fn pyib_signal_valid_signals() -> F64;
+    fn pyib_mmap_const(name: Ptr, found: Ptr) -> I32;
+    fn pyib_mmap_open(fileno: I32, length: F64, flags: I32, prot: I32, access: I32, offset: F64, out_errno: Ptr) -> I32;
+    fn pyib_mmap_close(id: I32, out_errno: Ptr) -> I32;
+    fn pyib_mmap_is_closed(id: I32) -> I32;
+    fn pyib_mmap_len(id: I32) -> F64;
+    fn pyib_mmap_size(id: I32, out_errno: Ptr) -> F64;
+    fn pyib_mmap_read(id: I32, offset: F64, n: F64, out_errno: Ptr) -> F64;
+    fn pyib_mmap_write(id: I32, offset: F64, data_id: F64, data_tag: I32, out_errno: Ptr) -> I32;
+    fn pyib_mmap_get_byte(id: I32, index: F64, out_errno: Ptr) -> I32;
+    fn pyib_mmap_set_byte(id: I32, index: F64, value: I32, out_errno: Ptr) -> I32;
+    fn pyib_mmap_move(id: I32, dest: F64, src: F64, count: F64, out_errno: Ptr) -> I32;
+    fn pyib_mmap_find(id: I32, needle_id: F64, needle_tag: I32, start: F64, end: F64, reverse: I32, out_errno: Ptr) -> F64;
+    fn pyib_mmap_flush(id: I32, offset: F64, size: F64, out_errno: Ptr) -> I32;
+    fn pyib_mmap_resize(id: I32, newsize: F64, out_errno: Ptr) -> I32;
 
     // `time.time()` and `sys.argv` -- runtime/process.c. The wall clock is one
     // libc call with no buffer; `sys.argv` is built in the list tables from the

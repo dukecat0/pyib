@@ -1450,6 +1450,9 @@ fn build_registry() -> Vec<StdlibModule> {
         module("enum", Vec::new()),
         module("errno", errno_members()),
         module("posix", posix_module_members()),
+        module("fcntl", fcntl_members()),
+        module("signal", signal_members()),
+        module("_mmap", mmap_members()),
     ]
 }
 
@@ -1582,6 +1585,143 @@ fn posix_extra_members() -> Vec<StdlibMember> {
         function("stat", Arity::Exactly(1), TAG_TUPLE, emit_posix_stat).posix().with_lists(),
         function("lstat", Arity::Exactly(1), TAG_TUPLE, emit_posix_lstat).posix().with_lists(),
         function("fstat", Arity::Exactly(1), TAG_TUPLE, emit_posix_fstat).posix().with_lists(),
+        function("execv", Arity::Exactly(2), TAG_NONE, emit_posix_execv).posix().with_lists(),
+        function("execvp", Arity::Exactly(2), TAG_NONE, emit_posix_execvp).posix().with_lists(),
+        function("execve", Arity::Exactly(3), TAG_NONE, emit_posix_execve).posix().with_lists().with_dicts(),
+        function("_scandir_entries", Arity::Exactly(1), TAG_LIST, emit_posix_scandir_entries).posix().with_lists(),
+    ]
+}
+
+fn fcntl_members() -> Vec<StdlibMember> {
+    macro_rules! fconst {
+        ($name:ident) => {{
+            fn emit<'ctx>(state: &mut CompilerState<'ctx>) -> Result<RuntimeValue<'ctx>, String> {
+                emit_fcntl_const(state, stringify!($name))
+            }
+            value(stringify!($name), TAG_INT, emit).posix()
+        }};
+    }
+    vec![
+        fconst!(FD_CLOEXEC),
+        fconst!(F_DUPFD),
+        fconst!(F_DUPFD_CLOEXEC),
+        fconst!(F_GETFD),
+        fconst!(F_SETFD),
+        fconst!(F_GETFL),
+        fconst!(F_SETFL),
+        fconst!(F_GETLK),
+        fconst!(F_SETLK),
+        fconst!(F_SETLKW),
+        fconst!(F_RDLCK),
+        fconst!(F_WRLCK),
+        fconst!(F_UNLCK),
+        fconst!(F_GETOWN),
+        fconst!(F_SETOWN),
+        fconst!(LOCK_SH),
+        fconst!(LOCK_EX),
+        fconst!(LOCK_NB),
+        fconst!(LOCK_UN),
+        fconst!(FIONREAD),
+        fconst!(FIONBIO),
+        fconst!(TIOCGWINSZ),
+        untagged_function("fcntl", Arity::Between(2, 3), emit_fcntl_fcntl).posix().with_lists(),
+        untagged_function("ioctl", Arity::Between(2, 4), emit_fcntl_ioctl).posix().with_lists(),
+        function("flock", Arity::Exactly(2), TAG_NONE, emit_fcntl_flock).posix(),
+        function("lockf", Arity::Between(2, 5), TAG_NONE, emit_fcntl_lockf).posix(),
+    ]
+}
+
+fn signal_members() -> Vec<StdlibMember> {
+    macro_rules! sconst {
+        ($name:ident) => {{
+            fn emit<'ctx>(state: &mut CompilerState<'ctx>) -> Result<RuntimeValue<'ctx>, String> {
+                emit_signal_const(state, stringify!($name))
+            }
+            value(stringify!($name), TAG_INT, emit).posix()
+        }};
+    }
+    vec![
+        sconst!(SIG_DFL),
+        sconst!(SIG_IGN),
+        sconst!(NSIG),
+        sconst!(SIGHUP),
+        sconst!(SIGINT),
+        sconst!(SIGQUIT),
+        sconst!(SIGILL),
+        sconst!(SIGTRAP),
+        sconst!(SIGABRT),
+        sconst!(SIGBUS),
+        sconst!(SIGFPE),
+        sconst!(SIGKILL),
+        sconst!(SIGUSR1),
+        sconst!(SIGSEGV),
+        sconst!(SIGUSR2),
+        sconst!(SIGPIPE),
+        sconst!(SIGALRM),
+        sconst!(SIGTERM),
+        sconst!(SIGCHLD),
+        sconst!(SIGCONT),
+        sconst!(SIGSTOP),
+        sconst!(SIGTSTP),
+        sconst!(SIGTTIN),
+        sconst!(SIGTTOU),
+        sconst!(SIGURG),
+        sconst!(SIGXCPU),
+        sconst!(SIGXFSZ),
+        sconst!(SIGVTALRM),
+        sconst!(SIGPROF),
+        sconst!(SIGWINCH),
+        sconst!(SIGIO),
+        sconst!(SIGSYS),
+        sconst!(SIGPWR),
+        untagged_function("getsignal", Arity::Exactly(1), emit_signal_getsignal).posix(),
+        untagged_function("signal", Arity::Exactly(2), emit_signal_signal).posix(),
+        function("raise_signal", Arity::Exactly(1), TAG_NONE, emit_signal_raise).posix(),
+        function("alarm", Arity::Exactly(1), TAG_INT, emit_signal_alarm).posix(),
+        function("pause", Arity::Exactly(0), TAG_NONE, emit_signal_pause).posix(),
+        untagged_function("strsignal", Arity::Exactly(1), emit_signal_strsignal).posix(),
+        function("valid_signals", Arity::Exactly(0), TAG_SET, emit_signal_valid_signals).posix().with_dicts(),
+    ]
+}
+
+fn mmap_members() -> Vec<StdlibMember> {
+    macro_rules! mconst {
+        ($name:ident) => {{
+            fn emit<'ctx>(state: &mut CompilerState<'ctx>) -> Result<RuntimeValue<'ctx>, String> {
+                emit_mmap_const(state, stringify!($name))
+            }
+            value(stringify!($name), TAG_INT, emit).posix()
+        }};
+    }
+    vec![
+        mconst!(PROT_READ),
+        mconst!(PROT_WRITE),
+        mconst!(PROT_EXEC),
+        mconst!(PROT_NONE),
+        mconst!(MAP_SHARED),
+        mconst!(MAP_PRIVATE),
+        mconst!(MAP_ANONYMOUS),
+        mconst!(MAP_ANON),
+        mconst!(MAP_POPULATE),
+        mconst!(PAGESIZE),
+        mconst!(ALLOCATIONGRANULARITY),
+        mconst!(ACCESS_DEFAULT),
+        mconst!(ACCESS_READ),
+        mconst!(ACCESS_WRITE),
+        mconst!(ACCESS_COPY),
+        function("open", Arity::Exactly(6), TAG_INT, emit_mmap_open).posix(),
+        function("close", Arity::Exactly(1), TAG_NONE, emit_mmap_close).posix(),
+        function("is_closed", Arity::Exactly(1), TAG_BOOL, emit_mmap_is_closed).posix(),
+        function("length", Arity::Exactly(1), TAG_INT, emit_mmap_len).posix(),
+        function("size", Arity::Exactly(1), TAG_INT, emit_mmap_size).posix(),
+        function("read", Arity::Exactly(3), TAG_BYTES, emit_mmap_read).posix().with_lists(),
+        function("write", Arity::Exactly(3), TAG_INT, emit_mmap_write).posix().with_lists(),
+        function("get_byte", Arity::Exactly(2), TAG_INT, emit_mmap_get_byte).posix(),
+        function("set_byte", Arity::Exactly(3), TAG_NONE, emit_mmap_set_byte).posix(),
+        function("move", Arity::Exactly(4), TAG_NONE, emit_mmap_move).posix(),
+        function("find", Arity::Exactly(5), TAG_INT, emit_mmap_find).posix().with_lists(),
+        function("flush", Arity::Exactly(3), TAG_NONE, emit_mmap_flush).posix(),
+        function("resize", Arity::Exactly(2), TAG_NONE, emit_mmap_resize).posix(),
     ]
 }
 

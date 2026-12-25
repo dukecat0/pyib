@@ -1516,6 +1516,45 @@ int32_t pyib_posix_wtermsig(int32_t status);
 double pyib_posix_stat_tuple(double path, int32_t follow_symlinks, int32_t fd, int32_t is_fd, int32_t *out_errno);
 int32_t pyib_posix_putenv(double key, double val, int32_t *out_errno);
 int32_t pyib_posix_unsetenv(double key, int32_t *out_errno);
+int32_t pyib_posix_execv(double path, double args, int32_t args_tag, int32_t use_path,
+                         double env, int32_t has_env, int32_t *out_errno);
+double pyib_posix_scandir_entries(double path, int32_t *out_errno);
+int32_t pyib_fcntl_const(const char *name, int32_t *found);
+int32_t pyib_fcntl_int(int32_t fd, int32_t cmd, int32_t arg, int32_t *out_errno);
+double pyib_fcntl_buf(int32_t fd, double req, double buf, int32_t buf_tag,
+                      int32_t is_ioctl, int32_t mutate_flag,
+                      int32_t *out_errno, int32_t *out_tag);
+int32_t pyib_ioctl_int(int32_t fd, double req, int32_t arg, int32_t *out_errno);
+int32_t pyib_fcntl_flock(int32_t fd, int32_t op, int32_t *out_errno);
+int32_t pyib_fcntl_lockf(int32_t fd, int32_t cmd, double length, double start,
+                         int32_t whence, int32_t *out_errno);
+int32_t pyib_signal_const(const char *name, int32_t *found);
+int32_t pyib_signal_getsignal(int32_t sig, int32_t *out_errno, int32_t *out_kind);
+int32_t pyib_signal_set_simple(int32_t sig, int32_t handler_code,
+                               int32_t *out_errno, int32_t *out_prev_kind);
+int32_t pyib_signal_raise(int32_t sig, int32_t *out_errno);
+int32_t pyib_signal_alarm(int32_t seconds);
+int32_t pyib_signal_pause(void);
+double pyib_signal_strsignal(int32_t sig, int32_t *found);
+double pyib_signal_valid_signals(void);
+int32_t pyib_mmap_const(const char *name, int32_t *found);
+int32_t pyib_mmap_open(int32_t fileno, double length, int32_t flags, int32_t prot,
+                       int32_t access, double offset, int32_t *out_errno);
+int32_t pyib_mmap_close(int32_t id, int32_t *out_errno);
+int32_t pyib_mmap_is_closed(int32_t id);
+double pyib_mmap_len(int32_t id);
+double pyib_mmap_size(int32_t id, int32_t *out_errno);
+double pyib_mmap_read(int32_t id, double offset, double n, int32_t *out_errno);
+int32_t pyib_mmap_write(int32_t id, double offset, double data_id, int32_t data_tag,
+                        int32_t *out_errno);
+int32_t pyib_mmap_get_byte(int32_t id, double index, int32_t *out_errno);
+int32_t pyib_mmap_set_byte(int32_t id, double index, int32_t value, int32_t *out_errno);
+int32_t pyib_mmap_move(int32_t id, double dest, double src, double count,
+                       int32_t *out_errno);
+double pyib_mmap_find(int32_t id, double needle_id, int32_t needle_tag,
+                      double start, double end, int32_t reverse, int32_t *out_errno);
+int32_t pyib_mmap_flush(int32_t id, double offset, double size, int32_t *out_errno);
+int32_t pyib_mmap_resize(int32_t id, double newsize, int32_t *out_errno);
 
 /* --------------------------------------------- the process: clock and argv */
 

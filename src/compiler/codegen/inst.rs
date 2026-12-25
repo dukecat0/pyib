@@ -2402,55 +2402,97 @@ pub(super) fn emit_inst<'ctx>(
         ir::Inst::SetSlice { container, start, end, value, start_none, end_none } => {
             let container_value = lookup(values, *container, &func.name)?;
             let value_v = lookup(values, *value, &func.name)?;
-            // The runtime helper walks the list tables, so both operands are
-            // checked by lattice tag before any of it runs. An allow-list per
-            // operand, because the refusal must be loud rather than a list
-            // table indexed by a string id -- the same misroute a settled
-            // receiver prevents on the read path.
-            match tags.tag(*container) {
-                ir::tags::Tag::List | ir::tags::Tag::Top | ir::tags::Tag::Bottom => {}
-                other => {
-                    return Err(format!(
-                        "slice assignment into a {other:?} is not supported"
-                    ));
-                }
-            }
-            match tags.tag(*value) {
-                ir::tags::Tag::List
-                | ir::tags::Tag::Tuple
-                | ir::tags::Tag::Top
-                | ir::tags::Tag::Bottom => {}
-                other => {
-                    return Err(format!(
-                        "slice assignment needs a list or a tuple, not a {other:?}"
-                    ));
-                }
-            }
+            let receiver = tagged_by(container_value, tags, *container);
             let start_value = lookup(values, *start, &func.name)?;
             let end_value = lookup(values, *end, &func.name)?;
             refuse_bigint(state, start_value, "slice assignment bounds")?;
             refuse_bigint(state, end_value, "slice assignment bounds")?;
-            let flag = |omitted: &bool| {
+            if crate::compiler::emit::ops::needs_instance_dunder(state, receiver, "__setitem__") {
+                let key = crate::compiler::emit::lists::emit_slice_object(state, [
+                    (start_value, *start_none),
+                    (end_value, *end_none),
+                    (none_value(state), true),
+                ])?;
+                let instruction = placeholder_instruction("STORE_SLICE", 0);
+                let _ = crate::compiler::emit::ops::emit_instance_dunder_or_base(
+                    state,
+                    scratch,
+                    &instruction,
+                    receiver,
+                    "__setitem__",
+                    &[tagged(key), tagged_by(value_v, tags, *value)],
+                    |state, _scratch| {
+                        let flag = |omitted: &bool| {
+                            state
+                                .context
+                                .bool_type()
+                                .const_int(u64::from(*omitted), false)
+                        };
+                        state
+                            .builder
+                            .build_call(
+                                state.rt.get("pyib_list_set_slice"),
+                                &[
+                                    container_value.payload().into(),
+                                    start_value.payload().into(),
+                                    flag(start_none).into(),
+                                    end_value.payload().into(),
+                                    flag(end_none).into(),
+                                    value_v.payload().into(),
+                                ],
+                                "list_set_slice",
+                            )
+                            .map_err(builder_error)?;
+                        Ok(none_value(state))
+                    },
+                )?;
+            } else {
+                // The runtime helper walks the list tables, so both operands are
+                // checked by lattice tag before any of it runs. An allow-list per
+                // operand, because the refusal must be loud rather than a list
+                // table indexed by a string id -- the same misroute a settled
+                // receiver prevents on the read path.
+                match tags.tag(*container) {
+                    ir::tags::Tag::List | ir::tags::Tag::Top | ir::tags::Tag::Bottom => {}
+                    other => {
+                        return Err(format!(
+                            "slice assignment into a {other:?} is not supported"
+                        ));
+                    }
+                }
+                match tags.tag(*value) {
+                    ir::tags::Tag::List
+                    | ir::tags::Tag::Tuple
+                    | ir::tags::Tag::Top
+                    | ir::tags::Tag::Bottom => {}
+                    other => {
+                        return Err(format!(
+                            "slice assignment needs a list or a tuple, not a {other:?}"
+                        ));
+                    }
+                }
+                let flag = |omitted: &bool| {
+                    state
+                        .context
+                        .bool_type()
+                        .const_int(u64::from(*omitted), false)
+                };
                 state
-                    .context
-                    .bool_type()
-                    .const_int(u64::from(*omitted), false)
-            };
-            state
-                .builder
-                .build_call(
-                    state.rt.get("pyib_list_set_slice"),
-                    &[
-                        container_value.payload().into(),
-                        start_value.payload().into(),
-                        flag(start_none).into(),
-                        end_value.payload().into(),
-                        flag(end_none).into(),
-                        value_v.payload().into(),
-                    ],
-                    "list_set_slice",
-                )
-                .map_err(builder_error)?;
+                    .builder
+                    .build_call(
+                        state.rt.get("pyib_list_set_slice"),
+                        &[
+                            container_value.payload().into(),
+                            start_value.payload().into(),
+                            flag(start_none).into(),
+                            end_value.payload().into(),
+                            flag(end_none).into(),
+                            value_v.payload().into(),
+                        ],
+                        "list_set_slice",
+                    )
+                    .map_err(builder_error)?;
+            }
         }
         ir::Inst::BuildConstKeyMap { dst, keys, values: items } => {
             for item in items {
