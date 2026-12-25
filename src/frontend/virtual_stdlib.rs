@@ -677,14 +677,52 @@ def utf_32_ex_decode(data, errors="strict", byteorder=0, final=False):
 pub(crate) const _WEAKREF_SRC: &str = r#"
 import _pyib_weakref
 
+_REFS_BY_ID = {}
+_PENDING_CALLBACKS = []
+
+def _drain_callbacks():
+    i = 0
+    while i < len(_PENDING_CALLBACKS):
+        entry = _PENDING_CALLBACKS[i]
+        r = entry[0]
+        if not _pyib_weakref._alive(r._id):
+            cb = entry[1]
+            _PENDING_CALLBACKS.pop(i)
+            r.__callback__ = None
+            if r._id in _REFS_BY_ID:
+                del _REFS_BY_ID[r._id]
+            cb(r)
+        else:
+            i += 1
+
 class ref:
+    def __new__(cls, ob, callback=None):
+        _drain_callbacks()
+        if callback is None:
+            for existing_id in _pyib_weakref._ids(ob):
+                if existing_id in _REFS_BY_ID:
+                    existing = _REFS_BY_ID[existing_id]
+                    if existing.__callback__ is None:
+                        return existing
+        return super().__new__(cls)
+
     def __init__(self, ob, callback=None):
-        if callback is not None:
-            raise NotImplementedError("weakref callbacks are not implemented yet")
+        _drain_callbacks()
+        if callback is None:
+            for existing_id in _pyib_weakref._ids(ob):
+                if existing_id in _REFS_BY_ID:
+                    existing = _REFS_BY_ID[existing_id]
+                    if existing is self:
+                        return
         self._id = _pyib_weakref._new(ob)
         self._hash = hash(ob)
+        self.__callback__ = callback
+        _REFS_BY_ID[self._id] = self
+        if callback is not None:
+            _PENDING_CALLBACKS.append((self, callback))
 
     def __call__(self):
+        _drain_callbacks()
         return _pyib_weakref._get(self._id)
 
     def __hash__(self):
@@ -707,20 +745,84 @@ class ref:
 
 ReferenceType = ref
 
-def proxy(ob, callback=None):
-    raise NotImplementedError("weakref.proxy is not implemented yet")
-
 class ProxyType:
-    pass
+    def __init__(self, ob, callback=None):
+        object.__setattr__(self, "_ref", ref(ob, callback))
 
-class CallableProxyType:
-    pass
+    def __getattr__(self, name):
+        r = self._ref
+        obj = r()
+        if obj is None:
+            raise RuntimeError("weakly-referenced object no longer exists")
+        return getattr(obj, name)
+
+    def __setattr__(self, name, value):
+        r = self._ref
+        obj = r()
+        if obj is None:
+            raise RuntimeError("weakly-referenced object no longer exists")
+        setattr(obj, name, value)
+
+    def __call__(self, *args, **kwargs):
+        r = self._ref
+        obj = r()
+        if obj is None:
+            raise RuntimeError("weakly-referenced object no longer exists")
+        return obj(*args, **kwargs)
+
+    def __len__(self):
+        r = self._ref
+        obj = r()
+        if obj is None:
+            raise RuntimeError("weakly-referenced object no longer exists")
+        return len(obj)
+
+    def __bool__(self):
+        r = self._ref
+        obj = r()
+        if obj is None:
+            raise RuntimeError("weakly-referenced object no longer exists")
+        return bool(obj)
+
+    def __repr__(self):
+        r = self._ref
+        obj = r()
+        if obj is None:
+            return "<weakproxy; dead>"
+        return repr(obj)
+
+    def __str__(self):
+        r = self._ref
+        obj = r()
+        if obj is None:
+            raise RuntimeError("weakly-referenced object no longer exists")
+        return str(obj)
+
+    def __eq__(self, other):
+        r = self._ref
+        obj = r()
+        if obj is None:
+            raise RuntimeError("weakly-referenced object no longer exists")
+        return obj == other
+
+CallableProxyType = ProxyType
+
+def proxy(ob, callback=None):
+    _drain_callbacks()
+    return ProxyType(ob, callback)
 
 def getweakrefcount(ob):
-    raise NotImplementedError("getweakrefcount is not implemented in pyib")
+    _drain_callbacks()
+    return _pyib_weakref._count(ob)
 
 def getweakrefs(ob):
-    raise NotImplementedError("getweakrefs is not implemented in pyib")
+    _drain_callbacks()
+    ids = _pyib_weakref._ids(ob)
+    out = []
+    for i in ids:
+        if i in _REFS_BY_ID:
+            out.append(_REFS_BY_ID[i])
+    return out
 
 def _remove_dead_weakref(dct, key):
     if key in dct:

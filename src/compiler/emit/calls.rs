@@ -939,7 +939,7 @@ pub(crate) fn emit_build_sequence<'ctx>(
 /// goes to the protocol (`pyib_value_getitem`, `pyib_value_setitem`), which
 /// answers or raises CPython's TypeError -- named this way round, so a kind
 /// nobody listed is the protocol's and never a list row.
-const LIST_TABLE_TAGS: [u64; 3] = [TAG_LIST, TAG_TUPLE, TAG_BYTES];
+const LIST_TABLE_TAGS: [u64; 4] = [TAG_LIST, TAG_TUPLE, TAG_BYTES, TAG_BYTEARRAY];
 
 /// `v[i]` on an untyped value that is not a str, array or dict: the list
 /// tables for a list, tuple or bytes, the protocol for every other kind.
@@ -2039,7 +2039,7 @@ pub(crate) fn emit_len_value<'ctx>(
         // A set's length is its live count, which is not its table size -- the
         // holes and the tombstones are exactly the difference.
         Some(TAG_SET) => emit_set_length(state, value.runtime)?,
-        Some(TAG_LIST | TAG_TUPLE | TAG_BYTES) if state.uses_list => {
+        Some(TAG_LIST | TAG_TUPLE | TAG_BYTES | TAG_BYTEARRAY) if state.uses_list => {
             emit_list_length(state, unit, value.runtime)?
         }
         _ => return super::protocol::emit_protocol_call(state, unit, "pyib_value_len", value.runtime),

@@ -575,8 +575,41 @@ static BYTES: BuiltinType = BuiltinType {
     attributes: &[],
 };
 
+static BYTEARRAY: BuiltinType = BuiltinType {
+    tag: Tag::Bytearray,
+    methods: &[
+        method("decode", Tag::Str),
+        method("append", Tag::None),
+        method("extend", Tag::None),
+        method("pop", Tag::Int),
+        method("clear", Tag::None),
+        method("copy", Tag::Bytearray),
+        method("reverse", Tag::None),
+    ],
+    attributes: &[],
+};
+
+static MEMORYVIEW: BuiltinType = BuiltinType {
+    tag: Tag::Memoryview,
+    methods: &[
+        method("tobytes", Tag::Bytes),
+        method("tolist", Tag::List),
+        method("release", Tag::None),
+    ],
+    attributes: &[
+        ("readonly", Tag::Bool),
+        ("nbytes", Tag::Int),
+        ("itemsize", Tag::Int),
+        ("ndim", Tag::Int),
+        ("format", Tag::Str),
+        ("obj", Tag::Top),
+        ("shape", Tag::Tuple),
+        ("strides", Tag::Tuple),
+    ],
+};
+
 static TYPES: &[&BuiltinType] = &[
-    &BYTES, &STR, &LIST, &DICT, &SET, &PATH, &FILE, &WFILE, &CSVWRITER, &ARGPARSER, &EXCEPTION, &ARRAY,
+    &BYTES, &BYTEARRAY, &MEMORYVIEW, &STR, &LIST, &DICT, &SET, &PATH, &FILE, &WFILE, &CSVWRITER, &ARGPARSER, &EXCEPTION, &ARRAY,
     &WIDGET, &VAR, &IMAGE, &COMPLEX, &GENERATOR, &PATTERN, &MATCH, &NUMPY_DTYPE,
 ];
 

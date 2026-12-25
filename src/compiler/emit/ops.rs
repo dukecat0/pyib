@@ -1040,13 +1040,15 @@ pub(crate) fn emit_binary_op<'ctx>(
         value.known_tag.or_else(|| value.runtime.tag().get_zero_extended_constant())
     };
     let (lhs_kind, rhs_kind) = (constant(lhs), constant(rhs));
-    if lhs_kind == Some(TAG_BYTES) || rhs_kind == Some(TAG_BYTES) {
+    if matches!(lhs_kind, Some(TAG_BYTES | TAG_BYTEARRAY))
+        || matches!(rhs_kind, Some(TAG_BYTES | TAG_BYTEARRAY))
+    {
         let result = emit_protocol_binary_fallback(state, unit, lhs.runtime, rhs.runtime, symbol)?;
         return push_value(state, unit, result);
     }
     if lhs_kind.is_none() || rhs_kind.is_none() {
-        let lhs_bytes = emit_tag_in(state, lhs.runtime.tag(), &[TAG_BYTES])?;
-        let rhs_bytes = emit_tag_in(state, rhs.runtime.tag(), &[TAG_BYTES])?;
+        let lhs_bytes = emit_tag_in(state, lhs.runtime.tag(), &[TAG_BYTES, TAG_BYTEARRAY])?;
+        let rhs_bytes = emit_tag_in(state, rhs.runtime.tag(), &[TAG_BYTES, TAG_BYTEARRAY])?;
         let any_bytes = state.builder.build_or(lhs_bytes, rhs_bytes, "binary_bytes").map_err(builder_error)?;
         let fast = state.builder.build_not(any_bytes, "binary_not_bytes").map_err(builder_error)?;
         let result = emit_branch_value(
@@ -1178,6 +1180,10 @@ fn emit_binary_op_operands<'ctx>(
                 state.builder.position_at_end(hit);
                 let result = emit_direct_call(state, unit, instruction, &callee, &[lhs, rhs], None)?;
                 emit_propagation_check(state, unit, instruction)?;
+                let is_ni = emit_is_not_implemented(state, result)?;
+                let store_bb = state.context.append_basic_block(function, "inplace_store");
+                state.builder.build_conditional_branch(is_ni, fallback_bb, store_bb).map_err(builder_error)?;
+                state.builder.position_at_end(store_bb);
                 state.builder.build_store(payload, result.payload()).map_err(builder_error)?;
                 state.builder.build_store(tag, result.tag()).map_err(builder_error)?;
                 state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
@@ -1436,20 +1442,51 @@ fn emit_operator_dunder<'ctx>(
     let tag_ptr = entry_alloca(state, state.i32_type, "op_dunder_tag")?;
     let after_bb = state.context.append_basic_block(function, "op_dunder_after");
     let plain_bb = state.context.append_basic_block(function, "op_plain");
+    let refuse_bb = state.context.append_basic_block(function, "op_dunder_refuse");
+    let lhs_ni_slot = if matches!(forward, OperandSide::Dunder(_)) {
+        let slot = entry_alloca(state, state.context.bool_type(), "op_lhs_ni")?;
+        state
+            .builder
+            .build_store(slot, state.context.bool_type().const_zero())
+            .map_err(builder_error)?;
+        Some(slot)
+    } else {
+        None
+    };
 
     let object_tag = tag_const(state, TAG_OBJECT);
-    // `receiver.name(other)`, with the result stored and control merged. The
-    // receiver goes on the scratch stack because that is where
-    // `emit_method_call` takes it from.
+    // `receiver.name(other)`, with the result stored and control merged. If the
+    // dunder returns `NotImplemented`, branch to `on_not_implemented` instead.
     let arm = |state: &mut CompilerState<'ctx>,
                    unit: &mut UnitState<'ctx>,
                    name: &str,
                    receiver: StackValueInfo<'ctx>,
-                   other: StackValueInfo<'ctx>|
+                   other: StackValueInfo<'ctx>,
+                   on_not_implemented: inkwell::basic_block::BasicBlock<'ctx>,
+                   ni_flag: Option<inkwell::values::PointerValue<'ctx>>|
      -> Result<(), String> {
         push_value_info(state, unit, receiver)?;
         emit_method_call(state, unit, instruction, name, &[other], None, None)?;
         let result = pop_value(state, unit)?;
+        let is_ni = emit_is_not_implemented(state, result)?;
+        let ni_bb = state.context.append_basic_block(function, "op_dunder_ni");
+        let store_bb = state.context.append_basic_block(function, "op_dunder_store");
+        state
+            .builder
+            .build_conditional_branch(is_ni, ni_bb, store_bb)
+            .map_err(builder_error)?;
+        state.builder.position_at_end(ni_bb);
+        if let Some(slot) = ni_flag {
+            state
+                .builder
+                .build_store(slot, state.context.bool_type().const_int(1, false))
+                .map_err(builder_error)?;
+        }
+        state
+            .builder
+            .build_unconditional_branch(on_not_implemented)
+            .map_err(builder_error)?;
+        state.builder.position_at_end(store_bb);
         state
             .builder
             .build_store(value_ptr, result.payload())
@@ -1486,7 +1523,7 @@ fn emit_operator_dunder<'ctx>(
             .map_err(builder_error)?;
         state.builder.position_at_end(hit_bb);
         match forward {
-            OperandSide::Dunder(name) => arm(state, unit, name, lhs, rhs)?,
+            OperandSide::Dunder(name) => arm(state, unit, name, lhs, rhs, next_bb, lhs_ni_slot)?,
             _ if list_base_operand(state, symbol) => {
                 // A list subclass instance concatenates or repeats as its base
                 // list; anything else still raises in the protocol.
@@ -1517,7 +1554,7 @@ fn emit_operator_dunder<'ctx>(
             .map_err(builder_error)?;
         state.builder.position_at_end(hit_bb);
         match reflected {
-            OperandSide::Dunder(name) => arm(state, unit, name, rhs, lhs)?,
+            OperandSide::Dunder(name) => arm(state, unit, name, rhs, lhs, refuse_bb, None)?,
             _ if list_base_operand(state, symbol) => {
                 // A list subclass instance concatenates or repeats as its base
                 // list; anything else still raises in the protocol.
@@ -1535,12 +1572,35 @@ fn emit_operator_dunder<'ctx>(
             .map_err(builder_error)?;
     }
 
+    state.builder.position_at_end(refuse_bb);
+    if list_base_operand(state, symbol) {
+        let value = emit_protocol_binary_fallback(state, unit, lhs.runtime, rhs.runtime, symbol)?;
+        state.builder.build_store(value_ptr, value.payload()).map_err(builder_error)?;
+        state.builder.build_store(tag_ptr, value.tag()).map_err(builder_error)?;
+        state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+    } else {
+        emit_operand_refusal(state, unit, symbol, lhs.runtime, rhs.runtime)?;
+    }
+
     // Neither side was an instance, so this is the operator the rest of the
     // compiler emits -- reached through the one function that emits it, so the
     // two can never disagree about what `%` or `//` means. Set algebra
     // included: `-` between two sets is a difference whether or not the program
     // also has a class with a `__sub__`.
     state.builder.position_at_end(plain_bb);
+    if let Some(slot) = lhs_ni_slot {
+        let saw_ni = state
+            .builder
+            .build_load(state.context.bool_type(), slot, "op_lhs_ni_load")
+            .map_err(builder_error)?
+            .into_int_value();
+        let real_plain = state.context.append_basic_block(function, "op_real_plain");
+        state
+            .builder
+            .build_conditional_branch(saw_ni, refuse_bb, real_plain)
+            .map_err(builder_error)?;
+        state.builder.position_at_end(real_plain);
+    }
     // An operand settled as an instance never gets here -- one of the arms
     // above took it -- and the plain operator would refuse it at compile time
     // (`'**' needs numbers`) for a branch that cannot run.
@@ -1900,8 +1960,8 @@ fn emit_binary_op_settled<'ctx>(
         && (known_or_const_tag(lhs, TAG_STRING) || known_or_const_tag(rhs, TAG_STRING))
         && [lhs, rhs].iter().any(|side| {
             known_tag_of(*side).is_some_and(|tag| {
-                matches!(tag, TAG_INT | TAG_FLOAT | TAG_BOOL | TAG_NONE | TAG_LIST | TAG_TUPLE
-                    | TAG_DICT | TAG_SET | TAG_BYTES | TAG_RANGE | TAG_ARRAY | TAG_COMPLEX | TAG_BIGINT)
+                matches!(tag, TAG_INT | TAG_FLOAT | TAG_BOOL | TAG_NONE | TAG_NOTIMPLEMENTED | TAG_LIST | TAG_TUPLE
+                    | TAG_DICT | TAG_SET | TAG_BYTES | TAG_BYTEARRAY | TAG_RANGE | TAG_ARRAY | TAG_COMPLEX | TAG_BIGINT)
             })
         })
     {
@@ -2552,9 +2612,12 @@ fn emit_contains_membership<'ctx>(
             }
             emit_dict_contains(state, unit, container.runtime, needle)?
         }
-        Some(TAG_LIST) | Some(TAG_TUPLE) | Some(TAG_BYTES) => {
-            if container.known_tag == Some(TAG_BYTES)
-                || container.runtime.tag().get_zero_extended_constant() == Some(TAG_BYTES)
+        Some(TAG_LIST) | Some(TAG_TUPLE) | Some(TAG_BYTES) | Some(TAG_BYTEARRAY) => {
+            if matches!(container.known_tag, Some(TAG_BYTES | TAG_BYTEARRAY))
+                || matches!(
+                    container.runtime.tag().get_zero_extended_constant(),
+                    Some(TAG_BYTES | TAG_BYTEARRAY)
+                )
             {
                 emit_protocol_contains_check(state, unit, container.runtime, needle)?;
             }
@@ -2574,7 +2637,7 @@ fn emit_contains_membership<'ctx>(
             }
             emit_string_contains(state, container.runtime, needle)?
         }
-        Some(TAG_RANGE) | Some(TAG_ARRAY) => {
+        Some(TAG_RANGE) | Some(TAG_ARRAY) | Some(TAG_MEMORYVIEW) => {
             emit_protocol_contains(state, unit, container.runtime, needle)?
         }
         // Not a container at all: the protocol raises CPython's TypeError.
@@ -3150,6 +3213,7 @@ pub(crate) fn emit_truthy<'ctx>(
     if let Some(tag) = known {
         return match tag {
             TAG_NONE => Ok(bool_type.const_zero()),
+            TAG_NOTIMPLEMENTED => Ok(bool_type.const_int(1, false)),
             TAG_BIGINT => emit_bigint_truthy(state, value.runtime),
             TAG_FLOAT | TAG_INT | TAG_BOOL => emit_payload_nonzero(state, value.runtime.payload()),
             TAG_STRING | TAG_PATH => {
@@ -3178,7 +3242,7 @@ pub(crate) fn emit_truthy<'ctx>(
             TAG_TUPLE if state.module.get_function("pyib_tuple_truth_dispatch").is_some() => {
                 emit_tuple_truth(state, value.runtime)
             }
-            TAG_LIST | TAG_TUPLE | TAG_BYTES if state.uses_list => {
+            TAG_LIST | TAG_TUPLE | TAG_BYTES | TAG_BYTEARRAY if state.uses_list => {
                 let len = emit_list_length(state, unit, value.runtime)?;
                 state
                     .builder
@@ -3433,7 +3497,7 @@ pub(crate) fn emit_truthy<'ctx>(
 
     if state.uses_list {
         state.builder.position_at_end(rest_bb);
-        let (list_bb, miss_bb) = next_check(state, &[TAG_LIST, TAG_TUPLE, TAG_BYTES], "list")?;
+        let (list_bb, miss_bb) = next_check(state, &[TAG_LIST, TAG_TUPLE, TAG_BYTES, TAG_BYTEARRAY], "list")?;
         state.builder.position_at_end(list_bb);
         let len = emit_list_length(state, unit, value.runtime)?;
         let non_empty = state

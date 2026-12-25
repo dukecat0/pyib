@@ -85,9 +85,11 @@ def lower_method_defaults(tree):
                                {"Enum", "IntEnum", "StrEnum", "Flag", "IntFlag", "NamedTuple", "TypedDict"}
                                for b in node.bases)
             has_containers = not special_base and any(
-                isinstance(s, (ast.Assign, ast.AnnAssign)) and isinstance(s.value, (ast.List, ast.Dict, ast.Set, ast.Tuple))
+                isinstance(s, (ast.Assign, ast.AnnAssign))
+                and isinstance(s.value, (ast.List, ast.Dict, ast.Set, ast.Tuple, ast.Call))
                 for s in node.body)
-            if not selected and not has_preludes and not has_decorators and not class_decorators and not has_containers:
+            has_metaclass = any(kw.arg == "metaclass" for kw in node.keywords)
+            if not selected and not has_preludes and not has_decorators and not class_decorators and not has_containers and not has_metaclass:
                 self.depth += 1
                 previous = self.scope
                 self.scope += (node.name,)
@@ -146,6 +148,16 @@ def lower_method_defaults(tree):
                 elif isinstance(s, (ast.Assign, ast.AnnAssign)) and s.value is not None:
                     bound_methods.difference_update(t.id for t in
                         (s.targets if isinstance(s, ast.Assign) else [s.target]) if isinstance(t, ast.Name))
+            def literal_slots(expression):
+                if isinstance(expression, ast.Constant) and isinstance(expression.value, str):
+                    return [expression.value]
+                if isinstance(expression, (ast.Tuple, ast.List)) and all(
+                    isinstance(item, ast.Constant) and isinstance(item.value, str)
+                    for item in expression.elts
+                ):
+                    return [item.value for item in expression.elts]
+                return None
+
             simple = (not self.depth and not node.decorator_list and not node.keywords and
                       all(isinstance(b, (ast.Name, ast.Attribute)) for b in node.bases) and
                       all(safe_statement(s) for s in node.body) and all(recognized(m) for m in methods) and
@@ -153,14 +165,16 @@ def lower_method_defaults(tree):
                       not any(isinstance(s, (ast.Assign, ast.AnnAssign)) and s.value is not None and
                           not getattr(s, "_pyib_overload_binding", False) and
                           not isinstance(s.value, ast.Constant) and any(isinstance(t, ast.Name) and
-                              t.id.startswith("__") and t.id.endswith("__") for t in
-                              (s.targets if isinstance(s, ast.Assign) else [s.target])) for s in node.body) and
+                              t.id.startswith("__") and t.id.endswith("__") and
+                              not (t.id == "__slots__" and literal_slots(s.value) is not None)
+                              for t in (s.targets if isinstance(s, ast.Assign) else [s.target])) for s in node.body) and
                       not reads_method and not any(isinstance(n, forbidden) or
                           isinstance(n, ast.Name) and n.id in namespace_names
                           for value in expressions for n in ast.walk(value)))
             if class_decorators and not simple:
                 errors[".".join((*self.scope, node.name))] = "class decorators requiring a runtime class namespace are not supported"
             before = []
+            extra_slots = []
             namespace = {}
             class Capture(ast.NodeTransformer):
                 def visit_Name(self, expression):
@@ -192,6 +206,12 @@ def lower_method_defaults(tree):
                 if simple and isinstance(method, (ast.Assign, ast.AnnAssign)) and method.value is not None:
                     expression = Capture().visit(copy.deepcopy(method.value))
                     targets = method.targets if isinstance(method, ast.Assign) else [method.target]
+                    if any(isinstance(t, ast.Name) and t.id == "__slots__" for t in targets):
+                        parsed_slots = literal_slots(expression)
+                        if parsed_slots is not None:
+                            extra_slots.append(ast.copy_location(ast.Assign(
+                                targets=[ast.Name(id="$pyib$slots$", ctx=ast.Store())],
+                                value=ast.Constant(value="\n".join(parsed_slots))), method))
                     # Keep literal scalar stores available to the existing
                     # constant/hash/enum machinery. Other values use rooted
                     # module globals, shared by class and instance lookups.
@@ -255,6 +275,18 @@ def lower_method_defaults(tree):
                         value=copy.deepcopy(statement.value)), statement) for target in statement.targets)
                 else:
                     body.append(statement)
+            body.extend(extra_slots)
+            for kw in node.keywords:
+                if kw.arg == "metaclass":
+                    meta_name = (
+                        kw.value.id if isinstance(kw.value, ast.Name)
+                        else kw.value.attr if isinstance(kw.value, ast.Attribute)
+                        else None
+                    )
+                    if meta_name and meta_name != "ABCMeta":
+                        body.append(ast.copy_location(ast.Assign(
+                            targets=[ast.Name(id="$pyib$metaclass$", ctx=ast.Store())],
+                            value=ast.Constant(value=meta_name)), node))
             node.body = body
             # Method bodies still need visiting for nested-class diagnostics.
             self.depth += 1

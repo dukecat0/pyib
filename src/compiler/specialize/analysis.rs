@@ -1105,6 +1105,7 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
             // and generic bases like `Protocol[_T]` or `Mapping[K, V]` without
             // pulling subscript type arguments into `info.bases`.
             let mut base_stack: Vec<Option<String>> = Vec::new();
+            let mut kw_count: usize = 0;
             let mut seen_class_name = false;
             for instr in &tail {
                 if !seen_class_name {
@@ -1140,8 +1141,14 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
                     "LOAD_CONST" => {
                         base_stack.push(None);
                     }
+                    "KW_NAMES" => {
+                        kw_count = instr.argval.as_array().map(|items| items.len()).unwrap_or(0);
+                    }
                     _ => {}
                 }
+            }
+            if kw_count > 0 {
+                base_stack.truncate(base_stack.len().saturating_sub(kw_count));
             }
             let bases: Vec<String> = base_stack.into_iter().flatten().collect();
             let next_index = classes.len() as u64;
@@ -1172,6 +1179,10 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
                     // Filled by `assign_attribute_slots`, once bases are
                     // resolved and the MRO can be walked.
                     attr_slots: Vec::new(),
+                    declared_slots: None,
+                    slot_restricted: false,
+                    abstract_methods: None,
+                    metaclass: None,
                 },
             );
         }
@@ -1215,6 +1226,51 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
                     info.class_consts.insert(member, JsonValue::String(text.to_owned()));
                 }
                 continue;
+            }
+            if member == "$pyib$slots$" {
+                if let Some(text) = significant.get(index.wrapping_sub(1)).and_then(|i| i.argval.as_str()) {
+                    info.declared_slots = Some(if text.is_empty() {
+                        Vec::new()
+                    } else {
+                        text.split('\n').map(str::to_owned).collect()
+                    });
+                }
+                continue;
+            }
+            if member == "$pyib$abstract$" {
+                if let Some(text) = significant.get(index.wrapping_sub(1)).and_then(|i| i.argval.as_str()) {
+                    info.abstract_methods = Some(if text.is_empty() {
+                        Vec::new()
+                    } else {
+                        text.split('\n').map(str::to_owned).collect()
+                    });
+                }
+                continue;
+            }
+            if member == "$pyib$metaclass$" {
+                if let Some(text) = significant.get(index.wrapping_sub(1)).and_then(|i| i.argval.as_str()) {
+                    if !text.is_empty() && text != "ABCMeta" {
+                        info.metaclass = Some(qualify(&body.module, text));
+                    }
+                }
+                continue;
+            }
+            if member == "__slots__" {
+                if let Some(previous) = significant.get(index.wrapping_sub(1)) {
+                    if previous.opname == "LOAD_CONST" {
+                        if let Some(text) = previous.argval.as_str() {
+                            info.declared_slots = Some(vec![text.to_owned()]);
+                        } else if let Some(items) = previous.argval.as_array() {
+                            if let Some(names) = items
+                                .iter()
+                                .map(|v| v.as_str().map(str::to_owned))
+                                .collect::<Option<Vec<_>>>()
+                            {
+                                info.declared_slots = Some(names);
+                            }
+                        }
+                    }
+                }
             }
             // Preserve the implicit qualname for ordinary-class attribute
             // lookup, without turning it into an Enum member.
@@ -1266,6 +1322,14 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
             let qualname = format!("{class_name}.{member}");
             let has_unit = unit_names.contains(qualname.as_str());
             if defines_function && has_unit {
+                if matches!(
+                    member.as_str(),
+                    "__init_subclass__" | "__prepare__" | "__instancecheck__" | "__subclasscheck__"
+                ) {
+                    info.classmethods.insert(member.clone());
+                } else if member == "__new__" {
+                    info.statics.insert(member.clone());
+                }
                 info.methods.insert(member, qualname);
                 continue;
             }
@@ -1525,6 +1589,7 @@ pub(crate) fn resolve_class_bases(
     };
     for info in classes.values_mut() {
         info.bases = info.bases.iter().map(&resolve).collect();
+        info.metaclass = info.metaclass.take().map(|m| resolve(&m));
     }
 }
 
@@ -1747,25 +1812,54 @@ pub(crate) fn assign_attribute_slots(
 
     // Collected before any mutation, since the MRO walk reads the same map.
     // `BTreeSet` is what makes the slot order sorted and so stable across runs.
-    let layouts: Vec<(String, Vec<String>)> = class_names
+    let layouts: Vec<(String, Vec<String>, bool)> = class_names
         .iter()
         .map(|class| {
-            let mut names = floating.clone();
+            let mro = mro_over(classes, class);
+            let restricted = mro.iter().all(|ancestor| {
+                classes.get(ancestor).is_some_and(|info| {
+                    info.declared_slots
+                        .as_ref()
+                        .is_some_and(|slots| !slots.iter().any(|s| s == "__dict__"))
+                })
+            });
+            let mut names = BTreeSet::new();
             if classes.get(class).is_some_and(|info| info.dict_base || info.list_base) {
                 names.insert(DICT_BASE_SLOT.to_owned());
             }
-            for ancestor in mro_over(classes, class) {
-                if let Some(found) = own.get(&ancestor) {
-                    names.extend(found.iter().cloned());
+            if restricted {
+                for ancestor in mro {
+                    if let Some(declared) = classes.get(&ancestor).and_then(|info| info.declared_slots.as_ref()) {
+                        for slot in declared {
+                            if slot != "__dict__" && slot != "__weakref__" {
+                                names.insert(slot.clone());
+                            }
+                        }
+                    }
+                }
+            } else {
+                names.extend(floating.iter().cloned());
+                for ancestor in mro {
+                    if let Some(found) = own.get(&ancestor) {
+                        names.extend(found.iter().cloned());
+                    }
+                    if let Some(declared) = classes.get(&ancestor).and_then(|info| info.declared_slots.as_ref()) {
+                        for slot in declared {
+                            if slot != "__dict__" && slot != "__weakref__" {
+                                names.insert(slot.clone());
+                            }
+                        }
+                    }
                 }
             }
-            (class.clone(), names.into_iter().collect())
+            (class.clone(), names.into_iter().collect(), restricted)
         })
         .collect();
 
-    for (class, slots) in layouts {
+    for (class, slots, restricted) in layouts {
         if let Some(info) = classes.get_mut(&class) {
             info.attr_slots = slots;
+            info.slot_restricted = restricted;
         }
     }
 }

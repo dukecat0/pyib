@@ -159,7 +159,7 @@ pub(super) fn inst_can_allocate(tags: &ir::tags::TagInfo, inst: &ir::Inst) -> bo
         ir::Inst::CallBuiltin { builtin: ir::Builtin::Bool, args, .. }
             if args.first().is_some_and(|arg| matches!(tags.tag(*arg),
                 ir::tags::Tag::Bool | ir::tags::Tag::Int | ir::tags::Tag::Float | ir::tags::Tag::Number |
-                ir::tags::Tag::Str | ir::tags::Tag::None)) => false,
+                ir::tags::Tag::Str | ir::tags::Tag::None | ir::tags::Tag::NotImplemented)) => false,
         ir::Inst::CallBuiltin { builtin, .. } => builtin_can_allocate(*builtin),
         // Iterating a generator (or an enum class, whose members are
         // materialised as a list) runs another unit's body or builds a fresh
@@ -484,7 +484,7 @@ pub(super) fn push_gc_root<'ctx>(
     if value
         .tag()
         .get_zero_extended_constant()
-        .is_some_and(|tag| matches!(tag, TAG_FLOAT | TAG_INT | TAG_BOOL | TAG_NONE))
+        .is_some_and(|tag| matches!(tag, TAG_FLOAT | TAG_INT | TAG_BOOL | TAG_NONE | TAG_NOTIMPLEMENTED))
     {
         return Ok(());
     }

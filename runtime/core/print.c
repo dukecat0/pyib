@@ -632,6 +632,10 @@ static void render_value_inner(pyib_render *r, double value, int32_t tag, int32_
         render_text(r, "None");
         return;
 
+    case PYIB_TAG_NOTIMPLEMENTED:
+        render_text(r, "NotImplemented");
+        return;
+
     /* `print(Path("/a"))` shows `/a`, but inside a container CPython uses
      * repr: `[PosixPath('/a')]`. The payload is a string id either way, so the
      * wrapper goes around the ordinary string printer, which already quotes. */
@@ -645,7 +649,8 @@ static void render_value_inner(pyib_render *r, double value, int32_t tag, int32_
         }
         return;
 
-    case PYIB_TAG_BYTES: {
+    case PYIB_TAG_BYTES:
+    case PYIB_TAG_BYTEARRAY: {
         int32_t id = pyib_list_index(value);
         const double *values = pyib_list_value_ptrs[id];
         int32_t count = pyib_list_lengths[id];
@@ -655,6 +660,7 @@ static void render_value_inner(pyib_render *r, double value, int32_t tag, int32_
             if ((int)values[i] == 34) dual = true;
         }
         char quote = single && !dual ? 34 : 39;
+        if (tag == PYIB_TAG_BYTEARRAY) render_text(r, "bytearray(");
         render_text(r, "b");
         render_bytes(r, &quote, 1);
         for (int32_t i = 0; i < count; i++) {
@@ -673,8 +679,21 @@ static void render_value_inner(pyib_render *r, double value, int32_t tag, int32_
             }
         }
         render_bytes(r, &quote, 1);
+        if (tag == PYIB_TAG_BYTEARRAY) render_text(r, ")");
         return;
     }
+    case PYIB_TAG_MEMORYVIEW: {
+        char text[64];
+        int32_t id = pyib_mv_index(value);
+        snprintf(text, sizeof text, "<memory at 0x%lx>", (unsigned long)(0x100000 + (id + 1) * 16));
+        render_text(r, text);
+        return;
+    }
+    case PYIB_TAG_MODULE:
+        render_text(r, "<module '");
+        render_bytes(r, pyib_str_buffer(value), (size_t)pyib_str_length(value));
+        render_text(r, "'>");
+        return;
     case PYIB_TAG_LIST:
         print_sequence(r, value, false);
         return;

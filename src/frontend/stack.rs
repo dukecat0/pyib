@@ -763,6 +763,7 @@ impl<'a> Emitter<'a> {
                 stack_size: 256,
                 varnames: params,
                 freevars: Vec::new(),
+                doc: None,
                 instructions: Vec::new(),
                 exception_table: Vec::new(),
             },
@@ -1630,6 +1631,7 @@ impl<'a> Emitter<'a> {
             child.number("RESUME", 0);
         }
         let start = child.unit.instructions.len();
+        child.unit.doc = body_docstring(&s.body);
         child.bindings(&s.body);
         child.body(&s.body)?;
         child.emit("RETURN_CONST", None, Value::Null, "");
@@ -1704,16 +1706,18 @@ impl<'a> Emitter<'a> {
             return self.error(s, "nested or decorated source classes are unsupported");
         }
         if let Some(args) = &s.arguments {
-            if !args.keywords.is_empty() {
-                let is_abc_meta = args.keywords.len() == 1
-                    && args.keywords[0].arg.as_deref() == Some("metaclass")
-                    && match &args.keywords[0].value {
-                        ast::Expr::Name(n) => n.id.as_str() == "ABCMeta",
-                        ast::Expr::Attribute(a) => a.attr.as_str() == "ABCMeta",
-                        _ => false,
-                    };
-                if !is_abc_meta {
-                    return self.error(s, "source metaclass keywords are unsupported");
+            for kw in &args.keywords {
+                if kw.arg.is_none() {
+                    return self.error(s, "source class **kwargs are unsupported");
+                }
+                if kw.arg.as_deref() == Some("metaclass") {
+                    let is_static_meta = matches!(
+                        &kw.value,
+                        ast::Expr::Name(_) | ast::Expr::Attribute(_)
+                    );
+                    if !is_static_meta {
+                        return self.error(s, "source metaclass keywords are unsupported");
+                    }
                 }
             }
         }
@@ -1771,6 +1775,23 @@ impl<'a> Emitter<'a> {
         // attributes, custom method decorators, and method defaults into the
         // enclosing module body (matching `python_defaults.py`).
         let mut child_body: Vec<ClassBodyItem<'_>> = Vec::new();
+        if let Some(args) = &s.arguments {
+            for kw in &args.keywords {
+                if kw.arg.as_deref() == Some("metaclass") {
+                    let meta_name = match &kw.value {
+                        ast::Expr::Name(n) => Some(n.id.as_str()),
+                        ast::Expr::Attribute(a) => Some(a.attr.as_str()),
+                        _ => None,
+                    };
+                    if let Some(m) = meta_name.filter(|m| *m != "ABCMeta") {
+                        child_body.push(ClassBodyItem::LiteralAttr {
+                            target: "$pyib$metaclass$".to_owned(),
+                            value: Value::String(m.to_owned()),
+                        });
+                    }
+                }
+            }
+        }
         let mut bound_methods: HashSet<String> = HashSet::new();
         let mut properties: HashSet<String> = HashSet::new();
         let class_names: HashSet<String> = s.body.iter().flat_map(|stmt| match stmt {
@@ -1846,6 +1867,26 @@ impl<'a> Emitter<'a> {
                     let is_plain_name = !is_hoisted_only
                         && !is_overload_binding
                         && matches!(&*a.value, ast::Expr::Name(n) if !self.class_subst.contains_key(n.id.as_str()));
+                    if targets.contains(&"__slots__") {
+                        let parsed = match &*a.value {
+                            ast::Expr::StringLiteral(s) => Some(vec![s.value.to_str().to_owned()]),
+                            ast::Expr::Tuple(t) => t.elts.iter().map(|e| match e {
+                                ast::Expr::StringLiteral(s) => Some(s.value.to_str().to_owned()),
+                                _ => None,
+                            }).collect(),
+                            ast::Expr::List(l) => l.elts.iter().map(|e| match e {
+                                ast::Expr::StringLiteral(s) => Some(s.value.to_str().to_owned()),
+                                _ => None,
+                            }).collect(),
+                            _ => None,
+                        };
+                        if let Some(slot_list) = parsed {
+                            child_body.push(ClassBodyItem::LiteralAttr {
+                                target: "$pyib$slots$".to_owned(),
+                                value: Value::String(slot_list.join("\n")),
+                            });
+                        }
+                    }
                     if let Some(lit) = simple_literal {
                         for t in &targets {
                             bound_methods.remove(*t);
@@ -2036,6 +2077,7 @@ impl<'a> Emitter<'a> {
             }
         }
         self.class_subst = prev_subst;
+        child.unit.doc = body_docstring(&s.body);
         child.constant(json!(s.name.as_str()));
         child.store_name("__qualname__");
         for item in child_body {
@@ -2073,6 +2115,15 @@ impl<'a> Emitter<'a> {
             for base in &args.args {
                 self.expr(base)?;
                 count += 1;
+            }
+            if !args.keywords.is_empty() {
+                let mut kw_names = Vec::with_capacity(args.keywords.len());
+                for kw in &args.keywords {
+                    self.expr(&kw.value)?;
+                    count += 1;
+                    kw_names.push(json!(kw.arg.as_ref().unwrap().as_str()));
+                }
+                self.emit("KW_NAMES", None, Value::Array(kw_names), "");
             }
         }
         self.number("CALL", count);
@@ -4280,4 +4331,14 @@ fn resolve_star_exports(
         }
     }
     Ok(resolved)
+}
+
+fn body_docstring(body: &[ast::Stmt]) -> Option<String> {
+    let Some(ast::Stmt::Expr(expr)) = body.first() else {
+        return None;
+    };
+    match &*expr.value {
+        ast::Expr::StringLiteral(s) => Some(s.value.to_string()),
+        _ => None,
+    }
 }

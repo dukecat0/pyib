@@ -177,6 +177,7 @@ fn load_source(script_path: &Path) -> Result<Loaded, Diagnostic> {
             // The source frontend refuses `nonlocal` and nested `def`, so no
             // unit it builds closes over anything.
             freevars: Vec::new(),
+            doc: None,
             // The shell is deliberately empty: these units carry metadata the
             // compile keys on, and their *bodies* are the IR below. A scan that
             // finds nothing here is a scan whose answer `SourceProgram` supplies.

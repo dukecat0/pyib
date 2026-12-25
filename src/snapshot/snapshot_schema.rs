@@ -1,10 +1,10 @@
 // The snapshot schema: instruction kinds and their field layout. `SCHEMA`
 // identifies this layout in each snapshot header; change it with the layout.
 use super::*;
-pub const SCHEMA: &str = "6ad7b4cda7f69d6b78f07e1885f244c22cb11b336f77409236142cbeb2b913ba";
-pub const INST_KINDS: usize = 57;
+pub const SCHEMA: &str = "acdc9a36323e46b1b3db322918f4eede005572fc2fba94572c056ad863ac5e2f";
+pub const INST_KINDS: usize = 58;
 #[cfg(feature = "compact-ir")]
-pub const INST_NAMES: [&str; INST_KINDS] = ["Const", "Bin", "Un", "Cmp", "LoadLocal", "StoreLocal", "LoadGlobal", "CheckBound", "StoreGlobal", "MakeFunction", "CallSuper", "MakeClosure", "BindClosure", "FunctionRef", "GetAttr", "SetAttr", "Construct", "ClassRef", "Subscript", "Slice", "IndexTuple", "SetSubscript", "SetSlice", "BuildSeq", "BuildConstKeyMap", "BuildMap", "BuildSet", "SetAdd", "SetUpdate", "ListExtend", "ListAppend", "MakeRange", "GetIter", "CallMethod", "CallStatic", "CallValue", "ContextExit", "CallStar", "MakeGenerator", "SetSent", "SentValue", "CallBuiltin", "FormatValue", "Import", "ModuleMember", "CallStdlib", "ImportFrom", "Catch", "ExcClass", "MakeExc", "SetCause", "Raise", "Reraise", "ExcPush", "ExcMatches", "ExcHandled", "BuildString"];
+pub const INST_NAMES: [&str; INST_KINDS] = ["Const", "Bin", "Un", "Cmp", "LoadLocal", "StoreLocal", "LoadGlobal", "CheckBound", "StoreGlobal", "MakeFunction", "CallSuper", "MakeClosure", "BindClosure", "FunctionRef", "GetAttr", "SetAttr", "Construct", "ClassRef", "Subscript", "Slice", "IndexTuple", "SetSubscript", "SetSlice", "BuildSeq", "BuildConstKeyMap", "BuildMap", "BuildSet", "SetAdd", "SetUpdate", "ListExtend", "ListAppend", "MakeRange", "GetIter", "CallMethod", "CallStatic", "CallValue", "ContextExit", "CallStar", "MakeGenerator", "SetSent", "SentValue", "CallBuiltin", "FormatValue", "Import", "ModuleMember", "CallStdlib", "ImportFrom", "Catch", "ExcClass", "MakeExc", "SetCause", "Raise", "Reraise", "ExcPush", "ExcMatches", "ExcHandled", "BuildString", "InitSubclass"];
 #[derive(Clone, Debug)]
 pub enum FlatConst {
 None,
@@ -16,6 +16,7 @@ Str(String),
 Tuple(Vec<u32>),
 CodeObject(String),
 Complex(f64,f64),
+NotImplemented,
 }
 impl Wire for FlatConst {
 fn put(&self, w: &mut Vec<u8>) -> Result<(), Error> { match self {
@@ -28,6 +29,7 @@ Self::Str(p0) => { w.push(5); p0.put(w)?; },
 Self::Tuple(p0) => { w.push(6); p0.put(w)?; },
 Self::CodeObject(p0) => { w.push(7); p0.put(w)?; },
 Self::Complex(p0,p1) => { w.push(8); p0.put(w)?;p1.put(w)?; },
+Self::NotImplemented => { w.push(9);  },
 } Ok(()) }
 fn get(r: &mut Reader) -> Result<Self, Error> { Ok(match r.byte()? {
 0 => Self::None,
@@ -39,6 +41,7 @@ fn get(r: &mut Reader) -> Result<Self, Error> { Ok(match r.byte()? {
 6 => Self::Tuple(<Vec<u32> as Wire>::get(r)?),
 7 => Self::CodeObject(<String as Wire>::get(r)?),
 8 => Self::Complex(<f64 as Wire>::get(r)?,<f64 as Wire>::get(r)?),
+9 => Self::NotImplemented,
 _ => return Err(Error::Tag), }) }
 fn skip(r: &mut Reader) -> Result<(), Error> { match r.byte()? {
 0 => {  },
@@ -50,6 +53,7 @@ fn skip(r: &mut Reader) -> Result<(), Error> { match r.byte()? {
 6 => { <Vec<u32> as Wire>::skip(r)?; },
 7 => { <String as Wire>::skip(r)?; },
 8 => { <f64 as Wire>::skip(r)?;<f64 as Wire>::skip(r)?; },
+9 => {  },
 _ => return Err(Error::Tag), } Ok(()) }
 }
 impl Wire for BinOp {
@@ -219,6 +223,9 @@ Self::Hash => { w.push(42);  },
 Self::Slice => { w.push(43);  },
 Self::Id => { w.push(44);  },
 Self::Object => { w.push(45);  },
+Self::Bytearray => { w.push(46);  },
+Self::Memoryview => { w.push(47);  },
+Self::Globals => { w.push(48);  },
 } Ok(()) }
 fn get(r: &mut Reader) -> Result<Self, Error> { Ok(match r.byte()? {
 0 => Self::Print,
@@ -267,6 +274,9 @@ fn get(r: &mut Reader) -> Result<Self, Error> { Ok(match r.byte()? {
 43 => Self::Slice,
 44 => Self::Id,
 45 => Self::Object,
+46 => Self::Bytearray,
+47 => Self::Memoryview,
+48 => Self::Globals,
 _ => return Err(Error::Tag), }) }
 fn skip(r: &mut Reader) -> Result<(), Error> { match r.byte()? {
 0 => {  },
@@ -315,6 +325,9 @@ fn skip(r: &mut Reader) -> Result<(), Error> { match r.byte()? {
 43 => {  },
 44 => {  },
 45 => {  },
+46 => {  },
+47 => {  },
+48 => {  },
 _ => return Err(Error::Tag), } Ok(()) }
 }
 impl Wire for Tag {
@@ -357,6 +370,9 @@ Self::Var => { w.push(34);  },
 Self::Image => { w.push(35);  },
 Self::Enum => { w.push(36);  },
 Self::Top => { w.push(37);  },
+Self::NotImplemented => { w.push(38);  },
+Self::Bytearray => { w.push(39);  },
+Self::Memoryview => { w.push(40);  },
 } Ok(()) }
 fn get(r: &mut Reader) -> Result<Self, Error> { Ok(match r.byte()? {
 0 => Self::Bottom,
@@ -397,6 +413,9 @@ fn get(r: &mut Reader) -> Result<Self, Error> { Ok(match r.byte()? {
 35 => Self::Image,
 36 => Self::Enum,
 37 => Self::Top,
+38 => Self::NotImplemented,
+39 => Self::Bytearray,
+40 => Self::Memoryview,
 _ => return Err(Error::Tag), }) }
 fn skip(r: &mut Reader) -> Result<(), Error> { match r.byte()? {
 0 => {  },
@@ -437,6 +456,9 @@ fn skip(r: &mut Reader) -> Result<(), Error> { match r.byte()? {
 35 => {  },
 36 => {  },
 37 => {  },
+38 => {  },
+39 => {  },
+40 => {  },
 _ => return Err(Error::Tag), } Ok(()) }
 }
 impl Wire for Inst {
@@ -498,6 +520,7 @@ Self::ExcPush { dst,exc } => { w.push(53); dst.put(w)?;exc.put(w)?; },
 Self::ExcMatches { dst,exc,cls } => { w.push(54); dst.put(w)?;exc.put(w)?;cls.put(w)?; },
 Self::ExcHandled { previous } => { w.push(55); previous.put(w)?; },
 Self::BuildString { dst,parts } => { w.push(56); dst.put(w)?;parts.put(w)?; },
+Self::InitSubclass { class,args,kwnames } => { w.push(57); class.put(w)?;args.put(w)?;kwnames.put(w)?; },
 } Ok(()) }
 fn get(r: &mut Reader) -> Result<Self, Error> { Ok(match r.byte()? {
 0 => Self::Const { dst:<ValueId as Wire>::get(r)?,value:<Const as Wire>::get(r)? },
@@ -557,6 +580,7 @@ fn get(r: &mut Reader) -> Result<Self, Error> { Ok(match r.byte()? {
 54 => Self::ExcMatches { dst:<ValueId as Wire>::get(r)?,exc:<ValueId as Wire>::get(r)?,cls:<ValueId as Wire>::get(r)? },
 55 => Self::ExcHandled { previous:<ValueId as Wire>::get(r)? },
 56 => Self::BuildString { dst:<ValueId as Wire>::get(r)?,parts:<Vec<ValueId> as Wire>::get(r)? },
+57 => Self::InitSubclass { class:<String as Wire>::get(r)?,args:<Vec<ValueId> as Wire>::get(r)?,kwnames:<Vec<String> as Wire>::get(r)? },
 _ => return Err(Error::Tag), }) }
 fn skip(r: &mut Reader) -> Result<(), Error> { match r.byte()? {
 0 => { <ValueId as Wire>::skip(r)?;<Const as Wire>::skip(r)?; },
@@ -616,6 +640,7 @@ fn skip(r: &mut Reader) -> Result<(), Error> { match r.byte()? {
 54 => { <ValueId as Wire>::skip(r)?;<ValueId as Wire>::skip(r)?;<ValueId as Wire>::skip(r)?; },
 55 => { <ValueId as Wire>::skip(r)?; },
 56 => { <ValueId as Wire>::skip(r)?;<Vec<ValueId> as Wire>::skip(r)?; },
+57 => { <String as Wire>::skip(r)?;<Vec<ValueId> as Wire>::skip(r)?;<Vec<String> as Wire>::skip(r)?; },
 _ => return Err(Error::Tag), } Ok(()) }
 }
 impl Wire for Terminator {
@@ -749,6 +774,7 @@ FlatConst::Str("snapshot 台北".into()),
 FlatConst::Tuple(vec![7]),
 FlatConst::CodeObject("snapshot 台北".into()),
 FlatConst::Complex(1.25,1.25),
+FlatConst::NotImplemented,
 ] }
 #[cfg(test)]
 pub fn samples_binop()->Vec<BinOp> { vec![
@@ -829,6 +855,9 @@ Builtin::Map,
 Builtin::Input,
 Builtin::Next,
 Builtin::Bytes,
+Builtin::Bytearray,
+Builtin::Memoryview,
+Builtin::Globals,
 Builtin::Type,
 Builtin::GetAttr,
 Builtin::SetAttr,
@@ -851,6 +880,8 @@ Tag::Integer,
 Tag::Bool,
 Tag::Str,
 Tag::Bytes,
+Tag::Bytearray,
+Tag::Memoryview,
 Tag::List,
 Tag::Tuple,
 Tag::Dict,
@@ -860,6 +891,7 @@ Tag::Array,
 Tag::NumpyDtype,
 Tag::Complex,
 Tag::None,
+Tag::NotImplemented,
 Tag::Object,
 Tag::Exception,
 Tag::Path,
@@ -940,6 +972,7 @@ Inst::ExcPush { dst:ValueId(0),exc:ValueId(0) },
 Inst::ExcMatches { dst:ValueId(0),exc:ValueId(0),cls:ValueId(0) },
 Inst::ExcHandled { previous:ValueId(0) },
 Inst::BuildString { dst:ValueId(0),parts:vec![ValueId(0)] },
+Inst::InitSubclass { class:"snapshot 台北".into(),args:vec![ValueId(0)],kwnames:vec!["snapshot 台北".into()] },
 ] }
 #[cfg(test)]
 pub fn samples_terminator()->Vec<Terminator> { vec![

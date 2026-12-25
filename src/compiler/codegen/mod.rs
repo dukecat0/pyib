@@ -1157,6 +1157,10 @@ fn emit_const<'ctx>(
 ) -> Result<RuntimeValue<'ctx>, String> {
     Ok(match value {
         ir::Const::None => none_value(state),
+        ir::Const::NotImplemented => RuntimeValue::new(
+            state.f64_type.const_float(0.0),
+            tag_const(state, TAG_NOTIMPLEMENTED),
+        ),
         ir::Const::Bool(flag) => RuntimeValue::new(
             state.f64_type.const_float(f64::from(u8::from(*flag))),
             tag_const(state, TAG_BOOL),

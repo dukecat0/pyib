@@ -336,6 +336,7 @@ fn flatten(c: &Const, nodes: &mut Vec<FlatConst>, depth: usize) -> Result<u32, E
     }
     let node = match c {
         Const::None => FlatConst::None,
+        Const::NotImplemented => FlatConst::NotImplemented,
         Const::Bool(v) => FlatConst::Bool(*v),
         Const::Int(v) => FlatConst::Int(*v),
         Const::BigInt(v) => FlatConst::BigInt(v.clone()),
@@ -367,6 +368,7 @@ impl Wire for Const {
         for node in nodes {
             let value = match node {
                 FlatConst::None => Const::None,
+                FlatConst::NotImplemented => Const::NotImplemented,
                 FlatConst::Bool(v) => Const::Bool(v),
                 FlatConst::Int(v) => Const::Int(v),
                 FlatConst::BigInt(v) => Const::BigInt(v),

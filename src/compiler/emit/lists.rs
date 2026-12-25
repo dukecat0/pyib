@@ -205,7 +205,7 @@ pub(crate) fn emit_iter_item<'ctx>(
         }
         Some(TAG_RANGE) => Ok(RuntimeValue::new(current, tag_const(state, TAG_INT))),
         Some(TAG_DICT) => emit_dict_iter_key(state, unit, iterable, current),
-        Some(TAG_LIST | TAG_TUPLE | TAG_BYTES) => {
+        Some(TAG_LIST | TAG_TUPLE | TAG_BYTES | TAG_BYTEARRAY) => {
             let index = float_to_i32(state, current, "list_iter_index")?;
             emit_list_load_index(state, unit, iterable, index)
         }
@@ -238,7 +238,7 @@ pub(crate) fn emit_iter_item<'ctx>(
             if !state.uses_list {
                 return other(state, unit);
             }
-            let is_sequence = emit_tag_in(state, iterable.tag(), &[TAG_LIST, TAG_TUPLE, TAG_BYTES])?;
+            let is_sequence = emit_tag_in(state, iterable.tag(), &[TAG_LIST, TAG_TUPLE, TAG_BYTES, TAG_BYTEARRAY])?;
             emit_branch_value(
                 state,
                 unit,
@@ -1085,7 +1085,7 @@ pub(crate) fn emit_list_slice<'ctx>(
 /// other kind is `pyib_value_getslice`'s -- a range slices to a range, a dict
 /// fails its key lookup, the rest are not subscriptable -- so a kind nobody
 /// listed is never sliced as a list row.
-const SLICED_INLINE_TAGS: [u64; 5] = [TAG_STRING, TAG_LIST, TAG_TUPLE, TAG_BYTES, TAG_ARRAY];
+const SLICED_INLINE_TAGS: [u64; 6] = [TAG_STRING, TAG_LIST, TAG_TUPLE, TAG_BYTES, TAG_BYTEARRAY, TAG_ARRAY];
 
 pub(crate) fn emit_list_slice_operands<'ctx>(
     state: &mut CompilerState<'ctx>,
@@ -1123,7 +1123,7 @@ pub(crate) fn emit_list_slice_operands<'ctx>(
     state.builder.build_store(tag, string.tag()).map_err(builder_error)?;
     state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
     state.builder.position_at_end(other_bb);
-    let is_sequence = emit_tag_in(state, list.tag(), &[TAG_LIST, TAG_TUPLE, TAG_BYTES])?;
+    let is_sequence = emit_tag_in(state, list.tag(), &[TAG_LIST, TAG_TUPLE, TAG_BYTES, TAG_BYTEARRAY])?;
     let other = emit_branch_value(
         state,
         unit,
@@ -1478,29 +1478,7 @@ fn emit_plain_list_slice_operands<'ctx>(
     // than a constant -- and it is a *choice* rather than a copy of the source
     // tag, because a source that is neither must not end up labelled as
     // something holding a list id.
-    let source_is_tuple = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::EQ,
-            list.tag(),
-            tag_const(state, TAG_TUPLE),
-            "slice_source_is_tuple",
-        )
-        .map_err(builder_error)?;
-    let target_tag = state
-        .builder
-        .build_select(
-            source_is_tuple,
-            tag_const(state, TAG_TUPLE),
-            tag_const(state, TAG_LIST),
-            "slice_result_tag",
-        )
-        .map_err(builder_error)?
-        .into_int_value();
-    let source_is_bytes = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
-        list.tag(), tag_const(state, TAG_BYTES), "slice_source_is_bytes").map_err(builder_error)?;
-    let target_tag = state.builder.build_select(source_is_bytes, tag_const(state, TAG_BYTES),
-        target_tag, "slice_bytes_tag").map_err(builder_error)?.into_int_value();
+    let target_tag = emit_slice_sequence_tag(state, list.tag())?;
     let target = RuntimeValue::new(target_id, target_tag);
 
     let step_i32 = state

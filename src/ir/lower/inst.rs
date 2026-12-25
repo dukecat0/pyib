@@ -80,6 +80,15 @@ pub(super) fn lower_inst(
                 lowering.push(dst);
                 return Ok(());
             }
+            if name == "NotImplemented" && !lowering.is_bound_name(&name) {
+                let dst = lowering.func.new_value();
+                lowering.func.block_mut(block).insts.push(Inst::Const {
+                    dst,
+                    value: Const::NotImplemented,
+                });
+                lowering.push(dst);
+                return Ok(());
+            }
             // A name that resolves to something callable becomes a pending
             // callee rather than a value: pyib has no first-class functions in
             // this subset, so it can never be anything else.
@@ -94,10 +103,23 @@ pub(super) fn lower_inst(
                 && lowering.symbols.module_ref(&lowering.unit.module, &name).is_none()
             {
                 let dst = lowering.func.new_value();
-                lowering.func.block_mut(block).insts.push(Inst::Const {
-                    dst,
-                    value: Const::Int(0),
-                });
+                let resolved_cls = lowering.symbols.resolve(&lowering.unit.module, &name);
+                if name == "ABCMeta" || name.ends_with(":ABCMeta") || name.ends_with(".ABCMeta") {
+                    lowering.func.block_mut(block).insts.push(Inst::Const {
+                        dst,
+                        value: Const::Int(-0x5A_B4_C3_D2),
+                    });
+                } else if lowering.symbols.is_class(&resolved_cls) {
+                    lowering.func.block_mut(block).insts.push(Inst::ClassRef {
+                        dst,
+                        name: resolved_cls,
+                    });
+                } else {
+                    lowering.func.block_mut(block).insts.push(Inst::Const {
+                        dst,
+                        value: Const::Int(0),
+                    });
+                }
                 lowering.push(dst);
                 return Ok(());
             }
@@ -2276,21 +2298,46 @@ pub(super) fn lower_inst(
                 args.truncate(args.len() - kwnames.len());
                 kwnames.clear();
             }
-            if matches!(callee, Callee::BuildClass) && kwnames == ["metaclass"] {
-                let is_abc_meta = args.last().is_some_and(|meta| {
-                    lowering.func.block(block).insts.iter().rev().any(|inst| match inst {
-                        Inst::ClassRef { dst, name } if dst == meta => {
-                            name == "ABCMeta" || name.ends_with(":ABCMeta") || name.ends_with(".ABCMeta")
-                        }
-                        Inst::LoadGlobal { dst, name } if dst == meta => {
-                            name == "ABCMeta" || name.ends_with(":ABCMeta") || name.ends_with(".ABCMeta")
-                        }
-                        _ => false,
-                    })
-                });
-                if is_abc_meta {
-                    args.pop();
-                    kwnames.clear();
+            if matches!(callee, Callee::BuildClass) {
+                if let Some(pos) = kwnames.iter().position(|n| n == "metaclass") {
+                    let arg_idx = args.len() - kwnames.len() + pos;
+                    let meta = &args[arg_idx];
+                    let is_abc_name = |name: &str| {
+                        name == "ABCMeta" || name.ends_with(":ABCMeta") || name.ends_with(".ABCMeta")
+                    };
+                    let is_abc_meta = lowering
+                        .func
+                        .blocks
+                        .iter()
+                        .flat_map(|b| &b.insts)
+                        .any(|inst| match inst {
+                            Inst::Const { dst, value: Const::Int(-0x5A_B4_C3_D2) } if dst == meta => {
+                                true
+                            }
+                            Inst::ClassRef { dst, name } if dst == meta => {
+                                is_abc_name(name) || lowering.symbols.is_class(name)
+                            }
+                            Inst::LoadGlobal { dst, name }
+                            | Inst::ImportFrom { dst, name, .. }
+                            | Inst::ModuleMember { dst, qualified: name, .. }
+                            | Inst::GetAttr { dst, name, .. }
+                                if dst == meta =>
+                            {
+                                is_abc_name(name)
+                            }
+                            Inst::LoadLocal { dst, local } if dst == meta => {
+                                lowering
+                                    .func
+                                    .locals
+                                    .get(local.0 as usize)
+                                    .is_some_and(|n| is_abc_name(n))
+                            }
+                            _ => false,
+                        });
+                    if is_abc_meta {
+                        args.remove(arg_idx);
+                        kwnames.remove(pos);
+                    }
                 }
             }
             if !kwnames.is_empty()
@@ -2298,6 +2345,7 @@ pub(super) fn lower_inst(
                     callee,
                     Callee::Static(_)
                         | Callee::Class(_)
+                        | Callee::BuildClass
                         | Callee::Method(_)
                         | Callee::Super(_)
                         | Callee::Unresolved
@@ -2320,6 +2368,7 @@ pub(super) fn lower_inst(
                 ));
             }
             let dst = lowering.func.new_value();
+            let mut init_subclass: Option<(String, Vec<ValueId>, Vec<String>)> = None;
             let inst = match callee {
                 // Calling a generator function runs none of it: it reserves a
                 // frame and leaves it suspended, so it is its own instruction
@@ -2365,7 +2414,14 @@ pub(super) fn lower_inst(
                 }
                 Callee::Class(class) => Inst::Construct { dst, class, args, kwnames },
                 Callee::BuildClass => {
-                    let class = args.get(1).and_then(|name| lowering.func.blocks.iter()
+                    let kw_count = kwnames.len();
+                    let kw_vals = if kw_count > 0 {
+                        args[args.len() - kw_count..].to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    let pos_args = &args[..args.len() - kw_count];
+                    let class = pos_args.get(1).and_then(|name| lowering.func.blocks.iter()
                         .flat_map(|block| &block.insts).find_map(|inst| match inst {
                             Inst::Const { dst, value: Const::Str(text) } if dst == name => Some(text.clone()),
                             _ => None,
@@ -2374,6 +2430,10 @@ pub(super) fn lower_inst(
                     if !lowering.unit.is_module_body || !lowering.symbols.is_class(&qualified) {
                         return Err(lowering.refuse(Some(instruction), "class creation requires a module-level native layout"));
                     }
+                    if kwnames.iter().any(|n| n == "metaclass") {
+                        return Err(lowering.refuse(Some(instruction), "unsupported metaclass keyword argument"));
+                    }
+                    init_subclass = Some((qualified.clone(), kw_vals, kwnames));
                     Inst::ClassRef { dst, name: qualified }
                 }
                 // `range(stop)`, `range(start, stop)`, `range(start, stop, step)`
@@ -2580,6 +2640,13 @@ pub(super) fn lower_inst(
                 }
             };
             lowering.func.block_mut(block).insts.push(inst);
+            if let Some((class, args, kwnames)) = init_subclass {
+                lowering
+                    .func
+                    .block_mut(block)
+                    .insts
+                    .push(Inst::InitSubclass { class, args, kwnames });
+            }
             lowering.push(dst);
         }
         other => {

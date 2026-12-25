@@ -23,8 +23,111 @@ pub(crate) fn emit_bytes_method<'ctx>(
     args: &[StackValueInfo<'ctx>],
     names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
-    if name != "decode" {
-        return Err(error_at(instruction, format!("bytes.{name}() is not supported")));
+    match name {
+        "decode" => {}
+        "tobytes" | "tolist" => {
+            if !args.is_empty() || !names.is_empty() {
+                return Err(error_at(instruction, format!("memoryview.{name}() takes no arguments")));
+            }
+            let status_slot = entry_alloca(state, state.i32_type, "mv_status")?;
+            let message_slot = entry_alloca(state, state.f64_type, "mv_msg")?;
+            let out = state.builder.build_call(
+                state.rt.get("pyib_mv_copy_list"),
+                &[receiver.payload().into(), status_slot.into(), message_slot.into()],
+                "mv_copy",
+            ).map_err(builder_error)?.try_as_basic_value().basic()
+                .ok_or_else(|| "pyib_mv_copy_list returned void".to_owned())?.into_float_value();
+            let status = state.builder.build_load(state.i32_type, status_slot, "mv_st")
+                .map_err(builder_error)?.into_int_value();
+            emit_negative_status_raise(state, unit, instruction, status, message_slot, "ValueError")?;
+            let out_tag = if name == "tobytes" { TAG_BYTES } else { TAG_LIST };
+            return Ok(RuntimeValue::new(out, tag_const(state, out_tag)));
+        }
+        "release" => {
+            if !args.is_empty() || !names.is_empty() {
+                return Err(error_at(instruction, "memoryview.release() takes no arguments"));
+            }
+            state.builder.build_call(
+                state.rt.get("pyib_mv_release_view"),
+                &[receiver.payload().into()],
+                "",
+            ).map_err(builder_error)?;
+            return Ok(none_value(state));
+        }
+        "append" => {
+            if args.len() != 1 || !names.is_empty() {
+                return Err(error_at(instruction, "bytearray.append() takes exactly one argument"));
+            }
+            state.builder.build_call(
+                state.rt.get("pyib_list_append"),
+                &[receiver.payload().into(), args[0].runtime.payload().into(), tag_const(state, TAG_INT).into()],
+                "",
+            ).map_err(builder_error)?;
+            return Ok(none_value(state));
+        }
+        "extend" => {
+            if args.len() != 1 || !names.is_empty() {
+                return Err(error_at(instruction, "bytearray.extend() takes exactly one argument"));
+            }
+            let src = args[0].runtime;
+            let status_slot = entry_alloca(state, state.i32_type, "ba_ext_status")?;
+            let message_slot = entry_alloca(state, state.f64_type, "ba_ext_msg")?;
+            let items = state.builder.build_call(
+                state.rt.get("pyib_bytes_from"),
+                &[src.payload().into(), src.tag().into(), status_slot.into(), message_slot.into()],
+                "ba_ext_items",
+            ).map_err(builder_error)?.try_as_basic_value().basic()
+                .ok_or_else(|| "pyib_bytes_from returned void".to_owned())?.into_float_value();
+            let status = state.builder.build_load(state.i32_type, status_slot, "ba_ext_st")
+                .map_err(builder_error)?.into_int_value();
+            emit_negative_status_raise(state, unit, instruction, status, message_slot, "ValueError")?;
+            state.builder.build_call(
+                state.rt.get("pyib_list_extend"),
+                &[receiver.payload().into(), items.into()],
+                "",
+            ).map_err(builder_error)?;
+            return Ok(none_value(state));
+        }
+        "pop" => {
+            if args.len() > 1 || !names.is_empty() {
+                return Err(error_at(instruction, "bytearray.pop() takes at most 1 argument"));
+            }
+            push_value_info(state, unit, StackValueInfo {
+                runtime: receiver, known_tag: Some(TAG_LIST),
+                known_string_id: None, known_argparser_id: None, known_global_name: None,
+            })?;
+            emit_list_method(state, unit, instruction, "pop", args.to_vec())?;
+            return pop_value(state, unit);
+        }
+        "clear" => {
+            if !args.is_empty() || !names.is_empty() {
+                return Err(error_at(instruction, "bytearray.clear() takes no arguments"));
+            }
+            push_value(state, unit, receiver)?;
+            emit_list_method(state, unit, instruction, "clear", Vec::new())?;
+            return pop_value(state, unit);
+        }
+        "copy" => {
+            if !args.is_empty() || !names.is_empty() {
+                return Err(error_at(instruction, "bytearray.copy() takes no arguments"));
+            }
+            let copied = state.builder.build_call(
+                state.rt.get("pyib_list_copy"),
+                &[receiver.payload().into(), state.context.bool_type().const_zero().into()],
+                "ba_copy",
+            ).map_err(builder_error)?.try_as_basic_value().basic()
+                .ok_or_else(|| "pyib_list_copy returned void".to_owned())?.into_float_value();
+            return Ok(RuntimeValue::new(copied, tag_const(state, TAG_BYTEARRAY)));
+        }
+        "reverse" => {
+            if !args.is_empty() || !names.is_empty() {
+                return Err(error_at(instruction, "bytearray.reverse() takes no arguments"));
+            }
+            push_value(state, unit, receiver)?;
+            emit_list_method(state, unit, instruction, "reverse", Vec::new())?;
+            return pop_value(state, unit);
+        }
+        _ => return Err(error_at(instruction, format!("bytes.{name}() is not supported"))),
     }
     // `decode(encoding="utf-8", errors="strict")`, each positional or named.
     let positional = args.len() - names.len();

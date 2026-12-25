@@ -142,41 +142,20 @@ pub(crate) fn is_list_method(name: &str) -> bool {
     )
 }
 
-/// Captured class assignments are data, not arbitrary runtime descriptors.
-/// Refuse values whose binding or class-creation hooks would be lost. Method
-/// defaults use separate captures and may still retain native functions.
+/// Captured class assignments may carry data or user descriptor objects
+/// (`__get__`/`__set__`/`__delete__`/`__set_name__`). Raw function/closure
+/// values captured directly in class bodies are still refused.
 pub(crate) fn emit_require_class_data<'ctx>(
-    state: &mut CompilerState<'ctx>, unit: &UnitState<'ctx>, value: RuntimeValue<'ctx>,
+    state: &mut CompilerState<'ctx>, _unit: &UnitState<'ctx>, value: RuntimeValue<'ctx>,
 ) -> Result<(), String> {
-    let mut descriptors: Vec<_> = state.classes.iter().filter_map(|(name, info)| {
-        state.mro(name).iter().any(|base| {
-            let own = &state.classes[base];
-            ["__get__", "__set__", "__delete__", "__set_name__"].iter().any(|member| {
-                own.methods.contains_key(*member) || own.properties.contains_key(*member)
-                    || own.class_globals.contains_key(*member) || own.unsupported.contains(*member)
-            })
-        }).then_some(info.index)
-    }).collect();
-    descriptors.sort_unstable();
     let function = state.builder.get_insert_block().and_then(|b| b.get_parent())
         .ok_or("missing function for class data capture")?;
     let bad = state.context.append_basic_block(function, "class_descriptor_unsupported");
     let data = state.context.append_basic_block(function, "class_data");
-    let object = state.context.append_basic_block(function, "class_data_object");
-    let cases = vec![(tag_const(state, TAG_FUNCTION), bad), (tag_const(state, TAG_CLOSURE), bad),
-                     (tag_const(state, TAG_OBJECT), object)];
+    let cases = vec![(tag_const(state, TAG_FUNCTION), bad), (tag_const(state, TAG_CLOSURE), bad)];
     state.builder.build_switch(value.tag(), data, &cases).map_err(builder_error)?;
-    state.builder.position_at_end(object);
-    if descriptors.is_empty() {
-        state.builder.build_unconditional_branch(data).map_err(builder_error)?;
-    } else {
-        let class = emit_object_class(state, unit,
-            RuntimeValue::new(value.payload(), tag_const(state, TAG_OBJECT)))?;
-        let cases: Vec<_> = descriptors.iter().map(|index| (state.i32_type.const_int(*index, false), bad)).collect();
-        state.builder.build_switch(class, data, &cases).map_err(builder_error)?;
-    }
     state.builder.position_at_end(bad);
-    emit_trap(state, "pyib: runtime descriptors in captured class assignments are not supported")?;
+    emit_trap(state, "pyib: runtime functions in captured class assignments are not supported")?;
     state.builder.position_at_end(data);
     Ok(())
 }
@@ -694,11 +673,342 @@ pub(crate) fn emit_class_const_lookup<'ctx>(
             state.builder.build_select(matches, tag, result.tag(), "class_data_selected_tag")
                 .map_err(builder_error)?.into_int_value());
     }
+    if state.classes.values().any(|info| info.metaclass.is_some()) {
+        let raw = state
+            .builder
+            .build_global_string_ptr(name, "meta_cd_name")
+            .map_err(builder_error)?
+            .as_pointer_value();
+        let meta_tag_slot = entry_alloca(state, state.i32_type, "meta_cd_tag")?;
+        let meta_val = state
+            .builder
+            .build_call(
+                state.rt.get("pyib_class_dict_get"),
+                &[
+                    class_id.into(),
+                    raw.into(),
+                    state.i32_type.const_int(name.len() as u64, false).into(),
+                    meta_tag_slot.into(),
+                ],
+                "meta_cd_val",
+            )
+            .map_err(builder_error)?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| "pyib_class_dict_get returned void".to_owned())?
+            .into_float_value();
+        let meta_tag = state
+            .builder
+            .build_load(state.i32_type, meta_tag_slot, "meta_cd_tag_val")
+            .map_err(builder_error)?
+            .into_int_value();
+        result = emit_select_if_set(state, result, RuntimeValue::new(meta_val, meta_tag))?;
+    }
     Ok(result)
+}
+
+fn descriptor_classes_with(state: &CompilerState<'_>, member: &str) -> Vec<(u64, String)> {
+    let mut found: Vec<_> = state
+        .classes
+        .iter()
+        .filter_map(|(name, info)| {
+            state
+                .resolve_member(name, member, false)
+                .map(|target| (info.index, target))
+        })
+        .collect();
+    found.sort_by_key(|(idx, _)| *idx);
+    found
+}
+
+fn has_class_global_named(state: &CompilerState<'_>, name: &str) -> bool {
+    state.classes.values().any(|info| info.class_globals.contains_key(name))
+}
+
+fn emit_class_id_value<'ctx>(
+    state: &CompilerState<'ctx>,
+    class_id: IntValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let f = state
+        .builder
+        .build_signed_int_to_float(class_id, state.f64_type, "descr_owner_id")
+        .map_err(builder_error)?;
+    Ok(RuntimeValue::new(f, tag_const(state, TAG_CLASS)))
+}
+
+/// Call `descr.__get__(instance, owner)` if `descr` is a `TAG_OBJECT` whose
+/// class defines `__get__`. Otherwise return `descr` unchanged.
+pub(crate) fn emit_descriptor_get<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    descr: RuntimeValue<'ctx>,
+    instance: RuntimeValue<'ctx>,
+    owner_class_id: IntValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let getters = descriptor_classes_with(state, "__get__");
+    if getters.is_empty() {
+        return Ok(descr);
+    }
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|b| b.get_parent())
+        .ok_or("missing function for descriptor __get__")?;
+    let plain_bb = state.context.append_basic_block(function, "descr_get_plain");
+    let done_bb = state.context.append_basic_block(function, "descr_get_done");
+    let out_val = entry_alloca(state, state.f64_type, "descr_get_val")?;
+    let out_tag = entry_alloca(state, state.i32_type, "descr_get_tag")?;
+    let owner_val = emit_class_id_value(state, owner_class_id)?;
+    let blocks: Vec<_> = getters
+        .iter()
+        .map(|_| state.context.append_basic_block(function, "descr_get_hit"))
+        .collect();
+    let cases: Vec<_> = getters
+        .iter()
+        .zip(&blocks)
+        .map(|((idx, _), bb)| (*idx, *bb))
+        .collect();
+    emit_if_object_class_switch(state, unit, descr, plain_bb, &cases)?;
+
+    state.builder.position_at_end(plain_bb);
+    state.builder.build_store(out_val, descr.payload()).map_err(builder_error)?;
+    state.builder.build_store(out_tag, descr.tag()).map_err(builder_error)?;
+    state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
+
+    for ((_, target), bb) in getters.iter().zip(blocks) {
+        state.builder.position_at_end(bb);
+        let call_args = vec![
+            StackValueInfo { runtime: descr, known_tag: Some(TAG_OBJECT), known_string_id: None, known_argparser_id: None, known_global_name: None },
+            StackValueInfo { runtime: instance, known_tag: None, known_string_id: None, known_argparser_id: None, known_global_name: None },
+            StackValueInfo { runtime: owner_val, known_tag: Some(TAG_CLASS), known_string_id: None, known_argparser_id: None, known_global_name: None },
+        ];
+        let res = emit_direct_call(state, unit, instruction, target, &call_args, None)?;
+        emit_propagation_check(state, unit, instruction)?;
+        state.builder.build_store(out_val, res.payload()).map_err(builder_error)?;
+        state.builder.build_store(out_tag, res.tag()).map_err(builder_error)?;
+        state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
+    }
+
+    state.builder.position_at_end(done_bb);
+    let p = state.builder.build_load(state.f64_type, out_val, "descr_val").map_err(builder_error)?.into_float_value();
+    let t = state.builder.build_load(state.i32_type, out_tag, "descr_tag").map_err(builder_error)?.into_int_value();
+    Ok(RuntimeValue::new(p, t))
+}
+
+/// If `class_globals[name]` on `class_id` holds a data descriptor (defining
+/// `__get__` plus `__set__` or `__delete__`), call `__get__(object, owner)`,
+/// store the result, and branch to `after_bb`. Otherwise fall through.
+#[allow(clippy::too_many_arguments)]
+fn emit_descriptor_try_data_get<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    object: RuntimeValue<'ctx>,
+    class_id: IntValue<'ctx>,
+    name: &str,
+    result_value_ptr: PointerValue<'ctx>,
+    result_tag_ptr: PointerValue<'ctx>,
+    after_bb: inkwell::basic_block::BasicBlock<'ctx>,
+) -> Result<(), String> {
+    if !has_class_global_named(state, name) {
+        return Ok(());
+    }
+    let getters = descriptor_classes_with(state, "__get__");
+    let setters = descriptor_classes_with(state, "__set__");
+    let deleters = descriptor_classes_with(state, "__delete__");
+    if getters.is_empty() || (setters.is_empty() && deleters.is_empty()) {
+        return Ok(());
+    }
+    let data_getters: Vec<_> = getters
+        .into_iter()
+        .filter(|(idx, _)| {
+            setters.iter().any(|(s, _)| s == idx) || deleters.iter().any(|(d, _)| d == idx)
+        })
+        .collect();
+    if data_getters.is_empty() {
+        return Ok(());
+    }
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|b| b.get_parent())
+        .ok_or("missing function for data descriptor lookup")?;
+    let descr = emit_class_const_lookup(state, class_id, name)?;
+    let owner_val = emit_class_id_value(state, class_id)?;
+    let slot_bb = state.context.append_basic_block(function, "data_descr_miss");
+    let blocks: Vec<_> = data_getters
+        .iter()
+        .map(|_| state.context.append_basic_block(function, "data_descr_hit"))
+        .collect();
+    let cases: Vec<_> = data_getters
+        .iter()
+        .zip(&blocks)
+        .map(|((idx, _), bb)| (*idx, *bb))
+        .collect();
+    emit_if_object_class_switch(state, unit, descr, slot_bb, &cases)?;
+    for ((_, target), bb) in data_getters.iter().zip(blocks) {
+        state.builder.position_at_end(bb);
+        let call_args = vec![
+            StackValueInfo { runtime: descr, known_tag: Some(TAG_OBJECT), known_string_id: None, known_argparser_id: None, known_global_name: None },
+            StackValueInfo { runtime: object, known_tag: Some(TAG_OBJECT), known_string_id: None, known_argparser_id: None, known_global_name: None },
+            StackValueInfo { runtime: owner_val, known_tag: Some(TAG_CLASS), known_string_id: None, known_argparser_id: None, known_global_name: None },
+        ];
+        let res = emit_direct_call(state, unit, instruction, target, &call_args, None)?;
+        emit_propagation_check(state, unit, instruction)?;
+        state.builder.build_store(result_value_ptr, res.payload()).map_err(builder_error)?;
+        state.builder.build_store(result_tag_ptr, res.tag()).map_err(builder_error)?;
+        state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+    }
+    state.builder.position_at_end(slot_bb);
+    Ok(())
+}
+
+/// If `class_globals[name]` on `object`'s class holds a data descriptor,
+/// dispatch `__set__(object, val)` or `__delete__(object)` (or raise
+/// `AttributeError` if the descriptor lacks that hook) and jump to `done_bb`.
+/// Otherwise falls through with insertion positioned at the miss block.
+fn emit_descriptor_try_modify<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    object: RuntimeValue<'ctx>,
+    name: &str,
+    value: Option<RuntimeValue<'ctx>>,
+) -> Result<Option<inkwell::basic_block::BasicBlock<'ctx>>, String> {
+    if !has_class_global_named(state, name) {
+        return Ok(None);
+    }
+    let setters = descriptor_classes_with(state, "__set__");
+    let deleters = descriptor_classes_with(state, "__delete__");
+    if setters.is_empty() && deleters.is_empty() {
+        return Ok(None);
+    }
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|b| b.get_parent())
+        .ok_or("missing function for descriptor modify")?;
+    let class_id = emit_object_class(state, unit, object)?;
+    let descr = emit_class_const_lookup(state, class_id, name)?;
+    let miss_bb = state.context.append_basic_block(function, "descr_mod_miss");
+    let done_bb = state.context.append_basic_block(function, "descr_mod_done");
+    let (primary, other, missing_msg) = if value.is_some() {
+        (&setters, &deleters, format!("attribute '{name}' is read-only"))
+    } else {
+        (&deleters, &setters, format!("attribute '{name}' cannot be deleted"))
+    };
+    let mut cases = Vec::new();
+    let mut primary_blocks = Vec::new();
+    for (idx, target) in primary {
+        let bb = state.context.append_basic_block(function, "descr_mod_hit");
+        cases.push((*idx, bb));
+        primary_blocks.push((bb, target));
+    }
+    let mut readonly_blocks = Vec::new();
+    for (idx, _) in other {
+        if primary.iter().any(|(p, _)| p == idx) {
+            continue;
+        }
+        let bb = state.context.append_basic_block(function, "descr_mod_ro");
+        cases.push((*idx, bb));
+        readonly_blocks.push(bb);
+    }
+    emit_if_object_class_switch(state, unit, descr, miss_bb, &cases)?;
+    for (bb, target) in primary_blocks {
+        state.builder.position_at_end(bb);
+        let mut call_args = vec![
+            StackValueInfo { runtime: descr, known_tag: Some(TAG_OBJECT), known_string_id: None, known_argparser_id: None, known_global_name: None },
+            StackValueInfo { runtime: object, known_tag: Some(TAG_OBJECT), known_string_id: None, known_argparser_id: None, known_global_name: None },
+        ];
+        if let Some(v) = value {
+            call_args.push(StackValueInfo { runtime: v, known_tag: None, known_string_id: None, known_argparser_id: None, known_global_name: None });
+        }
+        emit_direct_call(state, unit, instruction, target, &call_args, None)?;
+        emit_propagation_check(state, unit, instruction)?;
+        state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
+    }
+    for bb in readonly_blocks {
+        state.builder.position_at_end(bb);
+        if state.uses_exceptions {
+            emit_raise_builtin(state, unit, instruction, EXC_CODE_ATTRIBUTE, &missing_msg)?;
+        } else {
+            emit_trap(state, &format!("pyib: {missing_msg}"))?;
+        }
+        if !block_has_terminator(state) {
+            state.builder.build_unreachable().map_err(builder_error)?;
+        }
+    }
+    state.builder.position_at_end(miss_bb);
+    Ok(Some(done_bb))
+}
+
+/// Invoke `descr.__set_name__(owner, attr_name)` for every class attribute
+/// holding a descriptor that defines `__set_name__`.
+pub(crate) fn emit_descriptor_set_name<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    class_name: &str,
+    class_index: u64,
+) -> Result<(), String> {
+    let hooks = descriptor_classes_with(state, "__set_name__");
+    if hooks.is_empty() {
+        return Ok(());
+    }
+    let Some(globals) = state.classes.get(class_name).map(|info| info.class_globals.clone()) else {
+        return Ok(());
+    };
+    if globals.is_empty() {
+        return Ok(());
+    }
+    let instruction = placeholder_instruction("CALL", 0);
+    let owner = RuntimeValue::new(
+        state.f64_type.const_float(class_index as f64),
+        tag_const(state, TAG_CLASS),
+    );
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|b| b.get_parent())
+        .ok_or("missing function for __set_name__")?;
+    for (attr_name, global) in globals {
+        let Some((val_ptr, tag_ptr)) = state.module_globals.get(&global).copied() else {
+            continue;
+        };
+        let payload = state.builder.build_load(state.f64_type, val_ptr, "sn_val").map_err(builder_error)?.into_float_value();
+        let tag = state.builder.build_load(state.i32_type, tag_ptr, "sn_tag").map_err(builder_error)?.into_int_value();
+        let descr = RuntimeValue::new(payload, tag);
+        let next_bb = state.context.append_basic_block(function, "sn_next");
+        let blocks: Vec<_> = hooks
+            .iter()
+            .map(|_| state.context.append_basic_block(function, "sn_hit"))
+            .collect();
+        let cases: Vec<_> = hooks
+            .iter()
+            .zip(&blocks)
+            .map(|((idx, _), bb)| (*idx, *bb))
+            .collect();
+        emit_if_object_class_switch(state, unit, descr, next_bb, &cases)?;
+        for ((_, target), bb) in hooks.iter().zip(blocks) {
+            state.builder.position_at_end(bb);
+            let name_val = runtime_string_value(state, string_id(state, &attr_name)?)?;
+            let call_args = vec![
+                StackValueInfo { runtime: descr, known_tag: Some(TAG_OBJECT), known_string_id: None, known_argparser_id: None, known_global_name: None },
+                StackValueInfo { runtime: owner, known_tag: Some(TAG_CLASS), known_string_id: None, known_argparser_id: None, known_global_name: None },
+                StackValueInfo { runtime: name_val, known_tag: Some(TAG_STRING), known_string_id: None, known_argparser_id: None, known_global_name: None },
+            ];
+            emit_direct_call(state, unit, &instruction, target, &call_args, None)?;
+            emit_propagation_check(state, unit, &instruction)?;
+            state.builder.build_unconditional_branch(next_bb).map_err(builder_error)?;
+        }
+        state.builder.position_at_end(next_bb);
+    }
+    Ok(())
 }
 
 pub(crate) fn emit_class_load_const<'ctx>(
     state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
     class_value: RuntimeValue<'ctx>,
     name: &str,
 ) -> Result<RuntimeValue<'ctx>, String> {
@@ -740,7 +1050,8 @@ pub(crate) fn emit_class_load_const<'ctx>(
         .map_err(builder_error)?;
     state.builder.build_unreachable().map_err(builder_error)?;
     state.builder.position_at_end(ok_bb);
-    Ok(looked)
+    let instruction = placeholder_instruction("LOAD_ATTR", 0);
+    emit_descriptor_get(state, unit, &instruction, looked, none_value(state), class_id)
 }
 
 pub(crate) fn emit_enum_member_tables<'ctx>(
@@ -1341,6 +1652,63 @@ pub(crate) fn emit_enum_call_by_value<'ctx>(
     Ok(RuntimeValue::new(payload, tag_const(state, TAG_ENUM)))
 }
 
+/// Allocate an uninitialized instance for a runtime `TAG_CLASS` value
+/// (`object.__new__(cls)` / `super().__new__(cls)`).
+pub(crate) fn emit_allocate_for_class_value<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    cls: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|b| b.get_parent())
+        .ok_or("missing function for object.__new__")?;
+    let class_id = state
+        .builder
+        .build_float_to_signed_int(cls.payload(), state.i32_type, "new_class_id")
+        .map_err(builder_error)?;
+    let done_bb = state.context.append_basic_block(function, "obj_new_done");
+    let miss_bb = state.context.append_basic_block(function, "obj_new_miss");
+    let out_slot = entry_alloca(state, state.f64_type, "obj_new_payload")?;
+    let mut rows: Vec<(u64, String)> = state
+        .classes
+        .iter()
+        .filter(|(_, info)| {
+            !info.native_str && !info.tuple_base && info.native_tuple_fields.is_none() && info.enum_kind.is_none()
+        })
+        .map(|(name, info)| (info.index, name.clone()))
+        .collect();
+    rows.sort_by_key(|(idx, _)| *idx);
+    let blocks: Vec<_> = rows
+        .iter()
+        .map(|_| state.context.append_basic_block(function, "obj_new_cls"))
+        .collect();
+    let cases: Vec<_> = rows
+        .iter()
+        .zip(&blocks)
+        .map(|((idx, _), bb)| (state.i32_type.const_int(*idx, false), *bb))
+        .collect();
+    state
+        .builder
+        .build_switch(class_id, miss_bb, &cases)
+        .map_err(builder_error)?;
+    for ((idx, _), bb) in rows.iter().zip(blocks) {
+        state.builder.position_at_end(bb);
+        let obj = allocate_object(state, *idx)?;
+        state.builder.build_store(out_slot, obj).map_err(builder_error)?;
+        state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
+    }
+    state.builder.position_at_end(miss_bb);
+    emit_trap(state, "pyib: object.__new__() requires a supported user class")?;
+    state.builder.position_at_end(done_bb);
+    let payload = state
+        .builder
+        .build_load(state.f64_type, out_slot, "obj_new_result")
+        .map_err(builder_error)?
+        .into_float_value();
+    Ok(RuntimeValue::new(payload, tag_const(state, TAG_OBJECT)))
+}
+
 /// `Cls(args...)`: allocate the instance, then run `__init__` if the class has
 /// one. Python returns the instance, not `__init__`'s value.
 pub(crate) fn emit_instantiate<'ctx>(
@@ -1356,6 +1724,24 @@ pub(crate) fn emit_instantiate<'ctx>(
         .get(class_name)
         .cloned()
         .ok_or_else(|| error_at(instruction, format!("class '{class_name}' is undefined")))?;
+    if let Some(missing) = info.abstract_methods.as_ref().filter(|m| !m.is_empty()) {
+        let short = class_name.rsplit(&[':', '.'][..]).next().unwrap_or(class_name);
+        let noun = if missing.len() == 1 { "method" } else { "methods" };
+        let quoted: Vec<String> = missing.iter().map(|n| format!("'{n}'")).collect();
+        let message = format!(
+            "Can't instantiate abstract class {short} without an implementation for abstract {noun} {}",
+            quoted.join(", ")
+        );
+        if state.uses_exceptions {
+            emit_raise_builtin(state, unit, instruction, EXC_CODE_TYPE, &message)?;
+        } else {
+            emit_trap(state, &format!("TypeError: {message}"))?;
+        }
+        if !block_has_terminator(state) {
+            push_value(state, unit, none_value(state))?;
+        }
+        return Ok(());
+    }
     if info.native_str {
         if !info.methods.is_empty() || !info.properties.is_empty()
             || info.class_consts.keys().any(|k| k != "__qualname__")
@@ -1409,6 +1795,78 @@ pub(crate) fn emit_instantiate<'ctx>(
               state.f64_type.const_float(string_id(state, specification)? as f64).into()], "tuple_subclass")
             .map_err(builder_error)?.try_as_basic_value().basic().ok_or("tuple_subclass returned void")?.into_float_value();
         return push_value(state, unit, RuntimeValue::new(value, tag_const(state, TAG_TUPLE)));
+    }
+    if !info.native_local && info.enum_kind.is_none() {
+        if let Some(new_fn) = state.resolve_member(class_name, "__new__", false) {
+            let mut new_args = Vec::with_capacity(args.len() + 1);
+            new_args.push(StackValueInfo {
+                runtime: RuntimeValue::new(
+                    state.f64_type.const_float(info.index as f64),
+                    tag_const(state, TAG_CLASS),
+                ),
+                known_tag: Some(TAG_CLASS),
+                known_string_id: None,
+                known_argparser_id: None,
+                known_global_name: None,
+            });
+            new_args.extend_from_slice(args);
+            let created = emit_direct_call(state, unit, instruction, &new_fn, &new_args, kw_names)?;
+            emit_propagation_check(state, unit, instruction)?;
+            if let Some(init_fn) = state.resolve_member(class_name, "__init__", false) {
+                let is_inst_f64 = state
+                    .builder
+                    .build_call(
+                        state.rt.get("pyib_isinstance"),
+                        &[
+                            created.payload().into(),
+                            created.tag().into(),
+                            state.f64_type.const_float(info.index as f64).into(),
+                            tag_const(state, TAG_CLASS).into(),
+                        ],
+                        "new_is_instance",
+                    )
+                    .map_err(builder_error)?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or("pyib_isinstance returned void")?
+                    .into_float_value();
+                let is_inst = state
+                    .builder
+                    .build_float_compare(
+                        inkwell::FloatPredicate::ONE,
+                        is_inst_f64,
+                        state.f64_type.const_float(0.0),
+                        "new_run_init",
+                    )
+                    .map_err(builder_error)?;
+                let function = state
+                    .builder
+                    .get_insert_block()
+                    .and_then(|b| b.get_parent())
+                    .ok_or_else(|| error_at(instruction, "no function for __new__"))?;
+                let init_bb = state.context.append_basic_block(function, "new_init");
+                let done_bb = state.context.append_basic_block(function, "new_done");
+                state
+                    .builder
+                    .build_conditional_branch(is_inst, init_bb, done_bb)
+                    .map_err(builder_error)?;
+                state.builder.position_at_end(init_bb);
+                let mut init_args = Vec::with_capacity(args.len() + 1);
+                init_args.push(StackValueInfo {
+                    runtime: created,
+                    known_tag: Some(TAG_OBJECT),
+                    known_string_id: None,
+                    known_argparser_id: None,
+                    known_global_name: None,
+                });
+                init_args.extend_from_slice(args);
+                emit_direct_call(state, unit, instruction, &init_fn, &init_args, kw_names)?;
+                emit_propagation_check(state, unit, instruction)?;
+                state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
+                state.builder.position_at_end(done_bb);
+            }
+            return push_value(state, unit, created);
+        }
     }
     // Packed by the runtime, which is the only side that knows the generation
     // the row is wearing. It used to be packed here with a constant zero,
@@ -1661,13 +2119,13 @@ pub(crate) fn emit_instantiate_dynamic<'ctx>(
     for (_, class_name, case_bb) in &cases {
         state.builder.position_at_end(*case_bb);
         emit_instantiate(state, unit, instruction, class_name, args, kw_names)?;
-        let object = pop_value(state, unit)?;
-        state
-            .builder
-            .build_store(result_ptr, object.payload())
-            .map_err(builder_error)?;
-        state.builder.build_store(tag_ptr, object.tag()).map_err(builder_error)?;
         if !block_has_terminator(state) {
+            let object = pop_value(state, unit)?;
+            state
+                .builder
+                .build_store(result_ptr, object.payload())
+                .map_err(builder_error)?;
+            state.builder.build_store(tag_ptr, object.tag()).map_err(builder_error)?;
             state
                 .builder
                 .build_unconditional_branch(after_bb)
@@ -2530,6 +2988,18 @@ pub(crate) fn emit_object_load_attr<'ctx>(
         let class_found_bb = state
             .context
             .append_basic_block(function, "attr_class_found");
+        let load_instruction = placeholder_instruction("LOAD_ATTR", 0);
+        emit_descriptor_try_data_get(
+            state,
+            unit,
+            &load_instruction,
+            object,
+            class_id,
+            name,
+            result_value_ptr,
+            result_tag_ptr,
+            after_bb,
+        )?;
         let slot_table = emit_attr_slot_table(state, name)?;
         let slot_ptr = unsafe {
             state
@@ -2602,7 +3072,6 @@ pub(crate) fn emit_object_load_attr<'ctx>(
         state.builder.position_at_end(class_const_bb);
         emit_refuse_runtime_method_value(state, class_id, name)?;
         let captured = emit_class_const_lookup(state, class_id, name)?;
-        let cc_payload = captured.payload();
         let cc_tag = captured.tag();
         let cc_present = state
             .builder
@@ -2618,13 +3087,21 @@ pub(crate) fn emit_object_load_attr<'ctx>(
             .build_conditional_branch(cc_present, class_found_bb, missing_bb)
             .map_err(builder_error)?;
         state.builder.position_at_end(class_found_bb);
+        let resolved_cc = emit_descriptor_get(
+            state,
+            unit,
+            &load_instruction,
+            captured,
+            object,
+            class_id,
+        )?;
         state
             .builder
-            .build_store(result_value_ptr, cc_payload)
+            .build_store(result_value_ptr, resolved_cc.payload())
             .map_err(builder_error)?;
         state
             .builder
-            .build_store(result_tag_ptr, cc_tag)
+            .build_store(result_tag_ptr, resolved_cc.tag())
             .map_err(builder_error)?;
         state
             .builder
@@ -2789,12 +3266,64 @@ pub(crate) fn emit_class_or_object_load_const<'ctx>(
     let class_value = if name == "__name__" {
         emit_native_class_name(state, receiver)?
     } else {
-        emit_class_load_const(state, receiver, name)?
+        emit_class_load_const(state, unit, receiver, name)?
     };
     let class_end = state.builder.get_insert_block().unwrap();
     state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
     state.builder.position_at_end(object_bb);
-    let object_value = emit_object_load_attr(state, unit, name, receiver)?;
+    let object_value = if name == "__name__" {
+        let is_obj = emit_is_object(state, receiver)?;
+        emit_branch_value(
+            state,
+            unit,
+            is_obj,
+            |state, unit| emit_object_load_attr(state, unit, name, receiver),
+            |state, unit| {
+                let raw = state
+                    .builder
+                    .build_global_string_ptr(name, "meta_attr_name")
+                    .map_err(builder_error)?
+                    .as_pointer_value();
+                let name_id = state
+                    .builder
+                    .build_call(
+                        state.rt.get("pyib_str_new"),
+                        &[raw.into(), state.i32_type.const_int(name.len() as u64, false).into()],
+                        "meta_attr_str",
+                    )
+                    .map_err(builder_error)?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| "pyib_str_new returned void".to_owned())?
+                    .into_float_value();
+                let none = none_value(state);
+                let out_tag = entry_alloca(state, state.i32_type, "meta_attr_tag")?;
+                let payload = emit_attribute_call(
+                    state,
+                    unit,
+                    "pyib_object_getattr",
+                    &[
+                        receiver.payload().into(),
+                        receiver.tag().into(),
+                        name_id.into(),
+                        tag_const(state, TAG_STRING).into(),
+                        state.i32_type.const_zero().into(),
+                        none.payload().into(),
+                        none.tag().into(),
+                        out_tag.into(),
+                    ],
+                )?;
+                let tag = state
+                    .builder
+                    .build_load(state.i32_type, out_tag, "meta_attr_tag_val")
+                    .map_err(builder_error)?
+                    .into_int_value();
+                Ok(RuntimeValue::new(payload, tag))
+            },
+        )?
+    } else {
+        emit_object_load_attr(state, unit, name, receiver)?
+    };
     let object_end = state.builder.get_insert_block().unwrap();
     state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
     state.builder.position_at_end(after_bb);
@@ -2984,6 +3513,7 @@ fn emit_store_plain_attr<'ctx>(
         emit_trap(state, "pyib: runtime class mutation and attribute stores on non-instance values are not supported")?;
         state.builder.position_at_end(instance);
     }
+    let descr_done = emit_descriptor_try_modify(state, unit, instruction, object.runtime, name, Some(value))?;
     // The slot already exists -- `pyib_slots_new` laid the whole row out at
     // construction -- so this is a store at a known index, with none of the
     // probe-then-append `emit_dict_store_key` does.
@@ -2993,8 +3523,8 @@ fn emit_store_plain_attr<'ctx>(
     // attributes: the store goes to the instance's `$dict` by name.
     let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
         .ok_or("missing function for attribute assignment")?;
-    let dynamic_bb = state
-        .uses_dynamic_attributes
+    let has_slot_restricted = state.classes.values().any(|info| info.slot_restricted);
+    let dynamic_bb = (state.uses_dynamic_attributes || has_slot_restricted)
         .then(|| state.context.append_basic_block(function, "attr_store_dynamic"));
     let index = emit_attr_slot_or(state, unit, &name, object.runtime, "attr_store", dynamic_bb)?;
     let value_ptr = emit_slot_value_ptr(state, slots_id, index)?;
@@ -3039,6 +3569,12 @@ fn emit_store_plain_attr<'ctx>(
         state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
         state.builder.position_at_end(after_bb);
     }
+    if let Some(done_bb) = descr_done {
+        if !block_has_terminator(state) {
+            state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
+        }
+        state.builder.position_at_end(done_bb);
+    }
     Ok(())
 }
 
@@ -3057,6 +3593,7 @@ pub(crate) fn emit_property_modify<'ctx>(
         inkwell::IntPredicate::NE, receiver.tag(), tag_const(state, TAG_OBJECT), "property_bad_receiver",
     ).map_err(builder_error)?;
     emit_condition_error_check(state, unit, instruction, bad, EXC_CODE_ATTRIBUTE, "property requires an object")?;
+    let descr_done = emit_descriptor_try_modify(state, unit, instruction, receiver, name, value.map(|v| v.runtime))?;
     let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
         .ok_or_else(|| error_at(instruction, "no function for property assignment"))?;
     let class_id = emit_object_class(state, unit, receiver)?;
@@ -3113,6 +3650,12 @@ pub(crate) fn emit_property_modify<'ctx>(
     }
     emit_trap(state, "pyib: invalid class in property assignment")?;
     state.builder.position_at_end(after);
+    if let Some(done_bb) = descr_done {
+        if !block_has_terminator(state) {
+            state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
+        }
+        state.builder.position_at_end(done_bb);
+    }
     Ok(())
 }
 

@@ -630,6 +630,7 @@ fn build_registry() -> Vec<StdlibModule> {
                 value("stderr", TAG_WFILE, emit_sys_stderr_member).posix(),
                 value("__stdout__", TAG_WFILE, emit_sys_stdout_member).posix(),
                 value("__stderr__", TAG_WFILE, emit_sys_stderr_member).posix(),
+                value("modules", TAG_DICT, emit_sys_modules_member).with_dicts(),
             ],
         ),
         // PEP 421 implementation identity: `name == "pyib"` lets upstream
@@ -673,6 +674,8 @@ fn build_registry() -> Vec<StdlibModule> {
                 function("_new", Arity::Exactly(1), TAG_INT, call_weakref_new),
                 function("_alive", Arity::Exactly(1), TAG_BOOL, call_weakref_alive),
                 untagged_function("_get", Arity::Exactly(1), call_weakref_get),
+                function("_count", Arity::Exactly(1), TAG_INT, call_weakref_count),
+                function("_ids", Arity::Exactly(1), TAG_LIST, call_weakref_ids).with_lists(),
             ],
         ),
         module(
@@ -1504,6 +1507,60 @@ fn emit_sys_stderr_member<'ctx>(
     emit_sys_output_member(state, 2)
 }
 
+fn emit_sys_modules_member<'ctx>(
+    state: &mut CompilerState<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let dict = state
+        .builder
+        .build_call(state.rt.get("pyib_dict_new"), &[], "sys_modules")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_dict_new returned void".to_owned())?
+        .into_float_value();
+    let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    names.insert("__main__".to_owned());
+    names.insert("builtins".to_owned());
+    names.insert("sys".to_owned());
+    for module in state.import_names.values() {
+        names.insert(module.clone());
+    }
+    for name in names {
+        let raw = state
+            .builder
+            .build_global_string_ptr(&name, "sys_mod_name")
+            .map_err(builder_error)?
+            .as_pointer_value();
+        let str_id = state
+            .builder
+            .build_call(
+                state.rt.get("pyib_str_new"),
+                &[raw.into(), state.i32_type.const_int(name.len() as u64, false).into()],
+                "sys_mod_str",
+            )
+            .map_err(builder_error)?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| "pyib_str_new returned void".to_owned())?
+            .into_float_value();
+        state
+            .builder
+            .build_call(
+                state.rt.get("pyib_dict_store"),
+                &[
+                    dict.into(),
+                    str_id.into(),
+                    tag_const(state, TAG_STRING).into(),
+                    str_id.into(),
+                    tag_const(state, TAG_MODULE).into(),
+                ],
+                "",
+            )
+            .map_err(builder_error)?;
+    }
+    Ok(RuntimeValue::new(dict, tag_const(state, TAG_DICT)))
+}
+
 fn emit_sys_implementation_cache_tag<'ctx>(
     state: &mut CompilerState<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
@@ -1667,6 +1724,52 @@ fn call_weakref_get<'ctx>(
         .map_err(builder_error)?
         .into_int_value();
     Ok(RuntimeValue::new(payload, tag))
+}
+
+fn call_weakref_count<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let val = args[0].runtime;
+    let count = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_weakref_count_for"),
+            &[val.payload().into(), val.tag().into()],
+            "weakref_count",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_weakref_count_for returned void".to_owned())?
+        .into_float_value();
+    Ok(RuntimeValue::new(count, tag_const(state, TAG_INT)))
+}
+
+fn call_weakref_ids<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let val = args[0].runtime;
+    let ids = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_weakref_ids_for"),
+            &[val.payload().into(), val.tag().into()],
+            "weakref_ids",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_weakref_ids_for returned void".to_owned())?
+        .into_float_value();
+    Ok(RuntimeValue::new(ids, tag_const(state, TAG_LIST)))
 }
 
 fn call_builtins_repr<'ctx>(

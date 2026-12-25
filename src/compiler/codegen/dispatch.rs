@@ -579,7 +579,7 @@ pub(super) fn builtin_method_kind(tag: ir::tags::Tag, name: &str) -> Option<Buil
         Tag::Dict => Some(BuiltinMethod::Dict),
         Tag::Set => Some(BuiltinMethod::Set),
         Tag::Path => Some(BuiltinMethod::Path),
-        Tag::Bytes => Some(BuiltinMethod::Bytes),
+        Tag::Bytes | Tag::Bytearray | Tag::Memoryview => Some(BuiltinMethod::Bytes),
         Tag::File => Some(BuiltinMethod::File),
         Tag::WFile => Some(BuiltinMethod::WFile),
         Tag::CsvWriter => Some(BuiltinMethod::CsvWriter),
@@ -818,7 +818,7 @@ pub(super) fn emit_builtin_method<'ctx>(
         BuiltinMethod::Array => emit_array_method(state, scratch, instruction, name, args, &[]),
         BuiltinMethod::Bytes => {
             let receiver = pop_value(state, scratch)?;
-            emit_receiver_tag_guard(state, scratch, instruction, receiver, TAG_BYTES)?;
+            emit_receiver_tags_guard(state, scratch, instruction, receiver, &[TAG_BYTES, TAG_BYTEARRAY, TAG_MEMORYVIEW])?;
             let value = emit_bytes_method(state, scratch, instruction, name, receiver, &args, kwnames)?;
             push_value(state, scratch, value)
         }
@@ -997,6 +997,8 @@ pub(super) fn builtin_method_kind_by_name(state: &CompilerState<'_>, name: &str)
         // (`emit_receiver_tag_guard`).
         (ir::tags::Tag::Path, BuiltinMethod::Path),
         (ir::tags::Tag::Bytes, BuiltinMethod::Bytes),
+        (ir::tags::Tag::Bytearray, BuiltinMethod::Bytes),
+        (ir::tags::Tag::Memoryview, BuiltinMethod::Bytes),
     ] {
         if ir::builtins::has_method(tag, name) {
             return Some(kind);
@@ -1026,6 +1028,21 @@ pub(super) fn emit_receiver_tag_guard<'ctx>(
         .builder
         .build_int_z_extend(other, state.i32_type, "receiver_tag_status")
         .map_err(builder_error)?;
+    emit_runtime_status_check(state, scratch, instruction, status, 1, EXC_CODE_ATTRIBUTE, "object has no such attribute")
+}
+
+/// Like `emit_receiver_tag_guard`, accepting any tag in `tags`.
+pub(super) fn emit_receiver_tags_guard<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    scratch: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    receiver: RuntimeValue<'ctx>,
+    tags: &[u64],
+) -> Result<(), String> {
+    if receiver.tag().get_zero_extended_constant().is_some_and(|tag| tags.contains(&tag)) {
+        return Ok(());
+    }
+    let status = emit_tag_not_in_status(state, receiver.tag(), tags)?;
     emit_runtime_status_check(state, scratch, instruction, status, 1, EXC_CODE_ATTRIBUTE, "object has no such attribute")
 }
 
@@ -1269,6 +1286,8 @@ pub(super) fn known_tag_of(tag: ir::tags::Tag) -> Option<u64> {
     match tag {
         Tag::Str => Some(TAG_STRING),
         Tag::Bytes => Some(TAG_BYTES),
+        Tag::Bytearray => Some(TAG_BYTEARRAY),
+        Tag::Memoryview => Some(TAG_MEMORYVIEW),
         Tag::BigInt => Some(TAG_BIGINT),
         Tag::List => Some(TAG_LIST),
         Tag::Tuple => Some(TAG_TUPLE),
@@ -1280,6 +1299,7 @@ pub(super) fn known_tag_of(tag: ir::tags::Tag) -> Option<u64> {
         Tag::Bool => Some(TAG_BOOL),
         Tag::Range => Some(TAG_RANGE),
         Tag::None => Some(TAG_NONE),
+        Tag::NotImplemented => Some(TAG_NOTIMPLEMENTED),
         Tag::Int => Some(TAG_INT),
         Tag::Float => Some(TAG_FLOAT),
         Tag::Complex => Some(TAG_COMPLEX),
@@ -1567,7 +1587,7 @@ pub(super) fn can_stringify(_state: &CompilerState<'_>, tag: ir::tags::Tag) -> b
         Some(TAG_STRING) | Some(TAG_PATH) | Some(TAG_BOOL) | Some(TAG_FLOAT) | Some(TAG_INT)
         | Some(TAG_BIGINT) | Some(TAG_NONE) | Some(TAG_EXCEPTION) | Some(TAG_ENUM) | Some(TAG_LIST)
         | Some(TAG_TUPLE) | Some(TAG_DICT) | Some(TAG_SET) | Some(TAG_RANGE) | Some(TAG_OBJECT)
-        | Some(TAG_BYTES) | Some(TAG_ARRAY) | Some(TAG_COMPLEX) => true,
+        | Some(TAG_BYTES) | Some(TAG_BYTEARRAY) | Some(TAG_MEMORYVIEW) | Some(TAG_MODULE) | Some(TAG_ARRAY) | Some(TAG_COMPLEX) | Some(TAG_NOTIMPLEMENTED) => true,
         Some(_) => false,
         None => true,
     }

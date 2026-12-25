@@ -84,16 +84,14 @@ static bool dict_equal(double lhs, double rhs) {
     return true;
 }
 
-/* How two instances compare, when the program defines `__eq__`. See the
- * `PYIB_TAG_OBJECT` arm below, and `pyib_register_object_text` in print.c for
- * the same arrangement on the printing side. The callback receives the other
- * operand with its original tag, allowing comparisons against primitives as
- * well as other instances. */
-static bool (*pyib_object_eq)(double, double, int32_t) = NULL;
+/* How two instances compare, when the program defines `__eq__`. Returns 1 for
+ * True, 0 for False, or -1 when the receiver has no `__eq__` or returned
+ * `NotImplemented` so the other operand gets its turn. */
+static int32_t (*pyib_object_eq)(double, double, int32_t) = NULL;
 /* Whether an instance is hashable, when the program says so explicitly. */
 static void (*pyib_object_hash_check)(double) = NULL;
 
-void pyib_register_object_eq(bool (*fn)(double, double, int32_t)) {
+void pyib_register_object_eq(int32_t (*fn)(double, double, int32_t)) {
     pyib_object_eq = fn;
 }
 
@@ -126,8 +124,14 @@ bool pyib_deep_equal(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag) {
      * string or any other Python value. */
     if (lhs_tag == rhs_tag && lhs == rhs) return true;
     if (pyib_object_eq != NULL) {
-        if (lhs_tag == PYIB_TAG_OBJECT && pyib_object_eq(lhs, rhs, rhs_tag)) return true;
-        if (rhs_tag == PYIB_TAG_OBJECT && lhs_tag != PYIB_TAG_OBJECT && pyib_object_eq(rhs, lhs, lhs_tag)) return true;
+        if (lhs_tag == PYIB_TAG_OBJECT) {
+            int32_t eq = pyib_object_eq(lhs, rhs, rhs_tag);
+            if (eq >= 0) return eq != 0;
+        }
+        if (rhs_tag == PYIB_TAG_OBJECT) {
+            int32_t eq = pyib_object_eq(rhs, lhs, lhs_tag);
+            if (eq >= 0) return eq != 0;
+        }
     }
     /* A dict or list subclass instance compares as its base (`dict.__eq__`,
      * `list.__eq__`), after the class's own `__eq__` had its say. */
@@ -142,6 +146,24 @@ bool pyib_deep_equal(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag) {
             if (!isnan(base)) return pyib_deep_equal(lhs, lhs_tag, base, base_tag);
         }
         return false;
+    }
+    if ((lhs_tag == PYIB_TAG_BYTES || lhs_tag == PYIB_TAG_BYTEARRAY || lhs_tag == PYIB_TAG_MEMORYVIEW)
+        && (rhs_tag == PYIB_TAG_BYTES || rhs_tag == PYIB_TAG_BYTEARRAY || rhs_tag == PYIB_TAG_MEMORYVIEW)) {
+        if (lhs_tag == PYIB_TAG_MEMORYVIEW || rhs_tag == PYIB_TAG_MEMORYVIEW) {
+            int32_t st = 0; double msg = 0;
+            int32_t llen = lhs_tag == PYIB_TAG_MEMORYVIEW ? pyib_mv_len(lhs, &st, &msg) : pyib_list_lengths[pyib_list_index(lhs)];
+            if (st != 0) return false;
+            int32_t rlen = rhs_tag == PYIB_TAG_MEMORYVIEW ? pyib_mv_len(rhs, &st, &msg) : pyib_list_lengths[pyib_list_index(rhs)];
+            if (st != 0) return false;
+            if (llen != rlen) return false;
+            for (int32_t i = 0; i < llen; i++) {
+                int32_t lb = lhs_tag == PYIB_TAG_MEMORYVIEW ? pyib_mv_byte_at(lhs, i) : (int32_t)pyib_list_value_ptrs[pyib_list_index(lhs)][i];
+                int32_t rb = rhs_tag == PYIB_TAG_MEMORYVIEW ? pyib_mv_byte_at(rhs, i) : (int32_t)pyib_list_value_ptrs[pyib_list_index(rhs)][i];
+                if (lb != rb) return false;
+            }
+            return true;
+        }
+        return sequence_equal(lhs, rhs);
     }
     if (lhs_tag != rhs_tag) return false;
 
@@ -158,7 +180,10 @@ bool pyib_deep_equal(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag) {
     case PYIB_TAG_LIST:
     case PYIB_TAG_TUPLE:
     case PYIB_TAG_BYTES:
+    case PYIB_TAG_BYTEARRAY:
         return sequence_equal(lhs, rhs);
+    case PYIB_TAG_MODULE:
+        return pyib_string_cmp(lhs, rhs) == 0;
 
     case PYIB_TAG_DICT:
         return dict_equal(lhs, rhs);
@@ -240,7 +265,8 @@ int32_t pyib_value_cmp(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag)
         int32_t c = pyib_string_cmp(lhs, rhs);
         return c < 0 ? -1 : c > 0 ? 1 : 0;
     }
-    if (lhs_tag == PYIB_TAG_BYTES && rhs_tag == PYIB_TAG_BYTES) {
+    if ((lhs_tag == PYIB_TAG_BYTES || lhs_tag == PYIB_TAG_BYTEARRAY)
+        && (rhs_tag == PYIB_TAG_BYTES || rhs_tag == PYIB_TAG_BYTEARRAY)) {
         return sequence_cmp(lhs, rhs);
     }
     bool lhs_sequence =
@@ -456,6 +482,9 @@ static uint32_t hash_at(double value, int32_t tag, int32_t depth) {
      * CPython would reject. Walking one on every probe to hash it by content is
      * not worth it; the tag alone is correct, just degenerate. */
     case PYIB_TAG_DICT:
+    case PYIB_TAG_BYTEARRAY:
+    case PYIB_TAG_MEMORYVIEW:
+    case PYIB_TAG_MODULE:
         return mix32((uint64_t)(uint32_t)tag);
 
     /* A *frozen* set is hashable -- that is most of its reason to exist, since

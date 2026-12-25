@@ -616,7 +616,7 @@ pub(crate) fn emit_to_string<'ctx>(
             Some(text) => Ok(text),
             None => emit_to_string_runtime(state, value.runtime),
         },
-        Some(TAG_BYTES) | Some(TAG_ARRAY) | Some(TAG_COMPLEX) => emit_to_string_runtime(state, value.runtime),
+        Some(TAG_BYTES) | Some(TAG_BYTEARRAY) | Some(TAG_MEMORYVIEW) | Some(TAG_MODULE) | Some(TAG_ARRAY) | Some(TAG_COMPLEX) | Some(TAG_NOTIMPLEMENTED) => emit_to_string_runtime(state, value.runtime),
         Some(other) => Err(format!(
             "str() of a value with tag {other} is not supported"
         )),

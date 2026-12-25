@@ -274,8 +274,9 @@ pub(crate) fn emit_builtin_type_call<'ctx>(
             .into_float_value();
         return Ok(Some(RuntimeValue::new(id, tag_const(state, TAG_OBJECT))));
     }
-    if matches!(ty, BuiltinType::List | BuiltinType::Set | BuiltinType::Dict
-        | BuiltinType::DefaultDict | BuiltinType::Counter | BuiltinType::OrderedDict)
+    if matches!(ty, BuiltinType::List | BuiltinType::Set | BuiltinType::Dict | BuiltinType::Bytearray
+        | BuiltinType::Memoryview | BuiltinType::DefaultDict | BuiltinType::Counter
+        | BuiltinType::OrderedDict)
     {
         return emit_container_type_call(state, unit, instruction, ty, args, keywords);
     }
@@ -420,6 +421,24 @@ fn emit_container_type_call<'ctx>(
             Some(_) => items(state, unit)?,
             None => RuntimeValue::new(call(state, "pyib_list_new", &[])?, tag_const(state, TAG_LIST)),
         },
+        BuiltinType::Bytearray => {
+            let (payload, tag) = match args.first() {
+                Some(arg) => (arg.runtime.payload(), arg.runtime.tag()),
+                None => (state.f64_type.const_zero(), tag_const(state, TAG_NONE)),
+            };
+            let out = emit_attribute_call(state, unit, "pyib_bytes_from", &[payload.into(), tag.into()])?;
+            RuntimeValue::new(out, tag_const(state, TAG_BYTEARRAY))
+        }
+        BuiltinType::Memoryview => {
+            let Some(arg) = args.first() else {
+                emit_trap(state, "memoryview() requires at least 1 argument")?;
+                return Ok(None);
+            };
+            let out = emit_attribute_call(state, unit, "pyib_mv_new", &[
+                arg.runtime.payload().into(), arg.runtime.tag().into(),
+            ])?;
+            RuntimeValue::new(out, tag_const(state, TAG_MEMORYVIEW))
+        }
         BuiltinType::Set => {
             let set = match args.first() {
                 Some(_) => {
@@ -473,8 +492,71 @@ pub(crate) fn builtin_type_attribute(name: &str) -> Option<u64> {
         "__name__" => Some(0),
         "__qualname__" => Some(1),
         "__module__" => Some(2),
+        "__doc__" => Some(3),
         _ => None,
     }
+}
+
+pub(crate) fn emit_class_meta_attr<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    value: RuntimeValue<'ctx>,
+    attribute: u64,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let out_tag = entry_alloca(state, state.i32_type, "class_meta_tag")?;
+    let payload = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_class_meta_attr"),
+            &[
+                value.payload().into(),
+                value.tag().into(),
+                state.i32_type.const_int(attribute, false).into(),
+                out_tag.into(),
+            ],
+            "class_meta_attr",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_class_meta_attr returned void".to_owned())?
+        .into_float_value();
+    let tag = state
+        .builder
+        .build_load(state.i32_type, out_tag, "class_meta_attr_tag")
+        .map_err(builder_error)?
+        .into_int_value();
+    Ok(RuntimeValue::new(payload, tag))
+}
+
+pub(crate) fn emit_callable_meta_attr<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    value: RuntimeValue<'ctx>,
+    attribute: u64,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let out_tag = entry_alloca(state, state.i32_type, "callable_meta_tag")?;
+    let payload = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_callable_attr"),
+            &[
+                value.payload().into(),
+                value.tag().into(),
+                state.i32_type.const_int(attribute, false).into(),
+                out_tag.into(),
+            ],
+            "callable_meta_attr",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_callable_attr returned void".to_owned())?
+        .into_float_value();
+    let tag = state
+        .builder
+        .build_load(state.i32_type, out_tag, "callable_meta_attr_tag")
+        .map_err(builder_error)?
+        .into_int_value();
+    Ok(RuntimeValue::new(payload, tag))
 }
 
 /// Class names belong to the class identity, rather than its instance namespace.

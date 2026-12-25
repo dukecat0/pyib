@@ -127,7 +127,7 @@ pub(crate) fn emit_protocol_iter_begin<'ctx>(
     // anything else -- counts to its length inline, saving the call in a nested
     // loop over untyped rows. Every other tag still asks the protocol.
     let walked = if value.tag().get_zero_extended_constant().is_none() && state.uses_list {
-        const LIST_TABLE: [u64; 3] = [TAG_LIST, TAG_TUPLE, TAG_BYTES];
+        const LIST_TABLE: [u64; 4] = [TAG_LIST, TAG_TUPLE, TAG_BYTES, TAG_BYTEARRAY];
         let listed = emit_tag_in(state, value.tag(), &LIST_TABLE)?;
         emit_branch_value(
             state,
@@ -371,7 +371,7 @@ pub(crate) fn emit_sequence_or_protocol_contains<'ctx>(
     container: RuntimeValue<'ctx>,
     needle: RuntimeValue<'ctx>,
 ) -> Result<IntValue<'ctx>, String> {
-    let fast = emit_tag_in(state, container.tag(), &[TAG_LIST, TAG_TUPLE, TAG_BYTES])?;
+    let fast = emit_tag_in(state, container.tag(), &[TAG_LIST, TAG_TUPLE, TAG_BYTES, TAG_BYTEARRAY])?;
     let as_value = |state: &CompilerState<'ctx>, bit: IntValue<'ctx>| -> Result<RuntimeValue<'ctx>, String> {
         let payload = state
             .builder
@@ -668,3 +668,399 @@ pub(crate) fn emit_builtin_base_method<'ctx>(
         _ => call(state, unit, false, args),
     }
 }
+
+/// Whether `value` is the `NotImplemented` singleton.
+pub(crate) fn emit_is_not_implemented<'ctx>(
+    state: &CompilerState<'ctx>,
+    value: RuntimeValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            value.tag(),
+            tag_const(state, TAG_NOTIMPLEMENTED),
+            "is_not_implemented",
+        )
+        .map_err(builder_error)
+}
+
+/// Whether `value` is a user class instance (`TAG_OBJECT`).
+pub(crate) fn emit_is_object<'ctx>(
+    state: &CompilerState<'ctx>,
+    value: RuntimeValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            value.tag(),
+            tag_const(state, TAG_OBJECT),
+            "is_object",
+        )
+        .map_err(builder_error)
+}
+
+/// If `value` is a `TAG_OBJECT`, compute its runtime class id and dispatch
+/// through `build_switch` to the returned `(class_id, block)` pairs, branching
+/// to `miss_bb` otherwise or when no case matches. Leaves insertion inside a
+/// terminated block.
+pub(crate) fn emit_if_object_class_switch<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    value: RuntimeValue<'ctx>,
+    miss_bb: inkwell::basic_block::BasicBlock<'ctx>,
+    cases: &[(u64, inkwell::basic_block::BasicBlock<'ctx>)],
+) -> Result<(), String> {
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|b| b.get_parent())
+        .ok_or("missing function for object class switch")?;
+    let is_obj = emit_is_object(state, value)?;
+    let check_bb = state.context.append_basic_block(function, "obj_cls_check");
+    state
+        .builder
+        .build_conditional_branch(is_obj, check_bb, miss_bb)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(check_bb);
+    let cls_id = emit_object_class(state, unit, value)?;
+    let switch_cases: Vec<_> = cases
+        .iter()
+        .map(|(idx, bb)| (state.i32_type.const_int(*idx, false), *bb))
+        .collect();
+    state
+        .builder
+        .build_switch(cls_id, miss_bb, &switch_cases)
+        .map_err(builder_error)?;
+    Ok(())
+}
+
+/// Whether either operand is a user class instance (`TAG_OBJECT`).
+pub(crate) fn emit_any_object<'ctx>(
+    state: &CompilerState<'ctx>,
+    lhs: RuntimeValue<'ctx>,
+    rhs: RuntimeValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    let l_obj = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            lhs.tag(),
+            tag_const(state, TAG_OBJECT),
+            "lhs_is_object",
+        )
+        .map_err(builder_error)?;
+    let r_obj = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            rhs.tag(),
+            tag_const(state, TAG_OBJECT),
+            "rhs_is_object",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_or(l_obj, r_obj, "any_is_object")
+        .map_err(builder_error)
+}
+
+/// Preserve the concrete sequence tag (`TAG_TUPLE`, `TAG_BYTES`, `TAG_BYTEARRAY`,
+/// or `TAG_LIST`) when slicing a list-backed sequence.
+pub(crate) fn emit_slice_sequence_tag<'ctx>(
+    state: &CompilerState<'ctx>,
+    source_tag: IntValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    let is_tuple = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            source_tag,
+            tag_const(state, TAG_TUPLE),
+            "slice_source_is_tuple",
+        )
+        .map_err(builder_error)?;
+    let target = state
+        .builder
+        .build_select(
+            is_tuple,
+            tag_const(state, TAG_TUPLE),
+            tag_const(state, TAG_LIST),
+            "slice_result_tag",
+        )
+        .map_err(builder_error)?
+        .into_int_value();
+    let is_bytes = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            source_tag,
+            tag_const(state, TAG_BYTES),
+            "slice_source_is_bytes",
+        )
+        .map_err(builder_error)?;
+    let target = state
+        .builder
+        .build_select(is_bytes, tag_const(state, TAG_BYTES), target, "slice_bytes_tag")
+        .map_err(builder_error)?
+        .into_int_value();
+    let is_bytearray = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            source_tag,
+            tag_const(state, TAG_BYTEARRAY),
+            "slice_source_is_bytearray",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_select(is_bytearray, tag_const(state, TAG_BYTEARRAY), target, "slice_bytearray_tag")
+        .map_err(builder_error)
+        .map(inkwell::values::BasicValueEnum::into_int_value)
+}
+
+/// Return `1` (i32) when `tag` is not in `allowed`, `0` otherwise.
+pub(crate) fn emit_tag_not_in_status<'ctx>(
+    state: &CompilerState<'ctx>,
+    tag: IntValue<'ctx>,
+    allowed: &[u64],
+) -> Result<IntValue<'ctx>, String> {
+    let ok = emit_tag_in(state, tag, allowed)?;
+    let other = state
+        .builder
+        .build_not(ok, "receiver_other_tags")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_int_z_extend(other, state.i32_type, "receiver_tags_status")
+        .map_err(builder_error)
+}
+
+/// Store `(key, val)` into `dict` only when `val.tag() != TAG_UNSET`.
+pub(crate) fn emit_dict_store_if_set<'ctx>(
+    state: &CompilerState<'ctx>,
+    dict: FloatValue<'ctx>,
+    key_id: FloatValue<'ctx>,
+    val: FloatValue<'ctx>,
+    tag: IntValue<'ctx>,
+) -> Result<(), String> {
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|b| b.get_parent())
+        .ok_or("missing function for dict_store_if_set")?;
+    let store_bb = state.context.append_basic_block(function, "glob_store");
+    let skip_bb = state.context.append_basic_block(function, "glob_skip");
+    let is_set = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::NE,
+            tag,
+            tag_const(state, TAG_UNSET),
+            "glob_is_set",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(is_set, store_bb, skip_bb)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(store_bb);
+    state
+        .builder
+        .build_call(
+            state.rt.get("pyib_dict_store"),
+            &[
+                dict.into(),
+                key_id.into(),
+                tag_const(state, TAG_STRING).into(),
+                val.into(),
+                tag.into(),
+            ],
+            "",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(skip_bb)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(skip_bb);
+    Ok(())
+}
+
+/// If `value` is a `TAG_CLASS`, switch on its integer class id to the given
+/// `(class_id, block)` pairs, branching to `miss_bb` otherwise or on miss.
+pub(crate) fn emit_if_class_switch<'ctx>(
+    state: &CompilerState<'ctx>,
+    value: RuntimeValue<'ctx>,
+    miss_bb: inkwell::basic_block::BasicBlock<'ctx>,
+    cases: &[(u64, inkwell::basic_block::BasicBlock<'ctx>)],
+) -> Result<(), String> {
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|b| b.get_parent())
+        .ok_or("missing function for class switch")?;
+    let is_cls = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            value.tag(),
+            tag_const(state, TAG_CLASS),
+            "is_cls_meta",
+        )
+        .map_err(builder_error)?;
+    let check_bb = state.context.append_basic_block(function, "cls_meta_check");
+    state
+        .builder
+        .build_conditional_branch(is_cls, check_bb, miss_bb)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(check_bb);
+    let cls_id = float_to_i32(state, value.payload(), "cls_meta_id")?;
+    let switch_cases: Vec<_> = cases
+        .iter()
+        .map(|(idx, bb)| (state.i32_type.const_int(*idx, false), *bb))
+        .collect();
+    state
+        .builder
+        .build_switch(cls_id, miss_bb, &switch_cases)
+        .map_err(builder_error)?;
+    Ok(())
+}
+
+/// Choose `override_val` if `override_val.tag() != TAG_UNSET`, otherwise `fallback`.
+pub(crate) fn emit_select_if_set<'ctx>(
+    state: &CompilerState<'ctx>,
+    fallback: RuntimeValue<'ctx>,
+    override_val: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let hit = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::NE,
+            override_val.tag(),
+            tag_const(state, TAG_UNSET),
+            "meta_cd_hit",
+        )
+        .map_err(builder_error)?;
+    Ok(RuntimeValue::new(
+        state
+            .builder
+            .build_select(hit, override_val.payload(), fallback.payload(), "meta_cd_sel_val")
+            .map_err(builder_error)?
+            .into_float_value(),
+        state
+            .builder
+            .build_select(hit, override_val.tag(), fallback.tag(), "meta_cd_sel_tag")
+            .map_err(builder_error)?
+            .into_int_value(),
+    ))
+}
+
+/// Runtime class id of a receiver that is either a `TAG_CLASS` (inside a
+/// `@classmethod` / `__init_subclass__`) or a `TAG_OBJECT` instance.
+pub(crate) fn emit_object_or_class_id<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    receiver: RuntimeValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|b| b.get_parent())
+        .ok_or("missing function for class id lookup")?;
+    let is_cls = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            receiver.tag(),
+            tag_const(state, TAG_CLASS),
+            "recv_is_class",
+        )
+        .map_err(builder_error)?;
+    let cls_bb = state.context.append_basic_block(function, "super_recv_class");
+    let obj_bb = state.context.append_basic_block(function, "super_recv_object");
+    let done_bb = state.context.append_basic_block(function, "super_recv_id");
+    state
+        .builder
+        .build_conditional_branch(is_cls, cls_bb, obj_bb)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(cls_bb);
+    let cls_id = state
+        .builder
+        .build_float_to_signed_int(receiver.payload(), state.i32_type, "recv_class_id")
+        .map_err(builder_error)?;
+    let cls_end = state.builder.get_insert_block().unwrap();
+    state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
+    state.builder.position_at_end(obj_bb);
+    let obj_id = emit_object_class(state, unit, receiver)?;
+    let obj_end = state.builder.get_insert_block().unwrap();
+    state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
+    state.builder.position_at_end(done_bb);
+    let phi = state.builder.build_phi(state.i32_type, "super_class_id").map_err(builder_error)?;
+    phi.add_incoming(&[(&cls_id, cls_end), (&obj_id, obj_end)]);
+    Ok(phi.as_basic_value().into_int_value())
+}
+
+/// Coerce `value` to an integer via the `__index__` protocol when applicable.
+pub(crate) fn emit_value_index<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    value: RuntimeValue<'ctx>,
+    allow_none: bool,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let out_tag = entry_alloca(state, state.i32_type, "index_out_tag")?;
+    let status_slot = entry_alloca(state, state.i32_type, "index_status")?;
+    let message_slot = entry_alloca(state, state.f64_type, "index_message")?;
+    let payload = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_value_index"),
+            &[
+                value.payload().into(),
+                value.tag().into(),
+                state.i32_type.const_int(u64::from(allow_none), false).into(),
+                out_tag.into(),
+                status_slot.into(),
+                message_slot.into(),
+            ],
+            "value_index",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_value_index returned void".to_owned())?
+        .into_float_value();
+    emit_propagation_check(state, unit, instruction)?;
+    let status = state
+        .builder
+        .build_load(state.i32_type, status_slot, "index_status_val")
+        .map_err(builder_error)?
+        .into_int_value();
+    emit_negative_status_raise(state, unit, instruction, status, message_slot, "TypeError")?;
+    let tag = state
+        .builder
+        .build_load(state.i32_type, out_tag, "index_tag_val")
+        .map_err(builder_error)?
+        .into_int_value();
+    Ok(RuntimeValue::new(payload, tag))
+}
+
+/// Whether `value` is `None`.
+pub(crate) fn emit_is_none<'ctx>(
+    state: &CompilerState<'ctx>,
+    value: RuntimeValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            value.tag(),
+            tag_const(state, TAG_NONE),
+            "is_none",
+        )
+        .map_err(builder_error)
+}
+

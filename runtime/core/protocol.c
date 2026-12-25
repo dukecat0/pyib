@@ -31,28 +31,87 @@
  * class; without this pyib could only say "object". */
 static const char **class_modules;
 static const char **class_names;
+static const char **class_docs;
 static int32_t class_capacity;
+
+static void ensure_class_capacity(int32_t index) {
+    if (index < class_capacity) return;
+    int32_t capacity = class_capacity ? class_capacity : 16;
+    while (capacity <= index) capacity *= 2;
+    const char **modules = realloc(class_modules, (size_t)capacity * sizeof *modules);
+    const char **names = realloc(class_names, (size_t)capacity * sizeof *names);
+    const char **docs = realloc(class_docs, (size_t)capacity * sizeof *docs);
+    if (!modules || !names || !docs) { fprintf(stderr, "pyib: out of memory registering classes\n"); exit(1); }
+    for (int32_t i = class_capacity; i < capacity; i++) modules[i] = names[i] = docs[i] = NULL;
+    class_modules = modules;
+    class_names = names;
+    class_docs = docs;
+    class_capacity = capacity;
+}
 
 void pyib_register_class_name(int32_t index, const char *module, const char *qualname) {
     if (index < 0) return;
-    if (index >= class_capacity) {
-        int32_t capacity = class_capacity ? class_capacity : 16;
-        while (capacity <= index) capacity *= 2;
-        const char **modules = realloc(class_modules, (size_t)capacity * sizeof *modules);
-        const char **names = realloc(class_names, (size_t)capacity * sizeof *names);
-        if (!modules || !names) { fprintf(stderr, "pyib: out of memory registering classes\n"); exit(1); }
-        for (int32_t i = class_capacity; i < capacity; i++) modules[i] = names[i] = NULL;
-        class_modules = modules;
-        class_names = names;
-        class_capacity = capacity;
-    }
+    ensure_class_capacity(index);
     class_modules[index] = module;
     class_names[index] = qualname;
+}
+
+void pyib_register_class_doc(int32_t index, const char *doc) {
+    if (index < 0) return;
+    ensure_class_capacity(index);
+    class_docs[index] = doc;
 }
 
 static int32_t object_class(double value) {
     double index = pyib_instance_class(value, PYIB_TAG_OBJECT);
     return index >= 0 && index < class_capacity ? (int32_t)index : -1;
+}
+
+static const char *simple_tail(const char *qualname) {
+    if (!qualname) return "";
+    const char *dot = strrchr(qualname, '.');
+    return dot ? dot + 1 : qualname;
+}
+
+double pyib_class_meta_attr(double value, int32_t tag, int32_t attr, int32_t *out_tag) {
+    *out_tag = PYIB_TAG_NONE;
+    if (tag == PYIB_TAG_EXC_CLASS) {
+        int32_t code = (int32_t)value;
+        const char *text = NULL;
+        if (attr == 0 || attr == 1) {
+            text = code > 0 && code < pyib_exc_class_count ? pyib_exc_class_names[code] : "BaseException";
+        } else if (attr == 2) {
+            text = "builtins";
+        }
+        if (text) {
+            *out_tag = PYIB_TAG_STRING;
+            return pyib_str_new(text, (int32_t)strlen(text));
+        }
+        return 0.0;
+    }
+    int32_t cid = -1;
+    if (tag == PYIB_TAG_CLASS) {
+        cid = (int32_t)value;
+    } else if (tag == PYIB_TAG_OBJECT) {
+        cid = object_class(value);
+    }
+    if (cid >= PYIB_BUILTIN_TYPE_BASE) {
+        if (attr == 3) return 0.0;
+        *out_tag = PYIB_TAG_STRING;
+        return pyib_builtin_type_attr((double)cid, attr);
+    }
+    if (cid >= 0 && cid < class_capacity && class_names[cid]) {
+        const char *text = NULL;
+        if (attr == 0) text = simple_tail(class_names[cid]);
+        else if (attr == 1) text = class_names[cid];
+        else if (attr == 2) text = class_modules[cid] ? class_modules[cid] : "__main__";
+        else if (attr == 3) text = class_docs[cid];
+        if (text) {
+            *out_tag = PYIB_TAG_STRING;
+            return pyib_str_new(text, (int32_t)strlen(text));
+        }
+    }
+    return 0.0;
 }
 
 static const char *numpy_scalar_name(double value);
@@ -68,6 +127,7 @@ const char *pyib_type_name(double value, int32_t tag) {
     case PYIB_TAG_FLOAT: return "float";
     case PYIB_TAG_BOOL: return "bool";
     case PYIB_TAG_NONE: return "NoneType";
+    case PYIB_TAG_NOTIMPLEMENTED: return "NotImplementedType";
     case PYIB_TAG_STRING: return "str";
     case PYIB_TAG_LIST: return "list";
     case PYIB_TAG_TUPLE: return "tuple";
@@ -77,6 +137,9 @@ const char *pyib_type_name(double value, int32_t tag) {
     }
     case PYIB_TAG_SET: return pyib_set_is_frozen(value) ? "frozenset" : "set";
     case PYIB_TAG_BYTES: return "bytes";
+    case PYIB_TAG_BYTEARRAY: return "bytearray";
+    case PYIB_TAG_MEMORYVIEW: return "memoryview";
+    case PYIB_TAG_MODULE: return "module";
     case PYIB_TAG_RANGE: return "range";
     case PYIB_TAG_PATH: return "PosixPath";
     case PYIB_TAG_ARRAY: return pyib_array_is_scalar(value) ? numpy_scalar_name(value) : "numpy.ndarray";
@@ -185,6 +248,60 @@ static const char *callable_name(int32_t table, int32_t index) {
     return index >= 0 && index < names->capacity ? names->names[index] : NULL;
 }
 
+typedef struct {
+    const char *module;
+    const char *name;
+    const char *qualname;
+    const char *doc;
+} PyibCallableMeta;
+
+static PyibCallableMeta *callable_meta = NULL;
+static int32_t callable_meta_cap = 0;
+
+void pyib_register_callable_meta(int32_t index, const char *module, const char *name,
+                                 const char *qualname, const char *doc) {
+    if (index < 0) return;
+    if (index >= callable_meta_cap) {
+        int32_t capacity = callable_meta_cap ? callable_meta_cap : 16;
+        while (capacity <= index) capacity *= 2;
+        PyibCallableMeta *grown = realloc(callable_meta, (size_t)capacity * sizeof *grown);
+        if (!grown) { fprintf(stderr, "pyib: out of memory registering callable metadata\n"); exit(1); }
+        for (int32_t i = callable_meta_cap; i < capacity; i++) {
+            grown[i].module = NULL;
+            grown[i].name = NULL;
+            grown[i].qualname = NULL;
+            grown[i].doc = NULL;
+        }
+        callable_meta = grown;
+        callable_meta_cap = capacity;
+    }
+    callable_meta[index].module = module;
+    callable_meta[index].name = name;
+    callable_meta[index].qualname = qualname;
+    callable_meta[index].doc = doc;
+}
+
+double pyib_callable_attr(double value, int32_t tag, int32_t attr, int32_t *out_tag) {
+    *out_tag = PYIB_TAG_NONE;
+    int32_t index = (int32_t)value;
+    if (tag == PYIB_TAG_CLOSURE) {
+        int32_t row = pyib_list_index(value);
+        index = pyib_list_lengths[row] > 0 ? (int32_t)pyib_list_value_ptrs[row][0] : -1;
+    }
+    if (index < 0 || index >= callable_meta_cap) return 0.0;
+    const PyibCallableMeta *meta = &callable_meta[index];
+    const char *text = NULL;
+    if (attr == 0) text = meta->name;
+    else if (attr == 1) text = meta->qualname;
+    else if (attr == 2) text = meta->module ? meta->module : "__main__";
+    else if (attr == 3) text = meta->doc;
+    if (text) {
+        *out_tag = PYIB_TAG_STRING;
+        return pyib_str_new(text, (int32_t)strlen(text));
+    }
+    return 0.0;
+}
+
 int32_t pyib_gen_kind_of(double id);
 
 /* What `<class '...'>` names for an exception class code: a builtin by its
@@ -251,8 +368,10 @@ double pyib_value_len(double value, int32_t tag, int32_t *status, double *messag
     }
     switch (tag) {
     case PYIB_TAG_STRING: return (double)pyib_str_char_count(value);
-    case PYIB_TAG_LIST: case PYIB_TAG_TUPLE: case PYIB_TAG_BYTES:
+    case PYIB_TAG_LIST: case PYIB_TAG_TUPLE: case PYIB_TAG_BYTES: case PYIB_TAG_BYTEARRAY:
         return (double)pyib_list_lengths[pyib_list_index(value)];
+    case PYIB_TAG_MEMORYVIEW:
+        return (double)pyib_mv_len(value, status, message);
     case PYIB_TAG_DICT: return (double)pyib_dict_lengths[pyib_dict_index(value)];
     case PYIB_TAG_SET: return (double)pyib_set_length(value);
     case PYIB_TAG_RANGE: return pyib_range_length(value);
@@ -290,7 +409,9 @@ double pyib_value_iter_list(double value, int32_t tag, int32_t *status, double *
     /* A list is walked where it lies, as the counted loop always has. */
     case PYIB_TAG_LIST:
         return value;
-    case PYIB_TAG_TUPLE: case PYIB_TAG_BYTES: case PYIB_TAG_SET:
+    case PYIB_TAG_MEMORYVIEW:
+        return pyib_mv_copy_list(value, status, message);
+    case PYIB_TAG_TUPLE: case PYIB_TAG_BYTES: case PYIB_TAG_BYTEARRAY: case PYIB_TAG_SET:
     case PYIB_TAG_RANGE: case PYIB_TAG_DICT: case PYIB_TAG_STRING: case PYIB_TAG_ENUM:
         return pyib_iterable_to_list(value, tag);
     /* An enum class iterates its members; any other class is CPython's
@@ -338,7 +459,7 @@ double pyib_value_iter_begin(double value, int32_t tag, double *start, double *e
     *step = 1;
     *out_tag = tag;
     switch (tag) {
-    case PYIB_TAG_LIST: case PYIB_TAG_TUPLE: case PYIB_TAG_BYTES:
+    case PYIB_TAG_LIST: case PYIB_TAG_TUPLE: case PYIB_TAG_BYTES: case PYIB_TAG_BYTEARRAY:
         *end = (double)pyib_list_lengths[pyib_list_index(value)];
         return value;
     case PYIB_TAG_DICT:
@@ -373,7 +494,7 @@ double pyib_value_iter_item(double value, int32_t tag, double at, int32_t *out_t
     *status = 0;
     int32_t index = (int32_t)at;
     switch (tag) {
-    case PYIB_TAG_LIST: case PYIB_TAG_TUPLE: case PYIB_TAG_BYTES: {
+    case PYIB_TAG_LIST: case PYIB_TAG_TUPLE: case PYIB_TAG_BYTES: case PYIB_TAG_BYTEARRAY: {
         int32_t row = pyib_list_index(value);
         *out_tag = pyib_list_tag_ptrs[row][index];
         return pyib_list_value_ptrs[row][index];
@@ -479,7 +600,7 @@ static int order_group(int32_t tag) {
     case PYIB_TAG_INT: case PYIB_TAG_BOOL: case PYIB_TAG_FLOAT: case PYIB_TAG_BIGINT:
     case PYIB_TAG_ARRAY: return 1;
     case PYIB_TAG_STRING: return 2;
-    case PYIB_TAG_BYTES: return 3;
+    case PYIB_TAG_BYTES: case PYIB_TAG_BYTEARRAY: return 3;
     case PYIB_TAG_LIST: return 4;
     case PYIB_TAG_TUPLE: return 5;
     case PYIB_TAG_PATH: return 6;
@@ -605,7 +726,7 @@ double pyib_value_getitem(double value, int32_t tag, double index, int32_t index
     }
     /* Reached for a list subclass's base list (an ordinary list subscript is
      * emitted inline). */
-    if (tag == PYIB_TAG_LIST) {
+    if (tag == PYIB_TAG_LIST || tag == PYIB_TAG_BYTEARRAY || tag == PYIB_TAG_BYTES) {
         if (index_tag != PYIB_TAG_INT && index_tag != PYIB_TAG_BOOL) {
             fail_type(status, message, "list indices must be integers or slices, not %s", index, index_tag);
             return 0;
@@ -619,6 +740,9 @@ double pyib_value_getitem(double value, int32_t tag, double index, int32_t index
         }
         *out_tag = pyib_list_tag_ptrs[row][(int32_t)position];
         return pyib_list_value_ptrs[row][(int32_t)position];
+    }
+    if (tag == PYIB_TAG_MEMORYVIEW) {
+        return pyib_mv_getitem(value, index, index_tag, out_tag, status, message);
     }
     if (tag == PYIB_TAG_RANGE) {
         if (index_tag != PYIB_TAG_INT && index_tag != PYIB_TAG_BOOL) {
@@ -682,6 +806,19 @@ double pyib_value_getslice(double value, int32_t tag, double start, int32_t star
             return out;
         }
     }
+    if (tag == PYIB_TAG_MEMORYVIEW) {
+        double by = step_none ? 1 : step;
+        if (by == 0) {
+            fail(status, message, -1, "slice step cannot be zero");
+            return 0;
+        }
+        int32_t len = pyib_mv_len(value, status, message);
+        if (*status != 0) return 0;
+        double lo, hi;
+        slice_bounds((double)len, start, start_none, end, end_none, by, &lo, &hi);
+        *out_tag = PYIB_TAG_MEMORYVIEW;
+        return pyib_mv_slice(value, (int32_t)lo, (int32_t)hi, (int32_t)by, status, message);
+    }
     if (tag == PYIB_TAG_RANGE) {
         double by = step_none ? 1 : step;
         if (by == 0) {
@@ -733,7 +870,11 @@ double pyib_value_contains_check(double container, int32_t tag, double needle, i
                       needle, needle_tag);
         return 0;
     case PYIB_TAG_BYTES:
-        if (needle_tag != PYIB_TAG_BYTES && needle_tag != PYIB_TAG_INT && needle_tag != PYIB_TAG_BOOL)
+    case PYIB_TAG_BYTEARRAY:
+    case PYIB_TAG_MEMORYVIEW:
+        if (needle_tag != PYIB_TAG_BYTES && needle_tag != PYIB_TAG_BYTEARRAY
+            && needle_tag != PYIB_TAG_MEMORYVIEW
+            && needle_tag != PYIB_TAG_INT && needle_tag != PYIB_TAG_BOOL)
             fail_type(status, message, "a bytes-like object is required, not '%s'", needle, needle_tag);
         return 0;
     case PYIB_TAG_OBJECT:
@@ -744,7 +885,7 @@ double pyib_value_contains_check(double container, int32_t tag, double needle, i
         }
         fail_type(status, message, "argument of type '%s' is not a container or iterable", container, tag);
         return 0;
-    case PYIB_TAG_NONE: case PYIB_TAG_INT: case PYIB_TAG_FLOAT: case PYIB_TAG_BOOL:
+    case PYIB_TAG_NONE: case PYIB_TAG_NOTIMPLEMENTED: case PYIB_TAG_INT: case PYIB_TAG_FLOAT: case PYIB_TAG_BOOL:
     case PYIB_TAG_BIGINT: case PYIB_TAG_COMPLEX:
         fail_type(status, message, "argument of type '%s' is not a container or iterable", container, tag);
         return 0;
@@ -894,22 +1035,33 @@ double pyib_value_binary_fallback(double lhs, int32_t lhs_tag, double rhs, int32
     *out_tag = PYIB_TAG_BYTES;
     int lhs_int = lhs_tag == PYIB_TAG_INT || lhs_tag == PYIB_TAG_BOOL;
     int rhs_int = rhs_tag == PYIB_TAG_INT || rhs_tag == PYIB_TAG_BOOL;
-    if (op == 0 && lhs_tag == PYIB_TAG_BYTES && rhs_tag == PYIB_TAG_BYTES)
+    int lhs_bytes_like = lhs_tag == PYIB_TAG_BYTES || lhs_tag == PYIB_TAG_BYTEARRAY;
+    int rhs_bytes_like = rhs_tag == PYIB_TAG_BYTES || rhs_tag == PYIB_TAG_BYTEARRAY;
+    if (op == 0 && lhs_bytes_like && rhs_bytes_like) {
+        *out_tag = lhs_tag;
         return pyib_list_concat(lhs, rhs);
-    if (op == 2 && lhs_tag == PYIB_TAG_BYTES && rhs_int) return pyib_list_repeat(lhs, (int32_t)rhs);
-    if (op == 2 && rhs_tag == PYIB_TAG_BYTES && lhs_int) return pyib_list_repeat(rhs, (int32_t)lhs);
+    }
+    if (op == 2 && lhs_bytes_like && rhs_int) {
+        *out_tag = lhs_tag;
+        return pyib_list_repeat(lhs, (int32_t)rhs);
+    }
+    if (op == 2 && rhs_bytes_like && lhs_int) {
+        *out_tag = rhs_tag;
+        return pyib_list_repeat(rhs, (int32_t)lhs);
+    }
     char text[256];
-    if (op == 0 && lhs_tag == PYIB_TAG_BYTES) {
-        snprintf(text, sizeof text, "can't concat %s to bytes", pyib_type_name(rhs, rhs_tag));
+    if (op == 0 && lhs_bytes_like) {
+        snprintf(text, sizeof text, "can't concat %s to %s",
+                 pyib_type_name(rhs, rhs_tag), pyib_type_name(lhs, lhs_tag));
     } else if (op == 0 && (lhs_tag == PYIB_TAG_LIST || lhs_tag == PYIB_TAG_TUPLE)) {
         snprintf(text, sizeof text, "can only concatenate %s (not \"%s\") to %s",
                  pyib_type_name(lhs, lhs_tag), pyib_type_name(rhs, rhs_tag), pyib_type_name(lhs, lhs_tag));
     } else if (op == 0 && lhs_tag == PYIB_TAG_STRING) {
         snprintf(text, sizeof text, "can only concatenate str (not \"%s\") to str",
                  pyib_type_name(rhs, rhs_tag));
-    } else if (op == 2 && (lhs_tag == PYIB_TAG_BYTES || rhs_tag == PYIB_TAG_BYTES)) {
-        double other = lhs_tag == PYIB_TAG_BYTES ? rhs : lhs;
-        int32_t other_tag = lhs_tag == PYIB_TAG_BYTES ? rhs_tag : lhs_tag;
+    } else if (op == 2 && (lhs_bytes_like || rhs_bytes_like)) {
+        double other = lhs_bytes_like ? rhs : lhs;
+        int32_t other_tag = lhs_bytes_like ? rhs_tag : lhs_tag;
         snprintf(text, sizeof text, "can't multiply sequence by non-int of type '%s'",
                  pyib_type_name(other, other_tag));
     } else {
@@ -1007,6 +1159,17 @@ double pyib_value_contains(double container, int32_t tag, double needle, int32_t
         double size = pyib_array_size(container);
         for (double i = 0; i < size; i++) {
             if (pyib_array_get(container, i) == needle) return 1;
+        }
+        return 0;
+    }
+    if (tag == PYIB_TAG_MEMORYVIEW) {
+        int32_t len = pyib_mv_len(container, status, message);
+        if (*status != 0) return 0;
+        if (number) {
+            for (int32_t i = 0; i < len; i++) {
+                if ((double)pyib_mv_byte_at(container, i) == needle) return 1;
+            }
+            return 0;
         }
         return 0;
     }
@@ -1319,6 +1482,58 @@ static int32_t find_object_method(int32_t class_id, const char *text, int32_t le
     return -1;
 }
 
+double *pyib_class_dict_rows = NULL;
+int32_t pyib_class_dict_count = 0;
+
+static void ensure_class_dict_slot(int32_t class_index) {
+    if (class_index < 0) return;
+    if (class_index >= pyib_class_dict_count) {
+        int32_t next = class_index + 1;
+        pyib_class_dict_rows = realloc(pyib_class_dict_rows, (size_t)next * sizeof(double));
+        for (int32_t i = pyib_class_dict_count; i < next; i++) {
+            pyib_class_dict_rows[i] = NAN;
+        }
+        pyib_class_dict_count = next;
+    }
+    if (isnan(pyib_class_dict_rows[class_index])) {
+        pyib_class_dict_rows[class_index] = pyib_dict_new();
+    }
+}
+
+void pyib_class_dict_merge(int32_t class_index, double dict_id) {
+    if (class_index < 0) return;
+    ensure_class_dict_slot(class_index);
+    double dst = pyib_class_dict_rows[class_index];
+    int32_t id = pyib_dict_index(dict_id);
+    int32_t n = pyib_dict_lengths[id];
+    for (int32_t i = 0; i < n; i++) {
+        pyib_dict_store(dst, pyib_dict_key_values[id][i], pyib_dict_key_tags[id][i],
+                        pyib_dict_values[id][i], pyib_dict_value_tags[id][i]);
+    }
+}
+
+double pyib_class_dict_get(int32_t class_index, const char *name, int32_t len, int32_t *out_tag) {
+    *out_tag = PYIB_TAG_UNSET;
+    if (class_index < 0 || class_index >= pyib_class_dict_count) return 0.0;
+    double dict = pyib_class_dict_rows[class_index];
+    if (isnan(dict)) return 0.0;
+    double key = pyib_str_new(name, len);
+    int32_t found = pyib_dict_find(dict, key, PYIB_TAG_STRING);
+    if (found < 0) return 0.0;
+    int32_t id = pyib_dict_index(dict);
+    *out_tag = pyib_dict_value_tags[id][found];
+    return pyib_dict_values[id][found];
+}
+
+void pyib_class_dict_set(int32_t class_index, const char *name, int32_t len, double val, int32_t tag) {
+    if (class_index < 0) return;
+    ensure_class_dict_slot(class_index);
+    double key = pyib_str_new(name, len);
+    pyib_dict_store(pyib_class_dict_rows[class_index], key, PYIB_TAG_STRING, val, tag);
+}
+
+static double lookup_function_attr(double function, int32_t tag, double name, int32_t *out_tag, int32_t *found);
+
 double pyib_object_getattr(double value, int32_t tag, double name, int32_t name_tag, int32_t has_default,
                            double fallback, int32_t fallback_tag, int32_t *out_tag,
                            int32_t *status, double *message) {
@@ -1330,9 +1545,60 @@ double pyib_object_getattr(double value, int32_t tag, double name, int32_t name_
     }
     const char *text = pyib_str_buffer(name);
     int32_t length = pyib_str_length(name);
+    if (tag == PYIB_TAG_MODULE) {
+        if (length == 8 && memcmp(text, "__name__", 8) == 0) {
+            *out_tag = PYIB_TAG_STRING;
+            return value;
+        }
+    }
+    if (tag == PYIB_TAG_MEMORYVIEW) {
+        int32_t id = pyib_mv_index(value);
+        if (length == 8 && memcmp(text, "readonly", 8) == 0) {
+            *out_tag = PYIB_TAG_BOOL;
+            return (pyib_mv_flags[id] & 1) ? 1.0 : 0.0;
+        }
+        if (length == 6 && memcmp(text, "nbytes", 6) == 0) {
+            *out_tag = PYIB_TAG_INT;
+            return (double)pyib_mv_lengths[id];
+        }
+        if (length == 8 && memcmp(text, "itemsize", 8) == 0) {
+            *out_tag = PYIB_TAG_INT;
+            return 1.0;
+        }
+        if (length == 4 && memcmp(text, "ndim", 4) == 0) {
+            *out_tag = PYIB_TAG_INT;
+            return 1.0;
+        }
+        if (length == 6 && memcmp(text, "format", 6) == 0) {
+            *out_tag = PYIB_TAG_STRING;
+            return pyib_str_new("B", 1);
+        }
+        if (length == 3 && memcmp(text, "obj", 3) == 0) {
+            *out_tag = pyib_mv_target_tags[id];
+            return pyib_mv_targets[id];
+        }
+        if (length == 5 && memcmp(text, "shape", 5) == 0) {
+            double out = pyib_list_new_reserved(1);
+            pyib_list_append(out, (double)pyib_mv_lengths[id], PYIB_TAG_INT);
+            *out_tag = PYIB_TAG_TUPLE;
+            return out;
+        }
+        if (length == 7 && memcmp(text, "strides", 7) == 0) {
+            double out = pyib_list_new_reserved(1);
+            pyib_list_append(out, 1.0, PYIB_TAG_INT);
+            *out_tag = PYIB_TAG_TUPLE;
+            return out;
+        }
+    }
     int32_t class_index = -1;
     int32_t slots = instance_slots(value, tag, &class_index);
     if (slots >= 0) {
+        if (length == 8 && memcmp(text, "__dict__", 8) == 0
+            && slot_named(class_index, "$dict", 5) >= 0) {
+            double out = pyib_object_dict(value, tag, status, message);
+            if (*status == 0) *out_tag = PYIB_TAG_DICT;
+            return out;
+        }
         int32_t at = slot_named(class_index, text, length);
         if (at >= 0 && pyib_slot_tags[slots][at] != PYIB_TAG_UNSET) {
             *out_tag = pyib_slot_tags[slots][at];
@@ -1356,14 +1622,25 @@ double pyib_object_getattr(double value, int32_t tag, double name, int32_t name_
             return closure;
         }
     }
-    if (tag == PYIB_TAG_CLASS && length == 10 && memcmp(text, "__module__", 10) == 0) {
-        int32_t cid = (int32_t)value;
-        const char *mod = (cid >= 0 && cid < class_capacity && class_modules[cid])
-            ? class_modules[cid]
-            : (cid >= 0x40000000 ? "builtins" : NULL);
-        if (mod) {
-            *out_tag = PYIB_TAG_STRING;
-            return pyib_str_new(mod, (int32_t)strlen(mod));
+    int32_t meta_attr = -1;
+    if (length == 8 && memcmp(text, "__name__", 8) == 0) meta_attr = 0;
+    else if (length == 12 && memcmp(text, "__qualname__", 12) == 0) meta_attr = 1;
+    else if (length == 10 && memcmp(text, "__module__", 10) == 0) meta_attr = 2;
+    else if (length == 7 && memcmp(text, "__doc__", 7) == 0) meta_attr = 3;
+    if (tag == PYIB_TAG_FUNCTION || tag == PYIB_TAG_CLOSURE) {
+        int32_t found = 0;
+        double custom = lookup_function_attr(value, tag, name, out_tag, &found);
+        if (found) return custom;
+        if (meta_attr >= 0) {
+            return pyib_callable_attr(value, tag, meta_attr, out_tag);
+        }
+    }
+    if (meta_attr >= 0) {
+        if (tag == PYIB_TAG_CLASS || tag == PYIB_TAG_EXC_CLASS) {
+            return pyib_class_meta_attr(value, tag, meta_attr, out_tag);
+        }
+        if (tag == PYIB_TAG_OBJECT && (meta_attr == 2 || meta_attr == 3)) {
+            return pyib_class_meta_attr(value, tag, meta_attr, out_tag);
         }
     }
     if (builtin_has_attribute(value, tag, text, length) == 1) {
@@ -1439,6 +1716,12 @@ double pyib_object_dict(double value, int32_t tag, int32_t *status, double *mess
     int32_t slots = instance_slots(value, tag, &class_index);
     if (slots < 0) {
         fail_type(status, message, "'%s' object has no attribute '__dict__'", value, tag);
+        return 0;
+    }
+    if (slot_named(class_index, "$dict", 5) < 0) {
+        char text[256];
+        snprintf(text, sizeof text, "'%s' object has no attribute '__dict__'", pyib_type_name(value, tag));
+        fail(status, message, -5, text);
         return 0;
     }
     double out = pyib_dict_new();
@@ -1593,15 +1876,22 @@ double pyib_value_delitem(double container, int32_t tag, double key, int32_t key
         double base = pyib_builtin_base(container, tag, &base_tag);
         if (!isnan(base)) return pyib_value_delitem(base, base_tag, key, key_tag, status, message);
     }
-    if (tag == PYIB_TAG_LIST) {
+    if (tag == PYIB_TAG_LIST || tag == PYIB_TAG_BYTEARRAY) {
         if (key_tag != PYIB_TAG_INT && key_tag != PYIB_TAG_BOOL) {
-            fail_type(status, message, "list indices must be integers or slices, not %s", key, key_tag);
+            fail_type(status, message,
+                      tag == PYIB_TAG_BYTEARRAY
+                          ? "bytearray indices must be integers or slices, not %s"
+                          : "list indices must be integers or slices, not %s",
+                      key, key_tag);
             return 0;
         }
         double length = (double)pyib_list_lengths[pyib_list_index(container)];
         double position = key < 0 ? key + length : key;
         if (position < 0 || position >= length) {
-            fail(status, message, -3, "list assignment index out of range");
+            fail(status, message, -3,
+                 tag == PYIB_TAG_BYTEARRAY
+                     ? "bytearray index out of range"
+                     : "list assignment index out of range");
             return 0;
         }
         pyib_list_delete_at(container, (int32_t)position);
@@ -1671,22 +1961,41 @@ void pyib_function_attr_set(double function, int32_t tag, double name, double va
     pyib_dict_store(function_attrs, function_attr_key(function, tag, name), PYIB_TAG_STRING, value, value_tag);
 }
 
+static double lookup_function_attr(double function, int32_t tag, double name, int32_t *out_tag, int32_t *found) {
+    *found = 0;
+    if (function_attrs >= 0) {
+        int32_t at = pyib_dict_find(function_attrs, function_attr_key(function, tag, name), PYIB_TAG_STRING);
+        if (at >= 0) {
+            int32_t id = pyib_dict_index(function_attrs);
+            *out_tag = pyib_dict_value_tags[id][at];
+            *found = 1;
+            return pyib_dict_values[id][at];
+        }
+    }
+    return 0;
+}
+
 /* `f.name`, or CPython's AttributeError. */
 double pyib_function_attr_get(double function, int32_t tag, double name, int32_t *out_tag, int32_t *status,
                               double *message) {
     *status = 0;
     *out_tag = PYIB_TAG_NONE;
-    if (function_attrs >= 0) {
-        int32_t found = pyib_dict_find(function_attrs, function_attr_key(function, tag, name), PYIB_TAG_STRING);
-        if (found >= 0) {
-            int32_t id = pyib_dict_index(function_attrs);
-            *out_tag = pyib_dict_value_tags[id][found];
-            return pyib_dict_values[id][found];
-        }
+    int32_t found = 0;
+    double custom = lookup_function_attr(function, tag, name, out_tag, &found);
+    if (found) return custom;
+    const char *text_buf = pyib_str_buffer(name);
+    int32_t text_len = pyib_str_length(name);
+    int32_t meta_attr = -1;
+    if (text_len == 8 && memcmp(text_buf, "__name__", 8) == 0) meta_attr = 0;
+    else if (text_len == 12 && memcmp(text_buf, "__qualname__", 12) == 0) meta_attr = 1;
+    else if (text_len == 10 && memcmp(text_buf, "__module__", 10) == 0) meta_attr = 2;
+    else if (text_len == 7 && memcmp(text_buf, "__doc__", 7) == 0) meta_attr = 3;
+    if (meta_attr >= 0) {
+        return pyib_callable_attr(function, tag, meta_attr, out_tag);
     }
     char text[256];
     snprintf(text, sizeof text, "'function' object has no attribute '%.*s'",
-             (int)pyib_str_length(name), pyib_str_buffer(name));
+             (int)text_len, text_buf);
     fail(status, message, -5, text);
     return 0;
 }
@@ -1702,6 +2011,47 @@ int32_t pyib_builtin_base_tag(double value, int32_t tag) {
 void pyib_ordered_base_init(double object) {
     double base = pyib_dict_base(object, PYIB_TAG_OBJECT);
     if (!isnan(base)) pyib_dict_mark_ordered(base);
+}
+
+/* ------------------------------------------------------------- __index__ */
+
+static double (*pyib_object_index)(double value, int32_t *out_tag) = NULL;
+
+void pyib_register_object_index(double (*fn)(double value, int32_t *out_tag)) {
+    pyib_object_index = fn;
+}
+
+double pyib_value_index(double value, int32_t tag, int32_t allow_none,
+                        int32_t *out_tag, int32_t *status, double *message) {
+    *status = 0;
+    *out_tag = tag;
+    if (allow_none && tag == PYIB_TAG_NONE) return 0.0;
+    if (tag == PYIB_TAG_INT || tag == PYIB_TAG_BIGINT) return value;
+    if (tag == PYIB_TAG_BOOL) {
+        *out_tag = PYIB_TAG_INT;
+        return value;
+    }
+    if (tag == PYIB_TAG_OBJECT && pyib_object_index != NULL) {
+        int32_t res_tag = PYIB_TAG_UNSET;
+        double res = pyib_object_index(value, &res_tag);
+        if (pyib_exception_pending()) return 0.0;
+        if (res_tag != PYIB_TAG_UNSET) {
+            if (res_tag == PYIB_TAG_INT || res_tag == PYIB_TAG_BIGINT) {
+                *out_tag = res_tag;
+                return res;
+            }
+            if (res_tag == PYIB_TAG_BOOL) {
+                *out_tag = PYIB_TAG_INT;
+                return res;
+            }
+            fail_type(status, message, "__index__ returned non-int (type %s)", res, res_tag);
+            *out_tag = PYIB_TAG_NONE;
+            return 0.0;
+        }
+    }
+    fail_type(status, message, "'%s' object cannot be interpreted as an integer", value, tag);
+    *out_tag = PYIB_TAG_NONE;
+    return 0.0;
 }
 
 /* A `collections` subclass's instance: its base row takes the kind (1
@@ -1853,6 +2203,34 @@ double pyib_value_setitem(double container, int32_t tag, double key, int32_t key
             pyib_list_tag_ptrs[row][(int32_t)position] = value_tag;
             return 0;
         }
+    }
+    if (tag == PYIB_TAG_BYTEARRAY) {
+        if (key_tag != PYIB_TAG_INT && key_tag != PYIB_TAG_BOOL) {
+            fail_type(status, message, "bytearray indices must be integers or slices, not %s", key, key_tag);
+            return 0;
+        }
+        if (value_tag != PYIB_TAG_INT && value_tag != PYIB_TAG_BOOL) {
+            fail_type(status, message, "'%s' object cannot be interpreted as an integer", value, value_tag);
+            return 0;
+        }
+        if (value < 0 || value > 255) {
+            fail(status, message, -1, "byte must be in range(0, 256)");
+            return 0;
+        }
+        int32_t row = pyib_list_index(container);
+        double length = (double)pyib_list_lengths[row];
+        double position = key < 0 ? key + length : key;
+        if (position < 0 || position >= length) {
+            fail(status, message, -3, "bytearray index out of range");
+            return 0;
+        }
+        pyib_list_value_ptrs[row][(int32_t)position] = value;
+        pyib_list_tag_ptrs[row][(int32_t)position] = PYIB_TAG_INT;
+        return 0;
+    }
+    if (tag == PYIB_TAG_MEMORYVIEW) {
+        pyib_mv_setitem(container, key, key_tag, value, value_tag, status, message);
+        return 0;
     }
     double base = tag == PYIB_TAG_OBJECT ? pyib_dict_base(container, tag) : NAN;
     if (tag == PYIB_TAG_DICT) base = container;

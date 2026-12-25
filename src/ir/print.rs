@@ -11,6 +11,7 @@ use std::fmt::Write;
 fn render_const(value: &Const) -> String {
     match value {
         Const::None => "None".to_owned(),
+        Const::NotImplemented => "NotImplemented".to_owned(),
         Const::Bool(true) => "True".to_owned(),
         Const::Bool(false) => "False".to_owned(),
         Const::Int(number) => number.to_string(),
@@ -166,6 +167,10 @@ fn render_inst(func: &Func, inst: &Inst) -> String {
             format!("{dst} = new {class}({})", render_call_args(args, kwnames))
         }
         Inst::ClassRef { dst, name } => format!("{dst} = class {name}"),
+        Inst::InitSubclass { class, args, kwnames } => format!(
+            "init_subclass {class}({})",
+            render_call_args(args, kwnames)
+        ),
         Inst::FunctionRef { dst, func } => format!("{dst} = function {func}"),
         Inst::CallValue { dst, callee, args, kwnames } => {
             format!("{dst} = call {callee}({})", render_call_args(args, kwnames))

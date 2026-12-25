@@ -156,6 +156,10 @@ pub(crate) const TAG_COMPLEX: u64 = 30;
 /// Immutable bytes, stored as a list of integer byte values.
 pub(crate) const TAG_BYTES: u64 = 34;
 pub(crate) const TAG_BIGINT: u64 = 35;
+pub(crate) const TAG_NOTIMPLEMENTED: u64 = 36;
+pub(crate) const TAG_BYTEARRAY: u64 = 37;
+pub(crate) const TAG_MEMORYVIEW: u64 = 38;
+pub(crate) const TAG_MODULE: u64 = 39;
 
 /// A compiled regular expression: the payload indexes `runtime/regex.c`'s
 /// pattern table, which holds the NFA program. Its own tag rather than a
@@ -453,6 +457,15 @@ pub(crate) struct ClassInfo {
     /// This class's instance attributes, in slot order. Sorted, so the layout is
     /// stable across runs. See `assign_attribute_slots`.
     pub(crate) attr_slots: Vec<String>,
+    /// Slot names declared via `__slots__` directly on this class, if any.
+    pub(crate) declared_slots: Option<Vec<String>>,
+    /// True when every class in this class's C3 MRO defines `__slots__` without
+    /// `"__dict__"`, so dynamic attributes and `obj.__dict__` raise AttributeError.
+    pub(crate) slot_restricted: bool,
+    /// Abstract method names declared or inherited without override on an ABC/ABCMeta class.
+    pub(crate) abstract_methods: Option<Vec<String>>,
+    /// Resolved qualname of a custom metaclass declared via `metaclass=Meta`, if any.
+    pub(crate) metaclass: Option<String>,
 }
 
 impl ClassInfo {
@@ -515,6 +528,8 @@ pub struct CodeUnit {
     /// not create the cell itself has no other way to know which of the
     /// enclosing scope's cells it means.
     pub freevars: Vec<String>,
+    #[serde(default)]
+    pub doc: Option<String>,
     pub instructions: Vec<PyInstruction>,
     pub exception_table: Vec<ExceptionEntry>,
 }
@@ -978,6 +993,55 @@ impl<'ctx> CompilerState<'ctx> {
                     .map(|qualname| (info.index, qualname))
             })
             .collect();
+        found.sort_by_key(|(index, _)| *index);
+        found
+    }
+
+    /// For cooperative `super().member()` called from a method defined on
+    /// `defining_class`, map each class id whose C3 MRO contains
+    /// `defining_class` to the first implementation found *after* it.
+    /// The first ancestor strictly after `class` in its C3 MRO that defines
+    /// `__init_subclass__`, if any.
+    pub(crate) fn init_subclass_target(&self, class: &str) -> Option<String> {
+        let mro = self.mro(class);
+        for name in mro.iter().skip(1) {
+            if let Some(info) = self.classes.get(name) {
+                if let Some(target) = info.methods.get("__init_subclass__") {
+                    return Some(target.clone());
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn super_targets(&self, defining_class: &str, member: &str) -> Vec<(u64, String)> {
+        let mut found = Vec::new();
+        for (sub_name, sub_info) in &self.classes {
+            let mro = self.mro(sub_name);
+            let Some(pos) = mro.iter().position(|c| c == defining_class) else {
+                continue;
+            };
+            let target = mro[pos + 1..]
+                .iter()
+                .find_map(|base| {
+                    let own = &self.classes[base];
+                    if let Some(method) = own.methods.get(member) {
+                        return Some(Some(method.clone()));
+                    }
+                    if own.properties.contains_key(member)
+                        || own.class_consts.contains_key(member)
+                        || own.class_globals.contains_key(member)
+                        || own.unsupported.contains(member)
+                    {
+                        return Some(None);
+                    }
+                    None
+                })
+                .flatten();
+            if let Some(qualname) = target {
+                found.push((sub_info.index, qualname));
+            }
+        }
         found.sort_by_key(|(index, _)| *index);
         found
     }
@@ -1566,7 +1630,11 @@ mod tests {
             // no header define; COMPLEX takes 30 on both sides.
             ("COMPLEX", super::TAG_COMPLEX),
             ("BYTES", super::TAG_BYTES),
+            ("BYTEARRAY", super::TAG_BYTEARRAY),
+            ("MEMORYVIEW", super::TAG_MEMORYVIEW),
+            ("MODULE", super::TAG_MODULE),
             ("BIGINT", super::TAG_BIGINT),
+            ("NOTIMPLEMENTED", super::TAG_NOTIMPLEMENTED),
         ];
 
         for (name, value) in expected {

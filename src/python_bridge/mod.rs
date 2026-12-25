@@ -93,6 +93,8 @@ struct ExtractedCodeUnit {
     varnames: Vec<String>,
     #[serde(default)]
     freevars: Vec<String>,
+    #[serde(default)]
+    doc: Option<String>,
     instructions: Vec<PyInstruction>,
     #[serde(default)]
     exception_table: Vec<ExceptionEntry>,
@@ -500,17 +502,42 @@ class FunctoolsLite(ast.NodeTransformer):
 
     def strip_decorators(self, node):
         kept = []
+        wrapped_exprs = []
         for decorator in node.decorator_list:
             target = decorator.func if isinstance(decorator, ast.Call) else decorator
-            if self.member(target) not in self.DECORATORS:
+            member = self.member(target)
+            if member == "wraps" and isinstance(decorator, ast.Call) and len(decorator.args) == 1 and not decorator.keywords:
+                wrapped_exprs.append(decorator.args[0])
+                continue
+            if member not in self.DECORATORS:
                 kept.append(decorator)
         node.decorator_list = kept
+        return wrapped_exprs
 
     def visit_FunctionDef(self, node):
         self.generic_visit(node)
-        if self.applies:
-            self.strip_decorators(node)
-        return node
+        if not self.applies:
+            return node
+        wrapped_exprs = self.strip_decorators(node)
+        if not wrapped_exprs:
+            return node
+        stmts = [node]
+        for idx, expr in enumerate(wrapped_exprs):
+            tmp = f"_pyib_wraps_{idx}"
+            stmts.append(ast.copy_location(
+                ast.Assign(targets=[ast.Name(id=tmp, ctx=ast.Store())], value=expr), node))
+            for attr in ("__module__", "__name__", "__qualname__", "__doc__"):
+                stmts.append(ast.copy_location(
+                    ast.Assign(
+                        targets=[ast.Attribute(value=ast.Name(id=node.name, ctx=ast.Load()), attr=attr, ctx=ast.Store())],
+                        value=ast.Attribute(value=ast.Name(id=tmp, ctx=ast.Load()), attr=attr, ctx=ast.Load()),
+                    ), node))
+            stmts.append(ast.copy_location(
+                ast.Assign(
+                    targets=[ast.Attribute(value=ast.Name(id=node.name, ctx=ast.Load()), attr="__wrapped__", ctx=ast.Store())],
+                    value=ast.Name(id=tmp, ctx=ast.Load()),
+                ), node))
+        return stmts
 
     visit_AsyncFunctionDef = visit_FunctionDef
 
@@ -652,6 +679,15 @@ class AbstractInstantiation(ast.NodeTransformer):
         rebound = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)}
         for name in classes:
             is_abc, missing = info(name)
+            if is_abc:
+                node = classes[name]
+                marker = ast.Assign(
+                    targets=[ast.Name(id="$pyib$abstract$", ctx=ast.Store())],
+                    value=ast.Constant(value="\n".join(sorted(missing))),
+                )
+                ast.copy_location(marker, node)
+                ast.fix_missing_locations(marker)
+                node.body.insert(0, marker)
             if is_abc and missing and name not in rebound:
                 names = sorted(missing)
                 noun = "method" if len(names) == 1 else "methods"
@@ -1072,6 +1108,29 @@ def load(module, file_path, is_package, in_stdlib=False):
     tree = IterAsGenerator(tree).visit(tree)
     tree = BoundMethodKeys(tree).visit(tree)
     ast.fix_missing_locations(tree)
+    docstrings = {}
+    def _collect_docs(body, prefix=""):
+        for stmt in body:
+            if isinstance(stmt, ast.ClassDef):
+                qual = prefix + stmt.name
+                doc = ast.get_docstring(stmt, clean=False)
+                if doc is not None:
+                    docstrings[qual] = doc
+                _collect_docs(stmt.body, qual + ".")
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                qual = prefix + stmt.name
+                doc = ast.get_docstring(stmt, clean=False)
+                if doc is not None:
+                    docstrings[qual] = doc
+                _collect_docs(stmt.body, qual + ".<locals>.")
+            elif isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try)):
+                for attr in ("body", "orelse", "finalbody"):
+                    sub = getattr(stmt, attr, None)
+                    if sub:
+                        _collect_docs(sub, prefix)
+                for h in getattr(stmt, "handlers", ()):
+                    _collect_docs(h.body, prefix)
+    _collect_docs(tree.body)
     converted = convert_code(compile(tree, str(file_path), "exec"), module, is_package, {})
     for unit in converted:
         scope = unit["name"].split(":", 1)[1]
@@ -1079,6 +1138,7 @@ def load(module, file_path, is_package, in_stdlib=False):
         unit["method_default_error"] = method_default_errors.get(scope)
         unit["method_decorator_global"] = method_decorators.get(scope)
         unit["runtime_class_bindings"] = runtime_classes if unit["is_module_body"] else []
+        unit["doc"] = docstrings.get(scope)
     units.extend(converted)
 
 
@@ -1211,6 +1271,7 @@ pub fn extract_code_units(script_path: &Path) -> Result<Vec<CodeUnit>, Box<dyn E
                 stack_size: unit.stack_size,
                 varnames: unit.varnames,
                 freevars: unit.freevars,
+                doc: unit.doc,
                 instructions: unit.instructions,
                 exception_table: unit.exception_table,
             })

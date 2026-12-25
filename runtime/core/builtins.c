@@ -33,6 +33,8 @@ static bool pyib_truthy(double value, int32_t tag) {
     switch (tag) {
     case PYIB_TAG_NONE:
         return false;
+    case PYIB_TAG_NOTIMPLEMENTED:
+        return true;
     case PYIB_TAG_BIGINT:
         return pyib_bigint_truthy(value);
     case PYIB_TAG_FLOAT:
@@ -44,7 +46,12 @@ static bool pyib_truthy(double value, int32_t tag) {
         return pyib_str_length(value) != 0;
     case PYIB_TAG_LIST:
     case PYIB_TAG_BYTES:
+    case PYIB_TAG_BYTEARRAY:
         return pyib_list_lengths[pyib_list_index(value)] != 0;
+    case PYIB_TAG_MEMORYVIEW: {
+        int32_t st = 0; double msg = 0;
+        return pyib_mv_len(value, &st, &msg) != 0;
+    }
     case PYIB_TAG_TUPLE:
         return pyib_tuple_truth_of(value) != 0;
     case PYIB_TAG_ARRAY:
@@ -323,7 +330,12 @@ double pyib_iterable_to_list(double value, int32_t tag) {
     case PYIB_TAG_LIST:
     case PYIB_TAG_TUPLE:
     case PYIB_TAG_BYTES:
+    case PYIB_TAG_BYTEARRAY:
         return pyib_list_copy(value, false);
+    case PYIB_TAG_MEMORYVIEW: {
+        int32_t st = 0; double msg = 0;
+        return pyib_mv_copy_list(value, &st, &msg);
+    }
     case PYIB_TAG_SET:
         return pyib_set_to_list(value);
     case PYIB_TAG_ENUM:
@@ -578,6 +590,46 @@ static bool class_has_base(int32_t class_index, int32_t want) {
     }
 }
 
+static int32_t *abc_reg_abcs = NULL;
+static int32_t *abc_reg_subs = NULL;
+static int32_t abc_reg_count = 0;
+static int32_t abc_reg_cap = 0;
+
+static bool abc_is_virtual_subclass(int32_t actual, int32_t want) {
+    for (int32_t i = 0; i < abc_reg_count; i++) {
+        int32_t abc = abc_reg_abcs[i];
+        int32_t sub = abc_reg_subs[i];
+        if ((abc == want || class_has_base(abc, want))
+            && (actual == sub || class_has_base(actual, sub))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+double pyib_abc_register(double abc, int32_t abc_tag, double sub, int32_t sub_tag) {
+    if (abc_tag != PYIB_TAG_CLASS || sub_tag != PYIB_TAG_CLASS) {
+        return sub;
+    }
+    int32_t abc_id = (int32_t)abc;
+    int32_t sub_id = (int32_t)sub;
+    for (int32_t i = 0; i < abc_reg_count; i++) {
+        if (abc_reg_abcs[i] == abc_id && abc_reg_subs[i] == sub_id) {
+            return sub;
+        }
+    }
+    if (abc_reg_count >= abc_reg_cap) {
+        int32_t cap = abc_reg_cap ? abc_reg_cap * 2 : 16;
+        abc_reg_abcs = realloc(abc_reg_abcs, (size_t)cap * sizeof(int32_t));
+        abc_reg_subs = realloc(abc_reg_subs, (size_t)cap * sizeof(int32_t));
+        abc_reg_cap = cap;
+    }
+    abc_reg_abcs[abc_reg_count] = abc_id;
+    abc_reg_subs[abc_reg_count] = sub_id;
+    abc_reg_count++;
+    return sub;
+}
+
 double pyib_class_is(double value, int32_t tag, double class_payload) {
     int32_t enum_kind = tag == PYIB_TAG_ENUM ? pyib_enum_kind_of(value) : -1;
     switch ((int32_t)class_payload) {
@@ -604,11 +656,14 @@ double pyib_class_is(double value, int32_t tag, double class_payload) {
     case PYIB_TYPE_SET: return tag == PYIB_TAG_SET && !pyib_set_is_frozen(value);
     case PYIB_TYPE_FROZENSET: return tag == PYIB_TAG_SET && pyib_set_is_frozen(value);
     case PYIB_TYPE_BYTES: return tag == PYIB_TAG_BYTES;
+    case PYIB_TYPE_BYTEARRAY: return tag == PYIB_TAG_BYTEARRAY;
+    case PYIB_TYPE_MEMORYVIEW: return tag == PYIB_TAG_MEMORYVIEW;
     case PYIB_TYPE_RANGE: return tag == PYIB_TAG_RANGE;
     case PYIB_TYPE_SLICE: return tag == PYIB_TAG_SLICE;
     case PYIB_TYPE_OBJECT: return 1.0;
     case PYIB_TYPE_COMPLEX: return tag == PYIB_TAG_COMPLEX;
     case PYIB_TYPE_NONE: return tag == PYIB_TAG_NONE;
+    case PYIB_TYPE_NOTIMPLEMENTED: return tag == PYIB_TAG_NOTIMPLEMENTED;
     case PYIB_TYPE_NDARRAY: return tag == PYIB_TAG_ARRAY && !pyib_array_is_scalar(value);
     case PYIB_TYPE_FUNCTION: return tag == PYIB_TAG_FUNCTION || tag == PYIB_TAG_CLOSURE;
     }
@@ -638,10 +693,10 @@ double pyib_class_is(double value, int32_t tag, double class_payload) {
         return 0.0;
     }
     int32_t want = (int32_t)class_payload;
-    return pyib_object_class[id] == want ||
-                   class_has_base(pyib_object_class[id], want)
-               ? 1.0
-               : 0.0;
+    if (pyib_object_class[id] == want || class_has_base(pyib_object_class[id], want)) {
+        return 1.0;
+    }
+    return abc_is_virtual_subclass(pyib_object_class[id], want) ? 1.0 : 0.0;
 }
 
 const char *pyib_builtin_type_name(double class_payload) {
@@ -656,11 +711,15 @@ const char *pyib_builtin_type_name(double class_payload) {
     case PYIB_TYPE_SET: return "set";
     case PYIB_TYPE_FROZENSET: return "frozenset";
     case PYIB_TYPE_BYTES: return "bytes";
+    case PYIB_TYPE_BYTEARRAY: return "bytearray";
+    case PYIB_TYPE_MEMORYVIEW: return "memoryview";
+    case PYIB_TYPE_MODULE: return "module";
     case PYIB_TYPE_RANGE: return "range";
     case PYIB_TYPE_SLICE: return "slice";
     case PYIB_TYPE_OBJECT: return "object";
     case PYIB_TYPE_COMPLEX: return "complex";
     case PYIB_TYPE_NONE: return "NoneType";
+    case PYIB_TYPE_NOTIMPLEMENTED: return "NotImplementedType";
     case PYIB_TYPE_NDARRAY: return "ndarray";
     case PYIB_TYPE_FUNCTION: return "function";
     case PYIB_TYPE_DEFAULTDICT: return "defaultdict";
@@ -693,10 +752,14 @@ double pyib_instance_class(double value, int32_t tag) {
     case PYIB_TAG_DICT: return pyib_dict_class(value);
     case PYIB_TAG_SET: return pyib_set_is_frozen(value) ? PYIB_TYPE_FROZENSET : PYIB_TYPE_SET;
     case PYIB_TAG_BYTES: return PYIB_TYPE_BYTES;
+    case PYIB_TAG_BYTEARRAY: return PYIB_TYPE_BYTEARRAY;
+    case PYIB_TAG_MEMORYVIEW: return PYIB_TYPE_MEMORYVIEW;
+    case PYIB_TAG_MODULE: return PYIB_TYPE_MODULE;
     case PYIB_TAG_RANGE: return PYIB_TYPE_RANGE;
     case PYIB_TAG_SLICE: return PYIB_TYPE_SLICE;
     case PYIB_TAG_COMPLEX: return PYIB_TYPE_COMPLEX;
     case PYIB_TAG_NONE: return PYIB_TYPE_NONE;
+    case PYIB_TAG_NOTIMPLEMENTED: return PYIB_TYPE_NOTIMPLEMENTED;
     case PYIB_TAG_FUNCTION: case PYIB_TAG_CLOSURE: return PYIB_TYPE_FUNCTION;
     case PYIB_TAG_ARRAY:
         /* A NumPy scalar's class is its dtype's (`float64`), which has no
@@ -724,7 +787,7 @@ double pyib_builtin_type_attr(double class_payload, int32_t attribute) {
 double pyib_builtin_str(double value, int32_t tag) {
     switch (tag) {
     case PYIB_TAG_FLOAT: case PYIB_TAG_INT: case PYIB_TAG_BIGINT: case PYIB_TAG_BOOL:
-    case PYIB_TAG_STRING: case PYIB_TAG_PATH: case PYIB_TAG_NONE:
+    case PYIB_TAG_STRING: case PYIB_TAG_PATH: case PYIB_TAG_NONE: case PYIB_TAG_NOTIMPLEMENTED:
     case PYIB_TAG_EXCEPTION: case PYIB_TAG_ENUM: case PYIB_TAG_OBJECT:
     case PYIB_TAG_LIST: case PYIB_TAG_TUPLE: case PYIB_TAG_DICT:
     case PYIB_TAG_SET: case PYIB_TAG_RANGE:
@@ -919,7 +982,7 @@ static bool subclass_of(double cls, double base) {
     if (want == PYIB_TYPE_OBJECT) return true;
     if (have == PYIB_TYPE_BOOL && want == PYIB_TYPE_INT) return true;
     if (have >= PYIB_BUILTIN_TYPE_BASE) return false;
-    return class_has_base(have, want);
+    return class_has_base(have, want) || abc_is_virtual_subclass(have, want);
 }
 
 static bool exception_subclass_of(double cls, double base) {

@@ -566,7 +566,12 @@ pub(super) fn lower_functools_lite(body: &mut Vec<ast::Stmt>) {
                     ast::Expr::Call(c) => &*c.func,
                     other => other,
                 };
-                !matches!(member_of(target).as_deref(), Some(m) if FUNCTOOLS_DECORATORS.contains(&m))
+                match member_of(target).as_deref() {
+                    Some("wraps") => matches!(&d.expression, ast::Expr::Call(c)
+                        if c.arguments.args.len() == 1 && c.arguments.keywords.is_empty()).then_some(false).unwrap_or(false),
+                    Some(m) if FUNCTOOLS_DECORATORS.contains(&m) => false,
+                    _ => true,
+                }
             });
         }
     };
@@ -616,6 +621,7 @@ pub(super) fn lower_functools_lite(body: &mut Vec<ast::Stmt>) {
         }
     };
 
+    expand_functools_wraps(body, &member_of);
     visit_stmts_mut(body, &mut on_stmt, &mut on_expr);
     strip_functools_imports(body);
     if needs_partial {
@@ -624,6 +630,110 @@ pub(super) fn lower_functools_lite(body: &mut Vec<ast::Stmt>) {
     if needs_reduce {
         insert_after_header(body, parse_stmt(REDUCE_HELPER_SRC), false);
     }
+}
+
+fn expand_functools_wraps<S>(stmts: &mut S, member_of: &impl Fn(&ast::Expr) -> Option<String>)
+where
+    S: Default + IntoIterator<Item = ast::Stmt> + From<Vec<ast::Stmt>>,
+{
+    let items: Vec<ast::Stmt> = std::mem::take(stmts).into_iter().collect();
+    let mut out = Vec::with_capacity(items.len());
+    for mut stmt in items {
+        match &mut stmt {
+            ast::Stmt::FunctionDef(f) => {
+                expand_functools_wraps(&mut f.body, member_of);
+                let mut wrapped_exprs = Vec::new();
+                let mut kept = Vec::new();
+                for d in f.decorator_list.drain(..) {
+                    let is_wraps = matches!(&d.expression, ast::Expr::Call(c)
+                        if member_of(&c.func).as_deref() == Some("wraps")
+                            && c.arguments.args.len() == 1
+                            && c.arguments.keywords.is_empty());
+                    if is_wraps {
+                        if let ast::Expr::Call(c) = d.expression {
+                            wrapped_exprs.push(c.arguments.args[0].clone());
+                        }
+                    } else {
+                        kept.push(d);
+                    }
+                }
+                f.decorator_list = kept.into();
+                let fname = f.name.to_string();
+                let range = f.range();
+                out.push(stmt);
+                for (idx, expr) in wrapped_exprs.into_iter().enumerate() {
+                    let tmp = format!("_pyib_wraps_{idx}");
+                    out.push(ast::Stmt::Assign(ast::StmtAssign {
+                        node_index: Default::default(),
+                        range,
+                        targets: vec![make_name(&tmp, range, ast::ExprContext::Store)],
+                        value: Box::new(expr),
+                    }));
+                    for attr in ["__module__", "__name__", "__qualname__", "__doc__"] {
+                        out.push(ast::Stmt::Assign(ast::StmtAssign {
+                            node_index: Default::default(),
+                            range,
+                            targets: vec![ast::Expr::Attribute(ast::ExprAttribute {
+                                node_index: Default::default(),
+                                range,
+                                value: Box::new(make_name(&fname, range, ast::ExprContext::Load)),
+                                attr: ast::Identifier::new(attr, range),
+                                ctx: ast::ExprContext::Store,
+                            })],
+                            value: Box::new(ast::Expr::Attribute(ast::ExprAttribute {
+                                node_index: Default::default(),
+                                range,
+                                value: Box::new(make_name(&tmp, range, ast::ExprContext::Load)),
+                                attr: ast::Identifier::new(attr, range),
+                                ctx: ast::ExprContext::Load,
+                            })),
+                        }));
+                    }
+                    out.push(ast::Stmt::Assign(ast::StmtAssign {
+                        node_index: Default::default(),
+                        range,
+                        targets: vec![ast::Expr::Attribute(ast::ExprAttribute {
+                            node_index: Default::default(),
+                            range,
+                            value: Box::new(make_name(&fname, range, ast::ExprContext::Load)),
+                            attr: ast::Identifier::new("__wrapped__", range),
+                            ctx: ast::ExprContext::Store,
+                        })],
+                        value: Box::new(make_name(&tmp, range, ast::ExprContext::Load)),
+                    }));
+                }
+                continue;
+            }
+            ast::Stmt::ClassDef(s) => expand_functools_wraps(&mut s.body, member_of),
+            ast::Stmt::If(s) => {
+                expand_functools_wraps(&mut s.body, member_of);
+                for c in &mut s.elif_else_clauses {
+                    expand_functools_wraps(&mut c.body, member_of);
+                }
+            }
+            ast::Stmt::For(s) => {
+                expand_functools_wraps(&mut s.body, member_of);
+                expand_functools_wraps(&mut s.orelse, member_of);
+            }
+            ast::Stmt::While(s) => {
+                expand_functools_wraps(&mut s.body, member_of);
+                expand_functools_wraps(&mut s.orelse, member_of);
+            }
+            ast::Stmt::With(s) => expand_functools_wraps(&mut s.body, member_of),
+            ast::Stmt::Try(s) => {
+                expand_functools_wraps(&mut s.body, member_of);
+                for h in &mut s.handlers {
+                    let ast::ExceptHandler::ExceptHandler(h) = h;
+                    expand_functools_wraps(&mut h.body, member_of);
+                }
+                expand_functools_wraps(&mut s.orelse, member_of);
+                expand_functools_wraps(&mut s.finalbody, member_of);
+            }
+            _ => {}
+        }
+        out.push(stmt);
+    }
+    *stmts = S::from(out);
 }
 
 fn strip_functools_imports<S>(stmts: &mut S)
@@ -1552,8 +1662,14 @@ pub(super) fn lower_abstract_instantiation(body: &mut Vec<ast::Stmt>) {
 
     let mut memo = HashMap::new();
     let mut messages: HashMap<String, String> = HashMap::new();
+    let mut markers: HashMap<String, String> = HashMap::new();
     for name in classes.keys() {
         let (is_abc, missing) = class_info(name, &classes, &mut memo, 0);
+        if is_abc {
+            let mut names: Vec<String> = missing.iter().cloned().collect();
+            names.sort();
+            markers.insert(name.clone(), names.join("\n"));
+        }
         if is_abc && !missing.is_empty() && !rebound.0.contains(name) {
             let mut names: Vec<String> = missing.into_iter().collect();
             names.sort();
@@ -1566,6 +1682,31 @@ pub(super) fn lower_abstract_instantiation(body: &mut Vec<ast::Stmt>) {
                     quoted.join(", ")
                 ),
             );
+        }
+    }
+    if !markers.is_empty() {
+        for stmt in body.iter_mut() {
+            if let ast::Stmt::ClassDef(c) = stmt {
+                if let Some(joined) = markers.get(c.name.as_str()) {
+                    let range = c.range;
+                    let marker = ast::Stmt::Assign(ast::StmtAssign {
+                        node_index: Default::default(),
+                        range,
+                        targets: vec![make_name("$pyib$abstract$", range, ast::ExprContext::Store)],
+                        value: Box::new(ast::Expr::StringLiteral(ast::ExprStringLiteral {
+                            node_index: Default::default(),
+                            range,
+                            value: ast::StringLiteralValue::single(ast::StringLiteral {
+                                node_index: Default::default(),
+                                range,
+                                value: joined.clone().into_boxed_str(),
+                                flags: ast::StringLiteralFlags::empty(),
+                            }),
+                        })),
+                    });
+                    c.body.insert(0, marker);
+                }
+            }
         }
     }
     if messages.is_empty() {

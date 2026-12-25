@@ -46,7 +46,7 @@ pub fn infer(func: &Func, tags: &TagInfo) -> HashMap<ValueId, Tag> {
     let safe_key = |key| {
         matches!(
             tags.tag(key),
-            Tag::Str | Tag::Int | Tag::Float | Tag::Bool | Tag::None
+            Tag::Str | Tag::Int | Tag::Float | Tag::Bool | Tag::None | Tag::NotImplemented
         )
     };
     for block in &func.blocks {

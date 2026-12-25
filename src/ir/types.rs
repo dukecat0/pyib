@@ -39,6 +39,7 @@ impl fmt::Display for BlockId {
 #[derive(Clone, PartialEq, Debug)]
 pub enum Const {
     None,
+    NotImplemented,
     Bool(bool),
     Int(i64),
     /// An exact integer outside the machine-small range, in canonical decimal.
@@ -414,6 +415,14 @@ pub enum Inst {
         /// `$builtins:name` identifies a native builtin class instead; it is
         /// not a source identifier or an index into user-class tables.
         name: String,
+    },
+    /// Runs `super(class, class).__init_subclass__(**kwargs)` right after a
+    /// class definition finishes. Emits nothing when no base defines it and
+    /// `kwnames` is empty.
+    InitSubclass {
+        class: String,
+        args: Vec<ValueId>,
+        kwnames: Vec<String>,
     },
     /// `container[index]`.
     ///
@@ -914,6 +923,9 @@ pub enum Builtin {
     /// `bytes()`, `bytes(n)`, `bytes(ints)`: an immutable byte sequence, the
     /// list-backed `Tag::Bytes`.
     Bytes,
+    Bytearray,
+    Memoryview,
+    Globals,
     /// `repr(x)`: the same rendering the printer gives a container element,
     /// as a string value instead of a trip to stdout.
     Repr,
@@ -1003,6 +1015,9 @@ impl Builtin {
             Builtin::Set => "set",
             Builtin::Frozenset => "frozenset",
             Builtin::Bytes => "bytes",
+            Builtin::Bytearray => "bytearray",
+            Builtin::Memoryview => "memoryview",
+            Builtin::Globals => "globals",
             Builtin::Repr => "repr",
             Builtin::IsInstance => "isinstance",
             Builtin::Ord => "ord",
@@ -1064,6 +1079,9 @@ impl Builtin {
             "set" => Some(Builtin::Set),
             "frozenset" => Some(Builtin::Frozenset),
             "bytes" => Some(Builtin::Bytes),
+            "bytearray" => Some(Builtin::Bytearray),
+            "memoryview" => Some(Builtin::Memoryview),
+            "globals" => Some(Builtin::Globals),
             "repr" => Some(Builtin::Repr),
             "isinstance" => Some(Builtin::IsInstance),
             "ord" => Some(Builtin::Ord),
@@ -1148,7 +1166,8 @@ impl Inst {
             | Inst::SetCause { .. }
             | Inst::Raise { .. }
             | Inst::Reraise
-            | Inst::ExcHandled { .. } => None,
+            | Inst::ExcHandled { .. }
+            | Inst::InitSubclass { .. } => None,
         }
     }
 
@@ -1279,7 +1298,8 @@ impl Inst {
             Inst::SetAttr { obj, val, .. } => vec![obj, val],
             Inst::CallStatic { args, .. }
             | Inst::MakeGenerator { args, .. }
-            | Inst::Construct { args, .. } => args.iter_mut().collect(),
+            | Inst::Construct { args, .. }
+            | Inst::InitSubclass { args, .. } => args.iter_mut().collect(),
             // The keyword operands count: `print(x, sep=delim)` reads `delim`
             // as surely as it reads `x`, and a pass that could not see that --
             // `degen`'s spill list is the one that matters -- would let it die

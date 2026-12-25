@@ -482,6 +482,8 @@ runtime_api! {
     fn pyib_weakref_new(value: F64, tag: I32) -> F64;
     fn pyib_weakref_alive(ref_id: F64) -> Bool;
     fn pyib_weakref_get(ref_id: F64, out_tag: Ptr) -> F64;
+    fn pyib_weakref_count_for(value: F64, tag: I32) -> F64;
+    fn pyib_weakref_ids_for(value: F64, tag: I32) -> F64;
 
     // Printing and equality. Both recurse into container elements at runtime,
     // because an element's tag is not known while emitting.
@@ -517,6 +519,8 @@ runtime_api! {
     fn pyib_str_encode_utf8(text: F64) -> F64;
     // The dynamic value protocol -- runtime/protocol.c.
     fn pyib_register_class_name(index: I32, module: Ptr, qualname: Ptr) -> Void;
+    fn pyib_register_class_doc(index: I32, doc: Ptr) -> Void;
+    fn pyib_class_meta_attr(value: F64, tag: I32, attr: I32, out_tag: Ptr) -> F64;
     fn pyib_object_default_repr(value: F64) -> F64;
     fn pyib_value_len(value: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
     fn pyib_value_iter_list(value: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
@@ -525,6 +529,10 @@ runtime_api! {
     fn pyib_value_iter_item(value: F64, tag: I32, at: F64, out_tag: Ptr, status: Ptr, message: Ptr) -> F64;
     fn pyib_value_exc_match(exc: F64, cls: F64, cls_tag: I32, status: Ptr, message: Ptr) -> F64;
     fn pyib_register_callable_name(table: I32, index: I32, qualname: Ptr) -> Void;
+    fn pyib_register_callable_meta(index: I32, module: Ptr, name: Ptr, qualname: Ptr, doc: Ptr) -> Void;
+    fn pyib_callable_attr(value: F64, tag: I32, attr: I32, out_tag: Ptr) -> F64;
+    fn pyib_register_object_index(dispatch: Ptr) -> Void;
+    fn pyib_value_index(value: F64, tag: I32, allow_none: I32, out_tag: Ptr, status: Ptr, message: Ptr) -> F64;
     fn pyib_value_unary(value: F64, tag: I32, op: I32, out_tag: Ptr, status: Ptr, message: Ptr) -> F64;
     fn pyib_value_sum_check(items: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
     fn pyib_value_order_check(items: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
@@ -801,6 +809,14 @@ runtime_api! {
     fn pyib_dict_free_all() -> Void;
     fn pyib_range_free_all() -> Void;
     fn pyib_complex_free_all() -> Void;
+    fn pyib_mv_free_all() -> Void;
+    fn pyib_mv_new(obj: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
+    fn pyib_mv_copy_list(mv: F64, status: Ptr, message: Ptr) -> F64;
+    fn pyib_mv_release_view(mv: F64) -> Void;
+    fn pyib_abc_register(abc: F64, abc_tag: I32, sub: F64, sub_tag: I32) -> F64;
+    fn pyib_class_dict_merge(class_index: I32, dict_id: F64) -> Void;
+    fn pyib_class_dict_get(class_index: I32, name: Ptr, len: I32, out_tag: Ptr) -> F64;
+    fn pyib_class_dict_set(class_index: I32, name: Ptr, len: I32, val: F64, tag: I32) -> Void;
 
     // Complex arithmetic -- runtime/containers.c, *Complexes*. Every operation
     // that returns a complex returns a fresh row the caller's `dst` names.

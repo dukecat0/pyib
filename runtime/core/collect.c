@@ -47,6 +47,7 @@
 #include "pyib_rt.h"
 
 /* For INT32_MAX, the "never fire again" threshold a disabled collector takes. */
+#include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -351,6 +352,7 @@ typedef struct {
     /* A complex is two numbers and a row, which is a range with one more
      * column -- same sweep story, same reason the bitmap exists. */
     uint8_t *complexes;
+    uint8_t *mvs;
     /* Exceptions are swept now that their table has a free list. The bitmap is
      * also what terminates the trace: `e.__cause__` can be another exception,
      * and without somewhere to record having been here a cause cycle would not
@@ -390,7 +392,8 @@ static void mark_generator(PyibMarks *marks, double packed);
 typedef int32_t pyib_tag_vec __attribute__((vector_size(16), aligned(4)));
 
 static int32_t may_trace_tag(int32_t tag) {
-    return tag >= PYIB_TAG_RANGE && tag != PYIB_TAG_INT && tag != PYIB_TAG_NONE;
+    return tag >= PYIB_TAG_RANGE && tag != PYIB_TAG_INT && tag != PYIB_TAG_NONE
+        && tag != PYIB_TAG_NOTIMPLEMENTED;
 }
 
 static pyib_tag_vec trace_lanes(pyib_tag_vec lane) {
@@ -398,7 +401,9 @@ static pyib_tag_vec trace_lanes(pyib_tag_vec lane) {
                                     PYIB_TAG_RANGE};
     const pyib_tag_vec ints = {PYIB_TAG_INT, PYIB_TAG_INT, PYIB_TAG_INT, PYIB_TAG_INT};
     const pyib_tag_vec none = {PYIB_TAG_NONE, PYIB_TAG_NONE, PYIB_TAG_NONE, PYIB_TAG_NONE};
-    return (lane >= threshold) & (lane != ints) & (lane != none);
+    const pyib_tag_vec not_impl = {PYIB_TAG_NOTIMPLEMENTED, PYIB_TAG_NOTIMPLEMENTED,
+                                   PYIB_TAG_NOTIMPLEMENTED, PYIB_TAG_NOTIMPLEMENTED};
+    return (lane >= threshold) & (lane != ints) & (lane != none) & (lane != not_impl);
 }
 
 static void mark_element(PyibMarks *marks, const double *values,
@@ -497,6 +502,7 @@ static void mark_value(PyibMarks *marks, double value, int32_t tag) {
     case PYIB_TAG_TUPLE:
     case PYIB_TAG_SLICE:
     case PYIB_TAG_BYTES:
+    case PYIB_TAG_BYTEARRAY:
     /* A closure's payload is a list id -- `[function index, cell, ...]` -- so
      * marking it is marking that list, and marking the list is what keeps its
      * cells alive. Without this case a closure in a module global was a root
@@ -613,6 +619,15 @@ static void mark_value(PyibMarks *marks, double value, int32_t tag) {
             mark_bit(marks->complexes, id);
         }
         return;
+    case PYIB_TAG_MEMORYVIEW:
+        id = pyib_id_index_of(value);
+        if (id >= 0 && id < pyib_next_mv_id && !mark_bit(marks->mvs, id)) {
+            mark_value(marks, pyib_mv_targets[id], pyib_mv_target_tags[id]);
+        }
+        return;
+    case PYIB_TAG_MODULE:
+        mark_value(marks, value, PYIB_TAG_STRING);
+        return;
     case PYIB_TAG_EXCEPTION:
         mark_exception(marks, pyib_id_index_of(value));
         return;
@@ -688,6 +703,11 @@ static void mark_generator(PyibMarks *marks, double packed) {
 
 static void mark_roots(PyibMarks *marks) {
     if (pyib_empty_tuple >= 0) mark_value(marks, pyib_empty_tuple, PYIB_TAG_TUPLE);
+    for (int32_t i = 0; i < pyib_class_dict_count; i++) {
+        if (!isnan(pyib_class_dict_rows[i])) {
+            mark_value(marks, pyib_class_dict_rows[i], PYIB_TAG_DICT);
+        }
+    }
     for (int32_t i = 0; i < pyib_gc_pin_count; i++) {
         if (pyib_gc_pins[i].live) mark_value(marks, pyib_gc_pins[i].value, pyib_gc_pins[i].tag);
     }
@@ -921,6 +941,16 @@ static int32_t sweep(PyibMarks *marks) {
         }
         pyib_complex_release(pyib_id_pack((uint32_t)id, pyib_complex_gens[id]));
     }
+    for (int32_t id = 0; id < pyib_next_mv_id; id++) {
+        if (pyib_mv_links[id] != PYIB_RANGE_LIVE) {
+            continue;
+        }
+        if (is_marked(marks->mvs, id)) {
+            live++;
+            continue;
+        }
+        pyib_mv_release(pyib_id_pack((uint32_t)id, pyib_mv_gens[id]));
+    }
     live += sweep_exceptions(marks);
     live += sweep_generators(marks);
     return live;
@@ -955,6 +985,7 @@ static void collect(void) {
         bitmap_size(pyib_next_complex_id),
         bitmap_size(pyib_gc_next_exc_id != NULL ? *pyib_gc_next_exc_id : 0),
         bitmap_size(pyib_gc_gen_next_id != NULL ? *pyib_gc_gen_next_id : 0),
+        bitmap_size(pyib_next_mv_id),
     };
     size_t bytes = 0;
     for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
@@ -985,7 +1016,7 @@ static void collect(void) {
         .lists = maps[0], .dicts = maps[1], .sets = maps[2],
         .arrays = maps[3], .strings = maps[4], .slots = maps[5],
         .objects = maps[6], .ranges = maps[7], .complexes = maps[8],
-        .exceptions = maps[9], .generators = maps[10],
+        .exceptions = maps[9], .generators = maps[10], .mvs = maps[11],
     };
 
     pyib_re_gc_begin();
@@ -1097,4 +1128,28 @@ double pyib_weakref_get(double ref_id, int32_t *out_tag) {
     }
     *out_tag = pyib_weakrefs[id].tag;
     return pyib_weakrefs[id].payload;
+}
+
+double pyib_weakref_count_for(double value, int32_t tag) {
+    int32_t count = 0;
+    for (int32_t i = 0; i < pyib_weakref_count; i++) {
+        if (pyib_weakrefs[i].alive
+            && pyib_weakrefs[i].tag == tag
+            && pyib_weakrefs[i].payload == value) {
+            count++;
+        }
+    }
+    return (double)count;
+}
+
+double pyib_weakref_ids_for(double value, int32_t tag) {
+    double out = pyib_list_new();
+    for (int32_t i = 0; i < pyib_weakref_count; i++) {
+        if (pyib_weakrefs[i].alive
+            && pyib_weakrefs[i].tag == tag
+            && pyib_weakrefs[i].payload == value) {
+            pyib_list_append(out, (double)i, PYIB_TAG_INT);
+        }
+    }
+    return out;
 }

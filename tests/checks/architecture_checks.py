@@ -136,7 +136,6 @@ TAG_SWITCHES = {
     'emit/lists.rs::emit_iter_item': 3,  # default arm calls the protocol
     'emit/lists.rs::emit_list_index_value': 1,
     'emit/lists.rs::emit_list_slice_operands': 3,  # default arm calls the protocol
-    'emit/lists.rs::emit_plain_list_slice_operands': 2,  # default arm calls the protocol
     'emit/lists.rs::emit_sequence_slice_operands': 1,
     'emit/lists.rs::emit_slice_object_operands': 1,
     'emit/objects.rs::emit_class_load_const': 1,

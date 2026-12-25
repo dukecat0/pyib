@@ -873,6 +873,10 @@ impl Program {
                         }
                         Inst::ClassRef { .. } => {
                             hidden.insert("__init__".to_owned());
+                            hidden.insert("__new__".to_owned());
+                        }
+                        Inst::InitSubclass { .. } => {
+                            hidden.insert("__init_subclass__".to_owned());
                         }
                         Inst::MakeExc { .. } => builds_exception = true,
                         Inst::CallStar { callee: StarCallee::Static(callee), .. } => {

@@ -724,7 +724,9 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
             // table, one flag apart -- so it is the same allocation and was
             // missing only because the tag arm above was written for `set`.
             Builtin::Set | Builtin::Frozenset => Some("set"),
-            Builtin::Bytes => Some("list"),
+            Builtin::Bytes | Builtin::Bytearray => Some("list"),
+            Builtin::Memoryview => Some("memoryview"),
+            Builtin::Globals => Some("dict"),
             // Custom __repr__ can return an existing string. The structural
             // and scalar renderers build fresh strings.
             Builtin::Repr => (!matches!(tags.tag(args[0]), Tag::Tuple | Tag::Object | Tag::Top | Tag::Bottom)).then_some("string"),
@@ -751,7 +753,7 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
             Tag::Str => Some("string"),
             Tag::List => Some("list"),
             Tag::Tuple => Some("tuple"),
-            Tag::Bytes => Some("list"),
+            Tag::Bytes | Tag::Bytearray => Some("list"),
             _ => None,
         },
         // A call *result* is deliberately not an allocation site here. Whatever
@@ -818,6 +820,7 @@ fn method_can_retain_receiver(tag: Tag) -> bool {
             | Tag::Number
             | Tag::Bool
             | Tag::None
+            | Tag::NotImplemented
     )
 }
 

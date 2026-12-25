@@ -2250,6 +2250,251 @@ void pyib_complex_free_all(void) {
     pyib_complex_free_head = -1;
 }
 
+/* ----------------------------------------------------------- memoryviews */
+
+double *pyib_mv_targets = NULL;
+int32_t *pyib_mv_target_tags = NULL;
+int32_t *pyib_mv_offsets = NULL;
+int32_t *pyib_mv_lengths = NULL;
+int32_t *pyib_mv_flags = NULL; /* bit 0: readonly, bit 1: released */
+uint32_t *pyib_mv_gens = NULL;
+int32_t *pyib_mv_links = NULL;
+int32_t pyib_next_mv_id = 0;
+int32_t pyib_mv_table_capacity = 0;
+static int32_t pyib_mv_free_head = -1;
+
+#define PYIB_INITIAL_MV_TABLE_CAPACITY 64
+#define PYIB_MV_READONLY 1
+#define PYIB_MV_RELEASED 2
+
+static int32_t pyib_mv_alloc(double target, int32_t target_tag, int32_t offset,
+                             int32_t length, int32_t flags) {
+    int32_t id = pyib_mv_free_head;
+    if (id >= 0) {
+        pyib_mv_free_head = pyib_mv_links[id];
+    } else {
+        id = pyib_next_mv_id;
+        if (id >= pyib_mv_table_capacity) {
+            int32_t cap = grown_table_capacity(pyib_mv_table_capacity, PYIB_INITIAL_MV_TABLE_CAPACITY);
+            pyib_mv_targets = realloc(pyib_mv_targets, (size_t)cap * sizeof(double));
+            pyib_mv_target_tags = realloc(pyib_mv_target_tags, (size_t)cap * sizeof(int32_t));
+            pyib_mv_offsets = realloc(pyib_mv_offsets, (size_t)cap * sizeof(int32_t));
+            pyib_mv_lengths = realloc(pyib_mv_lengths, (size_t)cap * sizeof(int32_t));
+            pyib_mv_flags = realloc(pyib_mv_flags, (size_t)cap * sizeof(int32_t));
+            pyib_mv_gens = realloc(pyib_mv_gens, (size_t)cap * sizeof(uint32_t));
+            pyib_mv_links = realloc(pyib_mv_links, (size_t)cap * sizeof(int32_t));
+            pyib_mv_table_capacity = cap;
+        }
+        pyib_mv_gens[id] = 0;
+        pyib_next_mv_id = id + 1;
+    }
+    pyib_mv_links[id] = PYIB_RANGE_LIVE;
+    pyib_mv_targets[id] = target;
+    pyib_mv_target_tags[id] = target_tag;
+    pyib_mv_offsets[id] = offset;
+    pyib_mv_lengths[id] = length;
+    pyib_mv_flags[id] = flags;
+    pyib_gc_add_allocation_debt(1);
+    return id;
+}
+
+static bool mv_check_live(int32_t id, int32_t *status, double *message) {
+    if (pyib_mv_flags[id] & PYIB_MV_RELEASED) {
+        const char *msg = "operation forbidden on released memoryview object";
+        *status = -1;
+        *message = pyib_str_new(msg, (int32_t)strlen(msg));
+        return false;
+    }
+    return true;
+}
+
+double pyib_mv_new(double obj, int32_t tag, int32_t *status, double *message) {
+    *status = 0;
+    if (tag == PYIB_TAG_BYTES || tag == PYIB_TAG_BYTEARRAY) {
+        int32_t len = pyib_list_lengths[pyib_list_index(obj)];
+        int32_t flags = tag == PYIB_TAG_BYTES ? PYIB_MV_READONLY : 0;
+        int32_t id = pyib_mv_alloc(obj, tag, 0, len, flags);
+        return pyib_id_pack((uint32_t)id, pyib_mv_gens[id]);
+    }
+    if (tag == PYIB_TAG_MEMORYVIEW) {
+        int32_t src = pyib_mv_index(obj);
+        if (!mv_check_live(src, status, message)) return 0;
+        int32_t id = pyib_mv_alloc(pyib_mv_targets[src], pyib_mv_target_tags[src],
+                                   pyib_mv_offsets[src], pyib_mv_lengths[src],
+                                   pyib_mv_flags[src]);
+        return pyib_id_pack((uint32_t)id, pyib_mv_gens[id]);
+    }
+    char text[160];
+    snprintf(text, sizeof text, "memoryview: a bytes-like object is required, not '%s'",
+             pyib_type_name(obj, tag));
+    *status = -2;
+    *message = pyib_str_new(text, (int32_t)strlen(text));
+    return 0;
+}
+
+double pyib_mv_slice(double mv, int32_t start, int32_t stop, int32_t step,
+                     int32_t *status, double *message) {
+    *status = 0;
+    int32_t id = pyib_mv_index(mv);
+    if (!mv_check_live(id, status, message)) return 0;
+    if (step != 1) {
+        const char *msg = "memoryview slicing only supports step 1";
+        *status = -1;
+        *message = pyib_str_new(msg, (int32_t)strlen(msg));
+        return 0;
+    }
+    int32_t len = stop > start ? stop - start : 0;
+    int32_t nid = pyib_mv_alloc(pyib_mv_targets[id], pyib_mv_target_tags[id],
+                                pyib_mv_offsets[id] + start, len,
+                                pyib_mv_flags[id]);
+    return pyib_id_pack((uint32_t)nid, pyib_mv_gens[nid]);
+}
+
+int32_t pyib_mv_len(double mv, int32_t *status, double *message) {
+    *status = 0;
+    int32_t id = pyib_mv_index(mv);
+    if (!mv_check_live(id, status, message)) return 0;
+    return pyib_mv_lengths[id];
+}
+
+int32_t pyib_mv_byte_at(double mv, int32_t idx) {
+    int32_t id = pyib_mv_index(mv);
+    int32_t row = pyib_list_index(pyib_mv_targets[id]);
+    return (int32_t)pyib_list_value_ptrs[row][pyib_mv_offsets[id] + idx];
+}
+
+double pyib_mv_getitem(double mv, double index, int32_t index_tag, int32_t *out_tag,
+                       int32_t *status, double *message) {
+    *status = 0;
+    int32_t id = pyib_mv_index(mv);
+    if (!mv_check_live(id, status, message)) return 0;
+    if (index_tag != PYIB_TAG_INT && index_tag != PYIB_TAG_BOOL) {
+        char text[160];
+        snprintf(text, sizeof text, "memoryview: invalid slice key");
+        *status = -2;
+        *message = pyib_str_new(text, (int32_t)strlen(text));
+        return 0;
+    }
+    int32_t len = pyib_mv_lengths[id];
+    int32_t pos = (int32_t)index;
+    if (pos < 0) pos += len;
+    if (pos < 0 || pos >= len) {
+        const char *msg = "index out of bounds on dimension 1";
+        *status = -3;
+        *message = pyib_str_new(msg, (int32_t)strlen(msg));
+        return 0;
+    }
+    int32_t row = pyib_list_index(pyib_mv_targets[id]);
+    int32_t off = pyib_mv_offsets[id] + pos;
+    if (off >= pyib_list_lengths[row]) {
+        const char *msg = "index out of bounds on dimension 1";
+        *status = -3;
+        *message = pyib_str_new(msg, (int32_t)strlen(msg));
+        return 0;
+    }
+    *out_tag = PYIB_TAG_INT;
+    return pyib_list_value_ptrs[row][off];
+}
+
+void pyib_mv_setitem(double mv, double key, int32_t key_tag, double value, int32_t val_tag,
+                     int32_t *status, double *message) {
+    *status = 0;
+    int32_t id = pyib_mv_index(mv);
+    if (!mv_check_live(id, status, message)) return;
+    if (pyib_mv_flags[id] & PYIB_MV_READONLY) {
+        const char *msg = "cannot modify read-only memory";
+        *status = -2;
+        *message = pyib_str_new(msg, (int32_t)strlen(msg));
+        return;
+    }
+    if (key_tag != PYIB_TAG_INT && key_tag != PYIB_TAG_BOOL) {
+        const char *msg = "memoryview: invalid slice key";
+        *status = -2;
+        *message = pyib_str_new(msg, (int32_t)strlen(msg));
+        return;
+    }
+    if (val_tag != PYIB_TAG_INT && val_tag != PYIB_TAG_BOOL) {
+        const char *msg = "memoryview: invalid value for format 'B'";
+        *status = -2;
+        *message = pyib_str_new(msg, (int32_t)strlen(msg));
+        return;
+    }
+    if (value < 0 || value > 255) {
+        const char *msg = "memoryview: invalid value for format 'B'";
+        *status = -1;
+        *message = pyib_str_new(msg, (int32_t)strlen(msg));
+        return;
+    }
+    int32_t len = pyib_mv_lengths[id];
+    int32_t pos = (int32_t)key;
+    if (pos < 0) pos += len;
+    if (pos < 0 || pos >= len) {
+        const char *msg = "index assignment out of bounds";
+        *status = -3;
+        *message = pyib_str_new(msg, (int32_t)strlen(msg));
+        return;
+    }
+    int32_t row = pyib_list_index(pyib_mv_targets[id]);
+    int32_t off = pyib_mv_offsets[id] + pos;
+    if (off >= pyib_list_lengths[row]) {
+        const char *msg = "index assignment out of bounds";
+        *status = -3;
+        *message = pyib_str_new(msg, (int32_t)strlen(msg));
+        return;
+    }
+    pyib_list_value_ptrs[row][off] = value;
+    pyib_list_tag_ptrs[row][off] = PYIB_TAG_INT;
+}
+
+double pyib_mv_copy_list(double mv, int32_t *status, double *message) {
+    *status = 0;
+    int32_t id = pyib_mv_index(mv);
+    if (!mv_check_live(id, status, message)) return pyib_list_new();
+    int32_t row = pyib_list_index(pyib_mv_targets[id]);
+    int32_t off = pyib_mv_offsets[id];
+    int32_t len = pyib_mv_lengths[id];
+    int32_t tlen = pyib_list_lengths[row];
+    if (off + len > tlen) len = tlen > off ? tlen - off : 0;
+    double out = pyib_list_new_reserved(len);
+    for (int32_t i = 0; i < len; i++) {
+        pyib_list_append(out, pyib_list_value_ptrs[row][off + i], PYIB_TAG_INT);
+    }
+    return out;
+}
+
+void pyib_mv_release_view(double mv) {
+    int32_t id = pyib_mv_index(mv);
+    pyib_mv_flags[id] |= PYIB_MV_RELEASED;
+}
+
+void pyib_mv_release(double packed) {
+    int32_t id = pyib_mv_index(packed);
+    if (pyib_mv_links[id] != PYIB_RANGE_LIVE) return;
+    pyib_mv_gens[id] = (pyib_mv_gens[id] + 1) & (uint32_t)PYIB_ID_GEN_MASK;
+    pyib_mv_links[id] = pyib_mv_free_head;
+    pyib_mv_free_head = id;
+}
+
+void pyib_mv_free_all(void) {
+    free(pyib_mv_targets);
+    free(pyib_mv_target_tags);
+    free(pyib_mv_offsets);
+    free(pyib_mv_lengths);
+    free(pyib_mv_flags);
+    free(pyib_mv_gens);
+    free(pyib_mv_links);
+    pyib_mv_targets = NULL;
+    pyib_mv_target_tags = NULL;
+    pyib_mv_offsets = NULL;
+    pyib_mv_lengths = NULL;
+    pyib_mv_flags = NULL;
+    pyib_mv_gens = NULL;
+    pyib_mv_links = NULL;
+    pyib_next_mv_id = 0;
+    pyib_mv_table_capacity = 0;
+    pyib_mv_free_head = -1;
+}
+
 double pyib_complex_add(double a, double b) {
     int32_t ia = pyib_complex_index(a);
     int32_t ib = pyib_complex_index(b);

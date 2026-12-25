@@ -27,6 +27,10 @@ pub(crate) fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool, bool) {
                 // (which builds an empty one and adds to it), and the two
                 // constructors below.
                 "BUILD_SET" | "SET_ADD" | "SET_UPDATE" => uses_set = true,
+                "STORE_NAME" if instr.argrepr.trim() == "$pyib$metaclass$" => {
+                    uses_list = true;
+                    uses_dict = true;
+                }
                 "LOAD_CONST" if instr.argval.is_array() => uses_list = true,
                 // A bytes constant lives in the list tables.
                 "LOAD_CONST" | "RETURN_CONST" if instr.argval.get("__pyib_bytes__").is_some() => {
@@ -51,6 +55,7 @@ pub(crate) fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool, bool) {
                             uses_dict = true;
                             uses_list = true
                         }
+                        "globals" => uses_dict = true,
                         "set" | "frozenset" => uses_set = true,
                         "bytes" => uses_list = true,
                         _ => {}
@@ -83,6 +88,14 @@ pub(crate) fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool, bool) {
                         // (`.items()` a list of tuples), regardless of whether
                         // the program otherwise ever builds one.
                         "keys" | "values" | "items" => uses_list = true,
+                        "__abstractmethods__" => {
+                            uses_list = true;
+                            uses_set = true;
+                        }
+                        "__prepare__" | "$pyib$metaclass$" => {
+                            uses_list = true;
+                            uses_dict = true;
+                        }
                         // An array's `.shape` is a *tuple*, built on the spot
                         // out of the same tables. Without this a program whose
                         // only sequence is a shape gets dummy list tables, and
@@ -1478,6 +1491,7 @@ fn compile_units_inner<'ctx>(
     let object_eq_dispatch = emit_object_eq_function(&mut state)?;
     let object_hash_check = emit_object_hash_check_function(&mut state)?;
     let object_hash = emit_object_hash_function(&mut state)?;
+    let object_index = emit_object_index_function(&mut state)?;
     emit_local_initializers(&mut state)?;
     // pyib_string_eq, pyib_string_cmp, pyib_print_value and pyib_deep_equal
     // used to be emitted here. They are C now (runtime/strings.c, print.c,
@@ -1604,6 +1618,7 @@ fn compile_units_inner<'ctx>(
             stack_size: 16,
             varnames: param_names,
             freevars: Vec::new(),
+            doc: None,
             instructions: Vec::new(),
             exception_table: Vec::new(),
         });
@@ -2002,6 +2017,7 @@ fn compile_units_inner<'ctx>(
         (object_eq_dispatch, "pyib_register_object_eq"),
         (object_hash_check, "pyib_register_object_hash_check"),
         (object_hash, "pyib_register_object_hash"),
+        (object_index, "pyib_register_object_index"),
     ] {
         let Some(dispatch) = dispatch else {
             continue;
@@ -2083,15 +2099,39 @@ fn compile_units_inner<'ctx>(
                 "",
             )
             .map_err(builder_error)?;
+        if let Some(doc) = units.iter().find(|u| u.name == qual).and_then(|u| u.doc.as_deref()) {
+            let doc_ptr = state
+                .builder
+                .build_global_string_ptr(doc, "class_doc_text")
+                .map_err(builder_error)?
+                .as_pointer_value();
+            state
+                .builder
+                .build_call(
+                    state.rt.get("pyib_register_class_doc"),
+                    &[state.i32_type.const_int(index, false).into(), doc_ptr.into()],
+                    "",
+                )
+                .map_err(builder_error)?;
+        }
     }
     // Each function's, generator's and user exception class's name, for the
     // repr of a value whose kind has no text of its own (`<function f at
     // 0x...>`; `pyib_opaque_repr` in runtime/protocol.c). Table 0 is keyed by
     // function index, 1 by generator kind, 2 by exception class code.
     let mut callable_rows: Vec<(u64, u64, String)> = Vec::new();
+    let mut callable_meta_rows: Vec<(u64, String, String, String, Option<String>)> = Vec::new();
+    let unit_docs: HashMap<&str, Option<&str>> = units
+        .iter()
+        .map(|u| (u.name.as_str(), u.doc.as_deref()))
+        .collect();
     for (unit_name, index) in &state.function_indices {
-        let qual = unit_name.split_once(':').map_or(unit_name.as_str(), |(_, qual)| qual);
-        callable_rows.push((0, *index, display_qualname(qual)));
+        let (module, qual) = unit_name.split_once(':').unwrap_or(("__main__", unit_name.as_str()));
+        let display = display_qualname(qual);
+        let simple = display.rsplit('.').next().unwrap_or(&display).to_owned();
+        let doc = unit_docs.get(unit_name.as_str()).copied().flatten().map(str::to_owned);
+        callable_meta_rows.push((*index, module.to_owned(), simple, display.clone(), doc));
+        callable_rows.push((0, *index, display));
     }
     for (unit_name, info) in &state.generators {
         let qual = unit_name.split_once(':').map_or(unit_name.as_str(), |(_, qual)| qual);
@@ -2121,9 +2161,35 @@ fn compile_units_inner<'ctx>(
             )
             .map_err(builder_error)?;
     }
+    callable_meta_rows.sort_by_key(|(index, _, _, _, _)| *index);
+    for (index, module, name, qualname, doc) in callable_meta_rows {
+        let mod_ptr = state.builder.build_global_string_ptr(&module, "fn_mod").map_err(builder_error)?.as_pointer_value();
+        let name_ptr = state.builder.build_global_string_ptr(&name, "fn_name").map_err(builder_error)?.as_pointer_value();
+        let qual_ptr = state.builder.build_global_string_ptr(&qualname, "fn_qual").map_err(builder_error)?.as_pointer_value();
+        let doc_ptr = match doc {
+            Some(ref text) => state.builder.build_global_string_ptr(text, "fn_doc").map_err(builder_error)?.as_pointer_value(),
+            None => state.ptr_type.const_null(),
+        };
+        state
+            .builder
+            .build_call(
+                state.rt.get("pyib_register_callable_meta"),
+                &[
+                    state.i32_type.const_int(index, false).into(),
+                    mod_ptr.into(),
+                    name_ptr.into(),
+                    qual_ptr.into(),
+                    doc_ptr.into(),
+                ],
+                "",
+            )
+            .map_err(builder_error)?;
+    }
     // Each class's attribute slot names and `__dict__` order, for attributes
     // named at run time (`getattr`/`setattr`/`hasattr`/`__dict__`).
-    if uses_dynamic_attributes(units) || state.classes.values().any(|info| info.dict_base || info.list_base) {
+    if uses_dynamic_attributes(units)
+        || state.classes.values().any(|info| info.dict_base || info.list_base || info.slot_restricted)
+    {
         let mut rows: Vec<(u64, String)> =
             state.classes.iter().map(|(qual, info)| (info.index, qual.clone())).collect();
         rows.sort();

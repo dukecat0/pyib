@@ -17,6 +17,8 @@ pub enum BuiltinType {
     Set,
     Frozenset,
     Bytes,
+    Bytearray,
+    Memoryview,
     Range,
     Complex,
     NoneType,
@@ -34,16 +36,17 @@ impl BuiltinType {
     pub const ALL: [Self; 5] = [Self::Str, Self::Int, Self::Float, Self::Bool, Self::Tuple];
     /// Callable through a class value (`t = list; t(xs)`, `type(x)()`): the
     /// five above, the containers, the `collections` kinds, and `object`.
-    pub const CALLABLE: [Self; 12] = [
+    pub const CALLABLE: [Self; 14] = [
         Self::Str, Self::Int, Self::Float, Self::Bool, Self::Tuple, Self::List, Self::Dict,
-        Self::Set, Self::DefaultDict, Self::Counter, Self::OrderedDict, Self::Object,
+        Self::Set, Self::Bytearray, Self::Memoryview, Self::DefaultDict, Self::Counter,
+        Self::OrderedDict, Self::Object,
     ];
     /// Every identity, the five above first.
-    pub const IDENTITIES: [Self; 20] = [
+    pub const IDENTITIES: [Self; 22] = [
         Self::Str, Self::Int, Self::Float, Self::Bool, Self::Tuple, Self::List, Self::Dict,
-        Self::Set, Self::Frozenset, Self::Bytes, Self::Range, Self::Complex, Self::NoneType,
-        Self::NdArray, Self::Function, Self::DefaultDict, Self::Counter, Self::OrderedDict,
-        Self::Slice, Self::Object,
+        Self::Set, Self::Frozenset, Self::Bytes, Self::Bytearray, Self::Memoryview, Self::Range,
+        Self::Complex, Self::NoneType, Self::NdArray, Self::Function, Self::DefaultDict,
+        Self::Counter, Self::OrderedDict, Self::Slice, Self::Object,
     ];
     pub const BASE: u64 = 1 << 30;
 
@@ -78,6 +81,8 @@ impl BuiltinType {
             Self::Set => "set",
             Self::Frozenset => "frozenset",
             Self::Bytes => "bytes",
+            Self::Bytearray => "bytearray",
+            Self::Memoryview => "memoryview",
             Self::Range => "range",
             Self::Complex => "complex",
             Self::NoneType => "NoneType",
@@ -105,6 +110,32 @@ impl BuiltinType {
     }
 
     pub fn index(self) -> u64 {
-        Self::BASE + self as u64
+        // Explicit offsets matching PYIB_TYPE_* in runtime/core/pyib_rt.h
+        // (slot 20 is PYIB_TYPE_NOTIMPLEMENTED).
+        let offset = match self {
+            Self::Str => 0,
+            Self::Int => 1,
+            Self::Float => 2,
+            Self::Bool => 3,
+            Self::Tuple => 4,
+            Self::List => 5,
+            Self::Dict => 6,
+            Self::Set => 7,
+            Self::Frozenset => 8,
+            Self::Bytes => 9,
+            Self::Range => 10,
+            Self::Complex => 11,
+            Self::NoneType => 12,
+            Self::NdArray => 13,
+            Self::Function => 14,
+            Self::DefaultDict => 15,
+            Self::Counter => 16,
+            Self::OrderedDict => 17,
+            Self::Slice => 18,
+            Self::Object => 19,
+            Self::Bytearray => 21,
+            Self::Memoryview => 22,
+        };
+        Self::BASE + offset
     }
 }

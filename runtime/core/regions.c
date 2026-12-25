@@ -87,7 +87,8 @@ static void pyib_region_log_push(double id, int32_t kind, bool deep) {
 void pyib_region_track(double id, int32_t tag) {
     /* Promoting arithmetic owns a row only on its BigInt branch. Never grow
      * a frame's allocation log for successful immediate numeric results. */
-    if (tag == PYIB_TAG_INT || tag == PYIB_TAG_FLOAT || tag == PYIB_TAG_BOOL || tag == PYIB_TAG_NONE)
+    if (tag == PYIB_TAG_INT || tag == PYIB_TAG_FLOAT || tag == PYIB_TAG_BOOL
+        || tag == PYIB_TAG_NONE || tag == PYIB_TAG_NOTIMPLEMENTED)
         return;
     pyib_region_log_push(id, tag, false);
 }
@@ -118,7 +119,11 @@ static void pyib_release(double id, int32_t kind) {
     case PYIB_TAG_LIST:
     case PYIB_TAG_TUPLE:
     case PYIB_TAG_BYTES:
+    case PYIB_TAG_BYTEARRAY:
         pyib_list_release(id);
+        break;
+    case PYIB_TAG_MEMORYVIEW:
+        pyib_mv_release(id);
         break;
     case PYIB_TAG_DICT:
         pyib_dict_release(id);

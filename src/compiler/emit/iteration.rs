@@ -17,7 +17,7 @@ pub(crate) fn emit_runtime_iter_end<'ctx>(
     iterable: RuntimeValue<'ctx>,
 ) -> Result<FloatValue<'ctx>, String> {
     match iterable.tag().get_zero_extended_constant() {
-        Some(TAG_LIST | TAG_TUPLE | TAG_BYTES) => {
+        Some(TAG_LIST | TAG_TUPLE | TAG_BYTES | TAG_BYTEARRAY) => {
             let length = emit_list_length(state, unit, iterable)?;
             state
                 .builder

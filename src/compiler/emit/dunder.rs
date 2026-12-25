@@ -201,8 +201,7 @@ pub(crate) fn emit_object_eq_function<'ctx>(
     let function = state.module.add_function(
         "pyib_object_eq_dispatch",
         state
-            .context
-            .bool_type()
+            .i32_type
             .fn_type(
                 &[state.f64_type.into(), state.f64_type.into(), state.i32_type.into()],
                 false,
@@ -257,17 +256,31 @@ pub(crate) fn emit_object_eq_function<'ctx>(
                 known_string_id: None,
                 known_tag: Some(TAG_OBJECT),
                 known_argparser_id: None,
-            known_global_name: None,
+                known_global_name: None,
             },
             StackValueInfo {
                 runtime: RuntimeValue::new(rhs, rhs_tag),
                 known_string_id: None,
                 known_tag: None,
                 known_argparser_id: None,
-            known_global_name: None,
+                known_global_name: None,
             },
         ];
         let result = emit_direct_call(state, &mut unit, &instruction, qualname, &args, None)?;
+        let is_ni = emit_is_not_implemented(state, result)?;
+        let ni_bb = state.context.append_basic_block(function, "eq_not_impl");
+        let bool_bb = state.context.append_basic_block(function, "eq_bool");
+        state
+            .builder
+            .build_conditional_branch(is_ni, ni_bb, bool_bb)
+            .map_err(builder_error)?;
+        state.builder.position_at_end(ni_bb);
+        let minus_one = state.i32_type.const_int(u64::from(u32::MAX), true);
+        state
+            .builder
+            .build_return(Some(&minus_one))
+            .map_err(builder_error)?;
+        state.builder.position_at_end(bool_bb);
         // `__eq__` may return anything, and its *truthiness* is the answer --
         // returning a non-bool is legal Python, so this must not assume one.
         let truth = emit_truthy(
@@ -278,12 +291,16 @@ pub(crate) fn emit_object_eq_function<'ctx>(
                 known_string_id: None,
                 known_tag: None,
                 known_argparser_id: None,
-            known_global_name: None,
+                known_global_name: None,
             },
         )?;
+        let truth_i32 = state
+            .builder
+            .build_int_z_extend(truth, state.i32_type, "eq_truth_i32")
+            .map_err(builder_error)?;
         state
             .builder
-            .build_return(Some(&truth))
+            .build_return(Some(&truth_i32))
             .map_err(builder_error)?;
         state.builder.position_at_end(next_bb);
     }
@@ -292,18 +309,14 @@ pub(crate) fn emit_object_eq_function<'ctx>(
         .build_unconditional_branch(default_bb)
         .map_err(builder_error)?;
 
-    // A class with no `__eq__` compares by identity, which is CPython's
-    // default. The payloads are object ids, so equal payloads is the same
-    // instance -- and `pyib_deep_equal` already returned true for that before
-    // reaching here, so this arm is only ever the *unequal* case.
+    // A class with no `__eq__` returns -1 (NotImplemented) so the other operand
+    // gets a chance to run its `__eq__` before `pyib_deep_equal` falls back to
+    // builtin-base comparison or identity.
     state.builder.position_at_end(default_bb);
-    let identical = state
-        .builder
-        .build_float_compare(inkwell::FloatPredicate::OEQ, lhs, rhs, "eq_identity")
-        .map_err(builder_error)?;
+    let minus_one = state.i32_type.const_int(u64::from(u32::MAX), true);
     state
         .builder
-        .build_return(Some(&identical))
+        .build_return(Some(&minus_one))
         .map_err(builder_error)?;
     Ok(Some(function))
 }
@@ -351,6 +364,60 @@ pub(crate) fn emit_object_hash_function<'ctx>(
     }
     state.builder.position_at_end(default);
     state.builder.build_return(Some(&state.f64_type.const_float(f64::NAN))).map_err(builder_error)?;
+    Ok(Some(function))
+}
+
+/// A class's `__index__` (its own or inherited), writing the returned value's
+/// tag to `out_tag` (or `TAG_UNSET` when the class defines none).
+pub(crate) fn emit_object_index_function<'ctx>(
+    state: &mut CompilerState<'ctx>,
+) -> Result<Option<FunctionValue<'ctx>>, String> {
+    let implementations = state.member_implementations("__index__", false);
+    if implementations.is_empty() {
+        return Ok(None);
+    }
+    let function = state.module.add_function(
+        "pyib_object_index_dispatch",
+        state.f64_type.fn_type(&[state.f64_type.into(), state.ptr_type.into()], false),
+        None,
+    );
+    function.set_linkage(Linkage::Internal);
+    let entry = state.context.append_basic_block(function, "entry");
+    let default = state.context.append_basic_block(function, "no_index");
+    state.builder.position_at_end(entry);
+    let object = function.get_nth_param(0).ok_or("index dispatch missing object")?.into_float_value();
+    let out_tag = function.get_nth_param(1).ok_or("index dispatch missing out_tag")?.into_pointer_value();
+    let receiver = RuntimeValue::new(object, tag_const(state, TAG_OBJECT));
+    let mut unit = helper_unit_state(state)?;
+    let instruction = placeholder_instruction("CALL", 0);
+    let class_id = emit_object_class(state, &unit, receiver)?;
+    let blocks: Vec<_> = implementations
+        .iter()
+        .map(|_| state.context.append_basic_block(function, "own_index"))
+        .collect();
+    let cases: Vec<_> = implementations
+        .iter()
+        .zip(&blocks)
+        .map(|((index, _), block)| (state.i32_type.const_int(*index, false), *block))
+        .collect();
+    state.builder.build_switch(class_id, default, &cases).map_err(builder_error)?;
+    for ((_, method), block) in implementations.iter().zip(blocks) {
+        state.builder.position_at_end(block);
+        let args = [StackValueInfo {
+            runtime: receiver,
+            known_string_id: None,
+            known_tag: Some(TAG_OBJECT),
+            known_argparser_id: None,
+            known_global_name: None,
+        }];
+        let result = emit_direct_call(state, &mut unit, &instruction, method, &args, None)?;
+        emit_propagation_check(state, &unit, &instruction)?;
+        state.builder.build_store(out_tag, result.tag()).map_err(builder_error)?;
+        state.builder.build_return(Some(&result.payload())).map_err(builder_error)?;
+    }
+    state.builder.position_at_end(default);
+    state.builder.build_store(out_tag, tag_const(state, TAG_UNSET)).map_err(builder_error)?;
+    state.builder.build_return(Some(&state.f64_type.const_float(0.0))).map_err(builder_error)?;
     Ok(Some(function))
 }
 

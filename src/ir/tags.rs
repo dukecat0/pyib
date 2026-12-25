@@ -205,6 +205,8 @@ pub enum Tag {
     Bool,
     Str,
     Bytes,
+    Bytearray,
+    Memoryview,
     List,
     Tuple,
     Dict,
@@ -320,6 +322,7 @@ pub enum Tag {
     /// as a `double` (exact under 2^53). Distinct from `TAG_INT` so
     /// `Color.RED == 1` is `False` for a plain `Enum`; `IntEnum` overrides.
     Enum,
+    NotImplemented,
     Top,
 }
 
@@ -821,6 +824,7 @@ impl TagInfo {
 fn const_tag(value: &Const) -> Tag {
     match value {
         Const::None => Tag::None,
+        Const::NotImplemented => Tag::NotImplemented,
         Const::Bool(_) => Tag::Bool,
         Const::Int(_) => Tag::Int,
         Const::BigInt(_) => Tag::BigInt,
@@ -875,6 +879,9 @@ fn builtin_tag(builtin: Builtin) -> Tag {
         // the lattice has one set shape, not two.
         Builtin::Set | Builtin::Frozenset => Tag::Set,
         Builtin::Bytes => Tag::Bytes,
+        Builtin::Bytearray => Tag::Bytearray,
+        Builtin::Memoryview => Tag::Memoryview,
+        Builtin::Globals => Tag::Dict,
         Builtin::Repr => Tag::Str,
         Builtin::IsInstance => Tag::Bool,
         Builtin::Ord => Tag::Int,
@@ -1110,6 +1117,7 @@ fn mutable_arguments(inst: &Inst) -> &[ValueId] {
         | Inst::CallStdlib { args, .. }
         | Inst::MakeGenerator { args, .. }
         | Inst::Construct { args, .. }
+        | Inst::InitSubclass { args, .. }
         | Inst::MakeExc { args, .. } => args,
         // A star call hands the whole sequence over, and the callee sees it as
         // its own arguments.
@@ -1698,8 +1706,12 @@ pub fn infer_tags_full_with_symbols(
                                 // runtime tag but have different result layouts.
                                 if name == "__class__" => Tag::Top,
                             Tag::Class if symbols.is_enum_member(name) => Tag::Enum,
-                            Tag::Class if name == "__name__" => Tag::Str,
+                            Tag::Class if matches!(name.as_str(), "__name__" | "__qualname__" | "__module__") => Tag::Str,
+                            Tag::Class if name == "__doc__" => Tag::Top,
                             Tag::BuiltinType if matches!(name.as_str(), "__name__" | "__qualname__" | "__module__") => Tag::Str,
+                            Tag::BuiltinType if name == "__doc__" => Tag::Top,
+                            Tag::Function | Tag::Closure if matches!(name.as_str(), "__name__" | "__qualname__" | "__module__") => Tag::Str,
+                            Tag::Function | Tag::Closure if name == "__doc__" => Tag::Top,
                             Tag::Enum => match name.as_str() {
                                 "name" => Tag::Str,
                                 "value" => Tag::Top,
@@ -1841,7 +1853,7 @@ pub fn infer_tags_full_with_symbols(
                     Inst::Subscript { dst, container, index } => {
                         // The supported empty-tuple index on a 0-D NumPy
                         // descriptor yields a typed NumPy scalar descriptor.
-                        if values.get(container) == Some(&Tag::Bytes) {
+                        if matches!(values.get(container), Some(Tag::Bytes | Tag::Bytearray | Tag::Memoryview)) {
                             changed |= widen(&mut values, *dst, Tag::Int);
                             continue;
                         }
@@ -1907,6 +1919,8 @@ pub fn infer_tags_full_with_symbols(
                             Tag::List => Tag::List,
                             Tag::Tuple => Tag::Tuple,
                             Tag::Bytes => Tag::Bytes,
+                            Tag::Bytearray => Tag::Bytearray,
+                            Tag::Memoryview => Tag::Memoryview,
                             // A slice of an array is an array -- a *view* of
                             // one, which is the same type. Settling it is what
                             // lets `a[1:3].sum()` reach the array emitter
@@ -2296,7 +2310,8 @@ pub fn infer_tags_full_with_symbols(
                     | Inst::Raise { .. }
                     | Inst::Reraise
                     | Inst::ExcHandled { .. }
-                    | Inst::CheckBound { .. } => {}
+                    | Inst::CheckBound { .. }
+                    | Inst::InitSubclass { .. } => {}
                 }
 
                 // A callee can mutate a sequence it was handed, and nothing at

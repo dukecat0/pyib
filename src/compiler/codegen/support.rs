@@ -100,6 +100,10 @@ ir::Inst::GetIter { iterable, .. } => {
 }
                 ir::Inst::CallMethod { name, args, kwnames, .. }
                     if is_attribute_store_call(name, args.len(), kwnames.len()) => {}
+                ir::Inst::CallMethod { obj, name, args, .. }
+                    if name == "__new__" && tags.tag(*obj) == ir::tags::Tag::BuiltinType && !args.is_empty() => {}
+                ir::Inst::CallMethod { obj, name, args, .. }
+                    if name == "register" && tags.tag(*obj) == ir::tags::Tag::Class && args.len() == 1 => {}
                 ir::Inst::CallMethod { obj, name, args, kwnames, .. }
                     if is_context_call(name, args.len(), kwnames.len()) && tags.tag(*obj) != ir::tags::Tag::Object => {
                     if !matches!(tags.tag(*obj), ir::tags::Tag::File | ir::tags::Tag::WFile
@@ -297,8 +301,11 @@ ir::Inst::GetIter { iterable, .. } => {
                 // class have a base, and does any base define the member.
                 // `C.name(obj, ...)`: `C`'s own implementation, or the one it
                 // inherits, has to be a compiled method.
-                ir::Inst::CallSuper { name, class: Some(class), .. } => {
+                ir::Inst::CallSuper { name, class: Some(class), args, kwnames, .. } => {
                     let qualname = resolve_ir_name(state, module, class);
+                    if name == "register" && args.is_empty() && kwnames.is_empty() && state.classes.contains_key(&qualname) {
+                        continue;
+                    }
                     match state.resolve_member(&qualname, name, false) {
                         Some(target) if state.functions.contains_key(&target) => {}
                         Some(target) => {
@@ -316,22 +323,20 @@ ir::Inst::GetIter { iterable, .. } => {
                     let Some(info) = state.classes.get(class) else {
                         return Err(format!("super() in '{class}', which is not a class here"));
                     };
-                    if info.bases.is_empty() {
+                    let targets = state.super_targets(class, name);
+                    if info.bases.is_empty() && targets.is_empty() && name != "__init_subclass__" && name != "__new__" {
                         return Err(format!("super() in '{class}', which has no base class"));
                     }
                     if state.runtime_method_names.contains(name) { continue; }
                     // `dict.__init__` of a dict subclass fills its base dict.
                     if (info.dict_base || info.list_base) && name == "__init__" { continue; }
+                    if matches!(name.as_str(), "__init_subclass__" | "__new__") && targets.is_empty() { continue; }
                     if builtin_base_super(info, name).is_some()
-                        && !info.bases.iter().any(|base| state.resolve_member(base, name, false).is_some())
+                        && targets.is_empty()
                     {
                         continue;
                     }
-                    if !info
-                        .bases
-                        .iter()
-                        .any(|base| state.resolve_member(base, name, false).is_some())
-                    {
+                    if targets.is_empty() {
                         return Err(format!("super().{name}(): no base of '{class}' defines it"));
                     }
                 }
@@ -434,7 +439,10 @@ ir::Inst::GetIter { iterable, .. } => {
                         }
                         return Err(format!("unsupported built-in type attribute '{name}'"));
                     }
-                    if receiver == ir::tags::Tag::Class && is_read && name == "__name__" {
+                    if matches!(receiver, ir::tags::Tag::Class | ir::tags::Tag::ExcClass | ir::tags::Tag::Function | ir::tags::Tag::Closure)
+                        && is_read
+                        && builtin_type_attribute(name).is_some()
+                    {
                         continue;
                     }
                     // A builtin's attributes live in that builtin's own tables
@@ -492,8 +500,9 @@ ir::Inst::GetIter { iterable, .. } => {
                         ir::tags::Tag::Class | ir::tags::Tag::Top | ir::tags::Tag::Bottom
                     ) && (state.has_class_const(name)
                         || state.has_enum_member(name)
-                        || (name == "__members__"
-                            && state.has_enums())
+                        || (matches!(name.as_str(), "__members__" | "__abstractmethods__")
+                            && (state.has_enums() || name == "__abstractmethods__"))
+                        || state.classes.values().any(|info| info.metaclass.is_some())
                         || (matches!(name.as_str(), "name" | "value")
                             && state.has_enums()
                             && state.enum_attr_unambiguous(name))) {
@@ -544,6 +553,9 @@ ir::Inst::GetIter { iterable, .. } => {
                         if !state.uses_objects() { continue; }
                     }
                     if is_read && untyped_slice_attribute(state, receiver, name) {
+                        continue;
+                    }
+                    if is_read && (receiver == ir::tags::Tag::Memoryview || name == "__name__") {
                         continue;
                     }
                     if !state.uses_objects() {
@@ -628,9 +640,18 @@ ir::Inst::GetIter { iterable, .. } => {
                             args.len()
                         ));
                     }
-                    if matches!(builtin, ir::Builtin::Bytes) && args.len() > 1 {
+                    if matches!(builtin, ir::Builtin::Bytes | ir::Builtin::Bytearray) && args.len() > 1 {
                         return Err(format!(
                             "bytes() takes at most one argument here (no encoding form), got {}",
+                            args.len()
+                        ));
+                    }
+                    if matches!(builtin, ir::Builtin::Globals) && !args.is_empty() {
+                        return Err(format!("globals() takes no arguments ({} given)", args.len()));
+                    }
+                    if matches!(builtin, ir::Builtin::Memoryview) && args.len() != 1 {
+                        return Err(format!(
+                            "memoryview() takes exactly one argument ({} given)",
                             args.len()
                         ));
                     }
@@ -736,6 +757,9 @@ ir::Inst::GetIter { iterable, .. } => {
                             | ir::Builtin::Set
                             | ir::Builtin::Frozenset
                             | ir::Builtin::Bytes
+                            | ir::Builtin::Bytearray
+                            | ir::Builtin::Memoryview
+                            | ir::Builtin::Globals
                             | ir::Builtin::Round
                             | ir::Builtin::Int
                             | ir::Builtin::Pow
@@ -827,11 +851,14 @@ ir::Inst::GetIter { iterable, .. } => {
                                 // bytes and arrays iterate, and the rest raise
                                 // CPython's TypeError at run time.
                                 | ir::tags::Tag::Bytes
+                                | ir::tags::Tag::Bytearray
+                                | ir::tags::Tag::Memoryview
                                 | ir::tags::Tag::Array
                                 | ir::tags::Tag::Int
                                 | ir::tags::Tag::Float
                                 | ir::tags::Tag::Bool
                                 | ir::tags::Tag::None
+                                | ir::tags::Tag::NotImplemented
                                 | ir::tags::Tag::Object
                         ) || known_tag_of(tag).is_none()
                     };
@@ -937,6 +964,8 @@ ir::Inst::GetIter { iterable, .. } => {
                                 | ir::tags::Tag::Top
                                 | ir::tags::Tag::Bottom
                         )
+                        && !(tags.tag(args[0]) == ir::tags::Tag::Object
+                            && !state.member_implementations("__index__", false).is_empty())
                     {
                         return Err(format!(
                             "{}() of a {:?}",

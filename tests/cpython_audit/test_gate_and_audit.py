@@ -25,7 +25,7 @@ def _build_synthetic_corpus(corpus: Path) -> None:
     # one compiles strictly ("ready"), one uses an unsupported feature ("blocked").
     (corpus / "Lib/unittest/__init__.py").write_text("READY = 1\n", encoding="utf-8")
     (corpus / "Lib/unittest/blocked_mod.py").write_text(
-        "class Meta(type):\n    pass\nclass Bad(metaclass=Meta):\n    pass\n",
+        "class Meta(type):\n    pass\nclass Bad(metaclass=(lambda: Meta)()):\n    pass\n",
         encoding="utf-8",
     )
     (corpus / "Lib/test/support/__init__.py").write_text("SUPPORT_READY = 1\n", encoding="utf-8")
@@ -105,7 +105,7 @@ def _build_synthetic_corpus(corpus: Path) -> None:
         "\n"
         "class Meta(type):\n"
         "    pass\n"
-        "class Helper(metaclass=Meta):\n"
+        "class Helper(metaclass=(lambda: Meta)()):\n"
         "    pass\n"
         "\n"
         "class ProbeOnlyCases(unittest.TestCase):\n"

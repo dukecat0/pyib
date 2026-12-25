@@ -2856,6 +2856,9 @@ double pyib_str_of(double value, int32_t tag) {
     case PYIB_TAG_NONE:
         return (double)wellknown_none_id;
 
+    case PYIB_TAG_NOTIMPLEMENTED:
+        return pyib_str_new("NotImplemented", 14);
+
     /* An instance, through the dispatch function the module registered. This
      * arm is what makes `str(x)` right when the *lattice* could not prove `x`
      * was an instance -- a loop variable over a list, say. The emitter
@@ -2883,6 +2886,9 @@ double pyib_str_of(double value, int32_t tag) {
         return pyib_repr_of(value, tag);
 
     case PYIB_TAG_BYTES:
+    case PYIB_TAG_BYTEARRAY:
+    case PYIB_TAG_MEMORYVIEW:
+    case PYIB_TAG_MODULE:
     case PYIB_TAG_ARRAY:
     case PYIB_TAG_COMPLEX:
     case PYIB_TAG_NUMPY_DTYPE:

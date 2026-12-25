@@ -536,6 +536,10 @@ void pyib_var_trace_remove(double var, double mode, int32_t mode_tag, double com
 /* A heap-backed Python int. The payload is an exact generation-checked id,
  * never the integer's numeric value. Keep it out of f64 numeric fast paths. */
 #define PYIB_TAG_BIGINT 35
+#define PYIB_TAG_NOTIMPLEMENTED 36
+#define PYIB_TAG_BYTEARRAY 37
+#define PYIB_TAG_MEMORYVIEW 38
+#define PYIB_TAG_MODULE 39
 #include "bigint.h"
 void pyib_gc_note_allocation(size_t bytes);
 void pyib_gc_note_object_allocation(void);
@@ -598,6 +602,17 @@ extern uint32_t *pyib_complex_gens;
 extern int32_t *pyib_complex_links;
 extern int32_t pyib_next_complex_id;
 extern int32_t pyib_complex_table_capacity;
+
+/* Memoryviews: lightweight views over bytes/bytearray list rows. */
+extern double *pyib_mv_targets;
+extern int32_t *pyib_mv_target_tags;
+extern int32_t *pyib_mv_offsets;
+extern int32_t *pyib_mv_lengths;
+extern int32_t *pyib_mv_flags;
+extern uint32_t *pyib_mv_gens;
+extern int32_t *pyib_mv_links;
+extern int32_t pyib_next_mv_id;
+extern int32_t pyib_mv_table_capacity;
 
 /* Exception instances: parallel columns indexed by instance id. Still defined
  * by the generated module.
@@ -671,6 +686,8 @@ double pyib_dict_from(double value, int32_t tag, int32_t *status, double *messag
 double pyib_str_encode_utf8(double text);
 /* The dynamic value protocol (runtime/protocol.c). */
 void pyib_register_class_name(int32_t index, const char *module, const char *qualname);
+void pyib_register_class_doc(int32_t index, const char *doc);
+double pyib_class_meta_attr(double value, int32_t tag, int32_t attr, int32_t *out_tag);
 const char *pyib_type_name(double value, int32_t tag);
 double pyib_object_default_repr(double value);
 double pyib_value_len(double value, int32_t tag, int32_t *status, double *message);
@@ -682,6 +699,12 @@ double pyib_value_iter_item(double value, int32_t tag, double at, int32_t *out_t
                             double *message);
 double pyib_value_exc_match(double exc, double cls, int32_t cls_tag, int32_t *status, double *message);
 void pyib_register_callable_name(int32_t table, int32_t index, const char *qualname);
+void pyib_register_callable_meta(int32_t index, const char *module, const char *name,
+                                 const char *qualname, const char *doc);
+double pyib_callable_attr(double value, int32_t tag, int32_t attr, int32_t *out_tag);
+void pyib_register_object_index(double (*fn)(double value, int32_t *out_tag));
+double pyib_value_index(double value, int32_t tag, int32_t allow_none,
+                        int32_t *out_tag, int32_t *status, double *message);
 const char *pyib_opaque_repr(double value, int32_t tag, char *out, size_t size);
 int32_t pyib_gen_kind_of(double id);
 double pyib_value_unary(double value, int32_t tag, int32_t op, int32_t *out_tag, int32_t *status, double *message);
@@ -920,7 +943,7 @@ double pyib_value_hash(double value, int32_t tag, int32_t *status, double *messa
 /* id(v): equal for two values exactly when `is` holds between them. */
 double pyib_value_id(double value, int32_t tag);
 /* Instance equality receives the other operand with its original tag. */
-void pyib_register_object_eq(bool (*fn)(double, double, int32_t));
+void pyib_register_object_eq(int32_t (*fn)(double, double, int32_t));
 /* The rendered text of an instance, as a string id. Shared by the printer and
  * by , so both render an instance the same way. */
 double pyib_object_text_of(double object, int32_t repr);
@@ -1204,6 +1227,12 @@ double pyib_str_format_value(double value, int32_t tag, const char *spec,
  * payload is the class index; the generated module's class-bases table (below)
  * is what makes a subclass check work. */
 double pyib_class_is(double value, int32_t tag, double class_payload);
+double pyib_abc_register(double abc, int32_t abc_tag, double sub, int32_t sub_tag);
+extern double *pyib_class_dict_rows;
+extern int32_t pyib_class_dict_count;
+void pyib_class_dict_merge(int32_t class_index, double dict_id);
+double pyib_class_dict_get(int32_t class_index, const char *name, int32_t len, int32_t *out_tag);
+void pyib_class_dict_set(int32_t class_index, const char *name, int32_t len, double val, int32_t tag);
 /* Reserved TAG_CLASS identities; kept in sync with ir/builtin_types.rs. */
 #define PYIB_BUILTIN_TYPE_BASE (1 << 30)
 #define PYIB_TYPE_STR (PYIB_BUILTIN_TYPE_BASE + 0)
@@ -1227,6 +1256,10 @@ double pyib_class_is(double value, int32_t tag, double class_payload);
 #define PYIB_TYPE_ORDEREDDICT (PYIB_BUILTIN_TYPE_BASE + 17)
 #define PYIB_TYPE_SLICE (PYIB_BUILTIN_TYPE_BASE + 18)
 #define PYIB_TYPE_OBJECT (PYIB_BUILTIN_TYPE_BASE + 19)
+#define PYIB_TYPE_NOTIMPLEMENTED (PYIB_BUILTIN_TYPE_BASE + 20)
+#define PYIB_TYPE_BYTEARRAY (PYIB_BUILTIN_TYPE_BASE + 21)
+#define PYIB_TYPE_MEMORYVIEW (PYIB_BUILTIN_TYPE_BASE + 22)
+#define PYIB_TYPE_MODULE (PYIB_BUILTIN_TYPE_BASE + 23)
 
 /* runtime/collections.c: defaultdict, Counter and OrderedDict as dict rows
  * with a kind beside them. */
@@ -1401,6 +1434,23 @@ static inline int32_t pyib_complex_index(double id) {
     return pyib_id_index_checked(id, "complex", pyib_next_complex_id, pyib_complex_gens);
 }
 
+static inline int32_t pyib_mv_index(double id) {
+    return pyib_id_index_checked(id, "memoryview", pyib_next_mv_id, pyib_mv_gens);
+}
+double pyib_mv_new(double obj, int32_t tag, int32_t *status, double *message);
+double pyib_mv_slice(double mv, int32_t start, int32_t stop, int32_t step,
+                     int32_t *status, double *message);
+int32_t pyib_mv_len(double mv, int32_t *status, double *message);
+int32_t pyib_mv_byte_at(double mv, int32_t idx);
+double pyib_mv_getitem(double mv, double index, int32_t index_tag, int32_t *out_tag,
+                       int32_t *status, double *message);
+void pyib_mv_setitem(double mv, double key, int32_t key_tag, double value, int32_t val_tag,
+                     int32_t *status, double *message);
+double pyib_mv_copy_list(double mv, int32_t *status, double *message);
+void pyib_mv_release_view(double mv);
+void pyib_mv_release(double packed);
+void pyib_mv_free_all(void);
+
 /* Class names by code, for `repr()` and the uncaught-exception report. The
  * table is program-specific -- user-defined subclasses get codes appended after
  * the builtins -- so the generated module emits it and this reads it. Code 0 is
@@ -1515,5 +1565,7 @@ bool pyib_deep_equal(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag);
 double pyib_weakref_new(double value, int32_t tag);
 bool pyib_weakref_alive(double ref_id);
 double pyib_weakref_get(double ref_id, int32_t *out_tag);
+double pyib_weakref_count_for(double value, int32_t tag);
+double pyib_weakref_ids_for(double value, int32_t tag);
 
 #endif /* PYIB_RT_H */
