@@ -1139,6 +1139,11 @@ runtime_api! {
     fn pyib_mmap_find(id: I32, needle_id: F64, needle_tag: I32, start: F64, end: F64, reverse: I32, out_errno: Ptr) -> F64;
     fn pyib_mmap_flush(id: I32, offset: F64, size: F64, out_errno: Ptr) -> I32;
     fn pyib_mmap_resize(id: I32, newsize: F64, out_errno: Ptr) -> I32;
+    fn pyib_struct_calcsize(fmt_id: F64) -> F64;
+    fn pyib_struct_pack(fmt_id: F64, args_id: F64) -> F64;
+    fn pyib_struct_pack_into(fmt_id: F64, buf_id: F64, buf_tag: I32, offset_f: F64, args_id: F64) -> F64;
+    fn pyib_struct_unpack_from(fmt_id: F64, buf_id: F64, buf_tag: I32, offset_f: F64, exact: I32) -> F64;
+    fn pyib_struct_iter_unpack(fmt_id: F64, buf_id: F64, buf_tag: I32) -> F64;
 
     // `time.time()` and `sys.argv` -- runtime/process.c. The wall clock is one
     // libc call with no buffer; `sys.argv` is built in the list tables from the

@@ -608,6 +608,21 @@ fn const_default_value<'ctx>(
     instruction: &PyInstruction,
     value: &serde_json::Value,
 ) -> Result<RuntimeValue<'ctx>, String> {
+    if let Some(items) = value.get("__pyib_bytes__").and_then(serde_json::Value::as_array) {
+        let mut elements = Vec::with_capacity(items.len());
+        for item in items {
+            let byte = item
+                .as_u64()
+                .ok_or_else(|| error_at(instruction, "constant type is not supported"))?;
+            elements.push(RuntimeValue::new(
+                state.f64_type.const_float(byte as f64),
+                tag_const(state, TAG_INT),
+            ));
+        }
+        return crate::compiler::emit::lists::emit_build_sequence_value(
+            state, unit, &elements, TAG_BYTES,
+        );
+    }
     match value.as_array() {
         Some(items) => {
             let mut elements = Vec::with_capacity(items.len());
@@ -1570,7 +1585,7 @@ pub(crate) fn emit_list_method<'ctx>(
             let value = if args.is_empty() {
                 emit_list_pop_value(state, unit, instruction, receiver)?
             } else {
-                emit_list_pop_at_index(state, unit, receiver, args[0].runtime)?
+                emit_list_pop_at_index(state, unit, instruction, receiver, args[0].runtime)?
             };
             push_value(state, unit, value)
         }

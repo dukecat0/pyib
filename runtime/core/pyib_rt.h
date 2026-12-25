@@ -1555,6 +1555,13 @@ double pyib_mmap_find(int32_t id, double needle_id, int32_t needle_tag,
                       double start, double end, int32_t reverse, int32_t *out_errno);
 int32_t pyib_mmap_flush(int32_t id, double offset, double size, int32_t *out_errno);
 int32_t pyib_mmap_resize(int32_t id, double newsize, int32_t *out_errno);
+double pyib_struct_calcsize(double fmt_id);
+double pyib_struct_pack(double fmt_id, double args_id);
+double pyib_struct_pack_into(double fmt_id, double buf_id, int32_t buf_tag,
+                             double offset_f, double args_id);
+double pyib_struct_unpack_from(double fmt_id, double buf_id, int32_t buf_tag,
+                               double offset_f, int32_t exact);
+double pyib_struct_iter_unpack(double fmt_id, double buf_id, int32_t buf_tag);
 
 /* --------------------------------------------- the process: clock and argv */
 

@@ -182,6 +182,7 @@ const RUNTIME_SOURCES: &[&str] = &[
     "runtime/stdlib/readline.c",
     "runtime/stdlib/regex.c",
     "runtime/stdlib/stats.c",
+    "runtime/stdlib/struct.c",
     "runtime/stdlib/tcl.c",
     "runtime/stdlib/thread_local.c",
     "runtime/stdlib/urllib.c",

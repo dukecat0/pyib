@@ -2857,6 +2857,1518 @@ class mmap:
             i += 1
 "#;
 
+pub(crate) const STRUCT_SRC: &str = r#"import _struct
+
+class error(Exception):
+    pass
+
+
+def _unwrap(pair):
+    val = pair[0]
+    err = pair[1]
+    if err is not None:
+        raise error(err)
+    return val
+
+
+def calcsize(fmt):
+    return _unwrap(_struct.calcsize(fmt))
+
+
+def pack(fmt, *values):
+    return _unwrap(_struct.pack(fmt, values))
+
+
+def pack_into(fmt, buffer, offset, *values):
+    return _unwrap(_struct.pack_into(fmt, buffer, offset, values))
+
+
+def unpack(fmt, buffer):
+    return _unwrap(_struct.unpack_from(fmt, buffer, 0, 1))
+
+
+def unpack_from(fmt, buffer, offset=0):
+    return _unwrap(_struct.unpack_from(fmt, buffer, offset, 0))
+
+
+def iter_unpack(fmt, buffer):
+    rows = _unwrap(_struct.iter_unpack(fmt, buffer))
+    for row in rows:
+        yield row
+
+
+def _clearcache():
+    return None
+
+
+class Struct:
+    def __init__(self, fmt):
+        self.format = fmt
+        self.size = calcsize(fmt)
+
+    def pack(self, *values):
+        return pack(self.format, *values)
+
+    def pack_into(self, buffer, offset, *values):
+        return pack_into(self.format, buffer, offset, *values)
+
+    def unpack(self, buffer):
+        return unpack(self.format, buffer)
+
+    def unpack_from(self, buffer, offset=0):
+        return unpack_from(self.format, buffer, offset)
+
+    def iter_unpack(self, buffer):
+        return iter_unpack(self.format, buffer)
+"#;
+
+pub(crate) const BINASCII_SRC: &str = r#"class Error(ValueError):
+    pass
+
+
+class Incomplete(Exception):
+    pass
+
+
+_HEX = b"0123456789abcdef"
+_B64 = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+
+def _as_bytes(data):
+    if isinstance(data, bytes):
+        return data
+    if isinstance(data, bytearray):
+        return bytes(data)
+    if isinstance(data, memoryview):
+        return data.tobytes()
+    raise TypeError("a bytes-like object is required")
+
+
+def _hex_val(code):
+    if 48 <= code <= 57:
+        return code - 48
+    if 65 <= code <= 70:
+        return code - 55
+    if 97 <= code <= 102:
+        return code - 87
+    return -1
+
+
+def hexlify(data, sep=None, bytes_per_sep=1):
+    raw = _as_bytes(data)
+    if sep is None or len(raw) == 0:
+        out = bytearray()
+        for b in raw:
+            out.append(_HEX[(b >> 4) & 0xF])
+            out.append(_HEX[b & 0xF])
+        return bytes(out)
+    if isinstance(sep, str):
+        if len(sep) != 1:
+            raise ValueError("sep must be length 1.")
+        sep_b = ord(sep)
+        if sep_b >= 128:
+            raise ValueError("sep must be ASCII.")
+    else:
+        sb = _as_bytes(sep)
+        if len(sb) != 1:
+            raise ValueError("sep must be length 1.")
+        sep_b = sb[0]
+    if bytes_per_sep == 0:
+        return hexlify(raw)
+    n = len(raw)
+    out = bytearray()
+    if bytes_per_sep > 0:
+        step = bytes_per_sep
+        for i in range(n):
+            if i > 0 and ((n - i) % step) == 0:
+                out.append(sep_b)
+            b = raw[i]
+            out.append(_HEX[(b >> 4) & 0xF])
+            out.append(_HEX[b & 0xF])
+    else:
+        step = -bytes_per_sep
+        for i in range(n):
+            if i > 0 and (i % step) == 0:
+                out.append(sep_b)
+            b = raw[i]
+            out.append(_HEX[(b >> 4) & 0xF])
+            out.append(_HEX[b & 0xF])
+    return bytes(out)
+
+
+b2a_hex = hexlify
+
+
+def _ascii_bytes(text):
+    out = bytearray()
+    for ch in text:
+        code = ord(ch)
+        if code >= 128:
+            raise Error("string argument should contain only ASCII characters")
+        out.append(code)
+    return bytes(out)
+
+
+def unhexlify(hexstr):
+    if isinstance(hexstr, str):
+        raw = _ascii_bytes(hexstr)
+    else:
+        raw = _as_bytes(hexstr)
+    n = len(raw)
+    if n % 2 != 0:
+        raise Error("Odd-length string")
+    out = bytearray()
+    i = 0
+    while i < n:
+        hi = _hex_val(raw[i])
+        lo = _hex_val(raw[i + 1])
+        if hi < 0 or lo < 0:
+            raise Error("Non-hexadecimal digit found")
+        out.append((hi << 4) | lo)
+        i += 2
+    return bytes(out)
+
+
+a2b_hex = unhexlify
+
+
+def b2a_base64(data, newline=True):
+    raw = _as_bytes(data)
+    n = len(raw)
+    out = bytearray()
+    i = 0
+    while i < n:
+        b0 = raw[i]
+        has1 = i + 1 < n
+        has2 = i + 2 < n
+        b1 = raw[i + 1] if has1 else 0
+        b2 = raw[i + 2] if has2 else 0
+        out.append(_B64[(b0 >> 2) & 0x3F])
+        out.append(_B64[((b0 & 0x03) << 4) | ((b1 >> 4) & 0x0F)])
+        if has1:
+            out.append(_B64[((b1 & 0x0F) << 2) | ((b2 >> 6) & 0x03)])
+        else:
+            out.append(61)
+        if has2:
+            out.append(_B64[b2 & 0x3F])
+        else:
+            out.append(61)
+        i += 3
+    if newline:
+        out.append(10)
+    return bytes(out)
+
+
+def _b64_val(code):
+    if 65 <= code <= 90:
+        return code - 65
+    if 97 <= code <= 122:
+        return code - 71
+    if 48 <= code <= 57:
+        return code + 4
+    if code == 43:
+        return 62
+    if code == 47:
+        return 63
+    return -1
+
+
+def a2b_base64(data, strict_mode=False):
+    if isinstance(data, str):
+        raw = _ascii_bytes(data)
+    else:
+        raw = _as_bytes(data)
+    vals = []
+    pads = 0
+    seen_pad = False
+    for b in raw:
+        if b == 61:
+            if strict_mode and len(vals) == 0:
+                raise Error("Leading padding not allowed")
+            seen_pad = True
+            pads += 1
+            vals.append(-2)
+            continue
+        v = _b64_val(b)
+        if v >= 0:
+            if seen_pad:
+                if strict_mode:
+                    raise Error("Discontinuous padding not allowed")
+                break
+            vals.append(v)
+        elif strict_mode:
+            raise Error("Only base64 data is allowed")
+    n = len(vals)
+    if n == 0:
+        return b""
+    # Trim trailing incomplete groups if non-strict
+    if n % 4 != 0:
+        if strict_mode:
+            raise Error("Incorrect padding")
+        n = (n // 4) * 4
+        if n == 0:
+            raise Error("Incorrect padding")
+    out = bytearray()
+    i = 0
+    while i < n:
+        c0 = vals[i]
+        c1 = vals[i + 1]
+        c2 = vals[i + 2]
+        c3 = vals[i + 3]
+        if c0 < 0 or c1 < 0:
+            raise Error("Invalid base64-encoded string")
+        out.append(((c0 << 2) | (c1 >> 4)) & 0xFF)
+        if c2 >= 0:
+            out.append((((c1 & 0x0F) << 4) | (c2 >> 2)) & 0xFF)
+            if c3 >= 0:
+                out.append((((c2 & 0x03) << 6) | c3) & 0xFF)
+        elif c3 >= 0:
+            raise Error("Invalid base64-encoded string")
+        i += 4
+    return bytes(out)
+
+
+def crc32(data, value=0):
+    raw = _as_bytes(data)
+    crc = (value ^ 0xFFFFFFFF) & 0xFFFFFFFF
+    for b in raw:
+        crc = crc ^ b
+        for _ in range(8):
+            if crc & 1:
+                crc = (crc >> 1) ^ 0xEDB88320
+            else:
+                crc = crc >> 1
+    return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF
+
+
+def b2a_uu(data, backtick=False):
+    raw = _as_bytes(data)
+    n = len(raw)
+    if n > 45:
+        raise ValueError("At most 45 bytes at once")
+    out = bytearray()
+    zero = 96 if backtick else 32
+    out.append(zero if n == 0 else (n + 32))
+    i = 0
+    while i < n:
+        b0 = raw[i]
+        b1 = raw[i + 1] if i + 1 < n else 0
+        b2 = raw[i + 2] if i + 2 < n else 0
+        c0 = (b0 >> 2) & 0x3F
+        c1 = ((b0 << 4) | (b1 >> 4)) & 0x3F
+        c2 = ((b1 << 2) | (b2 >> 6)) & 0x3F
+        c3 = b2 & 0x3F
+        out.append(zero if c0 == 0 else (c0 + 32))
+        out.append(zero if c1 == 0 else (c1 + 32))
+        out.append(zero if c2 == 0 else (c2 + 32))
+        out.append(zero if c3 == 0 else (c3 + 32))
+        i += 3
+    out.append(10)
+    return bytes(out)
+
+
+def a2b_uu(data):
+    if isinstance(data, str):
+        raw = _ascii_bytes(data)
+    else:
+        raw = _as_bytes(data)
+    if len(raw) == 0:
+        return b""
+    length = (raw[0] - 32) & 0x3F
+    out = bytearray()
+    i = 1
+    n = len(raw)
+    while len(out) < length and i < n:
+        c0 = (raw[i] - 32) & 0x3F if i < n else 0
+        c1 = (raw[i + 1] - 32) & 0x3F if i + 1 < n else 0
+        c2 = (raw[i + 2] - 32) & 0x3F if i + 2 < n else 0
+        c3 = (raw[i + 3] - 32) & 0x3F if i + 3 < n else 0
+        out.append(((c0 << 2) | (c1 >> 4)) & 0xFF)
+        if len(out) < length:
+            out.append(((c1 << 4) | (c2 >> 2)) & 0xFF)
+        if len(out) < length:
+            out.append(((c2 << 6) | c3) & 0xFF)
+        i += 4
+    return bytes(out)
+"#;
+
+pub(crate) const CODECS_SRC: &str = r#"import _codecs
+from _codecs import (
+    register,
+    unregister,
+    register_error,
+    lookup_error,
+    utf_8_encode,
+    utf_8_decode,
+    ascii_encode,
+    ascii_decode,
+    latin_1_encode,
+    latin_1_decode,
+    encode,
+    decode,
+)
+import io
+
+BOM_UTF8 = bytes([0xEF, 0xBB, 0xBF])
+BOM_UTF16_LE = bytes([0xFF, 0xFE])
+BOM_UTF16_BE = bytes([0xFE, 0xFF])
+BOM_UTF32_LE = bytes([0xFF, 0xFE, 0x00, 0x00])
+BOM_UTF32_BE = bytes([0x00, 0x00, 0xFE, 0xFF])
+BOM_LE = BOM_UTF16_LE
+BOM_BE = BOM_UTF16_BE
+BOM = BOM_UTF16_LE
+BOM_UTF16 = BOM_UTF16_LE
+BOM_UTF32 = BOM_UTF32_LE
+
+
+class CodecInfo:
+    def __init__(self, encode_fn, decode_fn, streamreader=None, streamwriter=None,
+                 incrementalencoder=None, incrementaldecoder=None, name=None):
+        self.encode = encode_fn
+        self.decode = decode_fn
+        self.streamreader = streamreader
+        self.streamwriter = streamwriter
+        self.incrementalencoder = incrementalencoder
+        self.incrementaldecoder = incrementaldecoder
+        self.name = name
+
+
+class Codec:
+    def encode(self, input_val, errors="strict"):
+        raise NotImplementedError
+
+    def decode(self, input_val, errors="strict"):
+        raise NotImplementedError
+
+
+class IncrementalEncoder:
+    def __init__(self, errors="strict"):
+        self.errors = errors
+
+    def encode(self, input_val, final=False):
+        raise NotImplementedError
+
+    def reset(self):
+        return None
+
+
+class IncrementalDecoder:
+    def __init__(self, errors="strict"):
+        self.errors = errors
+
+    def decode(self, input_val, final=False):
+        raise NotImplementedError
+
+    def reset(self):
+        return None
+
+
+def _norm(encoding):
+    return _codecs._normalize_encoding(encoding)
+
+
+def lookup(encoding):
+    norm = _norm(encoding)
+    if norm == "utf_8" or norm == "utf8" or norm == "u8":
+        return CodecInfo(utf_8_encode, utf_8_decode, name="utf-8")
+    if norm == "ascii" or norm == "us_ascii":
+        return CodecInfo(ascii_encode, ascii_decode, name="ascii")
+    if norm == "latin_1" or norm == "latin1" or norm == "iso8859_1" or norm == "iso_8859_1":
+        return CodecInfo(latin_1_encode, latin_1_decode, name="iso8859-1")
+    return _codecs.lookup(encoding)
+
+
+def getencoder(encoding):
+    return lookup(encoding).encode
+
+
+def getdecoder(encoding):
+    return lookup(encoding).decode
+
+
+def open(filename, mode="r", encoding=None, errors="strict", buffering=-1):
+    if encoding is None:
+        return io.open(filename, mode=mode, buffering=buffering)
+    if "b" not in mode:
+        return io.open(filename, mode=mode, buffering=buffering, encoding=encoding, errors=errors)
+    return io.open(filename, mode=mode, buffering=buffering)
+"#;
+
+pub(crate) const ARRAY_SRC: &str = r#"import _struct
+
+typecodes = "bBuhHiIlLqQfd"
+
+
+def _fmt_for(code):
+    if code == "u":
+        return "=I"
+    if code == "w":
+        return "=I"
+    return "=" + code
+
+
+def _calc_itemsize(code):
+    pair = _struct.calcsize(_fmt_for(code))
+    if pair[1] is not None:
+        raise ValueError("bad typecode (must be b, B, u, h, H, i, I, l, L, q, Q, f or d)")
+    return pair[0]
+
+
+def _check_typecode(code):
+    if not isinstance(code, str) or len(code) != 1 or code not in typecodes:
+        raise ValueError("bad typecode (must be b, B, u, h, H, i, I, l, L, q, Q, f or d)")
+
+
+def _coerce_elem(code, val):
+    if code == "u" or code == "w":
+        if not isinstance(val, str) or len(val) != 1:
+            raise TypeError("array item must be a unicode character")
+        return val
+    if code == "f" or code == "d":
+        return float(val)
+    return int(val)
+
+
+def _pack_one(code, val):
+    if code == "u" or code == "w":
+        pair = _struct.pack("=I", (ord(val),))
+    else:
+        pair = _struct.pack(_fmt_for(code), (val,))
+    if pair[1] is not None:
+        raise OverflowError(pair[1])
+    return pair[0]
+
+
+def _unpack_all(code, raw):
+    pair = _struct.iter_unpack(_fmt_for(code), raw)
+    if pair[1] is not None:
+        raise ValueError(pair[1])
+    rows = pair[0]
+    out = []
+    if code == "u" or code == "w":
+        for row in rows:
+            out.append(chr(row[0]))
+    else:
+        for row in rows:
+            out.append(row[0])
+    return out
+
+
+class array:
+    def __init__(self, typecode, initializer=None):
+        _check_typecode(typecode)
+        self.typecode = typecode
+        self.itemsize = _calc_itemsize(typecode)
+        self._data = []
+        if initializer is not None:
+            if isinstance(initializer, bytes) or isinstance(initializer, bytearray):
+                self.frombytes(initializer)
+            elif isinstance(initializer, str) and (typecode == "u" or typecode == "w"):
+                for ch in initializer:
+                    self._data.append(ch)
+            else:
+                self.extend(initializer)
+
+    def append(self, x):
+        v = _coerce_elem(self.typecode, x)
+        _pack_one(self.typecode, v)
+        self._data.append(v)
+
+    def extend(self, iterable):
+        for x in iterable:
+            self.append(x)
+
+    def fromlist(self, lst):
+        for x in lst:
+            self.append(x)
+
+    def tolist(self):
+        return list(self._data)
+
+    def frombytes(self, raw):
+        if not isinstance(raw, bytes) and not isinstance(raw, bytearray):
+            raise TypeError("a bytes-like object is required")
+        if len(raw) % self.itemsize != 0:
+            raise ValueError("bytes length not a multiple of item size")
+        self._data.extend(_unpack_all(self.typecode, raw))
+
+    def tobytes(self):
+        out = bytearray()
+        for v in self._data:
+            out.extend(_pack_one(self.typecode, v))
+        return bytes(out)
+
+    def byteswap(self):
+        sz = self.itemsize
+        if sz <= 1:
+            return None
+        raw = bytearray(self.tobytes())
+        n = len(raw)
+        i = 0
+        while i < n:
+            lo = i
+            hi = i + sz - 1
+            while lo < hi:
+                tmp = raw[lo]
+                raw[lo] = raw[hi]
+                raw[hi] = tmp
+                lo += 1
+                hi -= 1
+            i += sz
+        self._data = _unpack_all(self.typecode, bytes(raw))
+
+    def insert(self, i, x):
+        v = _coerce_elem(self.typecode, x)
+        _pack_one(self.typecode, v)
+        self._data.insert(i, v)
+
+    def pop(self, i=-1):
+        return self._data.pop(i)
+
+    def remove(self, x):
+        self._data.remove(x)
+
+    def reverse(self):
+        self._data.reverse()
+
+    def index(self, x):
+        return self._data.index(x)
+
+    def count(self, x):
+        return self._data.count(x)
+
+    def buffer_info(self):
+        return (id(self._data), len(self._data))
+
+    def __len__(self):
+        return len(self._data)
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            return array(self.typecode, self._data[key])
+        return self._data[key]
+
+    def __setitem__(self, key, value):
+        if isinstance(key, slice):
+            if isinstance(value, array):
+                if value.typecode != self.typecode:
+                    raise TypeError("bad argument type for built-in operation")
+                self._data[key] = list(value._data)
+            else:
+                items = []
+                for x in value:
+                    v = _coerce_elem(self.typecode, x)
+                    _pack_one(self.typecode, v)
+                    items.append(v)
+                self._data[key] = items
+            return
+        v = _coerce_elem(self.typecode, value)
+        _pack_one(self.typecode, v)
+        self._data[key] = v
+
+    def __iter__(self):
+        for v in self._data:
+            yield v
+
+    def __contains__(self, item):
+        return item in self._data
+
+    def __eq__(self, other):
+        if isinstance(other, array):
+            return self._data == other._data
+        return False
+
+    def __add__(self, other):
+        if not isinstance(other, array) or other.typecode != self.typecode:
+            raise TypeError("can only append array of same typecode")
+        return array(self.typecode, self._data + other._data)
+
+    def __mul__(self, n):
+        return array(self.typecode, self._data * n)
+
+    def __repr__(self):
+        if len(self._data) == 0:
+            return "array('" + self.typecode + "')"
+        if self.typecode == "u" or self.typecode == "w":
+            return "array('" + self.typecode + "', " + repr("".join(self._data)) + ")"
+        return "array('" + self.typecode + "', " + repr(self._data) + ")"
+
+
+ArrayType = array
+"#;
+
+pub(crate) const _DATETIME_SRC: &str = r#"import time as _time
+
+MINYEAR = 1
+MAXYEAR = 9999
+
+_DAYS_IN_MONTH = (0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+_DAYS_BEFORE_MONTH = (0, 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334)
+_EPOCH_ORD = 719163
+
+
+def _is_leap(year):
+    return (year % 4 == 0 and year % 100 != 0) or (year % 400 == 0)
+
+
+def _days_in_month(year, month):
+    if month == 2 and _is_leap(year):
+        return 29
+    return _DAYS_IN_MONTH[month]
+
+
+def _ymd2ord(year, month, day):
+    if year < MINYEAR or year > MAXYEAR:
+        raise ValueError("year is out of range")
+    if month < 1 or month > 12:
+        raise ValueError("month must be in 1..12")
+    dim = _days_in_month(year, month)
+    if day < 1 or day > dim:
+        raise ValueError("day is out of range for month")
+    y = year - 1
+    dbm = _DAYS_BEFORE_MONTH[month]
+    if month > 2 and _is_leap(year):
+        dbm += 1
+    return y * 365 + y // 4 - y // 100 + y // 400 + dbm + day
+
+
+def _ord2ymd(n):
+    # Howard Hinnant's civil_from_days shifted from Unix epoch (1970-01-01 = 719163).
+    z = n - _EPOCH_ORD + 719468
+    if z >= 0:
+        era = z // 146097
+    else:
+        era = (z - 146096) // 146097
+    doe = z - era * 146097
+    yoe = (doe - doe // 1460 + doe // 36524 - doe // 146096) // 365
+    y = yoe + era * 400
+    doy = doe - (365 * yoe + yoe // 4 - yoe // 100)
+    mp = (5 * doy + 2) // 153
+    d = doy - (153 * mp + 2) // 5 + 1
+    if mp < 10:
+        m = mp + 3
+    else:
+        m = mp - 9
+    if m <= 2:
+        y += 1
+    return (int(y), int(m), int(d))
+
+
+def _pad2(n):
+    s = str(int(n))
+    if len(s) < 2:
+        return "0" + s
+    return s
+
+
+def _pad4(n):
+    s = str(int(n))
+    while len(s) < 4:
+        s = "0" + s
+    return s
+
+
+def _pad6(n):
+    s = str(int(n))
+    while len(s) < 6:
+        s = "0" + s
+    return s
+
+
+def _parse_int(s):
+    if len(s) == 0:
+        raise ValueError("Invalid isoformat string")
+    for ch in s:
+        o = ord(ch)
+        if o < 48 or o > 57:
+            raise ValueError("Invalid isoformat string")
+    return int(s)
+
+
+def _format_dt(fmt, year, month, day, hour, minute, second, microsecond):
+    out = []
+    i = 0
+    n = len(fmt)
+    while i < n:
+        ch = fmt[i]
+        if ch == "%" and i + 1 < n:
+            code = fmt[i + 1]
+            i += 2
+            if code == "Y":
+                out.append(_pad4(year))
+            elif code == "m":
+                out.append(_pad2(month))
+            elif code == "d":
+                out.append(_pad2(day))
+            elif code == "H":
+                out.append(_pad2(hour))
+            elif code == "M":
+                out.append(_pad2(minute))
+            elif code == "S":
+                out.append(_pad2(second))
+            elif code == "f":
+                out.append(_pad6(microsecond))
+            elif code == "%":
+                out.append("%")
+            else:
+                out.append("%" + code)
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+class timedelta:
+    def __init__(self, days=0, seconds=0, microseconds=0,
+                 milliseconds=0, minutes=0, hours=0, weeks=0):
+        total_us = int(microseconds) + int(milliseconds) * 1000
+        total_s = int(seconds) + int(minutes) * 60 + int(hours) * 3600
+        total_d = int(days) + int(weeks) * 7
+        total_us += total_s * 1000000
+        extra_s = total_us // 1000000
+        us = total_us - extra_s * 1000000
+        extra_d = extra_s // 86400
+        sec = extra_s - extra_d * 86400
+        d = total_d + extra_d
+        self.days = d
+        self.seconds = sec
+        self.microseconds = us
+
+    def _total_us(self):
+        return (self.days * 86400 + self.seconds) * 1000000 + self.microseconds
+
+    def total_seconds(self):
+        return self.days * 86400.0 + self.seconds + self.microseconds / 1000000.0
+
+    def __add__(self, other):
+        if isinstance(other, timedelta):
+            return timedelta(
+                days=self.days + other.days,
+                seconds=self.seconds + other.seconds,
+                microseconds=self.microseconds + other.microseconds,
+            )
+        return NotImplemented
+
+    def __sub__(self, other):
+        if isinstance(other, timedelta):
+            return timedelta(
+                days=self.days - other.days,
+                seconds=self.seconds - other.seconds,
+                microseconds=self.microseconds - other.microseconds,
+            )
+        return NotImplemented
+
+    def __neg__(self):
+        return timedelta(days=-self.days, seconds=-self.seconds, microseconds=-self.microseconds)
+
+    def __pos__(self):
+        return self
+
+    def __abs__(self):
+        if self.days < 0:
+            return -self
+        return self
+
+    def __mul__(self, other):
+        if isinstance(other, int):
+            return timedelta(
+                days=self.days * other,
+                seconds=self.seconds * other,
+                microseconds=self.microseconds * other,
+            )
+        return NotImplemented
+
+    def __eq__(self, other):
+        if isinstance(other, timedelta):
+            return (self.days == other.days and
+                    self.seconds == other.seconds and
+                    self.microseconds == other.microseconds)
+        return False
+
+    def __lt__(self, other):
+        if isinstance(other, timedelta):
+            return self._total_us() < other._total_us()
+        return NotImplemented
+
+    def __le__(self, other):
+        if isinstance(other, timedelta):
+            return self._total_us() <= other._total_us()
+        return NotImplemented
+
+    def __gt__(self, other):
+        if isinstance(other, timedelta):
+            return self._total_us() > other._total_us()
+        return NotImplemented
+
+    def __ge__(self, other):
+        if isinstance(other, timedelta):
+            return self._total_us() >= other._total_us()
+        return NotImplemented
+
+    def __hash__(self):
+        return hash((self.days, self.seconds, self.microseconds))
+
+    def __str__(self):
+        hh = self.seconds // 3600
+        mm = (self.seconds // 60) % 60
+        ss = self.seconds % 60
+        s = str(hh) + ":" + _pad2(mm) + ":" + _pad2(ss)
+        if self.microseconds:
+            s = s + "." + _pad6(self.microseconds)
+        if self.days:
+            plural = "day" if abs(self.days) == 1 else "days"
+            return str(self.days) + " " + plural + ", " + s
+        return s
+
+    def __repr__(self):
+        args = []
+        if self.days:
+            args.append("days=" + str(self.days))
+        if self.seconds:
+            args.append("seconds=" + str(self.seconds))
+        if self.microseconds:
+            args.append("microseconds=" + str(self.microseconds))
+        if not args:
+            args.append("0")
+        return "datetime.timedelta(" + ", ".join(args) + ")"
+
+
+class tzinfo:
+    def utcoffset(self, dt):
+        raise NotImplementedError
+
+    def dst(self, dt):
+        raise NotImplementedError
+
+    def tzname(self, dt):
+        raise NotImplementedError
+
+
+class timezone(tzinfo):
+    def __init__(self, offset, name=None):
+        if not isinstance(offset, timedelta):
+            raise TypeError("offset must be a timedelta")
+        self._offset = offset
+        self._name = name
+
+    def utcoffset(self, dt):
+        return self._offset
+
+    def dst(self, dt):
+        return None
+
+    def tzname(self, dt):
+        if self._name is not None:
+            return self._name
+        if self._offset.days == 0 and self._offset.seconds == 0 and self._offset.microseconds == 0:
+            return "UTC"
+        total = self._offset.days * 86400 + self._offset.seconds
+        sign = "+" if total >= 0 else "-"
+        if total < 0:
+            total = -total
+        hh = total // 3600
+        mm = (total // 60) % 60
+        return "UTC" + sign + _pad2(hh) + ":" + _pad2(mm)
+
+    def __eq__(self, other):
+        if isinstance(other, timezone):
+            return self._offset == other._offset
+        return False
+
+    def __hash__(self):
+        return hash(self._offset)
+
+    def __repr__(self):
+        if self._offset.days == 0 and self._offset.seconds == 0 and self._offset.microseconds == 0 and self._name is None:
+            return "datetime.timezone.utc"
+        return "datetime.timezone(" + repr(self._offset) + ")"
+
+
+UTC = timezone(timedelta(0))
+
+
+def _ts_to_ymdhmsu(ts):
+    sec = int(ts)
+    us = int(round((ts - sec) * 1000000.0))
+    if ts < 0 and ts != sec:
+        sec -= 1
+        us = int(round((ts - sec) * 1000000.0))
+    if us >= 1000000:
+        sec += 1
+        us -= 1000000
+    days = sec // 86400
+    rem = sec - days * 86400
+    hh = rem // 3600
+    mm = (rem // 60) % 60
+    ss = rem % 60
+    ymd = _ord2ymd(_EPOCH_ORD + days)
+    return (ymd[0], ymd[1], ymd[2], int(hh), int(mm), int(ss), int(us))
+
+
+class date:
+    def __init__(self, year, month, day):
+        _ymd2ord(year, month, day)
+        self.year = int(year)
+        self.month = int(month)
+        self.day = int(day)
+
+    @classmethod
+    def today(cls):
+        p = _ts_to_ymdhmsu(_time.time())
+        return cls(p[0], p[1], p[2])
+
+    @classmethod
+    def fromtimestamp(cls, ts):
+        p = _ts_to_ymdhmsu(ts)
+        return cls(p[0], p[1], p[2])
+
+    @classmethod
+    def fromordinal(cls, n):
+        if n < 1:
+            raise ValueError("ordinal must be >= 1")
+        ymd = _ord2ymd(n)
+        return cls(ymd[0], ymd[1], ymd[2])
+
+    @classmethod
+    def fromisoformat(cls, s):
+        if len(s) != 10 or s[4] != "-" or s[7] != "-":
+            raise ValueError("Invalid isoformat string: " + s)
+        return cls(_parse_int(s[0:4]), _parse_int(s[5:7]), _parse_int(s[8:10]))
+
+    def toordinal(self):
+        return _ymd2ord(self.year, self.month, self.day)
+
+    def weekday(self):
+        return (self.toordinal() + 6) % 7
+
+    def isoweekday(self):
+        return self.weekday() + 1
+
+    def replace(self, year=None, month=None, day=None):
+        y = self.year if year is None else year
+        m = self.month if month is None else month
+        d = self.day if day is None else day
+        return date(y, m, d)
+
+    def isoformat(self):
+        return _pad4(self.year) + "-" + _pad2(self.month) + "-" + _pad2(self.day)
+
+    def strftime(self, fmt):
+        return _format_dt(fmt, self.year, self.month, self.day, 0, 0, 0, 0)
+
+    def __add__(self, other):
+        if isinstance(other, timedelta):
+            return date.fromordinal(self.toordinal() + other.days)
+        return NotImplemented
+
+    def __sub__(self, other):
+        if isinstance(other, timedelta):
+            return date.fromordinal(self.toordinal() - other.days)
+        if isinstance(other, date):
+            return timedelta(days=self.toordinal() - other.toordinal())
+        return NotImplemented
+
+    def __eq__(self, other):
+        if isinstance(other, date):
+            return self.toordinal() == other.toordinal()
+        return False
+
+    def __lt__(self, other):
+        if isinstance(other, date):
+            return self.toordinal() < other.toordinal()
+        return NotImplemented
+
+    def __le__(self, other):
+        if isinstance(other, date):
+            return self.toordinal() <= other.toordinal()
+        return NotImplemented
+
+    def __gt__(self, other):
+        if isinstance(other, date):
+            return self.toordinal() > other.toordinal()
+        return NotImplemented
+
+    def __ge__(self, other):
+        if isinstance(other, date):
+            return self.toordinal() >= other.toordinal()
+        return NotImplemented
+
+    def __hash__(self):
+        return hash((self.year, self.month, self.day))
+
+    def __str__(self):
+        return self.isoformat()
+
+    def __repr__(self):
+        return "datetime.date(" + str(self.year) + ", " + str(self.month) + ", " + str(self.day) + ")"
+
+
+class time:
+    def __init__(self, hour=0, minute=0, second=0, microsecond=0, tzinfo=None, fold=0):
+        if hour < 0 or hour > 23:
+            raise ValueError("hour must be in 0..23")
+        if minute < 0 or minute > 59:
+            raise ValueError("minute must be in 0..59")
+        if second < 0 or second > 59:
+            raise ValueError("second must be in 0..59")
+        if microsecond < 0 or microsecond > 999999:
+            raise ValueError("microsecond must be in 0..999999")
+        self.hour = int(hour)
+        self.minute = int(minute)
+        self.second = int(second)
+        self.microsecond = int(microsecond)
+        self.tzinfo = tzinfo
+        self.fold = int(fold)
+
+    def _key(self):
+        return (self.hour, self.minute, self.second, self.microsecond)
+
+    def replace(self, hour=None, minute=None, second=None, microsecond=None, tzinfo=None, fold=None):
+        return time(
+            self.hour if hour is None else hour,
+            self.minute if minute is None else minute,
+            self.second if second is None else second,
+            self.microsecond if microsecond is None else microsecond,
+            self.tzinfo if tzinfo is None else tzinfo,
+            self.fold if fold is None else fold,
+        )
+
+    def isoformat(self):
+        s = _pad2(self.hour) + ":" + _pad2(self.minute) + ":" + _pad2(self.second)
+        if self.microsecond:
+            s = s + "." + _pad6(self.microsecond)
+        return s
+
+    def strftime(self, fmt):
+        return _format_dt(fmt, 1900, 1, 1, self.hour, self.minute, self.second, self.microsecond)
+
+    def __eq__(self, other):
+        if isinstance(other, time):
+            return self._key() == other._key()
+        return False
+
+    def __lt__(self, other):
+        if isinstance(other, time):
+            return self._key() < other._key()
+        return NotImplemented
+
+    def __le__(self, other):
+        if isinstance(other, time):
+            return self._key() <= other._key()
+        return NotImplemented
+
+    def __gt__(self, other):
+        if isinstance(other, time):
+            return self._key() > other._key()
+        return NotImplemented
+
+    def __ge__(self, other):
+        if isinstance(other, time):
+            return self._key() >= other._key()
+        return NotImplemented
+
+    def __hash__(self):
+        return hash(self._key())
+
+    def __str__(self):
+        return self.isoformat()
+
+    def __repr__(self):
+        return "datetime.time(" + str(self.hour) + ", " + str(self.minute) + ", " + str(self.second) + ")"
+
+
+class datetime(date):
+    def __init__(self, year, month, day, hour=0, minute=0, second=0, microsecond=0, tzinfo=None, fold=0):
+        _ymd2ord(year, month, day)
+        if hour < 0 or hour > 23:
+            raise ValueError("hour must be in 0..23")
+        if minute < 0 or minute > 59:
+            raise ValueError("minute must be in 0..59")
+        if second < 0 or second > 59:
+            raise ValueError("second must be in 0..59")
+        if microsecond < 0 or microsecond > 999999:
+            raise ValueError("microsecond must be in 0..999999")
+        self.year = int(year)
+        self.month = int(month)
+        self.day = int(day)
+        self.hour = int(hour)
+        self.minute = int(minute)
+        self.second = int(second)
+        self.microsecond = int(microsecond)
+        self.tzinfo = tzinfo
+        self.fold = int(fold)
+
+    @classmethod
+    def now(cls, tz=None):
+        p = _ts_to_ymdhmsu(_time.time())
+        dt = cls(p[0], p[1], p[2], p[3], p[4], p[5], p[6], tzinfo=tz)
+        if tz is not None:
+            off = tz.utcoffset(dt)
+            if off is not None:
+                dt = dt + off
+        return dt
+
+    @classmethod
+    def today(cls):
+        return cls.now()
+
+    @classmethod
+    def fromtimestamp(cls, ts, tz=None):
+        p = _ts_to_ymdhmsu(ts)
+        dt = cls(p[0], p[1], p[2], p[3], p[4], p[5], p[6], tzinfo=tz)
+        if tz is not None:
+            off = tz.utcoffset(dt)
+            if off is not None:
+                dt = dt + off
+        return dt
+
+    @classmethod
+    def fromordinal(cls, n):
+        if n < 1:
+            raise ValueError("ordinal must be >= 1")
+        ymd = _ord2ymd(n)
+        return cls(ymd[0], ymd[1], ymd[2])
+
+    @classmethod
+    def combine(cls, d, t, tzinfo=None):
+        tz = t.tzinfo if tzinfo is None else tzinfo
+        return cls(d.year, d.month, d.day, t.hour, t.minute, t.second, t.microsecond, tzinfo=tz)
+
+    @classmethod
+    def fromisoformat(cls, s):
+        if len(s) == 10:
+            d = date.fromisoformat(s)
+            return cls(d.year, d.month, d.day)
+        if len(s) < 19 or (s[10] != "T" and s[10] != " "):
+            raise ValueError("Invalid isoformat string: " + s)
+        d = date.fromisoformat(s[0:10])
+        hh = _parse_int(s[11:13])
+        mm = _parse_int(s[14:16])
+        ss = _parse_int(s[17:19])
+        us = 0
+        tz = None
+        rest = s[19:]
+        if rest.endswith("Z"):
+            tz = UTC
+            rest = rest[:-1]
+        if rest.startswith("."):
+            frac = rest[1:]
+            while len(frac) < 6:
+                frac = frac + "0"
+            us = _parse_int(frac[:6])
+        return cls(d.year, d.month, d.day, hh, mm, ss, us, tzinfo=tz)
+
+    def date(self):
+        return date(self.year, self.month, self.day)
+
+    def time(self):
+        return time(self.hour, self.minute, self.second, self.microsecond)
+
+    def _epoch_us(self):
+        days = self.toordinal() - _EPOCH_ORD
+        return ((days * 86400 + self.hour * 3600 + self.minute * 60 + self.second) * 1000000) + self.microsecond
+
+    def timestamp(self):
+        total = self._epoch_us()
+        if self.tzinfo is not None:
+            off = self.tzinfo.utcoffset(self)
+            if off is not None:
+                total -= off._total_us()
+        return total / 1000000.0
+
+    def replace(self, year=None, month=None, day=None, hour=None, minute=None,
+                second=None, microsecond=None, tzinfo=None, fold=None):
+        return datetime(
+            self.year if year is None else year,
+            self.month if month is None else month,
+            self.day if day is None else day,
+            self.hour if hour is None else hour,
+            self.minute if minute is None else minute,
+            self.second if second is None else second,
+            self.microsecond if microsecond is None else microsecond,
+            self.tzinfo if tzinfo is None else tzinfo,
+            self.fold if fold is None else fold,
+        )
+
+    def isoformat(self, sep="T"):
+        d = _pad4(self.year) + "-" + _pad2(self.month) + "-" + _pad2(self.day)
+        t = _pad2(self.hour) + ":" + _pad2(self.minute) + ":" + _pad2(self.second)
+        if self.microsecond:
+            t = t + "." + _pad6(self.microsecond)
+        s = d + sep + t
+        if self.tzinfo is not None:
+            off = self.tzinfo.utcoffset(self)
+            if off is not None:
+                secs = off.days * 86400 + off.seconds
+                sign = "+" if secs >= 0 else "-"
+                if secs < 0:
+                    secs = -secs
+                s = s + sign + _pad2(secs // 3600) + ":" + _pad2((secs // 60) % 60)
+        return s
+
+    def strftime(self, fmt):
+        return _format_dt(fmt, self.year, self.month, self.day,
+                          self.hour, self.minute, self.second, self.microsecond)
+
+    def __add__(self, other):
+        if isinstance(other, timedelta):
+            total_us = self._epoch_us() + other._total_us()
+            p = _ts_to_ymdhmsu(total_us / 1000000.0)
+            return datetime(p[0], p[1], p[2], p[3], p[4], p[5], p[6], tzinfo=self.tzinfo)
+        return NotImplemented
+
+    def __sub__(self, other):
+        if isinstance(other, timedelta):
+            total_us = self._epoch_us() - other._total_us()
+            p = _ts_to_ymdhmsu(total_us / 1000000.0)
+            return datetime(p[0], p[1], p[2], p[3], p[4], p[5], p[6], tzinfo=self.tzinfo)
+        if isinstance(other, datetime):
+            diff_us = self._epoch_us() - other._epoch_us()
+            return timedelta(microseconds=diff_us)
+        return NotImplemented
+
+    def __eq__(self, other):
+        if isinstance(other, datetime):
+            return self._epoch_us() == other._epoch_us()
+        return False
+
+    def __lt__(self, other):
+        if isinstance(other, datetime):
+            return self._epoch_us() < other._epoch_us()
+        return NotImplemented
+
+    def __le__(self, other):
+        if isinstance(other, datetime):
+            return self._epoch_us() <= other._epoch_us()
+        return NotImplemented
+
+    def __gt__(self, other):
+        if isinstance(other, datetime):
+            return self._epoch_us() > other._epoch_us()
+        return NotImplemented
+
+    def __ge__(self, other):
+        if isinstance(other, datetime):
+            return self._epoch_us() >= other._epoch_us()
+        return NotImplemented
+
+    def __hash__(self):
+        return hash(self._epoch_us())
+
+    def __str__(self):
+        return self.isoformat(" ")
+
+    def __repr__(self):
+        return ("datetime.datetime(" + str(self.year) + ", " + str(self.month) + ", " +
+                str(self.day) + ", " + str(self.hour) + ", " + str(self.minute) + ", " +
+                str(self.second) + ")")
+"#;
+
+pub(crate) const DATETIME_SRC: &str = r#"from _datetime import (
+    MINYEAR,
+    MAXYEAR,
+    UTC,
+    timedelta,
+    tzinfo,
+    timezone,
+    date,
+    time,
+    datetime,
+)
+"#;
+
+pub(crate) const UNICODEDATA_SRC: &str = r##"unidata_version = "17.0.0"
+
+_DECOMP = {
+    "\xc0": "A\u0300", "\xc1": "A\u0301", "\xc2": "A\u0302", "\xc3": "A\u0303",
+    "\xc4": "A\u0308", "\xc5": "A\u030a", "\xc7": "C\u0327", "\xc8": "E\u0300",
+    "\xc9": "E\u0301", "\xca": "E\u0302", "\xcb": "E\u0308", "\xcc": "I\u0300",
+    "\xcd": "I\u0301", "\xce": "I\u0302", "\xcf": "I\u0308", "\xd1": "N\u0303",
+    "\xd2": "O\u0300", "\xd3": "O\u0301", "\xd4": "O\u0302", "\xd5": "O\u0303",
+    "\xd6": "O\u0308", "\xd9": "U\u0300", "\xda": "U\u0301", "\xdb": "U\u0302",
+    "\xdc": "U\u0308", "\xdd": "Y\u0301", "\xe0": "a\u0300", "\xe1": "a\u0301",
+    "\xe2": "a\u0302", "\xe3": "a\u0303", "\xe4": "a\u0308", "\xe5": "a\u030a",
+    "\xe7": "c\u0327", "\xe8": "e\u0300", "\xe9": "e\u0301", "\xea": "e\u0302",
+    "\xeb": "e\u0308", "\xec": "i\u0300", "\xed": "i\u0301", "\xee": "i\u0302",
+    "\xef": "i\u0308", "\xf1": "n\u0303", "\xf2": "o\u0300", "\xf3": "o\u0301",
+    "\xf4": "o\u0302", "\xf5": "o\u0303", "\xf6": "o\u0308", "\xf9": "u\u0300",
+    "\xfa": "u\u0301", "\xfb": "u\u0302", "\xfc": "u\u0308", "\xfd": "y\u0301",
+    "\xff": "y\u0308",
+}
+
+_COMP = {v: k for k, v in _DECOMP.items()}
+
+_ASCII_NAMES = {
+    "SPACE": " ", "EXCLAMATION MARK": "!", "QUOTATION MARK": '"',
+    "NUMBER SIGN": "#", "DOLLAR SIGN": "$", "PERCENT SIGN": "%",
+    "AMPERSAND": "&", "APOSTROPHE": "'", "LEFT PARENTHESIS": "(",
+    "RIGHT PARENTHESIS": ")", "ASTERISK": "*", "PLUS SIGN": "+",
+    "COMMA": ",", "HYPHEN-MINUS": "-", "FULL STOP": ".", "SOLIDUS": "/",
+    "COLON": ":", "SEMICOLON": ";", "LESS-THAN SIGN": "<",
+    "EQUALS SIGN": "=", "GREATER-THAN SIGN": ">", "QUESTION MARK": "?",
+    "COMMERCIAL AT": "@", "LEFT SQUARE BRACKET": "[", "REVERSE SOLIDUS": "\\",
+    "RIGHT SQUARE BRACKET": "]", "CIRCUMFLEX ACCENT": "^", "LOW LINE": "_",
+    "GRAVE ACCENT": "`", "LEFT CURLY BRACKET": "{", "VERTICAL LINE": "|",
+    "RIGHT CURLY BRACKET": "}", "TILDE": "~",
+}
+
+_CHAR_TO_NAME = {v: k for k, v in _ASCII_NAMES.items()}
+_MIRRORED = "()[]{}<>"
+
+
+def category(ch):
+    if len(ch) != 1:
+        raise TypeError("category() argument must be a unicode character")
+    cp = ord(ch)
+    if cp < 32 or cp == 127 or (128 <= cp <= 159):
+        return "Cc"
+    if cp == 32 or cp == 160:
+        return "Zs"
+    if 48 <= cp <= 57:
+        return "Nd"
+    if 65 <= cp <= 90 or (192 <= cp <= 214) or (216 <= cp <= 222):
+        return "Lu"
+    if 97 <= cp <= 122 or (223 <= cp <= 246) or (248 <= cp <= 255):
+        return "Ll"
+    if 0x0300 <= cp <= 0x036F:
+        return "Mn"
+    if ch in "([{":
+        return "Ps"
+    if ch in ")]}":
+        return "Pe"
+    if ch == "-":
+        return "Pd"
+    if ch == "_":
+        return "Pc"
+    if ch in "+<=>|~":
+        return "Sm"
+    if ch == "$":
+        return "Sc"
+    if ch in "^`":
+        return "Sk"
+    if ch in "!\"#%&'*,./:;?@\\":
+        return "Po"
+    if ch.isupper():
+        return "Lu"
+    if ch.islower():
+        return "Ll"
+    if ch.isdigit():
+        return "Nd"
+    if ch.isalpha():
+        return "Lo"
+    return "So"
+
+
+def decimal(ch, default=None):
+    if len(ch) != 1:
+        raise TypeError("decimal() argument must be a unicode character")
+    cp = ord(ch)
+    if 48 <= cp <= 57:
+        return cp - 48
+    if default is not None:
+        return default
+    raise ValueError("not a decimal")
+
+
+def digit(ch, default=None):
+    if len(ch) != 1:
+        raise TypeError("digit() argument must be a unicode character")
+    cp = ord(ch)
+    if 48 <= cp <= 57:
+        return cp - 48
+    if default is not None:
+        return default
+    raise ValueError("not a digit")
+
+
+def numeric(ch, default=None):
+    if len(ch) != 1:
+        raise TypeError("numeric() argument must be a unicode character")
+    cp = ord(ch)
+    if 48 <= cp <= 57:
+        return float(cp - 48)
+    if default is not None:
+        return default
+    raise ValueError("not a numeric character")
+
+
+def east_asian_width(ch):
+    if len(ch) != 1:
+        raise TypeError("east_asian_width() argument must be a unicode character")
+    cp = ord(ch)
+    if 32 <= cp <= 126:
+        return "Na"
+    if (0x1100 <= cp <= 0x115F) or (0x2E80 <= cp <= 0xA4CF) or (0xAC00 <= cp <= 0xD7A3) or (0xF900 <= cp <= 0xFAFF):
+        return "W"
+    if 0xFF01 <= cp <= 0xFF60 or 0xFFE0 <= cp <= 0xFFE6:
+        return "F"
+    if 0xFF61 <= cp <= 0xFFDC:
+        return "H"
+    return "N"
+
+
+def combining(ch):
+    if len(ch) != 1:
+        raise TypeError("combining() argument must be a unicode character")
+    cp = ord(ch)
+    if cp == 0x0327:
+        return 202
+    if 0x0300 <= cp <= 0x036F:
+        return 230
+    return 0
+
+
+def mirrored(ch):
+    if len(ch) != 1:
+        raise TypeError("mirrored() argument must be a unicode character")
+    return 1 if ch in _MIRRORED else 0
+
+
+def normalize(form, unistr):
+    if form != "NFC" and form != "NFD" and form != "NFKC" and form != "NFKD":
+        raise ValueError("invalid normalization form")
+    if form == "NFD" or form == "NFKD":
+        out = []
+        for ch in unistr:
+            if ch in _DECOMP:
+                out.append(_DECOMP[ch])
+            else:
+                out.append(ch)
+        return "".join(out)
+    # NFC / NFKC: decompose first, then compose adjacent pairs.
+    decomposed = normalize("NFD", unistr)
+    out = []
+    i = 0
+    n = len(decomposed)
+    while i < n:
+        if i + 1 < n:
+            pair = decomposed[i:i + 2]
+            if pair in _COMP:
+                out.append(_COMP[pair])
+                i += 2
+                continue
+        out.append(decomposed[i])
+        i += 1
+    return "".join(out)
+
+
+def lookup(name_str):
+    upper = name_str.upper()
+    if upper in _ASCII_NAMES:
+        return _ASCII_NAMES[upper]
+    raise KeyError("undefined character name '" + name_str + "'")
+
+
+def name(ch, default=None):
+    if len(ch) != 1:
+        raise TypeError("name() argument must be a unicode character")
+    if ch in _CHAR_TO_NAME:
+        return _CHAR_TO_NAME[ch]
+    if default is not None:
+        return default
+    raise ValueError("no such name")
+"##;
+
 pub(crate) const VIRTUAL_STDLIB: &[(&str, &str)] = &[
     ("itertools", ITERTOOLS_SRC),
     ("_collections", _COLLECTIONS_SRC),
@@ -2867,6 +4379,13 @@ pub(crate) const VIRTUAL_STDLIB: &[(&str, &str)] = &[
     ("_io", _IO_SRC),
     ("io", IO_SRC),
     ("mmap", MMAP_SRC),
+    ("struct", STRUCT_SRC),
+    ("binascii", BINASCII_SRC),
+    ("codecs", CODECS_SRC),
+    ("array", ARRAY_SRC),
+    ("_datetime", _DATETIME_SRC),
+    ("datetime", DATETIME_SRC),
+    ("unicodedata", UNICODEDATA_SRC),
 ];
 
 pub(crate) fn lookup(name: &str) -> Option<&'static str> {

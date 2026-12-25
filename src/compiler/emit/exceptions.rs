@@ -156,6 +156,7 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
         "tuple index out of range",
         "list assignment index out of range",
         "pop from empty list",
+        "pop index out of range",
         "dict.pop() needs at least one argument",
         "list.pop() takes at most one argument",
         "list.remove(x): x not in list",

@@ -1453,6 +1453,7 @@ fn build_registry() -> Vec<StdlibModule> {
         module("fcntl", fcntl_members()),
         module("signal", signal_members()),
         module("_mmap", mmap_members()),
+        module("_struct", struct_members()),
     ]
 }
 
@@ -1723,6 +1724,146 @@ fn mmap_members() -> Vec<StdlibMember> {
         function("flush", Arity::Exactly(3), TAG_NONE, emit_mmap_flush).posix(),
         function("resize", Arity::Exactly(2), TAG_NONE, emit_mmap_resize).posix(),
     ]
+}
+
+fn struct_members() -> Vec<StdlibMember> {
+    vec![
+        function("calcsize", Arity::Exactly(1), TAG_TUPLE, emit_struct_calcsize).with_lists(),
+        function("pack", Arity::Exactly(2), TAG_TUPLE, emit_struct_pack).with_lists(),
+        function("pack_into", Arity::Exactly(4), TAG_TUPLE, emit_struct_pack_into).with_lists(),
+        function("unpack_from", Arity::Exactly(4), TAG_TUPLE, emit_struct_unpack_from).with_lists(),
+        function("iter_unpack", Arity::Exactly(2), TAG_TUPLE, emit_struct_iter_unpack).with_lists(),
+    ]
+}
+
+fn emit_struct_calcsize<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let val = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_struct_calcsize"),
+            &[args[0].runtime.payload().into()],
+            "struct_calcsize",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, "pyib_struct_calcsize returned void"))?
+        .into_float_value();
+    Ok(RuntimeValue::new(val, tag_const(state, TAG_TUPLE)))
+}
+
+fn emit_struct_pack<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let val = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_struct_pack"),
+            &[args[0].runtime.payload().into(), args[1].runtime.payload().into()],
+            "struct_pack",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, "pyib_struct_pack returned void"))?
+        .into_float_value();
+    Ok(RuntimeValue::new(val, tag_const(state, TAG_TUPLE)))
+}
+
+fn emit_struct_pack_into<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let val = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_struct_pack_into"),
+            &[
+                args[0].runtime.payload().into(),
+                args[1].runtime.payload().into(),
+                args[1].runtime.tag().into(),
+                args[2].runtime.payload().into(),
+                args[3].runtime.payload().into(),
+            ],
+            "struct_pack_into",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, "pyib_struct_pack_into returned void"))?
+        .into_float_value();
+    Ok(RuntimeValue::new(val, tag_const(state, TAG_TUPLE)))
+}
+
+fn emit_struct_unpack_from<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let exact = state
+        .builder
+        .build_float_to_signed_int(args[3].runtime.payload(), state.i32_type, "struct_exact")
+        .map_err(builder_error)?;
+    let val = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_struct_unpack_from"),
+            &[
+                args[0].runtime.payload().into(),
+                args[1].runtime.payload().into(),
+                args[1].runtime.tag().into(),
+                args[2].runtime.payload().into(),
+                exact.into(),
+            ],
+            "struct_unpack_from",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, "pyib_struct_unpack_from returned void"))?
+        .into_float_value();
+    Ok(RuntimeValue::new(val, tag_const(state, TAG_TUPLE)))
+}
+
+fn emit_struct_iter_unpack<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let val = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_struct_iter_unpack"),
+            &[
+                args[0].runtime.payload().into(),
+                args[1].runtime.payload().into(),
+                args[1].runtime.tag().into(),
+            ],
+            "struct_iter_unpack",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, "pyib_struct_iter_unpack returned void"))?
+        .into_float_value();
+    Ok(RuntimeValue::new(val, tag_const(state, TAG_TUPLE)))
 }
 
 fn posix_module_members() -> Vec<StdlibMember> {

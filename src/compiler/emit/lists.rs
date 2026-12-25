@@ -487,13 +487,21 @@ pub(crate) fn emit_list_extend_method<'ctx>(
 pub(crate) fn emit_list_pop_at_index<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
+    instruction: &PyInstruction,
     list: RuntimeValue<'ctx>,
     index: RuntimeValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
     crate::compiler::codegen::refuse_bigint(state, index, "list.pop() index")?;
     // list table id
     let id = emit_id_index(state, list.payload(), "pop_idx_list_id")?;
-    let pop_idx = float_to_i32(state, index.payload(), "pop_idx_index")?;
+    let pop_idx = emit_normalize_list_index(
+        state,
+        unit,
+        list,
+        index.payload(),
+        "pop_idx_index",
+        Some((instruction, "pop index out of range")),
+    )?;
     let len_ptr = emit_list_length_ptr(state, unit, id)?;
     let len = state
         .builder

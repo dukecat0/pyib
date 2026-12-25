@@ -55,7 +55,7 @@ pub(crate) fn emit_dict_or_list_pop<'ctx>(
         } else if args.is_empty() {
             emit_list_pop_value(state, unit, instruction, receiver)?
         } else {
-            emit_list_pop_at_index(state, unit, receiver, args[0].runtime)?
+            emit_list_pop_at_index(state, unit, instruction, receiver, args[0].runtime)?
         };
         state.builder.build_store(value_ptr, result.payload()).map_err(builder_error)?;
         state.builder.build_store(tag_ptr, result.tag()).map_err(builder_error)?;
