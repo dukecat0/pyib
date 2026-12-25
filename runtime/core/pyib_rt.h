@@ -1445,6 +1445,10 @@ extern char **pyib_argv;
 double pyib_time_time(void);
 double pyib_time_monotonic(void);
 double pyib_sys_argv(void);
+void pyib_sandbox_enable_no_network(void);
+void pyib_sandbox_enable(int32_t no_exec,
+                         const char *const *allow_read, int32_t allow_read_count,
+                         const char *const *allow_write, int32_t allow_write_count);
 
 /* ------------------------------------------------------------- statistics */
 

@@ -132,6 +132,7 @@ const RUNTIME_SOURCES: &[&str] = &[
     "runtime/core/print.c",
     "runtime/core/protocol.c",
     "runtime/core/regions.c",
+    "runtime/core/sandbox.c",
     "runtime/core/sets.c",
     "runtime/core/shortest_float.c",
     "runtime/core/sort.c",

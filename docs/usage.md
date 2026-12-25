@@ -22,6 +22,15 @@ Run directly (JIT):
 ./target/release/pyib --jit hello.py arg1 arg2
 ```
 
+Run or build with the OS sandbox (Linux: `seccomp-bpf` + Landlock; macOS: Seatbelt):
+
+```bash
+./target/release/pyib --safe --jit hello.py arg1 arg2
+./target/release/pyib-safe --jit hello.py arg1 arg2
+./target/release/pyib --safe --no-exec --allow-read ./in --allow-write ./out hello.py hello
+./hello arg1 arg2
+```
+
 Build an executable:
 
 ```bash
@@ -38,6 +47,10 @@ Set these when compiling, e.g. `PYIB_STRICT=1 ./target/release/pyib app.py app`.
 
 | Variable | Effect |
 | --- | --- |
+| `PYIB_SAFE=1` | Same as `--safe`: install an OS no-network sandbox before user code runs (Linux `seccomp-bpf` returning `EPERM` on socket/network syscalls and `io_uring_setup`, or macOS Seatbelt `(deny network*)`; baked into AOT binaries) |
+| `PYIB_SAFE_NO_EXEC=1` | Same as `--no-exec`: also block process exec/fork (Linux: `execve`, `execveat`, `fork`, `vfork`, `clone`, `clone3`; macOS: `process-exec*`, `process-fork`; implies `--safe`) |
+| `PYIB_ALLOW_READ=/a:/b` | Same as repeatable `--allow-read PATH`: enable a filesystem allowlist permitting reads only beneath listed paths (Linux Landlock / macOS Seatbelt; implies `--safe`) |
+| `PYIB_ALLOW_WRITE=/c:/d` | Same as repeatable `--allow-write PATH`: permit writes (excluding socket creation / exec) only beneath listed paths (Linux Landlock / macOS Seatbelt; implies `--safe`) |
 | `PYIB_STRICT=1` | Fail the build on any unsupported function, instead of compiling it to an error stub |
 | `PYIB_FRONTEND=source` | Parse Python source in Rust; falls back to bytecode when needed. `source-only` fails instead of falling back |
 | `PYIB_PYTHON=/path/to/python3.12` | Which Python (3.12–3.15) pyib uses to extract bytecode and locate pure-Python stdlib/site-packages source |

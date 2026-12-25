@@ -59,29 +59,101 @@ fn run() -> Result<i32, Box<dyn Error>> {
         .as_deref()
         .is_some_and(|arg| arg == "--help" || arg == "-h")
     {
-        println!("Usage: pyib [script.py [output_executable]]\n       pyib --jit script.py [script_args...]\n       pyib --capi-config\n\nPYIB_CAPI_MODULES=JSON maps native module names to rebuilt C source/object files (executable mode).\n\nOptional compact-ir feature (64-bit Linux):\n       pyib --ir-snapshot script.py output.pysnap\n       pyib --ir-analyze[=rust] input.pysnap [--passes N]");
+        print_help();
         return Ok(0);
     }
-    let use_jit = first.as_deref().is_some_and(|arg| arg == "--jit");
+    let mut use_jit = false;
+    let mut sandbox = compiler::SandboxConfig::default();
+    if env::var("PYIB_SAFE").is_ok_and(|value| value == "1") {
+        sandbox.enabled = true;
+    }
+    if env::var("PYIB_SAFE_NO_EXEC").is_ok_and(|value| value == "1") {
+        sandbox.enabled = true;
+        sandbox.no_exec = true;
+    }
+    for (var, target) in [
+        ("PYIB_ALLOW_READ", &mut sandbox.allow_read),
+        ("PYIB_ALLOW_WRITE", &mut sandbox.allow_write),
+    ] {
+        if let Ok(raw) = env::var(var) {
+            for entry in raw.split(':').filter(|s| !s.is_empty()) {
+                target.push(entry.to_owned());
+                sandbox.enabled = true;
+            }
+        }
+    }
+    let mut current = first;
+    while let Some(arg) = current.as_ref() {
+        let Some(flag) = arg.to_str() else {
+            break;
+        };
+        if flag == "--help" || flag == "-h" {
+            print_help();
+            return Ok(0);
+        } else if flag == "--jit" {
+            use_jit = true;
+            current = args.next();
+        } else if flag == "--safe" {
+            sandbox.enabled = true;
+            current = args.next();
+        } else if flag == "--no-exec" {
+            sandbox.enabled = true;
+            sandbox.no_exec = true;
+            current = args.next();
+        } else if flag == "--allow-read" || flag == "--allow-write" {
+            let value = args.next().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{flag} requires a path argument"),
+                )
+            })?;
+            let path = value.into_string().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{flag} path must be valid UTF-8"),
+                )
+            })?;
+            sandbox.enabled = true;
+            if flag == "--allow-read" {
+                sandbox.allow_read.push(path);
+            } else {
+                sandbox.allow_write.push(path);
+            }
+            current = args.next();
+        } else if let Some(path) = flag.strip_prefix("--allow-read=") {
+            sandbox.enabled = true;
+            sandbox.allow_read.push(path.to_owned());
+            current = args.next();
+        } else if let Some(path) = flag.strip_prefix("--allow-write=") {
+            sandbox.enabled = true;
+            sandbox.allow_write.push(path.to_owned());
+            current = args.next();
+        } else {
+            break;
+        }
+    }
+    if sandbox.enabled
+        && !cfg!(any(
+            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+            target_os = "macos"
+        ))
+    {
+        return Err("safe mode (--safe / --no-exec / --allow-read / --allow-write) is currently only supported on Linux x86_64/aarch64 and macOS".into());
+    }
     if use_jit && env::var_os("PYIB_CAPI_MODULES").is_some() {
         return Err("PYIB_CAPI_MODULES requires executable mode; native C extension linking is not supported in JIT mode".into());
     }
 
-    let script_path = match if use_jit {
-        Some(args.next().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Usage: pyib --jit script.py [script_args...]",
-            )
-        })?)
-    } else {
-        first
-    } {
+    let script_path = match current {
         Some(path) => PathBuf::from(path),
         None => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Usage: pyib [script.py [output_executable]]",
+                if use_jit {
+                    "Usage: pyib [--safe] [--no-exec] [--allow-read PATH]... [--allow-write PATH]... --jit script.py [script_args...]"
+                } else {
+                    "Usage: pyib [--safe] [--no-exec] [--allow-read PATH]... [--allow-write PATH]... script.py [output_executable]"
+                },
             )
             .into())
         }
@@ -127,6 +199,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
         source.as_ref(),
         runtime::Linkage::for_output(use_jit),
         !use_jit,
+        &sandbox,
     )
     .map_err(|msg| {
         io::Error::new(
@@ -197,6 +270,10 @@ fn run() -> Result<i32, Box<dyn Error>> {
     println!("Generated LLVM IR: {}", ir_path.display());
     println!("Generated executable: {}", output_path.display());
     Ok(0)
+}
+
+fn print_help() {
+    println!("Usage: pyib [--safe] [--no-exec] [--allow-read PATH]... [--allow-write PATH]... [script.py [output_executable]]\n       pyib [--safe] [--no-exec] [--allow-read PATH]... [--allow-write PATH]... --jit script.py [script_args...]\n       pyib-safe [options...] script.py [output_executable | --jit args...]\n       pyib --capi-config\n\nSafe mode (Linux x86_64/aarch64: seccomp-bpf + Landlock; macOS: Seatbelt; baked into AOT binaries):\n       --safe / PYIB_SAFE=1             block network access\n       --no-exec / PYIB_SAFE_NO_EXEC=1  also block exec/fork (implies --safe)\n       --allow-read PATH                restrict filesystem reads (repeatable; PYIB_ALLOW_READ=a:b; implies --safe)\n       --allow-write PATH               restrict filesystem writes (repeatable; PYIB_ALLOW_WRITE=a:b; implies --safe)\n\nPYIB_CAPI_MODULES=JSON maps native module names to rebuilt C source/object files (executable mode).\n\nOptional compact-ir feature (64-bit Linux):\n       pyib --ir-snapshot script.py output.pysnap\n       pyib --ir-analyze[=rust] input.pysnap [--passes N]");
 }
 
 fn default_output_path(script_path: &Path) -> PathBuf {

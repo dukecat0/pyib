@@ -101,6 +101,7 @@ fn export(input: &Path, output: &Path) -> Result<(), Box<dyn Error>> {
             loaded.source.as_ref(),
             crate::runtime::Linkage::Archive,
             false,
+            &crate::compiler::SandboxConfig::default(),
         );
         let capture = snapshot::take_capture();
         if !capture.captured || !matches!(result, Err(ref message) if message == snapshot::CAPTURED)

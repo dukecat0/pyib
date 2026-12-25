@@ -1066,6 +1066,8 @@ runtime_api! {
     fn pyib_time_time() -> F64;
     fn pyib_time_monotonic() -> F64;
     fn pyib_sys_argv() -> F64;
+    fn pyib_sandbox_enable_no_network() -> Void;
+    fn pyib_sandbox_enable(no_exec: I32, allow_read: Ptr, allow_read_count: I32, allow_write: Ptr, allow_write_count: I32) -> Void;
 
     // `statistics` -- runtime/stats.c. Exact-rational computation matching
     // CPython's Fraction-based module to the last digit; the out-parameter

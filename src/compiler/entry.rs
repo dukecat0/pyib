@@ -171,6 +171,14 @@ enum CompileFailure {
     Fatal(String),
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SandboxConfig {
+    pub(crate) enabled: bool,
+    pub(crate) no_exec: bool,
+    pub(crate) allow_read: Vec<String>,
+    pub(crate) allow_write: Vec<String>,
+}
+
 pub(crate) fn compile<'ctx>(
     context: &'ctx crate::backend::CompilationContext,
     units: &[CodeUnit],
@@ -181,8 +189,10 @@ pub(crate) fn compile<'ctx>(
     // Building an executable, rather than running in the JIT: the module
     // pipeline then runs at O2, and clang only generates code (aot.rs).
     executable: bool,
+    // Install the OS-level sandbox before user module bodies run.
+    sandbox: &SandboxConfig,
 ) -> Result<crate::backend::Compiled<'ctx>, String> {
-    let options = CompilerOptions::from_env(executable);
+    let options = CompilerOptions::from_env(executable, sandbox);
     // A module body that will not lower is not necessarily fatal: the module
     // may only be imported from a branch the program never takes.
     // `platformdirs/android.py` is the case in point -- it decorates with
@@ -2161,6 +2171,60 @@ fn compile_units_inner<'ctx>(
             }
         }
     }
+    // Install the OS-level sandbox (`--safe`, `--no-exec`, `--allow-read`,
+    // `--allow-write`, or `PYIB_SAFE=1`) after runtime initialization and
+    // before any Python module body executes.
+    if options.sandbox.enabled {
+        let emit_path_list = |state: &mut CompilerState<'ctx>,
+                              paths: &[String],
+                              prefix: &str|
+         -> Result<(inkwell::values::PointerValue<'ctx>, inkwell::values::IntValue<'ctx>), String> {
+            let ptr_type = state.context.ptr_type(inkwell::AddressSpace::default());
+            if paths.is_empty() {
+                return Ok((ptr_type.const_null(), state.i32_type.const_zero()));
+            }
+            let mut ptrs = Vec::with_capacity(paths.len());
+            for path in paths {
+                ptrs.push(
+                    state
+                        .builder
+                        .build_global_string_ptr(path, &format!("{prefix}_path"))
+                        .map_err(builder_error)?
+                        .as_pointer_value(),
+                );
+            }
+            let array = ptr_type.const_array(&ptrs);
+            let global = state.module.add_global(array.get_type(), None, prefix);
+            global.set_linkage(Linkage::Internal);
+            global.set_constant(true);
+            global.set_initializer(&array);
+            Ok((
+                global.as_pointer_value(),
+                state.i32_type.const_int(paths.len() as u64, false),
+            ))
+        };
+        let (read_ptr, read_len) =
+            emit_path_list(&mut state, &options.sandbox.allow_read, "pyib_sandbox_allow_read")?;
+        let (write_ptr, write_len) =
+            emit_path_list(&mut state, &options.sandbox.allow_write, "pyib_sandbox_allow_write")?;
+        state
+            .builder
+            .build_call(
+                state.rt.get("pyib_sandbox_enable"),
+                &[
+                    state
+                        .i32_type
+                        .const_int(u64::from(options.sandbox.no_exec), false)
+                        .into(),
+                    read_ptr.into(),
+                    read_len.into(),
+                    write_ptr.into(),
+                    write_len.into(),
+                ],
+                "",
+            )
+            .map_err(builder_error)?;
+    }
     // Run every module body, imports before the module that imports them, so a
     // name is initialised before any importer can read it.
     for body in &module_bodies {
@@ -2370,14 +2434,23 @@ fn link_runtime_bitcode<'ctx>(
 ///
 /// The JIT keeps `O1`: it has no second pass, and its launch time is the
 /// point.
-struct CompilerOptions { level: String, no_opt: bool, emit_ir: bool, new_optimizations: bool }
+struct CompilerOptions { level: String, no_opt: bool, emit_ir: bool, new_optimizations: bool, sandbox: SandboxConfig }
 impl CompilerOptions {
-    fn from_env(executable: bool) -> Self {
+    fn from_env(executable: bool, sandbox: &SandboxConfig) -> Self {
         let default = if executable { "2" } else { "1" };
+        let mut merged = sandbox.clone();
+        if std::env::var("PYIB_SAFE").is_ok_and(|value| value == "1") {
+            merged.enabled = true;
+        }
+        if std::env::var("PYIB_SAFE_NO_EXEC").is_ok_and(|value| value == "1") {
+            merged.enabled = true;
+            merged.no_exec = true;
+        }
         Self { level: std::env::var("PYIB_MODULE_OPT").unwrap_or_else(|_| default.into()),
             no_opt: std::env::var_os("PYIB_NO_OPT").is_some(),
             emit_ir: std::env::var_os("PYIB_EMIT_IR").is_some(),
-            new_optimizations: std::env::var_os("PYIB_DISABLE_NEW_OPTIMIZATIONS").is_none() }
+            new_optimizations: std::env::var_os("PYIB_DISABLE_NEW_OPTIMIZATIONS").is_none(),
+            sandbox: merged }
     }
 }
 fn module_opt_level(level: &str) -> (String, OptimizationLevel) {
