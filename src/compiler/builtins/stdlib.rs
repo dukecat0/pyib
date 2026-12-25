@@ -634,6 +634,12 @@ fn build_registry() -> Vec<StdlibModule> {
                 value("__stdout__", TAG_WFILE, emit_sys_stdout_member).posix(),
                 value("__stderr__", TAG_WFILE, emit_sys_stderr_member).posix(),
                 value("modules", TAG_DICT, emit_sys_modules_member).with_dicts(),
+                function(
+                    "get_int_max_str_digits",
+                    Arity::Exactly(0),
+                    TAG_INT,
+                    emit_sys_get_int_max_str_digits,
+                ),
             ],
         ),
         // PEP 421 implementation identity: `name == "pyib"` lets upstream
@@ -1751,6 +1757,19 @@ fn emit_sys_modules_member<'ctx>(
             .map_err(builder_error)?;
     }
     Ok(RuntimeValue::new(dict, tag_const(state, TAG_DICT)))
+}
+
+fn emit_sys_get_int_max_str_digits<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _scratch: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    _args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    Ok(RuntimeValue::new(
+        state.f64_type.const_float(4300.0),
+        tag_const(state, TAG_INT),
+    ))
 }
 
 fn emit_sys_implementation_cache_tag<'ctx>(
