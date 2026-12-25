@@ -57,13 +57,14 @@ pub(super) fn lower_module_member(
 
     let qualified = lowering.symbols.resolve(source, name);
     let bare = qualified.rsplit(':').next().unwrap_or(name).to_owned();
-    if lowering.functions.contains(&bare) && lowering.symbols.is_static_callee(&qualified) {
+    if lowering.functions.contains(&bare) && lowering.symbols.names_unit(&qualified) {
         take_marker(lowering);
         lowering.push_callee(Callee::Static(qualified));
         return Ok(());
     }
     if lowering.symbols.is_class(&qualified) && !lowering.symbols.is_module_global(&qualified) {
-        if lowering.last_callee() == Some(&Callee::BuildClass) {
+        let in_call = method_form || lowering.pending_call_here();
+        if !in_call {
             let dst = lowering.func.new_value();
             lowering.func.block_mut(block).insts.push(Inst::ClassRef {
                 dst,

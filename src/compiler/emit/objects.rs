@@ -1357,6 +1357,12 @@ pub(crate) fn emit_instantiate<'ctx>(
         .cloned()
         .ok_or_else(|| error_at(instruction, format!("class '{class_name}' is undefined")))?;
     if info.native_str {
+        if !info.methods.is_empty() || !info.properties.is_empty()
+            || info.class_consts.keys().any(|k| k != "__qualname__")
+            || !info.class_globals.is_empty() || !info.unsupported.is_empty()
+        {
+            return Err(format!("class '{class_name}': constructing a native str subclass with custom members is not supported yet"));
+        }
         if args.len() > 1 || kw_names.is_some() {
             return Err(error_at(instruction, format!("str subclass '{class_name}' supports zero or one positional argument")));
         }
@@ -1368,6 +1374,22 @@ pub(crate) fn emit_instantiate<'ctx>(
                 .map_err(builder_error)?.try_as_basic_value().basic()
                 .ok_or_else(|| "pyib_str_subclass returned void".to_owned())?.into_float_value();
             return push_value(state, unit, RuntimeValue::new(value, tag_const(state, TAG_STRING)));
+        }
+        return Ok(());
+    }
+    if info.tuple_base && info.native_tuple_fields.is_none() {
+        if state.resolve_member(class_name, "__new__", false).is_some() {
+            return Err(format!("class '{class_name}': constructing a tuple subclass with custom '__new__' is not supported yet"));
+        }
+        if let Some(tuple) = emit_builtin_type_call(
+            state,
+            unit,
+            instruction,
+            crate::ir::builtin_types::BuiltinType::Tuple,
+            args,
+            kw_names,
+        )? {
+            return push_value(state, unit, tuple);
         }
         return Ok(());
     }

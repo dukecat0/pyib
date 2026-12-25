@@ -101,6 +101,7 @@ def lower_method_defaults(tree):
             safe_statement = lambda s: (
                 isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Pass)) or
                 isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) or
+                isinstance(s, ast.Delete) and all(isinstance(t, ast.Name) for t in s.targets) or
                 isinstance(s, (ast.Assign, ast.AnnAssign)) and
                 all(isinstance(t, ast.Name) for t in
                     (s.targets if isinstance(s, ast.Assign) else [s.target])))
@@ -184,6 +185,10 @@ def lower_method_defaults(tree):
                                 value=Capture().visit(copy.deepcopy(expression))), expression))
                             decorator_values.append(temporary)
                         method.decorator_list = [d for d in method.decorator_list if structural(d)]
+                if simple and isinstance(method, ast.Delete):
+                    for t in method.targets:
+                        namespace.pop(t.id, None)
+                    continue
                 if simple and isinstance(method, (ast.Assign, ast.AnnAssign)) and method.value is not None:
                     expression = Capture().visit(copy.deepcopy(method.value))
                     targets = method.targets if isinstance(method, ast.Assign) else [method.target]
@@ -210,6 +215,8 @@ def lower_method_defaults(tree):
                 positional = list(zip(arguments[len(arguments) - len(method.args.defaults):], method.args.defaults))
                 keyword = [(a, d) for a, d in zip(method.args.kwonlyargs, method.args.kw_defaults) if d is not None]
                 if not simple:
+                    if all(isinstance(expression, ast.Constant) for _, expression in positional + keyword):
+                        continue
                     errors[name] = "method defaults requiring a runtime class namespace are not supported"
                     continue
                 mapping = {}

@@ -394,6 +394,101 @@ pub(crate) fn emit_object_hash_check_function<'ctx>(
     Ok(Some(function))
 }
 
+/// Emit (or reuse) `pyib_object_truth_dispatch(double object) -> double`,
+/// evaluating CPython's truthiness order for instances: `__bool__`, then
+/// `__len__ != 0`, then `pyib_object_base_truth` (for dict/list subclasses,
+/// or `1.0` otherwise).
+pub(crate) fn emit_object_truth_function<'ctx>(
+    state: &mut CompilerState<'ctx>,
+) -> Result<Option<FunctionValue<'ctx>>, String> {
+    if let Some(existing) = state.module.get_function("pyib_object_truth_dispatch") {
+        return Ok(Some(existing));
+    }
+    let mut classes: Vec<(u64, Option<String>, Option<String>)> = Vec::new();
+    for (index, name) in state.classes.iter().map(|(name, info)| (info.index, name.clone())) {
+        if state.classes[&name].native_tuple_fields.is_some() { continue; }
+        let bool_impl = state.resolve_member(&name, "__bool__", false);
+        let len_impl = state.resolve_member(&name, "__len__", false);
+        if bool_impl.is_some() || len_impl.is_some() {
+            classes.push((index, bool_impl, len_impl));
+        }
+    }
+    if classes.is_empty() {
+        return Ok(None);
+    }
+    classes.sort_by_key(|(index, _, _)| *index);
+
+    let saved_block = state.builder.get_insert_block();
+    let function = state.module.add_function(
+        "pyib_object_truth_dispatch",
+        state.f64_type.fn_type(&[state.f64_type.into()], false),
+        None,
+    );
+    function.set_linkage(Linkage::Internal);
+    let entry = state.context.append_basic_block(function, "entry");
+    state.builder.position_at_end(entry);
+    let object = function.get_nth_param(0).ok_or("object truth dispatch missing arg")?.into_float_value();
+    let receiver = RuntimeValue::new(object, tag_const(state, TAG_OBJECT));
+    let mut unit = helper_unit_state(state)?;
+    let instruction = placeholder_instruction("CALL", 0);
+    let class_id = emit_object_class(state, &unit, receiver)?;
+    let default_bb = state.context.append_basic_block(function, "truth_default");
+    let args = [StackValueInfo {
+        runtime: receiver,
+        known_string_id: None,
+        known_tag: Some(TAG_OBJECT),
+        known_argparser_id: None,
+        known_global_name: None,
+    }];
+    for (index, bool_impl, len_impl) in &classes {
+        let hit_bb = state.context.append_basic_block(function, "truth_hit");
+        let next_bb = state.context.append_basic_block(function, "truth_next");
+        let matches = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                class_id,
+                state.i32_type.const_int(*index, false),
+                "truth_class_eq",
+            )
+            .map_err(builder_error)?;
+        state.builder.build_conditional_branch(matches, hit_bb, next_bb).map_err(builder_error)?;
+        state.builder.position_at_end(hit_bb);
+        let method = bool_impl.as_deref().or(len_impl.as_deref()).unwrap();
+        let result = emit_direct_call(state, &mut unit, &instruction, method, &args, None)?;
+        let nonzero = state
+            .builder
+            .build_float_compare(
+                FloatPredicate::ONE,
+                result.payload(),
+                state.f64_type.const_float(0.0),
+                "truth_nonzero",
+            )
+            .map_err(builder_error)?;
+        let out = state
+            .builder
+            .build_unsigned_int_to_float(nonzero, state.f64_type, "truth_f64")
+            .map_err(builder_error)?;
+        state.builder.build_return(Some(&out)).map_err(builder_error)?;
+        state.builder.position_at_end(next_bb);
+    }
+    state.builder.build_unconditional_branch(default_bb).map_err(builder_error)?;
+    state.builder.position_at_end(default_bb);
+    let fallback = state
+        .builder
+        .build_call(state.rt.get("pyib_object_base_truth"), &[object.into()], "truth_base_fallback")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or("pyib_object_base_truth returned void")?
+        .into_float_value();
+    state.builder.build_return(Some(&fallback)).map_err(builder_error)?;
+    if let Some(block) = saved_block {
+        state.builder.position_at_end(block);
+    }
+    Ok(Some(function))
+}
+
 /// Tuple callbacks use tuple storage and propagate exceptions before C reads
 /// their payload. Missing overrides keep the generated representation/length.
 pub(crate) fn emit_tuple_protocol_function<'ctx>(

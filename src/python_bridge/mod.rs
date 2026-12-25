@@ -823,21 +823,37 @@ def package_prefix(module, is_package, level):
     return "".join(part + "." for part in parts)
 
 
-def import_targets(tree, module, is_package):
+def import_targets(tree, module, is_package, skip_functions=False):
     """Absolute module names imported by `tree`, in source order."""
     names = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            names.extend(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom):
-            prefix = package_prefix(module, is_package, node.level)
-            if node.module:
-                names.append(prefix + node.module)
-                names.extend(prefix + node.module + "." + alias.name
-                             for alias in node.names if alias.name != "*")
-            elif prefix:
-                # `from . import sub`: each name may itself be a submodule.
-                names.extend(prefix + alias.name for alias in node.names)
+    def walk(stmts):
+        for node in stmts:
+            if isinstance(node, ast.Import):
+                names.extend(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                prefix = package_prefix(module, is_package, node.level)
+                if node.module:
+                    names.append(prefix + node.module)
+                    names.extend(prefix + node.module + "." + alias.name
+                                 for alias in node.names if alias.name != "*")
+                elif prefix:
+                    # `from . import sub`: each name may itself be a submodule.
+                    names.extend(prefix + alias.name for alias in node.names)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if not skip_functions:
+                    walk(node.body)
+            elif isinstance(node, (ast.ClassDef, ast.With, ast.AsyncWith)):
+                walk(node.body)
+            elif isinstance(node, (ast.If, ast.For, ast.AsyncFor, ast.While)):
+                walk(node.body)
+                walk(node.orelse)
+            elif isinstance(node, ast.Try):
+                walk(node.body)
+                walk(node.orelse)
+                walk(node.finalbody)
+                for h in node.handlers:
+                    walk(h.body)
+    walk(tree.body)
     return names
 
 
@@ -845,6 +861,7 @@ path = os.path.realpath(sys.argv[1])
 root = os.path.dirname(path)
 main_module = "__main__"
 builtin_exports = json.loads(sys.argv[3]) if len(sys.argv) > 3 else {}
+virtual_stdlib = json.loads(sys.argv[4]) if len(sys.argv) > 4 else {}
 resolver = PackageResolver(root, json.loads(sys.argv[2]))
 
 
@@ -920,8 +937,14 @@ class ExpandStarImports(ast.NodeTransformer):
                 sub_tree = fold_import_errors(sub_tree, target, sub_pkg, resolver)
                 sub_tree = erase_type_checking(sub_tree, target)
                 names = _extract_star_exports(sub_tree)
+            elif target in virtual_stdlib:
+                sub_tree = ast.parse(virtual_stdlib[target], "<builtin %s>" % target)
+                names = _extract_star_exports(sub_tree)
         elif target in builtin_exports:
             names = builtin_exports[target]
+        elif target in virtual_stdlib:
+            sub_tree = ast.parse(virtual_stdlib[target], "<builtin %s>" % target)
+            names = _extract_star_exports(sub_tree)
         if names is not None:
             node.names = [ast.alias(name=n, asname=None) for n in names]
         return node
@@ -940,11 +963,16 @@ class _StdlibLoadFailed(Exception):
 
 
 def find_module(name):
-    return resolver.find(name)
+    found = resolver.find(name)
+    if name in virtual_stdlib and (found is None or resolver.is_stdlib_source(found[0])):
+        return (None, False)
+    if found is not None:
+        return found
+    return None
 
 
 def load_imports(tree, module, is_package, defer_stdlib_dataclasses=False, in_stdlib=False):
-    for name in import_targets(tree, module, is_package):
+    for name in import_targets(tree, module, is_package, skip_functions=in_stdlib):
         # Importing `a.b.c` runs `a` and `a.b` first, so the ancestors are
         # loaded ahead of it -- the order Python itself uses, which matters
         # because a package's __init__ can have side effects the submodule
@@ -990,8 +1018,12 @@ def load(module, file_path, is_package, in_stdlib=False):
         return
     done.add(module)
     if file_path is None:
-        source = ""
-        file_path = "<namespace %s>" % module
+        if module in virtual_stdlib:
+            source = virtual_stdlib[module]
+            file_path = "<builtin %s>" % module
+        else:
+            source = ""
+            file_path = "<namespace %s>" % module
     else:
         # PEP 263 encoding cookies are part of Python source, including packages.
         import tokenize
@@ -1103,6 +1135,13 @@ pub fn extract_code_units(script_path: &Path) -> Result<Vec<CodeUnit>, Box<dyn E
                     }
                 }
                 exports
+            })?)
+            .arg(serde_json::to_string(&{
+                let mut vmap = std::collections::HashMap::new();
+                for (name, src) in crate::frontend::virtual_stdlib::VIRTUAL_STDLIB {
+                    vmap.insert(*name, *src);
+                }
+                vmap
             })?)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())

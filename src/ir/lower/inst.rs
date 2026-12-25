@@ -1947,7 +1947,8 @@ pub(super) fn lower_inst(
                 .unwrap_or_else(|| lowering.symbols.resolve(&lowering.unit.module, &name));
             let qualified = resolve_unit_instance(lowering, &qualified);
             let dst = lowering.func.new_value();
-            let genexp_cells = cells.filter(|_| lowering.symbols.is_generator(&qualified));
+            let is_genexp = name == "<genexpr>";
+            let genexp_cells = cells.filter(|_| is_genexp && lowering.symbols.is_generator(&qualified));
             let inst = match cells {
                 // A closing genexp: the generator is built at its call, with
                 // the cells as a parameter, so its value is a placeholder.
@@ -1979,7 +1980,7 @@ pub(super) fn lower_inst(
             // *enclosing* call (`sum` in `sum(x * x for x in xs)`) out of the
             // way: by the time that call arrives there is no guessing about
             // which callee stack slot it belongs to.
-            if lowering.symbols.is_generator(&qualified) {
+            if is_genexp && lowering.symbols.is_generator(&qualified) {
                 lowering.pending_genexp.push(PendingGenexp {
                     value: dst,
                     func: qualified,
@@ -2275,6 +2276,23 @@ pub(super) fn lower_inst(
                 args.truncate(args.len() - kwnames.len());
                 kwnames.clear();
             }
+            if matches!(callee, Callee::BuildClass) && kwnames == ["metaclass"] {
+                let is_abc_meta = args.last().is_some_and(|meta| {
+                    lowering.func.block(block).insts.iter().rev().any(|inst| match inst {
+                        Inst::ClassRef { dst, name } if dst == meta => {
+                            name == "ABCMeta" || name.ends_with(":ABCMeta") || name.ends_with(".ABCMeta")
+                        }
+                        Inst::LoadGlobal { dst, name } if dst == meta => {
+                            name == "ABCMeta" || name.ends_with(":ABCMeta") || name.ends_with(".ABCMeta")
+                        }
+                        _ => false,
+                    })
+                });
+                if is_abc_meta {
+                    args.pop();
+                    kwnames.clear();
+                }
+            }
             if !kwnames.is_empty()
                 && !matches!(
                     callee,
@@ -2307,9 +2325,10 @@ pub(super) fn lower_inst(
                 // frame and leaves it suspended, so it is its own instruction
                 // rather than a call whose callee happens to be one.
                 Callee::Static(name)
-                    if lowering
-                        .symbols
-                        .is_generator(&lowering.symbols.resolve(&lowering.unit.module, &name)) =>
+                    if lowering.symbols.is_generator(&name)
+                        || lowering
+                            .symbols
+                            .is_generator(&lowering.symbols.resolve(&lowering.unit.module, &name)) =>
                 {
                     Inst::MakeGenerator { dst, func: name, args, kwnames }
                 }

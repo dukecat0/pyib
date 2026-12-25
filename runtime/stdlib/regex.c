@@ -56,6 +56,7 @@
 #define RE_IGNORECASE 2
 #define RE_MULTILINE 8
 #define RE_DOTALL 16
+#define RE_VERBOSE 64
 #define RE_ASCII 256
 
 /* ------------------------------------------------------------ the program */
@@ -74,7 +75,8 @@ enum {
     OP_EOS,    /* \Z */
     OP_WORDB,  /* \b */
     OP_NWORDB, /* \B */
-    OP_LOOK    /* lookahead: body at `x`, negated when `y` */
+    OP_LOOK,   /* lookahead: body at `x`, negated when `y` */
+    OP_LOOKB   /* fixed-width lookbehind: body at `x`, `y = (width << 1) | negate` */
 };
 
 typedef struct {
@@ -193,6 +195,7 @@ typedef struct Node {
     int32_t max;   /* N_REP, -1 for unbounded */
     int32_t greedy;
     int32_t negate; /* N_LOOK */
+    int32_t width;  /* N_LOOK: -1 for lookahead, >= 0 for fixed-width lookbehind */
     struct Node *a;
     struct Node *b;
 } Node;
@@ -388,6 +391,11 @@ static int32_t escape_byte(uint32_t esc) {
     case '\'':
     case '#':
     case ' ':
+    case '\t':
+    case '\n':
+    case '\r':
+    case '\f':
+    case '\v':
     case '=':
     case '!':
     case '<':
@@ -519,12 +527,52 @@ static Node *char_node(Parser *p, int32_t ch) {
     return n;
 }
 
+static int32_t node_fixed_width(const Node *n) {
+    if (!n) return 0;
+    switch (n->kind) {
+    case N_EMPTY:
+    case N_BOL:
+    case N_EOL:
+    case N_BOS:
+    case N_EOS:
+    case N_WORDB:
+    case N_NWORDB:
+    case N_LOOK:
+        return 0;
+    case N_CHAR:
+    case N_ANY:
+    case N_CLASS:
+        return 1;
+    case N_GROUP:
+        return node_fixed_width(n->a);
+    case N_CAT: {
+        int32_t wa = node_fixed_width(n->a);
+        int32_t wb = node_fixed_width(n->b);
+        if (wa < 0 || wb < 0 || (int64_t)wa + (int64_t)wb > 0x3FFFFFFF) return -1;
+        return wa + wb;
+    }
+    case N_ALT: {
+        int32_t wa = node_fixed_width(n->a);
+        int32_t wb = node_fixed_width(n->b);
+        if (wa < 0 || wa != wb) return -1;
+        return wa;
+    }
+    case N_REP: {
+        int32_t wa = node_fixed_width(n->a);
+        if (wa < 0 || n->max != n->min) return -1;
+        if ((int64_t)n->min * (int64_t)wa > 0x3FFFFFFF) return -1;
+        return n->min * wa;
+    }
+    }
+    return -1;
+}
+
 static Node *parse_atom(Parser *p) {
     uint32_t c = peek(p);
     if (c == '(') {
         p->at++;
         int32_t group = -1;
-        int look = 0, negate = 0;
+        int look = 0, lookbehind = 0, negate = 0;
         if (peek(p) == '?') {
             p->at++;
             uint32_t kind = peek(p);
@@ -587,8 +635,16 @@ static Node *parse_atom(Parser *p) {
                 look = 1;
                 negate = kind == '!';
             } else if (kind == '<') {
-                re_fail("lookbehind is not supported",
-                        "it needs the match re-run backwards, which one pass cannot");
+                p->at++;
+                uint32_t after = peek(p);
+                if (after == '=' || after == '!') {
+                    p->at++;
+                    look = 1;
+                    lookbehind = 1;
+                    negate = after == '!';
+                } else {
+                    re_fail("unsupported group syntax after (?<", NULL);
+                }
             } else if (kind == '#') {
                 while (!at_end(p) && peek(p) != ')') {
                     p->at++;
@@ -618,6 +674,14 @@ static Node *parse_atom(Parser *p) {
         Node *n = node_new(p, look ? N_LOOK : N_GROUP);
         n->group = group;
         n->negate = negate;
+        n->width = -1;
+        if (lookbehind) {
+            int32_t width = node_fixed_width(body);
+            if (width < 0) {
+                re_fail("lookbehind requires a fixed-width pattern", NULL);
+            }
+            n->width = width;
+        }
         n->a = body;
         return n;
     }
@@ -930,10 +994,12 @@ static void compile_node(ReProg *prog, Node *n) {
         compile_repeat(prog, n);
         return;
     case N_LOOK: {
-        /* LOOK body, negate   JMP out   body: ... MATCH   out:
+        /* LOOK/LOOKB body, arg   JMP out   body: ... MATCH   out:
          * The body is only ever run by the sub-run `addthread` starts at LOOK;
          * the JMP keeps the main run's threads out of it. */
-        int32_t look = emit(prog, OP_LOOK, 0, n->negate);
+        int32_t op = n->width >= 0 ? OP_LOOKB : OP_LOOK;
+        int32_t arg = n->width >= 0 ? ((n->width << 1) | n->negate) : n->negate;
+        int32_t look = emit(prog, op, 0, arg);
         int32_t jump = emit(prog, OP_JMP, 0, 0);
         prog->prog[look].x = prog->len;
         compile_node(prog, n->a);
@@ -1116,6 +1182,21 @@ static void addthread(ThreadList *list, ReProg *prog, int32_t pc, Caps *caps,
         int found = re_run_from(prog, subject, inst->x, at, 1, 0, -1, scratch, nslots);
         free(scratch);
         if (found != inst->y) {
+            addthread(list, prog, pc + 1, caps, subject, at, gen);
+        }
+        return;
+    }
+    case OP_LOOKB: {
+        int32_t negate = inst->y & 1;
+        int32_t width = inst->y >> 1;
+        int found = 0;
+        if (at >= width) {
+            int32_t nslots = 2 * (prog->ngroups + 1);
+            int32_t *scratch = re_alloc((size_t)nslots * sizeof(int32_t));
+            found = re_run_from(prog, subject, inst->x, at - width, 1, 0, -1, scratch, nslots);
+            free(scratch);
+        }
+        if (found != negate) {
             addthread(list, prog, pc + 1, caps, subject, at, gen);
         }
         return;
@@ -1310,10 +1391,75 @@ double pyib_re_compile(double pattern_id, int32_t flags) {
 
     Subject pattern;
     subject_open(&pattern, pattern_id);
+    int32_t start = 0;
+    while (start + 2 < pattern.n && pattern.cp[start] == '(' && pattern.cp[start + 1] == '?') {
+        int32_t k = start + 2;
+        int32_t extra = 0;
+        int valid = 0;
+        while (k < pattern.n && pattern.cp[k] != ')') {
+            uint32_t fc = pattern.cp[k++];
+            if (fc == 'i') { extra |= RE_IGNORECASE; valid = 1; }
+            else if (fc == 'm') { extra |= RE_MULTILINE; valid = 1; }
+            else if (fc == 's') { extra |= RE_DOTALL; valid = 1; }
+            else if (fc == 'x') { extra |= RE_VERBOSE; valid = 1; }
+            else if (fc == 'a') { extra |= RE_ASCII; valid = 1; }
+            else if (fc == 'u' || fc == 'L') { valid = 1; }
+            else { valid = 0; break; }
+        }
+        if (!valid || k >= pattern.n || pattern.cp[k] != ')') {
+            break;
+        }
+        flags |= extra;
+        prog->flags = flags;
+        start = k + 1;
+    }
+    const uint32_t *pat_src = pattern.cp + start;
+    int32_t pat_len = pattern.n - start;
+    uint32_t *stripped = NULL;
     Parser p;
     memset(&p, 0, sizeof(Parser));
-    p.src = pattern.cp;
-    p.len = pattern.n;
+    if (flags & RE_VERBOSE) {
+        stripped = re_alloc((size_t)(pat_len ? pat_len : 1) * sizeof(uint32_t));
+        int32_t out = 0;
+        int in_class = 0;
+        int class_first = 0;
+        for (int32_t i = 0; i < pat_len; i++) {
+            uint32_t c = pat_src[i];
+            if (c == '\\') {
+                stripped[out++] = c;
+                if (i + 1 < pat_len) {
+                    stripped[out++] = pat_src[++i];
+                }
+                class_first = 0;
+            } else if (in_class) {
+                stripped[out++] = c;
+                if (class_first && c == '^') {
+                    continue;
+                }
+                if (!class_first && c == ']') {
+                    in_class = 0;
+                }
+                class_first = 0;
+            } else if (c == '[') {
+                stripped[out++] = c;
+                in_class = 1;
+                class_first = 1;
+            } else if (c == '#') {
+                while (i < pat_len && pat_src[i] != '\n') {
+                    i++;
+                }
+            } else if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v') {
+                continue;
+            } else {
+                stripped[out++] = c;
+            }
+        }
+        p.src = stripped;
+        p.len = out;
+    } else {
+        p.src = pat_src;
+        p.len = pat_len;
+    }
     p.prog = prog;
 
     Node *root = parse_alt(&p);
@@ -1326,6 +1472,7 @@ double pyib_re_compile(double pattern_id, int32_t flags) {
     compile_node(prog, root);
     emit(prog, OP_MATCH, 0, 0);
     arena_free(&p.arena);
+    free(stripped);
     subject_close(&pattern);
 
     return re_row_new(&re_progs, &re_prog_count, &re_prog_cap, &re_prog_free, prog);
@@ -1781,6 +1928,33 @@ double pyib_re_split(double pattern, double subject, int32_t maxsplit) {
     free(slots);
     subject_close(&subj);
     return out;
+}
+
+double pyib_re_or_str_split(double receiver, int32_t receiver_tag,
+                            double sep, int32_t sep_tag, bool has_sep,
+                            int32_t limit, bool has_limit) {
+    if (receiver_tag == PYIB_TAG_PATTERN) {
+        if (!has_sep || sep_tag != PYIB_TAG_STRING) {
+            re_fail("split", "expected a string");
+        }
+        return pyib_re_split(receiver, sep, has_limit ? limit : 0);
+    }
+    if (receiver_tag != PYIB_TAG_STRING) {
+        fprintf(stderr, "pyib: AttributeError: string method requires a string receiver\n");
+        exit(1);
+    }
+    if (!has_sep || sep_tag == PYIB_TAG_NONE) {
+        return pyib_str_split_full(receiver, 0.0, false, has_limit ? limit : -1, false);
+    }
+    if (sep_tag != PYIB_TAG_STRING) {
+        fprintf(stderr, "pyib: TypeError: separator must be str or None\n");
+        exit(1);
+    }
+    if (pyib_str_length(sep) == 0) {
+        fprintf(stderr, "pyib: ValueError: empty separator\n");
+        exit(1);
+    }
+    return pyib_str_split_full(receiver, sep, true, has_limit ? limit : -1, false);
 }
 
 /* `re.escape`.

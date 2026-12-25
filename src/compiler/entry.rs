@@ -1058,7 +1058,11 @@ fn compile_units_inner<'ctx>(
     let mut callable_function_names: Vec<String> = units
         .iter()
         .filter(|unit| !unit.is_module_body)
-        .filter(|unit| !generators.contains_key(&unit.name) || unit.method_decorator_global.is_some())
+        .filter(|unit| {
+            !generators.contains_key(&unit.name)
+                || unit.method_decorator_global.is_some()
+                || !unit.freevars.is_empty()
+        })
         .filter(|unit| !classes.contains_key(&unit.name))
         .map(|unit| unit.name.clone())
         .collect();
@@ -1291,7 +1295,7 @@ fn compile_units_inner<'ctx>(
     )
     .with_properties(classes.values().flat_map(|info| info.properties.keys().cloned()).collect())
     .with_string_classes(classes.iter().filter(|(_, info)| info.native_str).map(|(name, _)| name.clone()).collect())
-    .with_tuple_classes(classes.iter().filter(|(_, info)| info.native_tuple_fields.is_some()).map(|(name, _)| name.clone()).collect());
+    .with_tuple_classes(classes.iter().filter(|(_, info)| info.tuple_base || info.native_tuple_fields.is_some()).map(|(name, _)| name.clone()).collect());
 
     let mut state = CompilerState {
         new_optimizations: options.new_optimizations,
@@ -1501,7 +1505,64 @@ fn compile_units_inner<'ctx>(
         source.map(|source| &source.funcs),
         options.new_optimizations,
     );
-    let bound_builtin_methods = ir_program.rewrite_bound_builtin_methods();
+    let mut bound_builtin_methods = ir_program.rewrite_bound_builtin_methods();
+    let unit_by_name: HashMap<&str, &CodeUnit> = units.iter().map(|u| (u.name.as_str(), u)).collect();
+    let mut object_method_arities: HashMap<String, Option<usize>> = HashMap::new();
+    for info in state.classes.values() {
+        if info.native_tuple_fields.is_some() {
+            continue;
+        }
+        for (mname, qualname) in &info.methods {
+            if mname.starts_with("__") && mname.ends_with("__") {
+                continue;
+            }
+            if info.statics.contains(mname)
+                || info.classmethods.contains(mname)
+                || info.properties.contains_key(mname)
+            {
+                object_method_arities.insert(mname.clone(), None);
+                continue;
+            }
+            let Some(munit) = unit_by_name.get(qualname.as_str()) else {
+                object_method_arities.insert(mname.clone(), None);
+                continue;
+            };
+            if munit.is_generator
+                || munit.vararg_name.is_some()
+                || munit.kwarg_name.is_some()
+                || munit.arg_count == 0
+                || munit.arg_count != munit.positional_count
+            {
+                object_method_arities.insert(mname.clone(), None);
+                continue;
+            }
+            let user_arity = munit.arg_count - 1;
+            match object_method_arities.get(mname).copied() {
+                None => { object_method_arities.insert(mname.clone(), Some(user_arity)); }
+                Some(Some(prev)) if prev == user_arity => {}
+                _ => { object_method_arities.insert(mname.clone(), None); }
+            }
+        }
+    }
+    let mut bound_object_map: HashMap<String, (usize, Option<String>)> = HashMap::new();
+    for (mname, maybe_arity) in object_method_arities {
+        let Some(arity) = maybe_arity else { continue };
+        let shadowed = state.classes.values().any(|info| {
+            info.attr_slots.contains(&mname)
+                || info.class_consts.contains_key(&mname)
+                || info.properties.contains_key(&mname)
+        });
+        if !shadowed {
+            bound_object_map.insert(mname, (arity, None));
+        }
+    }
+    let uses_dynamic_getattr = ir_program.units().any(|(_, lowered)| {
+        let crate::ir::program::Lowered::Ok { func, .. } = lowered else { return false };
+        func.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            matches!(i, crate::ir::Inst::CallBuiltin { builtin: crate::ir::Builtin::GetAttr | crate::ir::Builtin::HasAttr, .. })
+        })
+    });
+    bound_builtin_methods.extend(ir_program.rewrite_bound_object_methods(&bound_object_map, uses_dynamic_getattr));
     let mut next_fn_index = state.function_indices.len() as u64;
     let mut bound_method_units: Vec<CodeUnit> = Vec::with_capacity(bound_builtin_methods.len());
     for bm in &bound_builtin_methods {
@@ -1663,6 +1724,14 @@ fn compile_units_inner<'ctx>(
     for (name, info) in state.generators.iter_mut() {
         if let Some(func) = ir_program.func(name) {
             info.local_count = info.local_count.max(func.locals.len());
+            let binds_closure = func
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(|i| matches!(i, crate::ir::Inst::BindClosure { .. }));
+            if binds_closure {
+                info.closure_slot = func.locals.iter().position(|l| l == ".closure");
+            }
         }
     }
 
@@ -1945,6 +2014,49 @@ fn compile_units_inner<'ctx>(
                 "",
             )
             .map_err(builder_error)?;
+    }
+    state
+        .builder
+        .build_call(state.rt.get("pyib_clear_object_methods"), &[], "")
+        .map_err(builder_error)?;
+    if uses_dynamic_getattr && !bound_object_map.is_empty() {
+        let mut classes_ordered: Vec<(u64, String)> = state
+            .classes
+            .iter()
+            .filter(|(_, info)| info.native_tuple_fields.is_none())
+            .map(|(name, info)| (info.index, name.clone()))
+            .collect();
+        classes_ordered.sort_by_key(|(idx, _)| *idx);
+        let mut method_names: Vec<&String> = bound_object_map.keys().collect();
+        method_names.sort();
+        for (class_index, class_name) in classes_ordered {
+            for mname in &method_names {
+                if state.resolve_member(&class_name, mname, false).is_none() {
+                    continue;
+                }
+                let qualname = format!("$bound:Object:{mname}");
+                let Some(&thunk_index) = state.function_indices.get(&qualname) else {
+                    continue;
+                };
+                let name_ptr = state
+                    .builder
+                    .build_global_string_ptr(mname, "obj_method_name")
+                    .map_err(builder_error)?;
+                state
+                    .builder
+                    .build_call(
+                        state.rt.get("pyib_register_object_method"),
+                        &[
+                            i32_type.const_int(class_index, false).into(),
+                            name_ptr.as_pointer_value().into(),
+                            i32_type.const_int(mname.len() as u64, false).into(),
+                            i32_type.const_int(thunk_index, false).into(),
+                        ],
+                        "",
+                    )
+                    .map_err(builder_error)?;
+            }
+        }
     }
     // Each class's module and name, for the protocol's messages and an
     // instance's default repr (runtime/protocol.c).

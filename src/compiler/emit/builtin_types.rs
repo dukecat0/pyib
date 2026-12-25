@@ -19,6 +19,7 @@ pub(crate) fn check_builtin_subclassing(
     let mut string_classes = HashSet::new();
     let mut dict_classes: HashSet<String> = HashSet::new();
     let mut list_classes: HashSet<String> = HashSet::new();
+    let mut tuple_classes: HashSet<String> = HashSet::new();
     // `class ModelOutput(OrderedDict)`: dict-backed, with the base dict an
     // OrderedDict row (kind, repr), when the name is collections'.
     let mut ordered_classes: HashSet<String> = HashSet::new();
@@ -124,6 +125,9 @@ pub(crate) fn check_builtin_subclassing(
                 if base_count == 1 && bases[0] == "list" && !classes.contains_key(&qualify(&unit.module, "list")) {
                     list_classes.insert(name.clone());
                 }
+                if base_count == 1 && bases[0] == "tuple" && !classes.contains_key(&qualify(&unit.module, "tuple")) {
+                    tuple_classes.insert(name.clone());
+                }
                 for (index, base) in bases.into_iter().enumerate() {
                     if scalar_aliases.contains(&qualify(&unit.module, &base))
                         && !classes.contains_key(&qualify(&unit.module, &base))
@@ -143,6 +147,10 @@ pub(crate) fn check_builtin_subclassing(
                         }
                         if base == "str" && base_count == 1 {
                             string_classes.insert(name.clone());
+                            continue;
+                        }
+                        if base == "tuple" && base_count == 1 {
+                            tuple_classes.insert(name.clone());
                             continue;
                         }
                         return Err(format!("class '{name}': inheritance from native built-in type '{base}' is not supported"));
@@ -211,12 +219,22 @@ pub(crate) fn check_builtin_subclassing(
             info.list_base = true;
         }
     }
+    loop {
+        let inherited: Vec<_> = classes.iter().filter(|(name, info)| {
+            !tuple_classes.contains(*name) && info.bases.iter().any(|base| tuple_classes.contains(base))
+        }).map(|(name, _)| name.clone()).collect();
+        if inherited.is_empty() { break; }
+        tuple_classes.extend(inherited);
+    }
+    for name in &tuple_classes {
+        if let Some(info) = classes.get_mut(name) {
+            info.tuple_base = true;
+        }
+    }
     for name in string_classes {
         let info = classes.get_mut(&name).unwrap();
-        if info.bases.len() != 1 || !info.methods.is_empty() || !info.properties.is_empty()
-            || info.class_consts.keys().any(|name| name != "__qualname__") || !info.class_globals.is_empty() || !info.unsupported.is_empty()
-        {
-            return Err(format!("class '{name}': native str subclasses currently require a single base and no custom members"));
+        if info.bases.len() != 1 {
+            return Err(format!("class '{name}': native str subclasses currently require a single base"));
         }
         info.native_str = true;
     }
@@ -566,7 +584,7 @@ mod tests {
     }
 
     #[test]
-    fn string_marker_base_is_supported_but_other_scalar_bases_are_refused() {
+    fn string_and_tuple_bases_are_supported_but_other_scalar_bases_are_refused() {
         for base in ["str", "int", "float", "bool", "tuple"] {
             let unit = function("__main__:<module>", declaration("Derived", vec![i("LOAD_NAME").val(json!(base))]));
             let mut classes = collect_classes(std::slice::from_ref(&unit));
@@ -574,6 +592,9 @@ mod tests {
             if base == "str" {
                 result.unwrap();
                 assert!(classes["__main__:Derived"].native_str);
+            } else if base == "tuple" {
+                result.unwrap();
+                assert!(classes["__main__:Derived"].tuple_base);
             } else {
                 assert!(result.unwrap_err().contains(&format!("built-in type '{base}'")));
             }

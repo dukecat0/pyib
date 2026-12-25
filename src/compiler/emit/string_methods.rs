@@ -725,7 +725,11 @@ pub(crate) fn emit_string_method<'ctx>(
         }
     };
 
-    if matches!(name, "casefold" | "expandtabs" | "isidentifier" | "find" | "rfind" | "rindex" | "count" | "index" | "split" | "rsplit" | "replace") {
+    let pattern_split_dispatch =
+        name == "split" && crate::compiler::codegen::dispatch::re_types_reachable(state);
+    if !pattern_split_dispatch
+        && matches!(name, "casefold" | "expandtabs" | "translate" | "isidentifier" | "find" | "rfind" | "rindex" | "count" | "index" | "split" | "rsplit" | "replace")
+    {
         let valid = string_argument_has_tag(state, receiver, TAG_STRING)?;
         require_string_argument(state, unit, instruction, valid, EXC_CODE_ATTRIBUTE,
             "string method requires a string receiver")?;
@@ -904,6 +908,19 @@ pub(crate) fn emit_string_method<'ctx>(
                 TAG_STRING,
             )?
         }
+        "translate" => {
+            expect(1)?;
+            emit_rt_string(
+                state,
+                "pyib_str_translate",
+                &[
+                    receiver.payload().into(),
+                    args[0].runtime.payload().into(),
+                    args[0].runtime.tag().into(),
+                ],
+                TAG_STRING,
+            )?
+        }
         "lower" => {
             expect(0)?;
             emit_rt_string(state, "pyib_str_lower", &[receiver.payload().into()], TAG_STRING)?
@@ -1000,6 +1017,40 @@ pub(crate) fn emit_string_method<'ctx>(
             if !state.uses_list {
                 return Err(error_at(instruction, "str split requires list support"));
             }
+            if pattern_split_dispatch {
+                let separator = args
+                    .first()
+                    .map(|a| a.runtime)
+                    .unwrap_or_else(|| none_value(state));
+                let has_sep = state
+                    .context
+                    .bool_type()
+                    .const_int(u64::from(!args.is_empty()), false);
+                let has_limit = state
+                    .context
+                    .bool_type()
+                    .const_int(u64::from(args.len() >= 2), false);
+                let limit = string_limit_argument(
+                    state,
+                    unit,
+                    instruction,
+                    args.get(1).map(|a| a.runtime),
+                )?;
+                emit_rt_string(
+                    state,
+                    "pyib_re_or_str_split",
+                    &[
+                        receiver.payload().into(),
+                        receiver.tag().into(),
+                        separator.payload().into(),
+                        separator.tag().into(),
+                        has_sep.into(),
+                        limit.into(),
+                        has_limit.into(),
+                    ],
+                    TAG_LIST,
+                )?
+            } else {
             let separator = args
                 .first()
                 .map(|a| a.runtime)
@@ -1076,6 +1127,7 @@ pub(crate) fn emit_string_method<'ctx>(
                 ],
                 TAG_LIST,
             )?
+            }
         }
         "join" => {
             expect(1)?;

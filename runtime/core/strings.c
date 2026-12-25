@@ -1393,6 +1393,90 @@ double pyib_str_expandtabs(double subject, int32_t tabsize) {
     return pyib_str_adopt(buffer, (int32_t)total);
 }
 
+static int32_t translate_lookup(double table, int32_t table_tag, uint32_t cp,
+                                double *out_val, int32_t *out_tag) {
+    if (table_tag == PYIB_TAG_DICT) {
+        int32_t found = pyib_dict_find(table, (double)cp, PYIB_TAG_INT);
+        if (found < 0) return 0;
+        int32_t id = pyib_dict_index(table);
+        *out_val = pyib_dict_values[id][found];
+        *out_tag = pyib_dict_value_tags[id][found];
+        return 1;
+    }
+    if (table_tag == PYIB_TAG_LIST || table_tag == PYIB_TAG_TUPLE) {
+        int32_t row = pyib_list_index(table);
+        if ((int64_t)cp >= (int64_t)pyib_list_lengths[row]) return 0;
+        *out_val = pyib_list_value_ptrs[row][cp];
+        *out_tag = pyib_list_tag_ptrs[row][cp];
+        return 1;
+    }
+    fprintf(stderr, "pyib: str.translate() table must be a dict, list, or tuple\n");
+    exit(1);
+}
+
+double pyib_str_translate(double subject, double table, int32_t table_tag) {
+    const char *source = str_ptr(subject);
+    int32_t length = str_len(subject);
+    int64_t total = 0;
+    for (int32_t i = 0; i < length;) {
+        uint32_t cp;
+        int32_t width = utf8_decode(source, length, i, &cp);
+        double mapped_val = 0;
+        int32_t mapped_tag = PYIB_TAG_NONE;
+        if (translate_lookup(table, table_tag, cp, &mapped_val, &mapped_tag)) {
+            if (mapped_tag == PYIB_TAG_NONE) {
+                /* deleted */
+            } else if (mapped_tag == PYIB_TAG_INT || mapped_tag == PYIB_TAG_BOOL) {
+                int64_t code = (int64_t)mapped_val;
+                if (code < 0 || code > 0x10FFFF) {
+                    fprintf(stderr, "pyib: str.translate() character mapping must be in range(0x110000)\n");
+                    exit(1);
+                }
+                char tmp[4];
+                total += utf8_encode(tmp, (uint32_t)code);
+            } else if (mapped_tag == PYIB_TAG_STRING) {
+                total += str_len(mapped_val);
+            } else {
+                fprintf(stderr, "pyib: str.translate() mapping value must be int, str, or None\n");
+                exit(1);
+            }
+        } else {
+            total += width;
+        }
+        if (total >= INT32_MAX) {
+            fprintf(stderr, "pyib: str.translate result exceeds native string size\n");
+            exit(1);
+        }
+        i += width;
+    }
+    char *buffer = pyib_str_alloc((int32_t)total + 1);
+    int32_t out = 0;
+    for (int32_t i = 0; i < length;) {
+        uint32_t cp;
+        int32_t width = utf8_decode(source, length, i, &cp);
+        double mapped_val = 0;
+        int32_t mapped_tag = PYIB_TAG_NONE;
+        if (translate_lookup(table, table_tag, cp, &mapped_val, &mapped_tag)) {
+            if (mapped_tag == PYIB_TAG_NONE) {
+                /* deleted */
+            } else if (mapped_tag == PYIB_TAG_INT || mapped_tag == PYIB_TAG_BOOL) {
+                out += utf8_encode(buffer + out, (uint32_t)(int64_t)mapped_val);
+            } else if (mapped_tag == PYIB_TAG_STRING) {
+                int32_t rlen = str_len(mapped_val);
+                if (rlen > 0) {
+                    memcpy(buffer + out, str_ptr(mapped_val), (size_t)rlen);
+                    out += rlen;
+                }
+            }
+        } else {
+            memcpy(buffer + out, source + i, (size_t)width);
+            out += width;
+        }
+        i += width;
+    }
+    return pyib_str_adopt(buffer, (int32_t)total);
+}
+
 #define PYIB_UPPERCASE(cp) \
     in_ranges((cp), pyib_uppercase_start, pyib_uppercase_end, PYIB_UPPERCASE_RANGES)
 #define PYIB_LOWERCASE(cp) \
@@ -2370,6 +2454,56 @@ double pyib_str_percent_int(double value) {
     char buffer[32];
     int32_t written = (int32_t)snprintf(buffer, sizeof(buffer), "%lld", (long long)value);
     return pyib_str_new(buffer, written);
+}
+
+double pyib_str_percent_radix(double value, int32_t tag, int32_t conv, int32_t alt) {
+    if (tag == PYIB_TAG_BIGINT && (conv == 'x' || conv == 'X')) {
+        double h = pyib_bigint_hex(value);
+        const char *src = pyib_str_buffer(h);
+        int32_t len = pyib_str_length(h);
+        char *buf = pyib_str_alloc((size_t)len + 1);
+        int32_t pos = 0;
+        int32_t i = 0;
+        if (i < len && src[i] == '-') buf[pos++] = src[i++];
+        if (!alt && i + 1 < len && src[i] == '0' && src[i + 1] == 'x') {
+            i += 2;
+        }
+        while (i < len) {
+            char c = src[i++];
+            if (conv == 'X' && c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+            buf[pos++] = c;
+        }
+        buf[pos] = '\0';
+        return pyib_str_adopt(buf, pos);
+    }
+    if (isnan(value) || isinf(value) || value > 9.0e18 || value < -9.0e18) {
+        fprintf(stderr, "pyib: '%%%c' of a number with no integer form\n", (char)conv);
+        exit(1);
+    }
+    long long n = (long long)value;
+    int negative = n < 0;
+    unsigned long long mag = negative ? (unsigned long long)(-(n + 1)) + 1ULL : (unsigned long long)n;
+    char digits[64];
+    int32_t dlen = 0;
+    if (conv == 'o') {
+        dlen = (int32_t)snprintf(digits, sizeof(digits), "%llo", mag);
+    } else if (conv == 'X') {
+        dlen = (int32_t)snprintf(digits, sizeof(digits), "%llX", mag);
+    } else {
+        dlen = (int32_t)snprintf(digits, sizeof(digits), "%llx", mag);
+    }
+    const char *prefix = alt ? (conv == 'o' ? "0o" : (conv == 'X' ? "0X" : "0x")) : "";
+    int32_t plen = (int32_t)strlen(prefix);
+    char buffer[80];
+    int32_t pos = 0;
+    if (negative) buffer[pos++] = '-';
+    if (plen > 0) {
+        memcpy(buffer + pos, prefix, (size_t)plen);
+        pos += plen;
+    }
+    memcpy(buffer + pos, digits, (size_t)dlen);
+    pos += dlen;
+    return pyib_str_new(buffer, pos);
 }
 
 /* `"pre%spost" % x` and `"pre{}post".format(x)` where `x` is only known at

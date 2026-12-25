@@ -1165,6 +1165,137 @@ impl Program {
         specs
     }
 
+    /// Rewrite bound instance method reads (`repr = aRepr.repr`, `cb = obj.step`)
+    /// into `TAG_CLOSURE` values over synthetic thunks when the receiver is
+    /// statically known to be `Tag::Object` and `name` unambiguously names an
+    /// instance method (not a slot, property, class constant, or class/static
+    /// method) with a single arity across defining classes.
+    pub fn rewrite_bound_object_methods(
+        &mut self,
+        methods: &HashMap<String, (usize, Option<String>)>,
+        emit_all: bool,
+    ) -> Vec<BoundBuiltinMethod> {
+        if methods.is_empty() {
+            return Vec::new();
+        }
+        let mut needed: std::collections::BTreeMap<String, BoundBuiltinMethod> =
+            std::collections::BTreeMap::new();
+        if emit_all {
+            for (name, &(arity, _)) in methods {
+                let qualname = format!("$bound:Object:{name}");
+                needed.insert(name.clone(), BoundBuiltinMethod {
+                    qualname,
+                    receiver_tag: Tag::Object,
+                    method_name: name.clone(),
+                    arity,
+                    default_none: false,
+                });
+            }
+        }
+        for entry in &mut self.entries {
+            let Lowered::Ok { func, tags, .. } = &mut entry.lowered else {
+                continue;
+            };
+            let mut refined: HashMap<super::types::ValueId, Tag> = HashMap::new();
+            for block_idx in 0..func.blocks.len() {
+                let mut rewritten = Vec::with_capacity(func.blocks[block_idx].insts.len());
+                let old_insts = std::mem::take(&mut func.blocks[block_idx].insts);
+                for inst in old_insts {
+                    if let Inst::GetAttr { dst, obj, ref name } = inst {
+                        if tags.tag(obj) == Tag::Object {
+                            if let Some(&(arity, _)) = methods.get(name) {
+                                let qualname = format!("$bound:Object:{name}");
+                                needed.entry(name.clone()).or_insert_with(|| BoundBuiltinMethod {
+                                    qualname: qualname.clone(),
+                                    receiver_tag: Tag::Object,
+                                    method_name: name.clone(),
+                                    arity,
+                                    default_none: false,
+                                });
+                                let cells = func.new_value();
+                                rewritten.push(Inst::BuildSeq {
+                                    dst: cells,
+                                    items: vec![obj],
+                                    tuple: true,
+                                });
+                                rewritten.push(Inst::MakeClosure {
+                                    dst,
+                                    func: qualname,
+                                    cells,
+                                });
+                                refined.insert(cells, Tag::Tuple);
+                                refined.insert(dst, Tag::Closure);
+                                continue;
+                            }
+                        }
+                    }
+                    rewritten.push(inst);
+                }
+                func.blocks[block_idx].insts = rewritten;
+            }
+            if !refined.is_empty() {
+                tags.refine(refined);
+            }
+        }
+        let specs: Vec<BoundBuiltinMethod> = needed.into_values().collect();
+        for spec in &specs {
+            let mut func = Func::new(spec.qualname.clone());
+            func.param_count = spec.arity;
+            for i in 0..spec.arity {
+                func.locals.push(format!("a{i}"));
+            }
+            let entry_block = func.new_block(0);
+            let closure = func.new_value();
+            let one = func.new_value();
+            let recv = func.new_value();
+            let mut insts = vec![
+                Inst::BindClosure { dst: closure },
+                Inst::Const { dst: one, value: super::types::Const::Int(1) },
+                Inst::Subscript { dst: recv, container: closure, index: one },
+            ];
+            let mut call_args = Vec::with_capacity(spec.arity);
+            for i in 0..spec.arity {
+                let v = func.new_value();
+                insts.push(Inst::LoadLocal { dst: v, local: super::types::LocalId(i as u32) });
+                call_args.push(v);
+            }
+            let result = func.new_value();
+            insts.push(Inst::CallMethod {
+                dst: result,
+                obj: recv,
+                name: spec.method_name.clone(),
+                args: call_args.clone(),
+                kwnames: Vec::new(),
+                generator: false,
+            });
+            func.block_mut(entry_block).insts = insts;
+            func.block_mut(entry_block).term = super::types::Terminator::Return(result);
+
+            let mut tags = TagInfo::default();
+            let mut facts = HashMap::new();
+            facts.insert(closure, Tag::Tuple);
+            facts.insert(one, Tag::Int);
+            facts.insert(recv, Tag::Object);
+            for v in call_args {
+                facts.insert(v, Tag::Top);
+            }
+            facts.insert(result, Tag::Top);
+            tags.refine(facts);
+            self.index.insert(spec.qualname.clone(), self.entries.len());
+            self.entries.push(Entry {
+                name: spec.qualname.clone(),
+                module: "$bound".to_owned(),
+                lowered: Lowered::Ok {
+                    func,
+                    tags,
+                    degen: None,
+                    stale_blockers: BTreeSet::new(),
+                },
+            });
+        }
+        specs
+    }
+
     /// Why each unit that is not in the IR is not in it.
     ///
     /// Skipped units are not among them: nothing is generated for one on either

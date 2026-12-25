@@ -333,10 +333,12 @@ pub(crate) fn const_concat_text(
 
 /// One conversion in a `%` template: the conversion character and, where the
 /// conversion takes one, the precision the template named.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct PercentSpec {
     conversion: char,
     precision: Option<usize>,
+    alt: bool,
+    key: Option<String>,
 }
 
 /// A `%` template split into literal pieces and conversions -- the percent
@@ -355,7 +357,7 @@ enum PercentPiece {
 /// with a message naming which, per the rule that a refusal beats a subtly
 /// different answer -- a width pyib ignored would misrender, not fail.
 fn split_percent_template(template: &str) -> Result<Vec<PercentPiece>, String> {
-    const REFUSED_CONVERSIONS: &str = "eEgGxXoa";
+    const REFUSED_CONVERSIONS: &str = "eEgGa";
     let mut pieces = Vec::new();
     let mut literal = String::new();
     let mut chars = template.chars().peekable();
@@ -366,16 +368,39 @@ fn split_percent_template(template: &str) -> Result<Vec<PercentPiece>, String> {
         }
         match chars.next() {
             Some('%') => literal.push('%'),
-            // `%(name)s` reads its arguments out of a mapping, which pyib does
-            // not model.
-            Some('(') => {
-                return Err("mapping format ('%(name)s') is not supported".to_owned())
-            }
-            Some(first) => {
-                // Whatever follows the `%` is either the conversion itself, a
-                // `.precision`, or a flag/width -- and pyib supports the first
-                // two only, so a flag or a width digit is refused with the
-                // shape named rather than ignored.
+            Some(mut first) => {
+                let key = if first == '(' {
+                    let mut name = String::new();
+                    let mut closed = false;
+                    while let Some(ch) = chars.next() {
+                        if ch == ')' {
+                            closed = true;
+                            break;
+                        }
+                        name.push(ch);
+                    }
+                    if !closed {
+                        return Err("incomplete format key".to_owned());
+                    }
+                    match chars.next() {
+                        Some(next) => first = next,
+                        None => return Err("incomplete format".to_owned()),
+                    }
+                    Some(name)
+                } else {
+                    None
+                };
+                let alt = first == '#';
+                if alt {
+                    match chars.next() {
+                        Some(next) => first = next,
+                        None => return Err("format string ends with a lone '%#'".to_owned()),
+                    }
+                }
+                // Whatever follows the `%` (and optional `#`) is either the
+                // conversion itself, a `.precision`, or a flag/width -- and pyib
+                // supports the first two only, so other flags or width digits
+                // are refused with the shape named rather than ignored.
                 if "-+ #0123456789*".contains(first) {
                     return Err(format!(
                         "'%{first}' -- flags and field width in '%' formatting are not supported"
@@ -416,9 +441,14 @@ fn split_percent_template(template: &str) -> Result<Vec<PercentPiece>, String> {
                         "'%{conversion}' is not a supported conversion"
                     ));
                 }
-                if !matches!(conversion, 's' | 'r' | 'd' | 'i' | 'u' | 'f' | 'F' | 'c') {
+                if !matches!(conversion, 's' | 'r' | 'd' | 'i' | 'u' | 'f' | 'F' | 'c' | 'x' | 'X' | 'o') {
                     return Err(format!(
                         "'%{conversion}' is not a conversion CPython defines"
+                    ));
+                }
+                if alt && !matches!(conversion, 'x' | 'X' | 'o') {
+                    return Err(format!(
+                        "'%#{conversion}' -- alternate form is only supported for x, X, o"
                     ));
                 }
                 // The literal accumulated before the `%` precedes the
@@ -429,6 +459,8 @@ fn split_percent_template(template: &str) -> Result<Vec<PercentPiece>, String> {
                 pieces.push(PercentPiece::Placeholder(PercentSpec {
                     conversion,
                     precision,
+                    alt,
+                    key,
                 }));
             }
             None => return Err("format string ends with a lone '%'".to_owned()),
@@ -475,6 +507,28 @@ fn emit_percent_arg<'ctx>(
                 .try_as_basic_value()
                 .basic()
                 .ok_or_else(|| "pyib_repr_of returned void".to_owned())?
+                .into_float_value();
+            Ok(string_info(RuntimeValue::new(id, tag_const(state, TAG_STRING))))
+        }
+        'x' | 'X' | 'o' => {
+            let conv = state.i32_type.const_int(spec.conversion as u64, false);
+            let alt = state.i32_type.const_int(u64::from(spec.alt), false);
+            let id = state
+                .builder
+                .build_call(
+                    state.rt.get("pyib_str_percent_radix"),
+                    &[
+                        arg.runtime.payload().into(),
+                        arg.runtime.tag().into(),
+                        conv.into(),
+                        alt.into(),
+                    ],
+                    "percent_radix",
+                )
+                .map_err(builder_error)?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| "pyib_str_percent_radix returned void".to_owned())?
                 .into_float_value();
             Ok(string_info(RuntimeValue::new(id, tag_const(state, TAG_STRING))))
         }
@@ -831,10 +885,10 @@ pub(crate) fn emit_percent_string_format<'ctx>(
     };
     let template_text = state.string_values[template_id].clone();
     let pieces = split_percent_template(&template_text)?;
-    let specs: Vec<PercentSpec> = pieces
+    let specs: Vec<&PercentSpec> = pieces
         .iter()
         .filter_map(|piece| match piece {
-            PercentPiece::Placeholder(spec) => Some(*spec),
+            PercentPiece::Placeholder(spec) => Some(spec),
             PercentPiece::Literal(_) => None,
         })
         .collect();
@@ -842,20 +896,48 @@ pub(crate) fn emit_percent_string_format<'ctx>(
         return Err("format template has no placeholders for its arguments".to_owned());
     }
     let count = specs.len();
+    let has_mapping = specs.iter().any(|spec| spec.key.is_some());
+    let has_positional = specs.iter().any(|spec| spec.key.is_none());
+    if has_mapping && has_positional {
+        return Err("mixing mapping keys ('%(name)s') and positional placeholders is not supported".to_owned());
+    }
 
-    let args: Vec<StackValueInfo<'ctx>> = match known_tag_of(arg) {
-        Some(TAG_TUPLE) => {
-            emit_percent_tuple_args(state, unit, instruction, arg.runtime, count)?
-        }
-        Some(_) => {
-            if count != 1 {
-                return Err(format!(
-                    "format template has {count} placeholders but the argument is not a tuple"
-                ));
+    let args: Vec<StackValueInfo<'ctx>> = if has_mapping {
+        if let Some(tag) = known_tag_of(arg) {
+            if tag != TAG_DICT {
+                return Err("format requires a mapping".to_owned());
             }
-            vec![arg]
         }
-        None => emit_percent_arg_dispatch(state, unit, instruction, arg, count)?,
+        let mut fetched = Vec::with_capacity(count);
+        for spec in &specs {
+            let key_text = spec.key.as_deref().unwrap();
+            let key_val = literal_string_info(state, key_text)?;
+            let value = emit_protocol_getitem(state, unit, arg.runtime, key_val.runtime)?;
+            emit_propagation_check(state, unit, instruction)?;
+            fetched.push(StackValueInfo {
+                runtime: value,
+                known_tag: None,
+                known_string_id: None,
+                known_argparser_id: None,
+                known_global_name: None,
+            });
+        }
+        fetched
+    } else {
+        match known_tag_of(arg) {
+            Some(TAG_TUPLE) => {
+                emit_percent_tuple_args(state, unit, instruction, arg.runtime, count)?
+            }
+            Some(_) => {
+                if count != 1 {
+                    return Err(format!(
+                        "format template has {count} placeholders but the argument is not a tuple"
+                    ));
+                }
+                vec![arg]
+            }
+            None => emit_percent_arg_dispatch(state, unit, instruction, arg, count)?,
+        }
     };
 
     let mut parts: Vec<StackValueInfo<'ctx>> = Vec::with_capacity(pieces.len() + count);

@@ -592,6 +592,17 @@ double pyib_value_getitem(double value, int32_t tag, double index, int32_t index
         }
     }
     *out_tag = PYIB_TAG_NONE;
+    if (tag == PYIB_TAG_DICT) {
+        int32_t found = pyib_dict_find(value, index, index_tag);
+        if (found < 0) {
+            *status = -4;
+            *message = index_tag == PYIB_TAG_STRING ? index : pyib_str_of(index, index_tag);
+            return 0;
+        }
+        int32_t id = pyib_dict_index(value);
+        *out_tag = pyib_dict_value_tags[id][found];
+        return pyib_dict_values[id][found];
+    }
     /* Reached for a list subclass's base list (an ordinary list subscript is
      * emitted inline). */
     if (tag == PYIB_TAG_LIST) {
@@ -1267,6 +1278,47 @@ static void attribute_error(int32_t *status, double *message, double value, int3
  * found here; a literal name never reaches this.) A builtin value answers
  * from its type's attribute table: a number's data attributes have values,
  * and any other attribute it has stops by name. */
+typedef struct {
+    int32_t class_id;
+    const char *name;
+    int32_t name_len;
+    int32_t thunk_index;
+} PyibObjectMethodEntry;
+
+static PyibObjectMethodEntry *object_methods = NULL;
+static int32_t object_method_count = 0;
+static int32_t object_method_cap = 0;
+
+void pyib_clear_object_methods(void) {
+    object_method_count = 0;
+}
+
+void pyib_register_object_method(int32_t class_id, const char *name, int32_t name_len, int32_t thunk_index) {
+    if (object_method_count == object_method_cap) {
+        int32_t next_cap = object_method_cap == 0 ? 32 : object_method_cap * 2;
+        PyibObjectMethodEntry *grown = realloc(object_methods, (size_t)next_cap * sizeof(*grown));
+        if (!grown) abort();
+        object_methods = grown;
+        object_method_cap = next_cap;
+    }
+    object_methods[object_method_count].class_id = class_id;
+    object_methods[object_method_count].name = name;
+    object_methods[object_method_count].name_len = name_len;
+    object_methods[object_method_count].thunk_index = thunk_index;
+    object_method_count += 1;
+}
+
+static int32_t find_object_method(int32_t class_id, const char *text, int32_t length) {
+    for (int32_t i = 0; i < object_method_count; ++i) {
+        if (object_methods[i].class_id == class_id
+            && object_methods[i].name_len == length
+            && memcmp(object_methods[i].name, text, (size_t)length) == 0) {
+            return object_methods[i].thunk_index;
+        }
+    }
+    return -1;
+}
+
 double pyib_object_getattr(double value, int32_t tag, double name, int32_t name_tag, int32_t has_default,
                            double fallback, int32_t fallback_tag, int32_t *out_tag,
                            int32_t *status, double *message) {
@@ -1276,10 +1328,12 @@ double pyib_object_getattr(double value, int32_t tag, double name, int32_t name_
         fail_type(status, message, "attribute name must be string, not '%s'", name, name_tag);
         return 0;
     }
+    const char *text = pyib_str_buffer(name);
+    int32_t length = pyib_str_length(name);
     int32_t class_index = -1;
     int32_t slots = instance_slots(value, tag, &class_index);
     if (slots >= 0) {
-        int32_t at = slot_named(class_index, pyib_str_buffer(name), pyib_str_length(name));
+        int32_t at = slot_named(class_index, text, length);
         if (at >= 0 && pyib_slot_tags[slots][at] != PYIB_TAG_UNSET) {
             *out_tag = pyib_slot_tags[slots][at];
             return pyib_slot_values[slots][at];
@@ -1293,9 +1347,25 @@ double pyib_object_getattr(double value, int32_t tag, double name, int32_t name_
                 return pyib_dict_values[id][found];
             }
         }
+        int32_t thunk = find_object_method(class_index, text, length);
+        if (thunk >= 0) {
+            double closure = pyib_list_new_reserved(2);
+            pyib_list_append(closure, (double)thunk, PYIB_TAG_INT);
+            pyib_list_append(closure, value, PYIB_TAG_OBJECT);
+            *out_tag = PYIB_TAG_CLOSURE;
+            return closure;
+        }
     }
-    const char *text = pyib_str_buffer(name);
-    int32_t length = pyib_str_length(name);
+    if (tag == PYIB_TAG_CLASS && length == 10 && memcmp(text, "__module__", 10) == 0) {
+        int32_t cid = (int32_t)value;
+        const char *mod = (cid >= 0 && cid < class_capacity && class_modules[cid])
+            ? class_modules[cid]
+            : (cid >= 0x40000000 ? "builtins" : NULL);
+        if (mod) {
+            *out_tag = PYIB_TAG_STRING;
+            return pyib_str_new(mod, (int32_t)strlen(mod));
+        }
+    }
     if (builtin_has_attribute(value, tag, text, length) == 1) {
         double out;
         if (number_attribute(value, tag, text, length, &out, out_tag)) return out;

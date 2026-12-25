@@ -83,6 +83,16 @@ def lower_overloads(tree, resolve_module=None):
     class Lower(ast.NodeTransformer):
         depth = 0
         classes = 0
+        in_protocol = False
+
+        def is_protocol_class(self, node):
+            for base in node.bases:
+                target = base.value if isinstance(base, ast.Subscript) else base
+                if isinstance(target, ast.Name) and target.id == "Protocol":
+                    return True
+                if isinstance(target, ast.Attribute) and target.attr == "Protocol":
+                    return True
+            return False
 
         def visit_FunctionDef(self, node):
             self.depth += 1
@@ -97,7 +107,10 @@ def lower_overloads(tree, resolve_module=None):
 
         def visit_ClassDef(self, node):
             self.classes += 1
+            prev_protocol = self.in_protocol
+            self.in_protocol = self.is_protocol_class(node)
             result = self.generic_visit(node)
+            self.in_protocol = prev_protocol
             self.classes -= 1
             if any(getattr(s, "_pyib_overload_binding", False) for s in node.body):
                 node._pyib_native_overloads = True
@@ -120,8 +133,9 @@ def lower_overloads(tree, resolve_module=None):
                 while index < len(body) and declaration(body[index]) and body[index].name == name:
                     stubs.append(body[index])
                     index += 1
-                if (index == len(body) or not isinstance(body[index], (ast.FunctionDef, ast.AsyncFunctionDef))
-                        or body[index].name != name or declaration(body[index])):
+                has_impl = not (index == len(body) or not isinstance(body[index], (ast.FunctionDef, ast.AsyncFunctionDef))
+                        or body[index].name != name or declaration(body[index]))
+                if not has_impl and not self.in_protocol:
                     raise ValueError("native overload: " + name + " requires a contiguous following implementation")
                 descriptor = False
                 for stub in stubs:
@@ -152,6 +166,9 @@ def lower_overloads(tree, resolve_module=None):
                         value=ast.Name(id=OVERLOAD_DUMMY, ctx=ast.Load())), stub)
                     binding._pyib_overload_binding = True
                     result.append(binding)
+                if not has_impl:
+                    used = True
+                    continue
                 implementation = body[index]
                 if descriptor and any(isinstance(n, ast.Name) and n.id == name
                         for value in [*implementation.decorator_list, *implementation.args.defaults,

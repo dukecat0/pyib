@@ -882,6 +882,7 @@ pub(super) fn dispatchable_builtin(
     if (matches!(name, "removeprefix" | "removesuffix") && argc == 1)
         || (matches!(name, "casefold" | "isidentifier") && argc == 0)
         || (name == "expandtabs" && argc <= 1)
+        || (name == "translate" && argc == 1)
         || (matches!(name, "split" | "rsplit") && argc <= 2)
         || (name == "replace" && (2..=3).contains(&argc))
         || (matches!(name, "find" | "rfind" | "rindex") && (1..=3).contains(&argc))
@@ -924,9 +925,7 @@ pub(super) fn dynamic_method_kind(state: &CompilerState<'_>, name: &str) -> Opti
 /// such call go to instance dispatch and fail on a str. `None` unless the
 /// kind is one `emit_builtin_method` can emit.
 pub(super) fn attribute_shadowed_builtin_kind(state: &CompilerState<'_>, name: &str) -> Option<BuiltinMethod> {
-    if !state.runtime_method_names.contains(name)
-        || state.classes.keys().any(|class| state.resolve_member(class, name, false).is_some())
-    {
+    if !state.is_method_name(name) && !state.runtime_method_names.contains(name) {
         return None;
     }
     builtin_method_kind_by_name(state, name).filter(|kind| matches!(kind,
@@ -1040,7 +1039,7 @@ pub(super) fn emit_receiver_tag_guard<'ctx>(
 /// The same guard `tk_types_reachable` is, and for the same reason: `match`,
 /// `group` and `split` are ordinary words, and claiming them in a program with
 /// no regular expressions in it would take a name away from something else.
-pub(super) fn re_types_reachable(state: &CompilerState<'_>) -> bool {
+pub(crate) fn re_types_reachable(state: &CompilerState<'_>) -> bool {
     state
         .import_names
         .values()

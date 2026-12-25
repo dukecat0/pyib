@@ -3268,7 +3268,7 @@ pub(crate) fn emit_truthy<'ctx>(
                     .build_not(both_zero, "truthy_complex")
                     .map_err(builder_error)
             }
-            TAG_OBJECT if has_builtin_base_classes(state) => emit_object_base_truth(state, value.runtime),
+            TAG_OBJECT if has_object_truth(state) => emit_object_truth(state, value.runtime),
             _ => Ok(bool_type.const_int(1, false)),
         };
     }
@@ -3449,12 +3449,12 @@ pub(crate) fn emit_truthy<'ctx>(
         rest_bb = miss_bb;
     }
 
-    // A dict or list subclass instance is false when its base is empty.
-    if has_builtin_base_classes(state) {
+    // A dict/list subclass or class with `__bool__`/`__len__` computes its own truth.
+    if has_object_truth(state) {
         state.builder.position_at_end(rest_bb);
         let (object_bb, miss_bb) = next_check(state, &[TAG_OBJECT], "object_base")?;
         state.builder.position_at_end(object_bb);
-        let truth = emit_object_base_truth(state, value.runtime)?;
+        let truth = emit_object_truth(state, value.runtime)?;
         store_and_join!(state, truth);
         rest_bb = miss_bb;
     }
@@ -3472,15 +3472,33 @@ pub(crate) fn emit_truthy<'ctx>(
 }
 
 
-/// Whether some class here subclasses `dict` or `list`, whose instances take
-/// their truth from the base.
-fn has_builtin_base_classes(state: &CompilerState<'_>) -> bool {
+/// Whether some class here subclasses `dict`/`list` or defines `__bool__`/`__len__`.
+fn has_object_truth(state: &CompilerState<'_>) -> bool {
     state.classes.values().any(|info| info.dict_base || info.list_base)
+        || state.classes.keys().any(|name| {
+            state.classes[name].native_tuple_fields.is_none()
+                && (state.resolve_member(name, "__bool__", false).is_some()
+                    || state.resolve_member(name, "__len__", false).is_some())
+        })
 }
 
-/// An instance's truth: its base's emptiness for a dict or list subclass,
-/// true for any other instance.
-fn emit_object_base_truth<'ctx>(state: &CompilerState<'ctx>, value: RuntimeValue<'ctx>) -> Result<IntValue<'ctx>, String> {
+/// An instance's truth: `__bool__`, then `__len__ != 0`, then base truth for
+/// dict/list subclasses, else `True`.
+fn emit_object_truth<'ctx>(state: &mut CompilerState<'ctx>, value: RuntimeValue<'ctx>) -> Result<IntValue<'ctx>, String> {
+    if let Some(dispatch) = emit_object_truth_function(state)? {
+        let truth = state
+            .builder
+            .build_call(dispatch, &[value.payload().into()], "object_truth")
+            .map_err(builder_error)?
+            .try_as_basic_value()
+            .basic()
+            .ok_or("object truth dispatch returned void")?
+            .into_float_value();
+        return state
+            .builder
+            .build_float_compare(FloatPredicate::ONE, truth, state.f64_type.const_zero(), "object_truthy")
+            .map_err(builder_error);
+    }
     let truth = state.builder.build_call(state.rt.get("pyib_object_base_truth"), &[value.payload().into()], "object_base_truth")
         .map_err(builder_error)?.try_as_basic_value().basic().ok_or("pyib_object_base_truth returned void")?.into_float_value();
     state.builder.build_float_compare(FloatPredicate::ONE, truth, state.f64_type.const_zero(), "object_base_truthy")

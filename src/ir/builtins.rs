@@ -59,6 +59,7 @@ static STR: BuiltinType = BuiltinType {
         method("removesuffix", Tag::Str),
         method("casefold", Tag::Str),
         method("expandtabs", Tag::Str),
+        method("translate", Tag::Str),
         method("isidentifier", Tag::Bool),
         method("find", Tag::Int),
         method("rfind", Tag::Int),

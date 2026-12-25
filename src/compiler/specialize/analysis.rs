@@ -1101,37 +1101,49 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
             }
             // Bases are pushed after the name constant. A base named in another
             // module is resolved later, once import aliases are known. Handles
-            // dotted bases like `enum.Enum` which are `LOAD_NAME enum` +
-            // `LOAD_ATTR Enum` in 3.12.
-            let mut bases: Vec<String> = Vec::new();
-            let mut i = 0;
-            while i < tail.len() {
-                let instr = tail[i];
-                if matches!(instr.opname.as_str(), "LOAD_NAME" | "LOAD_GLOBAL") {
-                    if let Some(mut base) = extract_name(instr) {
-                        let mut j = i + 1;
-                        while j < tail.len() && tail[j].opname == "LOAD_ATTR" {
-                            if let Some(attr) = extract_name(tail[j]) {
-                                base = format!("{base}.{attr}");
-                                j += 1;
-                            } else {
-                                break;
-                            }
+            // dotted bases like `enum.Enum` (`LOAD_NAME enum` + `LOAD_ATTR Enum`)
+            // and generic bases like `Protocol[_T]` or `Mapping[K, V]` without
+            // pulling subscript type arguments into `info.bases`.
+            let mut base_stack: Vec<Option<String>> = Vec::new();
+            let mut seen_class_name = false;
+            for instr in &tail {
+                if !seen_class_name {
+                    if let JsonValue::String(text) = &instr.argval {
+                        if !text.starts_with("<code object ") {
+                            seen_class_name = true;
                         }
-                        // Qualify only the first component; dotted rest stays.
-                        if let Some(dot) = base.find('.') {
-                            let (first, rest) = base.split_at(dot);
-                            let qual_first = qualify(&unit.module, first);
-                            bases.push(format!("{qual_first}{rest}"));
-                        } else {
-                            bases.push(qualify(&unit.module, &base));
-                        }
-                        i = j;
-                        continue;
                     }
+                    continue;
                 }
-                i += 1;
+                match instr.opname.as_str() {
+                    "LOAD_NAME" | "LOAD_GLOBAL" => {
+                        let qualified = extract_name(instr).map(|b| qualify(&unit.module, &b));
+                        base_stack.push(qualified);
+                    }
+                    "LOAD_ATTR" => {
+                        if let (Some(Some(top)), Some(attr)) = (base_stack.last_mut(), extract_name(instr)) {
+                            top.push('.');
+                            top.push_str(&attr);
+                        }
+                    }
+                    "BINARY_SUBSCR" => {
+                        // Pop the subscript argument (`_T`, `(K, V)`, ...), keep the base.
+                        let _arg = base_stack.pop();
+                    }
+                    "BUILD_TUPLE" | "BUILD_LIST" => {
+                        let count = instr.arg.unwrap_or(0);
+                        for _ in 0..count {
+                            base_stack.pop();
+                        }
+                        base_stack.push(None);
+                    }
+                    "LOAD_CONST" => {
+                        base_stack.push(None);
+                    }
+                    _ => {}
+                }
             }
+            let bases: Vec<String> = base_stack.into_iter().flatten().collect();
             let next_index = classes.len() as u64;
             classes.insert(
                 name,
@@ -1149,6 +1161,7 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
                     native_str: false,
                     dict_base: false,
                     list_base: false,
+                    tuple_base: false,
                     ordered_base: false,
                     dict_kind: 0,
                     native_tuple_fields: None,

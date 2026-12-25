@@ -58,6 +58,7 @@ pub(crate) fn collect_generators(units: &[CodeUnit]) -> HashMap<String, Generato
                 // suspended generator to a few hundred bytes.
                 stack_size: unit.stack_size.max(4),
                 has_handlers: has_real_handler(unit),
+                closure_slot: None,
             },
         );
     }
@@ -510,6 +511,35 @@ pub(crate) fn emit_make_generator<'ctx>(
         state
             .builder
             .build_store(tag_slot, arg.tag())
+            .map_err(builder_error)?;
+    }
+    if let Some(slot) = info.closure_slot {
+        let closure = state
+            .builder
+            .build_load(state.f64_type, state.current_closure_ptr, "gen_closure")
+            .map_err(builder_error)?
+            .into_float_value();
+        let value_slot = emit_frame_slot(
+            state,
+            values,
+            state.f64_type.into(),
+            slot,
+            "gen_closure_value",
+        )?;
+        state
+            .builder
+            .build_store(value_slot, closure)
+            .map_err(builder_error)?;
+        let tag_slot = emit_frame_slot(
+            state,
+            tags,
+            state.i32_type.into(),
+            slot,
+            "gen_closure_tag",
+        )?;
+        state
+            .builder
+            .build_store(tag_slot, tag_const(state, TAG_CLOSURE))
             .map_err(builder_error)?;
     }
     let _ = unit;

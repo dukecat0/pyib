@@ -415,6 +415,44 @@ pub(super) fn const_from(instruction: &PyInstruction) -> Option<Const> {
     }
 }
 
+fn emit_bytes_const(
+    lowering: &mut Lowering<'_>,
+    instruction: &PyInstruction,
+    block: BlockId,
+    octets: &[JsonValue],
+) -> Result<ValueId, LowerError> {
+    let mut items = Vec::with_capacity(octets.len());
+    for octet in octets {
+        let Some(octet) = octet.as_i64() else {
+            return Err(lowering.refuse(Some(instruction), "malformed bytes constant"));
+        };
+        let item = lowering.func.new_value();
+        lowering
+            .func
+            .block_mut(block)
+            .insts
+            .push(Inst::Const { dst: item, value: Const::Int(octet) });
+        items.push(item);
+    }
+    let list = lowering.func.new_value();
+    lowering
+        .func
+        .block_mut(block)
+        .insts
+        .push(Inst::BuildSeq { dst: list, items, tuple: false });
+    let dst = lowering.func.new_value();
+    lowering.func.block_mut(block).insts.push(Inst::CallBuiltin {
+        dst,
+        builtin: Builtin::Bytes,
+        args: vec![list],
+        key: None,
+        reverse: None,
+        sep: None,
+        end: None,
+    });
+    Ok(dst)
+}
+
 pub(super) fn lower_const(
     lowering: &mut Lowering<'_>,
     instruction: &PyInstruction,
@@ -423,31 +461,33 @@ pub(super) fn lower_const(
     // `b"..."`: its byte values, built into a bytes object the way
     // `bytes([...])` builds one (the bridge tags it; see `normalize`).
     if let Some(JsonValue::Array(octets)) = instruction.argval.get("__pyib_bytes__") {
-        let mut items = Vec::with_capacity(octets.len());
-        for octet in octets {
-            let Some(octet) = octet.as_i64() else {
-                return Err(lowering.refuse(Some(instruction), "malformed bytes constant"));
-            };
-            let item = lowering.func.new_value();
-            lowering.func.block_mut(block).insts.push(Inst::Const { dst: item, value: Const::Int(octet) });
-            items.push(item);
-        }
-        let list = lowering.func.new_value();
-        lowering.func.block_mut(block).insts.push(Inst::BuildSeq { dst: list, items, tuple: false });
-        let dst = lowering.func.new_value();
-        lowering.func.block_mut(block).insts.push(Inst::CallBuiltin {
-            dst,
-            builtin: Builtin::Bytes,
-            args: vec![list],
-            key: None,
-            reverse: None,
-            sep: None,
-            end: None,
-        });
-        return Ok(dst);
+        return emit_bytes_const(lowering, instruction, block, octets);
     }
     crate::numeric::validate_json_constants(&instruction.argval)
         .map_err(|message| lowering.refuse(Some(instruction), message))?;
+    // A tuple constant holding one or more `b"..."` literals (e.g. default
+    // tuple `(b'', b'', 3, b'\n')` in `difflib.diff_bytes`).
+    if let JsonValue::Array(items) = &instruction.argval {
+        if items.iter().any(|item| item.get("__pyib_bytes__").is_some()) {
+            let mut vals = Vec::with_capacity(items.len());
+            for item in items {
+                if let Some(JsonValue::Array(octets)) = item.get("__pyib_bytes__") {
+                    vals.push(emit_bytes_const(lowering, instruction, block, octets)?);
+                } else {
+                    let mut sub = instruction.clone();
+                    sub.argval = item.clone();
+                    vals.push(lower_const(lowering, &sub, block)?);
+                }
+            }
+            let dst = lowering.func.new_value();
+            lowering
+                .func
+                .block_mut(block)
+                .insts
+                .push(Inst::BuildSeq { dst, items: vals, tuple: true });
+            return Ok(dst);
+        }
+    }
     let Some(value) = const_from(instruction) else {
         // Named rather than lumped together: a code object is a nested `def`,
         // which is the single most common thing standing between a module body

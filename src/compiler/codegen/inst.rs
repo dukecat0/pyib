@@ -259,11 +259,29 @@ pub(super) fn emit_inst<'ctx>(
         // call site wrote. First instruction of the body, so nothing can have
         // overwritten it yet.
         ir::Inst::BindClosure { dst } => {
-            let closure = state
-                .builder
-                .build_load(state.f64_type, state.current_closure_ptr, "bound_closure")
-                .map_err(builder_error)?
-                .into_float_value();
+            let closure = if func.is_generator {
+                let Some(slot_index) = state
+                    .generators
+                    .get(&func.name)
+                    .and_then(|info| info.closure_slot)
+                else {
+                    return Err(format!(
+                        "generator '{}' binds a closure with no closure slot",
+                        func.name
+                    ));
+                };
+                state
+                    .builder
+                    .build_load(state.f64_type, slots[slot_index].value, "bound_gen_closure")
+                    .map_err(builder_error)?
+                    .into_float_value()
+            } else {
+                state
+                    .builder
+                    .build_load(state.f64_type, state.current_closure_ptr, "bound_closure")
+                    .map_err(builder_error)?
+                    .into_float_value()
+            };
             values.insert(
                 *dst,
                 RuntimeValue::new(closure, tag_const(state, TAG_TUPLE)),
@@ -2375,19 +2393,36 @@ pub(super) fn emit_inst<'ctx>(
                     .into_float_value();
                 value = RuntimeValue::new(list, tag_const(state, TAG_LIST));
             }
-            // An iterable the lattice could not settle, in a program where a
-            // generator could arrive: the counted loop would read the generator
-            // id as a list id and quietly iterate nothing, so the tag is checked
-            // at runtime and the program stops instead. `emit_get_iter` emits
-            // exactly this guard, and only for this one tag -- every other
-            // unknown iterable still reaches the ordinary dispatch.
-            //
-            // A generator found this way -- `yield from child.walk()` where the
-            // child came out of a dict -- is drained into a list, which the
-            // counted loop then walks. That runs it to the end before the first
-            // element is used: right for every finite generator, and the reason
-            // an infinite one in this position does not stop.
-            if !state.generators.is_empty() && known_tag_of(tags.tag(*iterable)).is_none() {
+            // A generator is already its own iterator. When the lattice could
+            // not settle this iterable (e.g. a parameter passed to `iter(x)` or
+            // `for x in iterable:` inside `itertools.islice`), draining it into
+            // a list would loop forever on infinite generators. Instead, tag
+            // the iterator slots with the impossible `step == 0.0` sentinel and
+            // keep the raw generator handle so `ForIter` steps it lazily.
+            let frame_slots = degen
+                .and_then(|degen| degen.iter_locals.get(dst))
+                .map(|locals| locals.map(|local| slots[local.0 as usize].value));
+            let (current_ptr, end_ptr, step_ptr) = match frame_slots {
+                Some([current, end, step]) => (current, end, step),
+                None => (
+                    entry_alloca(state, state.f64_type, "ir_iter_current")?,
+                    entry_alloca(state, state.f64_type, "ir_iter_end")?,
+                    entry_alloca(state, state.f64_type, "ir_iter_step")?,
+                ),
+            };
+            if !state.generators.is_empty()
+                && known_tag_of(tags.tag(*iterable)).is_none()
+                && ranges.get(iterable).is_none()
+                && enumerate_sources.get(iterable).is_none()
+            {
+                let function = state
+                    .builder
+                    .get_insert_block()
+                    .and_then(|block| block.get_parent())
+                    .ok_or_else(|| "missing function for dynamic GetIter".to_owned())?;
+                let gen_bb = state.context.append_basic_block(function, "ir_iter_gen");
+                let ord_bb = state.context.append_basic_block(function, "ir_iter_ord");
+                let after_bb = state.context.append_basic_block(function, "ir_iter_after");
                 let is_generator = state
                     .builder
                     .build_int_compare(
@@ -2397,10 +2432,48 @@ pub(super) fn emit_inst<'ctx>(
                         "ir_iter_is_generator",
                     )
                     .map_err(builder_error)?;
-                let original = value;
-                value = emit_branch_value(state, scratch, is_generator,
-                    |state, unit| emit_drain_generator(state, unit, original),
-                    |_, _| Ok(original))?;
+                state
+                    .builder
+                    .build_conditional_branch(is_generator, gen_bb, ord_bb)
+                    .map_err(builder_error)?;
+
+                state.builder.position_at_end(gen_bb);
+                let zero = state.f64_type.const_float(0.0);
+                state.builder.build_store(current_ptr, zero).map_err(builder_error)?;
+                state.builder.build_store(end_ptr, zero).map_err(builder_error)?;
+                state.builder.build_store(step_ptr, zero).map_err(builder_error)?;
+                state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+
+                state.builder.position_at_end(ord_bb);
+                let (walked, (start, end, step)) = emit_protocol_iter_begin(state, scratch, value)?;
+                state.builder.build_store(current_ptr, start).map_err(builder_error)?;
+                state.builder.build_store(end_ptr, end).map_err(builder_error)?;
+                state.builder.build_store(step_ptr, step).map_err(builder_error)?;
+                let ord_end = state
+                    .builder
+                    .get_insert_block()
+                    .ok_or_else(|| "missing ordinary GetIter block".to_owned())?;
+                state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+
+                state.builder.position_at_end(after_bb);
+                let phi_p = state.builder.build_phi(state.f64_type, "ir_iter_val").map_err(builder_error)?;
+                phi_p.add_incoming(&[(&value.payload(), gen_bb), (&walked.payload(), ord_end)]);
+                let phi_t = state.builder.build_phi(state.i32_type, "ir_iter_tag").map_err(builder_error)?;
+                phi_t.add_incoming(&[(&value.tag(), gen_bb), (&walked.tag(), ord_end)]);
+                value = RuntimeValue::new(
+                    phi_p.as_basic_value().into_float_value(),
+                    phi_t.as_basic_value().into_int_value(),
+                );
+                iters.insert(
+                    *dst,
+                    IteratorSlots {
+                        current_ptr,
+                        end_ptr,
+                        step_ptr,
+                    },
+                );
+                values.insert(*dst, value);
+                return Ok(());
             }
             // The counted loop below walks six kinds natively: a list, tuple
             // or bytes by index, a str by character, a dict by key, a range
@@ -2428,21 +2501,6 @@ pub(super) fn emit_inst<'ctx>(
                 let list = emit_protocol_call(state, scratch, "pyib_value_iter_list", value)?;
                 value = RuntimeValue::new(list, tag_const(state, TAG_LIST));
             }
-            // A loop in a generator keeps its place in the frame. An alloca is
-            // fresh on every resume, so a loop spanning a `yield` would start
-            // over -- `degen` reserved three locals for exactly this, and a
-            // generator's locals are frame slots.
-            let frame_slots = degen
-                .and_then(|degen| degen.iter_locals.get(dst))
-                .map(|locals| locals.map(|local| slots[local.0 as usize].value));
-            let (current_ptr, end_ptr, step_ptr) = match frame_slots {
-                Some([current, end, step]) => (current, end, step),
-                None => (
-                    entry_alloca(state, state.f64_type, "ir_iter_current")?,
-                    entry_alloca(state, state.f64_type, "ir_iter_end")?,
-                    entry_alloca(state, state.f64_type, "ir_iter_step")?,
-                ),
-            };
             // A range counts between its own bounds; anything else counts from
             // zero to a length worked out by the same dispatch `emit_get_iter`
             // uses -- sequence by length, dict by key count, string by
@@ -3932,6 +3990,18 @@ pub(super) fn emit_inst<'ctx>(
                         None => emit_to_string(state, bound[0])?,
                     }
                 }
+                ir::Builtin::Str if bound.len() >= 2 => {
+                    let instruction = placeholder_instruction("CALL", bound.len());
+                    emit_bytes_method(
+                        state,
+                        scratch,
+                        &instruction,
+                        "decode",
+                        bound[0].runtime,
+                        &bound[1..],
+                        &[],
+                    )?
+                }
                 ir::Builtin::Str => emit_to_string(state, bound[0])?,
                 ir::Builtin::Sum => {
                     let items = RuntimeValue::new(bound[0].runtime.payload(), tag_const(state, TAG_LIST));
@@ -5218,7 +5288,9 @@ pub(super) fn emit_inst<'ctx>(
                 .map(|arg| lookup(values, *arg, &func.name).map(|value| tagged_by(value, tags, *arg)))
                 .collect::<Result<Vec<_>, _>>()?;
             let instruction = placeholder_instruction("CALL", 0);
-            for value in &bound { refuse_bigint(state, value.runtime, "standard-library argument conversion")?; }
+            if member != "builtins.repr" {
+                for value in &bound { refuse_bigint(state, value.runtime, "standard-library argument conversion")?; }
+            }
             let result = emit_builtin_call(state, scratch, &instruction, member, &bound, kwnames)?;
             // `ArgumentParser()` mints a registry index and hands it back as the
             // payload. Recorded against the value that built it, because that is

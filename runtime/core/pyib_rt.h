@@ -313,6 +313,7 @@ double pyib_str_removesuffix(double subject, double affix);
 double pyib_str_casefold(double subject);
 double pyib_str_isidentifier(double subject);
 double pyib_str_expandtabs(double subject, int32_t tabsize);
+double pyib_str_translate(double subject, double table, int32_t table_tag);
 double pyib_str_search_range(double subject, double needle, double start, double end, int32_t mode);
 double pyib_str_lower(double subject);
 double pyib_str_upper(double subject);
@@ -372,6 +373,8 @@ double pyib_str_percent_fixed(double value, int32_t precision);
 /* `"%i" % v` / `"%d" % v`: the integer conversion, the operand truncated toward
  * zero the way `int()` converts it. */
 double pyib_str_percent_int(double value);
+/* `"%x"`/`"%X"`/`"%o"` and alternate `"%#x"`/`"%#X"`/`"%#o"` conversions. */
+double pyib_str_percent_radix(double value, int32_t tag, int32_t conv, int32_t alt);
 
 /* Every number pyib renders goes through here, whether it is becoming a string
  * or being printed straight out -- one definition so the two cannot drift.
@@ -702,6 +705,8 @@ double pyib_object_getattr(double value, int32_t tag, double name, int32_t name_
 double pyib_object_setattr(double object, int32_t tag, double name, int32_t name_tag, double value,
                            int32_t value_tag, int32_t *status, double *message);
 double pyib_object_hasattr(double value, int32_t tag, double name, int32_t name_tag);
+void pyib_clear_object_methods(void);
+void pyib_register_object_method(int32_t class_id, const char *name, int32_t name_len, int32_t thunk_index);
 double pyib_object_dict(double value, int32_t tag, int32_t *status, double *message);
 void pyib_object_note_slot(double object, int32_t at);
 double pyib_dict_base(double value, int32_t tag);
@@ -1505,5 +1510,10 @@ void pyib_print_value(double value, int32_t tag, int32_t repr);
  * key-by-key regardless of order; anything else compares by payload, which is
  * identity -- Python's default `__eq__`. */
 bool pyib_deep_equal(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag);
+
+/* GC-aware weak reference table (runtime/core/collect.c). */
+double pyib_weakref_new(double value, int32_t tag);
+bool pyib_weakref_alive(double ref_id);
+double pyib_weakref_get(double ref_id, int32_t *out_tag);
 
 #endif /* PYIB_RT_H */

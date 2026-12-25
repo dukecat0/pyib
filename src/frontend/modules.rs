@@ -657,6 +657,11 @@ impl ModuleResolver {
                 Located::Missing => return Ok(ModuleKind::Native),
                 other => other,
             }
+        } else if super::virtual_stdlib::lookup(name).is_some() {
+            match self.locate_local_regular(name) {
+                Located::Missing => return Ok(ModuleKind::Source),
+                other => other,
+            }
         } else {
             self.locate_full(name)?
         };
@@ -669,6 +674,11 @@ impl ModuleResolver {
 
     pub(super) fn find(&mut self, name: &str) -> Result<Option<FoundSource>, String> {
         let located = if self.native_modules.contains(name) {
+            match self.locate_local_regular(name) {
+                Located::Missing => return Ok(None),
+                other => other,
+            }
+        } else if super::virtual_stdlib::lookup(name).is_some() {
             match self.locate_local_regular(name) {
                 Located::Missing => return Ok(None),
                 other => other,

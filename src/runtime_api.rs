@@ -236,6 +236,7 @@ runtime_api! {
     fn pyib_str_casefold(subject: F64) -> F64;
     fn pyib_str_isidentifier(subject: F64) -> F64;
     fn pyib_str_expandtabs(subject: F64, tabsize: I32) -> F64;
+    fn pyib_str_translate(subject: F64, table: F64, table_tag: I32) -> F64;
     fn pyib_str_search_range(subject: F64, needle: F64, start: F64, end: F64, mode: I32) -> F64;
     fn pyib_str_lower(subject: F64) -> F64;
     fn pyib_str_upper(subject: F64) -> F64;
@@ -277,6 +278,7 @@ runtime_api! {
     // `"%f"` and `"%i"`/`"%d"` percent conversions. runtime/strings.c.
     fn pyib_str_percent_fixed(value: F64, precision: I32) -> F64;
     fn pyib_str_percent_int(value: F64) -> F64;
+    fn pyib_str_percent_radix(value: F64, tag: I32, conv: I32, alt: I32) -> F64;
     fn pyib_str_format_value(value: F64, tag: I32, spec: Ptr, spec_len: I32, conversion: I32) -> F64;
     fn pyib_str_format(
         prefix: Ptr,
@@ -357,6 +359,7 @@ runtime_api! {
     fn pyib_re_sub(pattern: F64, repl: F64, subject: F64, count: I32) -> F64;
     fn pyib_re_subn(pattern: F64, repl: F64, subject: F64, count: I32) -> F64;
     fn pyib_re_split(pattern: F64, subject: F64, maxsplit: I32) -> F64;
+    fn pyib_re_or_str_split(receiver: F64, receiver_tag: I32, sep: F64, sep_tag: I32, has_sep: Bool, limit: I32, has_limit: Bool) -> F64;
     fn pyib_re_escape(subject: F64) -> F64;
     fn pyib_csv_write_header(writer: F64, delim: I32, quote: I32) -> Void;
 
@@ -476,6 +479,9 @@ runtime_api! {
     fn pyib_gc_function_leave(depth: I32) -> Void;
     fn pyib_gc_can_collect(module: Bool) -> Bool;
     fn pyib_gc_safepoint() -> Void;
+    fn pyib_weakref_new(value: F64, tag: I32) -> F64;
+    fn pyib_weakref_alive(ref_id: F64) -> Bool;
+    fn pyib_weakref_get(ref_id: F64, out_tag: Ptr) -> F64;
 
     // Printing and equality. Both recurse into container elements at runtime,
     // because an element's tag is not known while emitting.
@@ -534,6 +540,8 @@ runtime_api! {
     fn pyib_object_getattr(value: F64, tag: I32, name: F64, name_tag: I32, has_default: I32, fallback: F64, fallback_tag: I32, out_tag: Ptr, status: Ptr, message: Ptr) -> F64;
     fn pyib_object_setattr(object: F64, tag: I32, name: F64, name_tag: I32, value: F64, value_tag: I32, status: Ptr, message: Ptr) -> F64;
     fn pyib_object_hasattr(value: F64, tag: I32, name: F64, name_tag: I32) -> F64;
+    fn pyib_clear_object_methods() -> Void;
+    fn pyib_register_object_method(class_id: I32, name: Ptr, name_len: I32, thunk_index: I32) -> Void;
     fn pyib_object_dict(value: F64, tag: I32, status: Ptr, message: Ptr) -> F64;
     fn pyib_object_note_slot(object: F64, at: I32) -> Void;
     fn pyib_dict_base_init(object: F64) -> Void;

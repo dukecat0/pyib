@@ -3,7 +3,7 @@ use crate::ir;
 use inkwell::values::PhiValue;
 use std::collections::{HashMap, HashSet};
 
-mod dispatch;
+pub(crate) mod dispatch;
 mod gc;
 mod inst;
 mod numeric;
@@ -1312,14 +1312,76 @@ fn emit_terminator<'ctx>(
                 .get(iter)
                 .ok_or_else(|| format!("{func_name}: {iter} has no iterator state"))?;
             let receiver = lookup(values, *iter, func_name)?;
-            emit_dict_iteration_check(state, scratch, receiver, slots.end_ptr)?;
-            let step = emit_iter_step(state, slots)?;
-
             let function = state
                 .builder
                 .get_insert_block()
                 .and_then(|block| block.get_parent())
                 .ok_or_else(|| format!("{func_name}: no function while stepping an iterator"))?;
+            // Dynamic `GetIter` stores `step == 0.0` for a live `TAG_GENERATOR`
+            // (impossible for `range`, which forbids step 0, and every sequence
+            // uses step 1) so `for x in param:` and `iter(gen)` stay lazy.
+            if !state.generators.is_empty() && for_iter_call.get(iter).is_none() {
+                let raw_step = state
+                    .builder
+                    .build_load(state.f64_type, slots.step_ptr, "ir_iter_raw_step")
+                    .map_err(builder_error)?
+                    .into_float_value();
+                let is_gen = state
+                    .builder
+                    .build_float_compare(
+                        inkwell::FloatPredicate::OEQ,
+                        raw_step,
+                        state.f64_type.const_float(0.0),
+                        "ir_iter_is_lazy_gen",
+                    )
+                    .map_err(builder_error)?;
+                let gen_bb = state.context.append_basic_block(function, "ir_iter_gen_step");
+                let gen_yield_bb = state.context.append_basic_block(function, "ir_iter_gen_yield");
+                let gen_done_bb = state.context.append_basic_block(function, "ir_iter_gen_done");
+                let counted_bb = state.context.append_basic_block(function, "ir_iter_counted");
+                state
+                    .builder
+                    .build_conditional_branch(is_gen, gen_bb, counted_bb)
+                    .map_err(builder_error)?;
+
+                state.builder.position_at_end(gen_bb);
+                let stepped = emit_generator_step(state, receiver, StepSent::NoValue)?;
+                emit_propagation_check(state, scratch, &placeholder_instruction("CALL", 0))?;
+                let finished = emit_generator_done(state)?;
+                state
+                    .builder
+                    .build_conditional_branch(finished, gen_done_bb, gen_yield_bb)
+                    .map_err(builder_error)?;
+
+                state.builder.position_at_end(gen_done_bb);
+                let mut gen_done_values = values.clone();
+                let mut gen_done_args = exit_args.clone();
+                if let Some(exhausted) = exhausted {
+                    gen_done_values.insert(*exhausted, stepped);
+                    gen_done_args.push(*exhausted);
+                }
+                wire_edge(state, func_ir, phis, *exit, &gen_done_args, &gen_done_values, iters, func_name)?;
+                state
+                    .builder
+                    .build_unconditional_branch(blocks[exit.0 as usize])
+                    .map_err(builder_error)?;
+
+                state.builder.position_at_end(gen_yield_bb);
+                let mut gen_yield_values = values.clone();
+                gen_yield_values.insert(*element, stepped);
+                let mut gen_yield_args = body_args.clone();
+                gen_yield_args.push(*element);
+                wire_edge(state, func_ir, phis, *body, &gen_yield_args, &gen_yield_values, iters, func_name)?;
+                state
+                    .builder
+                    .build_unconditional_branch(blocks[body.0 as usize])
+                    .map_err(builder_error)?;
+
+                state.builder.position_at_end(counted_bb);
+            }
+            emit_dict_iteration_check(state, scratch, receiver, slots.end_ptr)?;
+            let step = emit_iter_step(state, slots)?;
+
             let yield_bb = state.context.append_basic_block(function, "ir_iter_yield");
 
             // A `yield from` over a sequence evaluates to `None`: a list has no

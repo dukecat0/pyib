@@ -938,6 +938,8 @@ static size_t bitmap_size(int32_t rows) {
 static uint8_t *pyib_gc_bits = NULL;
 static size_t pyib_gc_bits_capacity = 0;
 
+static void clear_dead_weakrefs(const PyibMarks *marks);
+
 /* Trace and sweep once. Nothing is incremental and nothing moves, so there is
  * no barrier anywhere in the compiled program -- the whole cost is here. */
 static void collect(void) {
@@ -989,6 +991,7 @@ static void collect(void) {
     pyib_re_gc_begin();
     pyib_bigint_gc_begin();
     mark_roots(&marks);
+    clear_dead_weakrefs(&marks);
     int32_t live = sweep(&marks) + pyib_re_gc_sweep() + pyib_bigint_gc_sweep();
 
     /* Collect again once allocation has produced as much as survived, with a
@@ -1012,4 +1015,86 @@ void pyib_gc_safepoint(void) {
         collect();
     }
     pyib_gc_roots_reset();
+}
+
+/* --------------------------------------------------------------- weakrefs */
+
+typedef struct {
+    double payload;
+    int32_t tag;
+    int32_t alive;
+} PyibWeakRef;
+
+static PyibWeakRef *pyib_weakrefs = NULL;
+static int32_t pyib_weakref_count = 0;
+static int32_t pyib_weakref_cap = 0;
+
+static int32_t weakref_target_live(const PyibMarks *marks, double payload, int32_t tag) {
+    int32_t id = pyib_id_index_of(payload);
+    switch (tag) {
+    case PYIB_TAG_OBJECT:
+        return id >= 0 && id < pyib_next_object_id && is_marked(marks->objects, id);
+    case PYIB_TAG_SET:
+        return id >= 0 && id < pyib_next_set_id && is_marked(marks->sets, id);
+    case PYIB_TAG_GENERATOR:
+        return pyib_gc_gen_next_id != NULL && id >= 0 && id < *pyib_gc_gen_next_id
+            && is_marked(marks->generators, id);
+    case PYIB_TAG_CLOSURE:
+        return id >= 0 && id < pyib_next_list_id && is_marked(marks->lists, id);
+    case PYIB_TAG_FUNCTION:
+    case PYIB_TAG_CLASS:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static void clear_dead_weakrefs(const PyibMarks *marks) {
+    for (int32_t i = 0; i < pyib_weakref_count; i++) {
+        if (pyib_weakrefs[i].alive
+            && !weakref_target_live(marks, pyib_weakrefs[i].payload, pyib_weakrefs[i].tag)) {
+            pyib_weakrefs[i].alive = 0;
+            pyib_weakrefs[i].payload = 0.0;
+            pyib_weakrefs[i].tag = PYIB_TAG_NONE;
+        }
+    }
+}
+
+double pyib_weakref_new(double value, int32_t tag) {
+    if (tag != PYIB_TAG_OBJECT && tag != PYIB_TAG_SET && tag != PYIB_TAG_GENERATOR
+        && tag != PYIB_TAG_CLOSURE && tag != PYIB_TAG_FUNCTION && tag != PYIB_TAG_CLASS) {
+        fprintf(stderr, "pyib: TypeError: cannot create weak reference to this object type\n");
+        exit(1);
+    }
+    if (pyib_weakref_count == pyib_weakref_cap) {
+        int32_t next_cap = pyib_weakref_cap ? pyib_weakref_cap * 2 : 32;
+        PyibWeakRef *grown = (PyibWeakRef *)realloc(
+            pyib_weakrefs, (size_t)next_cap * sizeof(PyibWeakRef));
+        if (grown == NULL) {
+            fprintf(stderr, "pyib: out of memory allocating weakref table\n");
+            exit(1);
+        }
+        pyib_weakrefs = grown;
+        pyib_weakref_cap = next_cap;
+    }
+    int32_t id = pyib_weakref_count++;
+    pyib_weakrefs[id].payload = value;
+    pyib_weakrefs[id].tag = tag;
+    pyib_weakrefs[id].alive = 1;
+    return (double)id;
+}
+
+bool pyib_weakref_alive(double ref_id) {
+    int32_t id = (int32_t)ref_id;
+    return id >= 0 && id < pyib_weakref_count && pyib_weakrefs[id].alive != 0;
+}
+
+double pyib_weakref_get(double ref_id, int32_t *out_tag) {
+    int32_t id = (int32_t)ref_id;
+    if (id < 0 || id >= pyib_weakref_count || !pyib_weakrefs[id].alive) {
+        *out_tag = PYIB_TAG_NONE;
+        return 0.0;
+    }
+    *out_tag = pyib_weakrefs[id].tag;
+    return pyib_weakrefs[id].payload;
 }

@@ -934,8 +934,25 @@ pub(super) fn lower_overloads(
 
     let mut serial = 0usize;
     let mut used = false;
-    rewrite_overload_suite(body, &aliases, &modules, &invalid, 0, 0, &mut serial, &mut used)?;
+    rewrite_overload_suite(body, &aliases, &modules, &invalid, 0, 0, false, &mut serial, &mut used)?;
     Ok(used)
+}
+
+fn is_protocol_class(c: &ast::StmtClassDef) -> bool {
+    let Some(args) = &c.arguments else {
+        return false;
+    };
+    args.args.iter().any(|base| {
+        let target = match base {
+            ast::Expr::Subscript(s) => &*s.value,
+            other => other,
+        };
+        match target {
+            ast::Expr::Name(n) => n.id.as_str() == "Protocol",
+            ast::Expr::Attribute(a) => a.attr.as_str() == "Protocol",
+            _ => false,
+        }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -946,6 +963,7 @@ fn rewrite_overload_suite<S>(
     invalid: &HashSet<String>,
     depth: usize,
     classes: usize,
+    in_protocol: bool,
     serial: &mut usize,
     used: &mut bool,
 ) -> Result<(), String>
@@ -969,35 +987,36 @@ where
             let mut stmt = stmt;
             match &mut stmt {
                 ast::Stmt::FunctionDef(f) => {
-                    rewrite_overload_suite(&mut f.body, aliases, modules, invalid, depth + 1, classes, serial, used)?;
+                    rewrite_overload_suite(&mut f.body, aliases, modules, invalid, depth + 1, classes, false, serial, used)?;
                 }
                 ast::Stmt::ClassDef(c) => {
-                    rewrite_overload_suite(&mut c.body, aliases, modules, invalid, depth, classes + 1, serial, used)?;
+                    let proto = is_protocol_class(c);
+                    rewrite_overload_suite(&mut c.body, aliases, modules, invalid, depth, classes + 1, proto, serial, used)?;
                 }
                 ast::Stmt::For(s) => {
-                    rewrite_overload_suite(&mut s.body, aliases, modules, invalid, depth + 1, classes, serial, used)?;
-                    rewrite_overload_suite(&mut s.orelse, aliases, modules, invalid, depth + 1, classes, serial, used)?;
+                    rewrite_overload_suite(&mut s.body, aliases, modules, invalid, depth + 1, classes, false, serial, used)?;
+                    rewrite_overload_suite(&mut s.orelse, aliases, modules, invalid, depth + 1, classes, false, serial, used)?;
                 }
                 ast::Stmt::While(s) => {
-                    rewrite_overload_suite(&mut s.body, aliases, modules, invalid, depth + 1, classes, serial, used)?;
-                    rewrite_overload_suite(&mut s.orelse, aliases, modules, invalid, depth + 1, classes, serial, used)?;
+                    rewrite_overload_suite(&mut s.body, aliases, modules, invalid, depth + 1, classes, false, serial, used)?;
+                    rewrite_overload_suite(&mut s.orelse, aliases, modules, invalid, depth + 1, classes, false, serial, used)?;
                 }
                 ast::Stmt::If(s) => {
-                    rewrite_overload_suite(&mut s.body, aliases, modules, invalid, depth, classes, serial, used)?;
+                    rewrite_overload_suite(&mut s.body, aliases, modules, invalid, depth, classes, in_protocol, serial, used)?;
                     for c in &mut s.elif_else_clauses {
-                        rewrite_overload_suite(&mut c.body, aliases, modules, invalid, depth, classes, serial, used)?;
+                        rewrite_overload_suite(&mut c.body, aliases, modules, invalid, depth, classes, in_protocol, serial, used)?;
                     }
                 }
                 ast::Stmt::With(s) => {
-                    rewrite_overload_suite(&mut s.body, aliases, modules, invalid, depth, classes, serial, used)?;
+                    rewrite_overload_suite(&mut s.body, aliases, modules, invalid, depth, classes, in_protocol, serial, used)?;
                 }
                 ast::Stmt::Try(s) => {
-                    rewrite_overload_suite(&mut s.body, aliases, modules, invalid, depth, classes, serial, used)?;
+                    rewrite_overload_suite(&mut s.body, aliases, modules, invalid, depth, classes, in_protocol, serial, used)?;
                     for ast::ExceptHandler::ExceptHandler(h) in &mut s.handlers {
-                        rewrite_overload_suite(&mut h.body, aliases, modules, invalid, depth, classes, serial, used)?;
+                        rewrite_overload_suite(&mut h.body, aliases, modules, invalid, depth, classes, in_protocol, serial, used)?;
                     }
-                    rewrite_overload_suite(&mut s.orelse, aliases, modules, invalid, depth, classes, serial, used)?;
-                    rewrite_overload_suite(&mut s.finalbody, aliases, modules, invalid, depth, classes, serial, used)?;
+                    rewrite_overload_suite(&mut s.orelse, aliases, modules, invalid, depth, classes, in_protocol, serial, used)?;
+                    rewrite_overload_suite(&mut s.finalbody, aliases, modules, invalid, depth, classes, in_protocol, serial, used)?;
                 }
                 _ => {}
             }
@@ -1023,10 +1042,14 @@ where
             }
             break;
         }
-        let Some(impl_stmt) = iter.peek() else {
-            return Err(format!("native overload: {name} requires a contiguous following implementation"));
+        let has_impl = match iter.peek() {
+            Some(impl_stmt) => {
+                matches!(impl_stmt, ast::Stmt::FunctionDef(f) if f.name.as_str() == name)
+                    && !is_decl(impl_stmt)
+            }
+            None => false,
         };
-        if !matches!(impl_stmt, ast::Stmt::FunctionDef(f) if f.name.as_str() == name) || is_decl(impl_stmt) {
+        if !has_impl && !in_protocol {
             return Err(format!("native overload: {name} requires a contiguous following implementation"));
         }
 
@@ -1069,9 +1092,11 @@ where
                 value: Box::new(make_name(OVERLOAD_DUMMY, range, ast::ExprContext::Load)),
             }));
         }
-        if let Some(ast::Stmt::FunctionDef(imp)) = iter.peek() {
-            if descriptor && func_defaults_or_decs_read(imp, &name) {
-                return Err("native overload: references to a structural stub descriptor are not supported".to_owned());
+        if has_impl {
+            if let Some(ast::Stmt::FunctionDef(imp)) = iter.peek() {
+                if descriptor && func_defaults_or_decs_read(imp, &name) {
+                    return Err("native overload: references to a structural stub descriptor are not supported".to_owned());
+                }
             }
         }
         *used = true;

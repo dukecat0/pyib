@@ -753,6 +753,7 @@ ir::Inst::GetIter { iterable, .. } => {
                             | ir::Builtin::Tuple
                             | ir::Builtin::Slice
                             | ir::Builtin::Object
+                            | ir::Builtin::Str
                             // `complex(re, im)`: the two-argument form only.
                             | ir::Builtin::Complex
                     ) && args.len() != 1
@@ -782,6 +783,9 @@ ir::Inst::GetIter { iterable, .. } => {
                         ));
                     }
                     // Keep str()'s supported tags in sync with runtime dispatch.
+                    if matches!(builtin, ir::Builtin::Str) && !(1..=3).contains(&args.len()) {
+                        return Err(format!("str takes 1 to 3 arguments, got {}", args.len()));
+                    }
                     if matches!(builtin, ir::Builtin::Str) && !can_stringify(state, tags.tag(args[0]))
                     {
                         return Err(format!("str() of a {:?}", tags.tag(args[0])));

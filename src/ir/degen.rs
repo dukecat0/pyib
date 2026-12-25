@@ -119,10 +119,10 @@ pub fn degen(func: &mut Func) -> Result<Degen, DegenError> {
 
     // Suspensions in block order, so the resume indices are stable across runs
     // and a printed body reads in the order it executes.
-    let mut suspensions: Vec<(BlockId, BlockId, Vec<ValueId>)> = Vec::new();
+    let mut suspensions: Vec<(BlockId, BlockId)> = Vec::new();
     for (index, block) in func.blocks.iter().enumerate() {
-        if let Terminator::Yield { resume, resume_args, .. } = &block.term {
-            suspensions.push((BlockId(index as u32), *resume, resume_args.clone()));
+        if let Terminator::Yield { resume, .. } = &block.term {
+            suspensions.push((BlockId(index as u32), *resume));
         }
     }
 
@@ -132,7 +132,7 @@ pub fn degen(func: &mut Func) -> Result<Degen, DegenError> {
     // shape -- a suspension ends its block and the next instruction starts one --
     // but the rule is cheap to check and expensive to assume.
     let mut resumes: BTreeSet<BlockId> = BTreeSet::new();
-    for (_, resume, _) in &suspensions {
+    for (_, resume) in &suspensions {
         if !resumes.insert(*resume) {
             return Err(refuse(func, format!("two yields resume at bb{}", resume.0)));
         }
@@ -170,7 +170,15 @@ pub fn degen(func: &mut Func) -> Result<Degen, DegenError> {
     }
 
     let mut spills = 0usize;
-    for (yielded_in, resume, resume_args) in &suspensions {
+    for (yielded_in, resume) in &suspensions {
+        // Read the live edge arguments from the terminator rather than a
+        // pre-loop snapshot: an earlier suspension that resumed into
+        // `*yielded_in` may have replaced its block parameters with reloaded
+        // locals via `replace_uses_in` (e.g. multiple `yield`s inside `with`).
+        let Terminator::Yield { resume_args, .. } = &func.block(*yielded_in).term else {
+            unreachable!("a suspension was collected from a Yield");
+        };
+        let resume_args = resume_args.clone();
         let params = func.block(*resume).params.clone();
         if params.len() != resume_args.len() {
             return Err(refuse(
@@ -210,7 +218,7 @@ pub fn degen(func: &mut Func) -> Result<Degen, DegenError> {
             .collect();
         let mut renames: BTreeMap<ValueId, ValueId> = BTreeMap::new();
         let mut reloads: Vec<Inst> = Vec::new();
-        for (param, arg) in params.iter().zip(resume_args) {
+        for (param, arg) in params.iter().zip(&resume_args) {
             if !used.contains(param) {
                 continue;
             }
@@ -271,7 +279,7 @@ pub fn degen(func: &mut Func) -> Result<Degen, DegenError> {
     }
 
     let mut resume_blocks = vec![BlockId(0)];
-    resume_blocks.extend(suspensions.iter().map(|(_, resume, _)| *resume));
+    resume_blocks.extend(suspensions.iter().map(|(_, resume)| *resume));
     Ok(Degen {
         resume_blocks,
         iter_locals,

@@ -102,6 +102,15 @@ pub(crate) fn validate_json_constants(value: &serde_json::Value) -> Result<(), &
             if map.len() == 1 && map.get("__pyib_ellipsis__") == Some(&serde_json::Value::Bool(true)) {
                 return Ok(());
             }
+            // `b"..."`, including inside tuple constants such as default tuples.
+            if map.len() == 1
+                && map
+                    .get("__pyib_bytes__")
+                    .and_then(|bytes| bytes.as_array())
+                    .is_some_and(|bytes| bytes.iter().all(|b| b.as_u64().is_some_and(|n| n <= 255)))
+            {
+                return Ok(());
+            }
             // Keep complex constants distinct too, and reject objects that mix
             // marker kinds or hide extra fields beside a valid-looking marker.
             let complex = map.get("__pyib_complex__").and_then(|parts| parts.as_array());

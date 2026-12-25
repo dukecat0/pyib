@@ -654,7 +654,27 @@ fn build_registry() -> Vec<StdlibModule> {
             ],
         ),
         module("threading", vec![untagged_function("local", Arity::AtLeast(0), emit_local_base).posix()]),
-        module("_thread", vec![untagged_function("_local", Arity::AtLeast(0), emit_local_base).posix()]),
+        module(
+            "_thread",
+            vec![
+                untagged_function("_local", Arity::AtLeast(0), emit_local_base).posix(),
+                function("get_ident", Arity::Exactly(0), TAG_INT, call_thread_get_ident),
+            ],
+        ),
+        module(
+            "builtins",
+            vec![
+                function("repr", Arity::Exactly(1), TAG_STRING, call_builtins_repr),
+            ],
+        ),
+        module(
+            "_pyib_weakref",
+            vec![
+                function("_new", Arity::Exactly(1), TAG_INT, call_weakref_new),
+                function("_alive", Arity::Exactly(1), TAG_BOOL, call_weakref_alive),
+                untagged_function("_get", Arity::Exactly(1), call_weakref_get),
+            ],
+        ),
         module(
             "random",
             vec![
@@ -727,6 +747,8 @@ fn build_registry() -> Vec<StdlibModule> {
                 integer("M", 8),
                 integer("DOTALL", 16),
                 integer("S", 16),
+                integer("VERBOSE", 64),
+                integer("X", 64),
                 integer("ASCII", 256),
                 integer("A", 256),
                 function("compile", Arity::Between(1, 2), TAG_PATTERN, emit_re_compile),
@@ -1555,6 +1577,119 @@ fn call_time_monotonic<'ctx>(
         .ok_or_else(|| error_at(instruction, "pyib_time_monotonic returned void"))?
         .into_float_value();
     Ok(RuntimeValue::new(value, tag_const(state, TAG_FLOAT)))
+}
+
+fn call_thread_get_ident<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    _args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    Ok(RuntimeValue::new(
+        state.f64_type.const_float(1.0),
+        tag_const(state, TAG_INT),
+    ))
+}
+
+fn call_weakref_new<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let val = args[0].runtime;
+    let id = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_weakref_new"),
+            &[val.payload().into(), val.tag().into()],
+            "weakref_new",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_weakref_new returned void".to_owned())?
+        .into_float_value();
+    Ok(RuntimeValue::new(id, tag_const(state, TAG_INT)))
+}
+
+fn call_weakref_alive<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let alive = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_weakref_alive"),
+            &[args[0].runtime.payload().into()],
+            "weakref_alive",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_weakref_alive returned void".to_owned())?
+        .into_int_value();
+    let payload = state
+        .builder
+        .build_unsigned_int_to_float(alive, state.f64_type, "weakref_alive_f64")
+        .map_err(builder_error)?;
+    Ok(RuntimeValue::new(payload, tag_const(state, TAG_BOOL)))
+}
+
+fn call_weakref_get<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let tag_slot = entry_alloca(state, state.i32_type, "weakref_out_tag")?;
+    let payload = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_weakref_get"),
+            &[args[0].runtime.payload().into(), tag_slot.into()],
+            "weakref_get",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_weakref_get returned void".to_owned())?
+        .into_float_value();
+    let tag = state
+        .builder
+        .build_load(state.i32_type, tag_slot, "weakref_tag")
+        .map_err(builder_error)?
+        .into_int_value();
+    Ok(RuntimeValue::new(payload, tag))
+}
+
+fn call_builtins_repr<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let value = args[0].runtime;
+    let text = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_repr_of"),
+            &[value.payload().into(), value.tag().into()],
+            "builtins_repr",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, "pyib_repr_of returned void"))?
+        .into_float_value();
+    Ok(RuntimeValue::new(text, tag_const(state, TAG_STRING)))
 }
 
 fn call_time_time<'ctx>(

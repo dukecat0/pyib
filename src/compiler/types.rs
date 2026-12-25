@@ -314,6 +314,11 @@ pub(crate) struct GeneratorInfo {
     /// program has one; a body with no handlers cannot tell the difference
     /// between CPython's raise-at-the-yield and simply not resuming.
     pub(crate) has_handlers: bool,
+    /// Local slot holding `.closure` for a named generator function that closes
+    /// over enclosing cells. Populated at generator construction time from
+    /// `current_closure_ptr` so later closure calls cannot overwrite it before
+    /// the first resume.
+    pub(crate) closure_slot: Option<usize>,
 }
 
 impl GeneratorInfo {
@@ -422,6 +427,7 @@ pub(crate) struct ClassInfo {
     pub(crate) dict_base: bool,
     /// A subclass of `list`, the same way: `$base` holds the list.
     pub(crate) list_base: bool,
+    pub(crate) tuple_base: bool,
     /// A `dict_base` class whose base is `collections.OrderedDict`.
     pub(crate) ordered_base: bool,
     /// The `collections` kind of a dict subclass's base row: 0 a plain dict,

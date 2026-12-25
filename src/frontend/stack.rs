@@ -74,22 +74,34 @@ fn visit(
     if !visited.insert(module.to_owned()) {
         return Ok(());
     }
-    let Some(file_path) = path else {
-        // PEP 420 namespace package: emit an empty module initializer.
-        let virtual_path = std::path::PathBuf::from(format!("<namespace {module}>"));
-        let source = Source::new(virtual_path, String::new());
-        let mut emitter = Emitter::new(&source, module, "<module>", true, false, Vec::new(), Rc::default(), Rc::default(), Rc::default());
-        emitter.emit("RETURN_CONST", None, Value::Null, "");
-        units.push(emitter.unit);
-        return Ok(());
+    let (file_path_buf, source, is_virtual) = match path {
+        Some(file_path) => {
+            let source = Source::read(file_path).map_err(|e| Diagnostic {
+                path: file_path.to_owned(),
+                line: 1,
+                column: 1,
+                message: e.to_string(),
+            })?;
+            (file_path.to_owned(), source, false)
+        }
+        None if super::virtual_stdlib::lookup(module).is_some() => {
+            let text = super::virtual_stdlib::lookup(module).unwrap();
+            let virtual_path = std::path::PathBuf::from(format!("<builtin {module}>"));
+            let source = Source::new(virtual_path.clone(), text.to_owned());
+            (virtual_path, source, true)
+        }
+        None => {
+            // PEP 420 namespace package: emit an empty module initializer.
+            let virtual_path = std::path::PathBuf::from(format!("<namespace {module}>"));
+            let source = Source::new(virtual_path, String::new());
+            let mut emitter = Emitter::new(&source, module, "<module>", true, false, Vec::new(), Rc::default(), Rc::default(), Rc::default());
+            emitter.emit("RETURN_CONST", None, Value::Null, "");
+            units.push(emitter.unit);
+            return Ok(());
+        }
     };
-    let source = Source::read(file_path).map_err(|e| Diagnostic {
-        path: file_path.to_owned(),
-        line: 1,
-        column: 1,
-        message: e.to_string(),
-    })?;
-    let cache_key = if module != "__main__" && !file_path.starts_with(resolver.root()) {
+    let file_path = file_path_buf.as_path();
+    let cache_key = if !is_virtual && module != "__main__" && !file_path.starts_with(resolver.root()) {
         stdlib_cache_key(file_path, module, package, &source.text)
     } else {
         None
@@ -158,7 +170,7 @@ fn visit(
             units.extend(rt_children);
         }
         let mut pre_imports = Vec::new();
-        collect_imports(&tree.body, module, package, &mut pre_imports);
+        collect_imports_filtered(&tree.body, module, package, in_stdlib, &mut pre_imports);
         let is_stdlib_dataclasses = |r: &mut super::modules::ModuleResolver| {
             match r.find("dataclasses") {
                 Ok(Some(found)) => r.is_stdlib_source(found.path.as_deref()),
@@ -251,6 +263,19 @@ fn visit(
                             units,
                         )?;
                     }
+                } else if super::virtual_stdlib::lookup(&name).is_some() {
+                    visit(
+                        None,
+                        &name,
+                        false,
+                        true,
+                        strict_mode,
+                        resolver,
+                        visited,
+                        failed_stdlib,
+                        class_specs,
+                        units,
+                    )?;
                 }
             }
         }
@@ -272,7 +297,7 @@ fn visit(
         super::ast_passes::lower_abstract_instantiation(&mut top_body);
         tree.body = top_body.into();
         let mut imports = Vec::new();
-        collect_imports(&tree.body, module, package, &mut imports);
+        collect_imports_filtered(&tree.body, module, package, in_stdlib, &mut imports);
         let star_exports = Rc::new(resolve_star_exports(&tree.body, module, package, resolver, file_path)?);
         let mut bound = collect_module_bound(&tree.body);
         if has_overloads {
@@ -408,6 +433,19 @@ fn visit(
                         units,
                     )?;
                 }
+            } else if super::virtual_stdlib::lookup(&name).is_some() {
+                visit(
+                    None,
+                    &name,
+                    false,
+                    true,
+                    strict_mode,
+                    resolver,
+                    visited,
+                    failed_stdlib,
+                    class_specs,
+                    units,
+                )?;
             }
             // Otherwise this is a builtin (or unavailable) module, resolved by
             // the same registry the bytecode frontend uses. Never import it here.
@@ -533,10 +571,21 @@ fn import_name(module: &str, package: bool, level: u32, name: &str) -> String {
     parts.join(".")
 }
 
+#[cfg(test)]
 pub(super) fn collect_imports(
     body: &[ast::Stmt],
     module: &str,
     package: bool,
+    out: &mut Vec<ImportTarget>,
+) {
+    collect_imports_filtered(body, module, package, false, out);
+}
+
+fn collect_imports_filtered(
+    body: &[ast::Stmt],
+    module: &str,
+    package: bool,
+    skip_functions: bool,
     out: &mut Vec<ImportTarget>,
 ) {
     for stmt in body {
@@ -571,30 +620,38 @@ pub(super) fn collect_imports(
                     }
                 }
             }
-            ast::Stmt::FunctionDef(s) => collect_imports(&s.body, module, package, out),
-            ast::Stmt::ClassDef(s) => collect_imports(&s.body, module, package, out),
-            ast::Stmt::With(s) => collect_imports(&s.body, module, package, out),
+            ast::Stmt::FunctionDef(s) => {
+                if !skip_functions {
+                    collect_imports_filtered(&s.body, module, package, skip_functions, out);
+                }
+            }
+            ast::Stmt::ClassDef(s) => {
+                collect_imports_filtered(&s.body, module, package, skip_functions, out);
+            }
+            ast::Stmt::With(s) => {
+                collect_imports_filtered(&s.body, module, package, skip_functions, out);
+            }
             ast::Stmt::If(s) => {
-                collect_imports(&s.body, module, package, out);
+                collect_imports_filtered(&s.body, module, package, skip_functions, out);
                 for c in &s.elif_else_clauses {
-                    collect_imports(&c.body, module, package, out);
+                    collect_imports_filtered(&c.body, module, package, skip_functions, out);
                 }
             }
             ast::Stmt::While(s) => {
-                collect_imports(&s.body, module, package, out);
-                collect_imports(&s.orelse, module, package, out);
+                collect_imports_filtered(&s.body, module, package, skip_functions, out);
+                collect_imports_filtered(&s.orelse, module, package, skip_functions, out);
             }
             ast::Stmt::For(s) => {
-                collect_imports(&s.body, module, package, out);
-                collect_imports(&s.orelse, module, package, out);
+                collect_imports_filtered(&s.body, module, package, skip_functions, out);
+                collect_imports_filtered(&s.orelse, module, package, skip_functions, out);
             }
             ast::Stmt::Try(s) => {
-                collect_imports(&s.body, module, package, out);
-                collect_imports(&s.orelse, module, package, out);
-                collect_imports(&s.finalbody, module, package, out);
+                collect_imports_filtered(&s.body, module, package, skip_functions, out);
+                collect_imports_filtered(&s.orelse, module, package, skip_functions, out);
+                collect_imports_filtered(&s.finalbody, module, package, skip_functions, out);
                 for h in &s.handlers {
                     let ast::ExceptHandler::ExceptHandler(h) = h;
-                    collect_imports(&h.body, module, package, out);
+                    collect_imports_filtered(&h.body, module, package, skip_functions, out);
                 }
             }
             _ => {}
@@ -1423,9 +1480,6 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_function(&mut self, s: &ast::StmtFunctionDef, bind: bool) -> Result<()> {
-        if s.is_async {
-            return self.error(s, "source async functions are unsupported");
-        }
         let mut params = Vec::new();
         let mut defaults = Vec::new();
         for p in s
@@ -1455,17 +1509,6 @@ impl<'a> Emitter<'a> {
         }
         if self.function && !keyword_defaults.is_empty() {
             return self.error(s, "keyword-only defaults on nested source functions are unsupported");
-        }
-        if self.function
-            && defaults
-                .iter()
-                .any(|d| literal(d).is_none_or(|v| v.is_array()
-                    || (v.is_object() && crate::numeric::bigint_decimal(&v).is_none())))
-        {
-            return self.error(
-                s,
-                "nested source functions require scalar constant defaults",
-            );
         }
         let in_class_body = !self.function && !self.unit.is_module_body;
         let mut emitted_decorators = 0usize;
@@ -1559,12 +1602,6 @@ impl<'a> Emitter<'a> {
             }
         }
         child.unit.freevars.sort();
-        if facts.generator && !child.unit.freevars.is_empty() {
-            return self.error(
-                s,
-                "source generator functions with captured variables are unsupported",
-            );
-        }
         let mut bound: Vec<_> = lexical.bound.iter().collect();
         bound.sort();
         for name in bound {
@@ -1668,7 +1705,16 @@ impl<'a> Emitter<'a> {
         }
         if let Some(args) = &s.arguments {
             if !args.keywords.is_empty() {
-                return self.error(s, "source metaclass keywords are unsupported");
+                let is_abc_meta = args.keywords.len() == 1
+                    && args.keywords[0].arg.as_deref() == Some("metaclass")
+                    && match &args.keywords[0].value {
+                        ast::Expr::Name(n) => n.id.as_str() == "ABCMeta",
+                        ast::Expr::Attribute(a) => a.attr.as_str() == "ABCMeta",
+                        _ => false,
+                    };
+                if !is_abc_meta {
+                    return self.error(s, "source metaclass keywords are unsupported");
+                }
             }
         }
         // Validate every statement in the class body before emitting prelude
@@ -1684,6 +1730,8 @@ impl<'a> Emitter<'a> {
                 ast::Stmt::Assign(a)
                     if a.targets.iter().all(|t| matches!(t, ast::Expr::Name(_))) => {}
                 ast::Stmt::AnnAssign(a) if matches!(&*a.target, ast::Expr::Name(_)) => {}
+                ast::Stmt::Delete(d)
+                    if d.targets.iter().all(|t| matches!(t, ast::Expr::Name(_))) => {}
                 _ => {
                     return self.error(
                         stmt,
@@ -1755,6 +1803,22 @@ impl<'a> Emitter<'a> {
             match stmt {
                 ast::Stmt::Pass(_) => {}
                 ast::Stmt::Expr(_) => {}
+                ast::Stmt::Delete(d) => {
+                    for t in &d.targets {
+                        if let ast::Expr::Name(n) = t {
+                            self.class_subst.remove(n.id.as_str());
+                            bound_methods.remove(n.id.as_str());
+                            properties.remove(n.id.as_str());
+                            child_body.retain(|item| match item {
+                                ClassBodyItem::HoistedAttr { target, .. }
+                                | ClassBodyItem::LiteralAttr { target, .. } => {
+                                    target != n.id.as_str()
+                                }
+                                _ => true,
+                            });
+                        }
+                    }
+                }
                 ast::Stmt::Assign(a) => {
                     let targets: Vec<&str> = a.targets.iter().filter_map(|t| match t {
                         ast::Expr::Name(n) => Some(n.id.as_str()),
@@ -2556,9 +2620,6 @@ impl<'a> Emitter<'a> {
             ast::Expr::Lambda(s) => self.lambda_expression(s)?,
             ast::Expr::Generator(s) => self.generator_expression(s)?,
             ast::Expr::YieldFrom(s) => {
-                if !self.with_loops.is_empty() {
-                    return self.error(s, "source yield inside with is unsupported");
-                }
                 if !self.unit.is_generator {
                     return self.error(s, "yield from outside a generator function");
                 }
@@ -2574,9 +2635,6 @@ impl<'a> Emitter<'a> {
                 self.op("END_SEND");
             }
             ast::Expr::Yield(s) => {
-                if !self.with_loops.is_empty() {
-                    return self.error(s, "source yield inside with is unsupported");
-                }
                 if !self.unit.is_generator {
                     return self.error(s, "yield outside a generator function");
                 }
@@ -4209,6 +4267,11 @@ fn resolve_star_exports(
                 super::modules::erase_type_checking(&mut tree.body, &target);
                 resolved.insert(target, extract_module_exports(&tree.body));
             }
+        } else if let Some(src) = super::virtual_stdlib::lookup(&target) {
+            let virtual_path = std::path::PathBuf::from(format!("<builtin {target}>"));
+            let source = Source::new(virtual_path, src.to_owned());
+            let tree = super::parse::parse(&source)?;
+            resolved.insert(target, extract_module_exports(&tree.body));
         } else if let Some(members) = crate::compiler::builtin_module_exports(&target) {
             resolved.insert(
                 target,

@@ -32,6 +32,7 @@ mod modules;
 pub mod parse;
 pub mod resolve;
 mod stack;
+pub(crate) mod virtual_stdlib;
 
 #[cfg(test)]
 mod tests;
