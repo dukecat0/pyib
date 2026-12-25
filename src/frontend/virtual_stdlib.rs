@@ -1348,6 +1348,1235 @@ class Buffer(metaclass=ABCMeta):
         raise NotImplementedError
 "#;
 
+pub(crate) const _IO_SRC: &str = r#"
+import _codecs
+import os
+import posix
+
+DEFAULT_BUFFER_SIZE = 8192
+SEEK_SET = 0
+SEEK_CUR = 1
+SEEK_END = 2
+
+
+class UnsupportedOperation(OSError):
+    pass
+
+
+class BlockingIOError(OSError):
+    pass
+
+
+def _translate_newlines(text):
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _normalize_encoding(encoding):
+    if encoding is None:
+        return "utf-8"
+    return encoding.lower().replace("_", "-")
+
+
+def _parse_mode(mode):
+    reading = False
+    writing = False
+    creating = False
+    appending = False
+    updating = False
+    binary = False
+    text = False
+    for ch in mode:
+        if ch == "r":
+            reading = True
+        elif ch == "w":
+            writing = True
+        elif ch == "x":
+            creating = True
+        elif ch == "a":
+            appending = True
+        elif ch == "+":
+            updating = True
+        elif ch == "b":
+            binary = True
+        elif ch == "t":
+            text = True
+        else:
+            raise ValueError("invalid mode: " + mode)
+    modes = int(reading) + int(writing) + int(creating) + int(appending)
+    if modes != 1:
+        raise ValueError("must have exactly one of create/read/write/append mode")
+    if binary and text:
+        raise ValueError("can't have text and binary mode at once")
+    return (reading, writing, creating, appending, updating, binary)
+
+
+class _IOBase:
+    def __init__(self):
+        self._closed = False
+
+    @property
+    def closed(self):
+        return self._closed
+
+    def _check_closed(self):
+        if self._closed:
+            raise ValueError("I/O operation on closed file.")
+
+    def close(self):
+        if not self._closed:
+            self.flush()
+            self._closed = True
+
+    def flush(self):
+        self._check_closed()
+
+    def fileno(self):
+        raise UnsupportedOperation("fileno")
+
+    def isatty(self):
+        self._check_closed()
+        return False
+
+    def readable(self):
+        return False
+
+    def writable(self):
+        return False
+
+    def seekable(self):
+        return False
+
+    def seek(self, offset, whence=0):
+        raise UnsupportedOperation("seek")
+
+    def tell(self):
+        return self.seek(0, SEEK_CUR)
+
+    def truncate(self, size=None):
+        raise UnsupportedOperation("truncate")
+
+    def readline(self, size=-1):
+        self._check_closed()
+        raise UnsupportedOperation("readline")
+
+    def readlines(self, hint=-1):
+        self._check_closed()
+        lines = []
+        total = 0
+        while True:
+            line = self.readline(-1)
+            if not line:
+                break
+            lines.append(line)
+            total += len(line)
+            if hint is not None and hint > 0 and total >= hint:
+                break
+        return lines
+
+    def writelines(self, lines):
+        self._check_closed()
+        for line in lines:
+            self.write(line)
+
+    def __enter__(self):
+        self._check_closed()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+    def __iter__(self):
+        self._check_closed()
+        while True:
+            line = self.readline(-1)
+            if not line:
+                return
+            yield line
+
+    def __next__(self):
+        line = self.readline(-1)
+        if not line:
+            raise StopIteration
+        return line
+
+
+class _RawIOBase(_IOBase):
+    def read(self, size=-1):
+        if size is None or size < 0:
+            return self.readall()
+        raise UnsupportedOperation("read")
+
+    def readall(self):
+        chunks = bytearray()
+        while True:
+            data = self.read(DEFAULT_BUFFER_SIZE)
+            if not data:
+                break
+            chunks = chunks + data
+        return bytes(chunks)
+
+    def readinto(self, b):
+        data = self.read(len(b))
+        n = len(data)
+        for i in range(n):
+            b[i] = data[i]
+        return n
+
+    def write(self, b):
+        raise UnsupportedOperation("write")
+
+
+class _BufferedIOBase(_IOBase):
+    def read(self, size=-1):
+        raise UnsupportedOperation("read")
+
+    def read1(self, size=-1):
+        return self.read(size)
+
+    def readinto(self, b):
+        data = self.read(len(b))
+        n = len(data)
+        for i in range(n):
+            b[i] = data[i]
+        return n
+
+    def write(self, b):
+        raise UnsupportedOperation("write")
+
+    def detach(self):
+        raise UnsupportedOperation("detach")
+
+
+class _TextIOBase(_IOBase):
+    @property
+    def encoding(self):
+        return None
+
+    @property
+    def errors(self):
+        return None
+
+    @property
+    def newlines(self):
+        return None
+
+    def read(self, size=-1):
+        raise UnsupportedOperation("read")
+
+    def write(self, s):
+        raise UnsupportedOperation("write")
+
+
+class BytesIO(_BufferedIOBase):
+    def __init__(self, initial_bytes=b""):
+        self._closed = False
+        self._buf = bytearray(initial_bytes)
+        self._pos = 0
+
+    def readable(self):
+        self._check_closed()
+        return True
+
+    def writable(self):
+        self._check_closed()
+        return True
+
+    def seekable(self):
+        self._check_closed()
+        return True
+
+    def getvalue(self):
+        self._check_closed()
+        return bytes(self._buf)
+
+    def getbuffer(self):
+        self._check_closed()
+        return memoryview(self._buf)
+
+    def read(self, size=-1):
+        self._check_closed()
+        if size is None or size < 0:
+            out = bytes(self._buf[self._pos:])
+            self._pos = len(self._buf)
+            return out
+        if self._pos >= len(self._buf):
+            return b""
+        end = self._pos + size
+        if end > len(self._buf):
+            end = len(self._buf)
+        out = bytes(self._buf[self._pos:end])
+        self._pos = end
+        return out
+
+    def read1(self, size=-1):
+        return self.read(size)
+
+    def readline(self, size=-1):
+        self._check_closed()
+        n = len(self._buf)
+        if self._pos >= n:
+            return b""
+        end = n
+        if size is not None and size >= 0 and self._pos + size < end:
+            end = self._pos + size
+        i = self._pos
+        while i < end:
+            if self._buf[i] == 10:
+                i += 1
+                break
+            i += 1
+        out = bytes(self._buf[self._pos:i])
+        self._pos = i
+        return out
+
+    def write(self, b):
+        self._check_closed()
+        if isinstance(b, memoryview):
+            chunk = bytearray(bytes(b))
+        elif isinstance(b, bytearray):
+            chunk = bytearray(b)
+        elif isinstance(b, bytes):
+            chunk = bytearray(b)
+        else:
+            raise TypeError("a bytes-like object is required")
+        n = len(chunk)
+        if n == 0:
+            return 0
+        cur_len = len(self._buf)
+        if self._pos > cur_len:
+            self._buf = self._buf + (b"\x00" * (self._pos - cur_len)) + chunk
+        elif self._pos == cur_len:
+            self._buf = self._buf + chunk
+        else:
+            self._buf = self._buf[:self._pos] + chunk + self._buf[self._pos + n:]
+        self._pos += n
+        return n
+
+    def seek(self, offset, whence=0):
+        self._check_closed()
+        if whence == SEEK_SET:
+            if offset < 0:
+                raise ValueError("negative seek value")
+            self._pos = offset
+        elif whence == SEEK_CUR:
+            nxt = self._pos + offset
+            if nxt < 0:
+                nxt = 0
+            self._pos = nxt
+        elif whence == SEEK_END:
+            nxt = len(self._buf) + offset
+            if nxt < 0:
+                nxt = 0
+            self._pos = nxt
+        else:
+            raise ValueError("invalid whence")
+        return self._pos
+
+    def tell(self):
+        self._check_closed()
+        return self._pos
+
+    def truncate(self, size=None):
+        self._check_closed()
+        if size is None:
+            size = self._pos
+        if size < 0:
+            raise ValueError("negative size value")
+        if size < len(self._buf):
+            self._buf = self._buf[:size]
+        return size
+
+    def close(self):
+        self._closed = True
+        self._buf = bytearray()
+
+
+class StringIO(_TextIOBase):
+    def __init__(self, initial_value="", newline="\n"):
+        self._closed = False
+        if initial_value is None:
+            initial_value = ""
+        if not isinstance(initial_value, str):
+            raise TypeError("initial_value must be str or None")
+        self._buf = initial_value
+        self._pos = 0
+        self._newline = newline
+
+    @property
+    def newlines(self):
+        return None
+
+    def readable(self):
+        self._check_closed()
+        return True
+
+    def writable(self):
+        self._check_closed()
+        return True
+
+    def seekable(self):
+        self._check_closed()
+        return True
+
+    def getvalue(self):
+        self._check_closed()
+        return self._buf
+
+    def read(self, size=-1):
+        self._check_closed()
+        if size is None or size < 0:
+            out = self._buf[self._pos:]
+            self._pos = len(self._buf)
+            return out
+        if self._pos >= len(self._buf):
+            return ""
+        end = self._pos + size
+        if end > len(self._buf):
+            end = len(self._buf)
+        out = self._buf[self._pos:end]
+        self._pos = end
+        return out
+
+    def readline(self, size=-1):
+        self._check_closed()
+        n = len(self._buf)
+        if self._pos >= n:
+            return ""
+        end = n
+        if size is not None and size >= 0 and self._pos + size < end:
+            end = self._pos + size
+        i = self._pos
+        while i < end:
+            ch = self._buf[i]
+            if ch == "\n":
+                i += 1
+                break
+            if ch == "\r":
+                if i + 1 < end and self._buf[i + 1] == "\n":
+                    i += 2
+                else:
+                    i += 1
+                break
+            i += 1
+        out = self._buf[self._pos:i]
+        self._pos = i
+        return out
+
+    def write(self, s):
+        self._check_closed()
+        if not isinstance(s, str):
+            raise TypeError("string argument expected")
+        n = len(s)
+        if n == 0:
+            return 0
+        cur_len = len(self._buf)
+        if self._pos > cur_len:
+            self._buf = self._buf + ("\x00" * (self._pos - cur_len)) + s
+        elif self._pos == cur_len:
+            self._buf = self._buf + s
+        else:
+            self._buf = self._buf[:self._pos] + s + self._buf[self._pos + n:]
+        self._pos += n
+        return n
+
+    def seek(self, offset, whence=0):
+        self._check_closed()
+        if whence == SEEK_SET:
+            if offset < 0:
+                raise ValueError("negative seek value")
+            self._pos = offset
+        elif whence == SEEK_CUR:
+            if offset != 0:
+                raise OSError("Can't do nonzero cur-relative seeks")
+        elif whence == SEEK_END:
+            if offset != 0:
+                raise OSError("Can't do nonzero end-relative seeks")
+            self._pos = len(self._buf)
+        else:
+            raise ValueError("invalid whence")
+        return self._pos
+
+    def tell(self):
+        self._check_closed()
+        return self._pos
+
+    def truncate(self, size=None):
+        self._check_closed()
+        if size is None:
+            size = self._pos
+        if size < 0:
+            raise ValueError("negative size value")
+        if size < len(self._buf):
+            self._buf = self._buf[:size]
+        return size
+
+    def close(self):
+        self._closed = True
+        self._buf = ""
+
+
+class FileIO(_RawIOBase):
+    def __init__(self, file, mode="r", closefd=True, opener=None):
+        self._closed = False
+        self._closefd = closefd
+        self._mode = mode
+        self._name = file
+        parsed = _parse_mode(mode)
+        reading = parsed[0]
+        writing = parsed[1]
+        creating = parsed[2]
+        appending = parsed[3]
+        updating = parsed[4]
+        self._readable = reading or updating
+        self._writable = writing or creating or appending or updating
+        if isinstance(file, int):
+            self._fd = file
+        else:
+            path = os.fspath(file)
+            if updating:
+                flags = posix.O_RDWR
+            elif writing or creating or appending:
+                flags = posix.O_WRONLY
+            else:
+                flags = posix.O_RDONLY
+            if writing:
+                flags = flags | posix.O_CREAT | posix.O_TRUNC
+            elif creating:
+                flags = flags | posix.O_CREAT | posix.O_EXCL
+            elif appending:
+                flags = flags | posix.O_CREAT | posix.O_APPEND
+            self._fd = posix.open(path, flags, 0o666)
+            self._name = path
+
+    @property
+    def name(self):
+        return self._name
+
+    @property
+    def mode(self):
+        return self._mode
+
+    @property
+    def closefd(self):
+        return self._closefd
+
+    def fileno(self):
+        self._check_closed()
+        return self._fd
+
+    def isatty(self):
+        self._check_closed()
+        return posix.isatty(self._fd)
+
+    def readable(self):
+        self._check_closed()
+        return self._readable
+
+    def writable(self):
+        self._check_closed()
+        return self._writable
+
+    def seekable(self):
+        self._check_closed()
+        return True
+
+    def read(self, size=-1):
+        self._check_closed()
+        if not self._readable:
+            raise UnsupportedOperation("File not open for reading")
+        if size is None or size < 0:
+            return self.readall()
+        return posix.read(self._fd, size)
+
+    def readall(self):
+        self._check_closed()
+        if not self._readable:
+            raise UnsupportedOperation("File not open for reading")
+        chunks = bytearray()
+        while True:
+            data = posix.read(self._fd, DEFAULT_BUFFER_SIZE)
+            if not data:
+                break
+            chunks = chunks + data
+        return bytes(chunks)
+
+    def write(self, b):
+        self._check_closed()
+        if not self._writable:
+            raise UnsupportedOperation("File not open for writing")
+        return posix.write(self._fd, b)
+
+    def seek(self, offset, whence=0):
+        self._check_closed()
+        return posix.lseek(self._fd, offset, whence)
+
+    def tell(self):
+        self._check_closed()
+        return posix.lseek(self._fd, 0, SEEK_CUR)
+
+    def truncate(self, size=None):
+        self._check_closed()
+        if not self._writable:
+            raise UnsupportedOperation("File not open for writing")
+        if size is None:
+            size = self.tell()
+        posix.ftruncate(self._fd, size)
+        return size
+
+    def flush(self):
+        self._check_closed()
+
+    def close(self):
+        if not self._closed:
+            self._closed = True
+            if self._closefd:
+                posix.close(self._fd)
+
+
+class BufferedReader(_BufferedIOBase):
+    def __init__(self, raw, buffer_size=DEFAULT_BUFFER_SIZE):
+        self._raw = raw
+        self._buffer_size = buffer_size
+        self._buf = b""
+        self._pos = 0
+        self._closed = False
+        self._detached = False
+
+    @property
+    def raw(self):
+        return self._raw
+
+    @property
+    def name(self):
+        return self._raw.name
+
+    @property
+    def mode(self):
+        return self._raw.mode
+
+    def fileno(self):
+        self._check_closed()
+        return self._raw.fileno()
+
+    def isatty(self):
+        self._check_closed()
+        return self._raw.isatty()
+
+    def readable(self):
+        self._check_closed()
+        return True
+
+    def seekable(self):
+        self._check_closed()
+        return self._raw.seekable()
+
+    def _fill(self):
+        raw = self._raw
+        data = raw.read(self._buffer_size)
+        self._buf = data
+        self._pos = 0
+        return len(data)
+
+    def peek(self, size=0):
+        self._check_closed()
+        if self._pos >= len(self._buf):
+            self._fill()
+        return self._buf[self._pos:]
+
+    def read(self, size=-1):
+        self._check_closed()
+        if size is None or size < 0:
+            out = bytearray(self._buf[self._pos:])
+            self._buf = b""
+            self._pos = 0
+            raw = self._raw
+            rest = raw.read(-1)
+            if rest:
+                out = out + rest
+            return bytes(out)
+        if size == 0:
+            return b""
+        out = bytearray()
+        remaining = size
+        while remaining > 0:
+            avail = len(self._buf) - self._pos
+            if avail == 0:
+                if self._fill() == 0:
+                    break
+                avail = len(self._buf)
+            take = avail if avail < remaining else remaining
+            out = out + self._buf[self._pos:self._pos + take]
+            self._pos += take
+            remaining -= take
+        return bytes(out)
+
+    def read1(self, size=-1):
+        self._check_closed()
+        if self._pos < len(self._buf):
+            avail = len(self._buf) - self._pos
+            if size is None or size < 0 or size >= avail:
+                out = self._buf[self._pos:]
+                self._pos = len(self._buf)
+                return out
+            out = self._buf[self._pos:self._pos + size]
+            self._pos += size
+            return out
+        raw = self._raw
+        if size is None or size < 0:
+            return raw.read(self._buffer_size)
+        return raw.read(size)
+
+    def readline(self, size=-1):
+        self._check_closed()
+        out = bytearray()
+        limit = -1 if size is None else size
+        while True:
+            if limit >= 0 and len(out) >= limit:
+                break
+            if self._pos >= len(self._buf):
+                if self._fill() == 0:
+                    break
+            b = self._buf[self._pos]
+            self._pos += 1
+            out = out + bytes([b])
+            if b == 10:
+                break
+        return bytes(out)
+
+    def seek(self, offset, whence=0):
+        self._check_closed()
+        if whence == SEEK_CUR:
+            offset = offset - (len(self._buf) - self._pos)
+        self._buf = b""
+        self._pos = 0
+        raw = self._raw
+        return raw.seek(offset, whence)
+
+    def tell(self):
+        self._check_closed()
+        raw = self._raw
+        return raw.tell() - (len(self._buf) - self._pos)
+
+    def flush(self):
+        self._check_closed()
+
+    def detach(self):
+        self._check_closed()
+        raw = self._raw
+        self._detached = True
+        self._closed = True
+        self._buf = b""
+        self._pos = 0
+        return raw
+
+    def close(self):
+        if not self._closed:
+            self._closed = True
+            self._buf = b""
+            self._pos = 0
+            if not self._detached:
+                raw = self._raw
+                raw.close()
+
+
+class BufferedWriter(_BufferedIOBase):
+    def __init__(self, raw, buffer_size=DEFAULT_BUFFER_SIZE):
+        self._raw = raw
+        self._buffer_size = buffer_size
+        self._buf = bytearray()
+        self._closed = False
+        self._detached = False
+
+    @property
+    def raw(self):
+        return self._raw
+
+    @property
+    def name(self):
+        return self._raw.name
+
+    @property
+    def mode(self):
+        return self._raw.mode
+
+    def fileno(self):
+        self._check_closed()
+        return self._raw.fileno()
+
+    def isatty(self):
+        self._check_closed()
+        return self._raw.isatty()
+
+    def writable(self):
+        self._check_closed()
+        return True
+
+    def seekable(self):
+        self._check_closed()
+        return self._raw.seekable()
+
+    def write(self, b):
+        self._check_closed()
+        if isinstance(b, memoryview):
+            chunk = bytearray(bytes(b))
+        elif isinstance(b, bytearray):
+            chunk = bytearray(b)
+        elif isinstance(b, bytes):
+            chunk = bytearray(b)
+        else:
+            raise TypeError("a bytes-like object is required")
+        n = len(chunk)
+        self._buf = self._buf + chunk
+        if len(self._buf) >= self._buffer_size:
+            self.flush()
+        return n
+
+    def flush(self):
+        self._check_closed()
+        if len(self._buf) > 0:
+            raw = self._raw
+            raw.write(bytes(self._buf))
+            self._buf = bytearray()
+            raw.flush()
+
+    def seek(self, offset, whence=0):
+        self._check_closed()
+        self.flush()
+        raw = self._raw
+        return raw.seek(offset, whence)
+
+    def tell(self):
+        self._check_closed()
+        raw = self._raw
+        return raw.tell() + len(self._buf)
+
+    def truncate(self, size=None):
+        self._check_closed()
+        self.flush()
+        raw = self._raw
+        return raw.truncate(size)
+
+    def detach(self):
+        self._check_closed()
+        self.flush()
+        raw = self._raw
+        self._detached = True
+        self._closed = True
+        return raw
+
+    def close(self):
+        if not self._closed:
+            self.flush()
+            self._closed = True
+            if not self._detached:
+                raw = self._raw
+                raw.close()
+
+
+class BufferedRandom(_BufferedIOBase):
+    def __init__(self, raw, buffer_size=DEFAULT_BUFFER_SIZE):
+        self._raw = raw
+        self._buffer_size = buffer_size
+        self._rbuf = b""
+        self._rpos = 0
+        self._wbuf = bytearray()
+        self._closed = False
+        self._detached = False
+
+    @property
+    def raw(self):
+        return self._raw
+
+    @property
+    def name(self):
+        return self._raw.name
+
+    @property
+    def mode(self):
+        return self._raw.mode
+
+    def fileno(self):
+        self._check_closed()
+        return self._raw.fileno()
+
+    def isatty(self):
+        self._check_closed()
+        return self._raw.isatty()
+
+    def readable(self):
+        self._check_closed()
+        return True
+
+    def writable(self):
+        self._check_closed()
+        return True
+
+    def seekable(self):
+        self._check_closed()
+        return self._raw.seekable()
+
+    def _flush_write(self):
+        if len(self._wbuf) > 0:
+            raw = self._raw
+            raw.write(bytes(self._wbuf))
+            self._wbuf = bytearray()
+            raw.flush()
+
+    def _drop_read(self):
+        if self._rpos < len(self._rbuf):
+            raw = self._raw
+            raw.seek(-(len(self._rbuf) - self._rpos), SEEK_CUR)
+        self._rbuf = b""
+        self._rpos = 0
+
+    def read(self, size=-1):
+        self._check_closed()
+        self._flush_write()
+        if size is None or size < 0:
+            out = bytearray(self._rbuf[self._rpos:])
+            self._rbuf = b""
+            self._rpos = 0
+            raw = self._raw
+            rest = raw.read(-1)
+            if rest:
+                out = out + rest
+            return bytes(out)
+        out = bytearray()
+        remaining = size
+        raw = self._raw
+        while remaining > 0:
+            avail = len(self._rbuf) - self._rpos
+            if avail == 0:
+                self._rbuf = raw.read(self._buffer_size)
+                self._rpos = 0
+                avail = len(self._rbuf)
+                if avail == 0:
+                    break
+            take = avail if avail < remaining else remaining
+            out = out + self._rbuf[self._rpos:self._rpos + take]
+            self._rpos += take
+            remaining -= take
+        return bytes(out)
+
+    def readline(self, size=-1):
+        self._check_closed()
+        self._flush_write()
+        out = bytearray()
+        limit = -1 if size is None else size
+        raw = self._raw
+        while True:
+            if limit >= 0 and len(out) >= limit:
+                break
+            if self._rpos >= len(self._rbuf):
+                self._rbuf = raw.read(self._buffer_size)
+                self._rpos = 0
+                if len(self._rbuf) == 0:
+                    break
+            b = self._rbuf[self._rpos]
+            self._rpos += 1
+            out = out + bytes([b])
+            if b == 10:
+                break
+        return bytes(out)
+
+    def write(self, b):
+        self._check_closed()
+        self._drop_read()
+        if isinstance(b, memoryview):
+            chunk = bytearray(bytes(b))
+        elif isinstance(b, bytearray):
+            chunk = bytearray(b)
+        elif isinstance(b, bytes):
+            chunk = bytearray(b)
+        else:
+            raise TypeError("a bytes-like object is required")
+        n = len(chunk)
+        self._wbuf = self._wbuf + chunk
+        if len(self._wbuf) >= self._buffer_size:
+            self._flush_write()
+        return n
+
+    def flush(self):
+        self._check_closed()
+        self._flush_write()
+
+    def seek(self, offset, whence=0):
+        self._check_closed()
+        self._flush_write()
+        if whence == SEEK_CUR:
+            offset = offset - (len(self._rbuf) - self._rpos)
+        self._rbuf = b""
+        self._rpos = 0
+        raw = self._raw
+        return raw.seek(offset, whence)
+
+    def tell(self):
+        self._check_closed()
+        raw = self._raw
+        return raw.tell() + len(self._wbuf) - (len(self._rbuf) - self._rpos)
+
+    def truncate(self, size=None):
+        self._check_closed()
+        self._flush_write()
+        self._drop_read()
+        raw = self._raw
+        return raw.truncate(size)
+
+    def detach(self):
+        self._check_closed()
+        self._flush_write()
+        raw = self._raw
+        self._detached = True
+        self._closed = True
+        return raw
+
+    def close(self):
+        if not self._closed:
+            self._flush_write()
+            self._closed = True
+            self._rbuf = b""
+            self._rpos = 0
+            if not self._detached:
+                raw = self._raw
+                raw.close()
+
+
+class TextIOWrapper(_TextIOBase):
+    def __init__(self, buffer, encoding=None, errors=None, newline=None, line_buffering=False, write_through=False):
+        self._buffer = buffer
+        self._encoding = _normalize_encoding(encoding)
+        self._errors = "strict" if errors is None else errors
+        self._newline = newline
+        self._line_buffering = line_buffering
+        self._write_through = write_through
+        self._closed = False
+        self._detached = False
+        self._pending = ""
+
+    @property
+    def buffer(self):
+        return self._buffer
+
+    @property
+    def encoding(self):
+        return self._encoding
+
+    @property
+    def errors(self):
+        return self._errors
+
+    @property
+    def newlines(self):
+        return None
+
+    @property
+    def name(self):
+        return self._buffer.name
+
+    @property
+    def mode(self):
+        return self._buffer.mode
+
+    def fileno(self):
+        self._check_closed()
+        return self._buffer.fileno()
+
+    def isatty(self):
+        self._check_closed()
+        return self._buffer.isatty()
+
+    def readable(self):
+        self._check_closed()
+        return self._buffer.readable()
+
+    def writable(self):
+        self._check_closed()
+        return self._buffer.writable()
+
+    def seekable(self):
+        self._check_closed()
+        return self._buffer.seekable()
+
+    def _decode(self, data):
+        text = _codecs.decode(data, self._encoding, self._errors)
+        if self._newline is None:
+            text = _translate_newlines(text)
+        return text
+
+    def _encode(self, s):
+        if self._newline is not None and self._newline != "" and self._newline != "\n":
+            s = s.replace("\n", self._newline)
+        return _codecs.encode(s, self._encoding, self._errors)
+
+    def read(self, size=-1):
+        self._check_closed()
+        buf = self._buffer
+        if size is None or size < 0:
+            raw = buf.read(-1)
+            out = self._pending + self._decode(raw)
+            self._pending = ""
+            return out
+        while len(self._pending) < size:
+            raw = buf.read(DEFAULT_BUFFER_SIZE)
+            if not raw:
+                break
+            self._pending = self._pending + self._decode(raw)
+        out = self._pending[:size]
+        self._pending = self._pending[size:]
+        return out
+
+    def readline(self, size=-1):
+        self._check_closed()
+        buf = self._buffer
+        limit = -1 if size is None else size
+        while True:
+            n = len(self._pending)
+            end = n if (limit < 0 or limit > n) else limit
+            i = 0
+            while i < end:
+                ch = self._pending[i]
+                if ch == "\n":
+                    out = self._pending[:i + 1]
+                    self._pending = self._pending[i + 1:]
+                    return out
+                if ch == "\r" and self._newline != "":
+                    if i + 1 < end and self._pending[i + 1] == "\n":
+                        out = self._pending[:i + 2]
+                        self._pending = self._pending[i + 2:]
+                    else:
+                        out = self._pending[:i + 1]
+                        self._pending = self._pending[i + 1:]
+                    return out
+                i += 1
+            if limit >= 0 and len(self._pending) >= limit:
+                out = self._pending[:limit]
+                self._pending = self._pending[limit:]
+                return out
+            raw = buf.read(DEFAULT_BUFFER_SIZE)
+            if not raw:
+                out = self._pending
+                self._pending = ""
+                return out
+            self._pending = self._pending + self._decode(raw)
+
+    def write(self, s):
+        self._check_closed()
+        if not isinstance(s, str):
+            raise TypeError("write() argument must be str")
+        data = self._encode(s)
+        buf = self._buffer
+        buf.write(data)
+        if self._write_through or (self._line_buffering and "\n" in s):
+            buf.flush()
+        return len(s)
+
+    def flush(self):
+        self._check_closed()
+        buf = self._buffer
+        buf.flush()
+
+    def seek(self, offset, whence=0):
+        self._check_closed()
+        self._pending = ""
+        buf = self._buffer
+        return buf.seek(offset, whence)
+
+    def tell(self):
+        self._check_closed()
+        buf = self._buffer
+        if not self._pending:
+            return buf.tell()
+        return buf.tell() - len(self._encode(self._pending))
+
+    def truncate(self, size=None):
+        self._check_closed()
+        self.flush()
+        buf = self._buffer
+        return buf.truncate(size)
+
+    def detach(self):
+        self._check_closed()
+        self.flush()
+        buf = self._buffer
+        self._detached = True
+        self._closed = True
+        self._pending = ""
+        return buf
+
+    def close(self):
+        if not self._closed:
+            self.flush()
+            self._closed = True
+            self._pending = ""
+            if not self._detached:
+                buf = self._buffer
+                buf.close()
+
+
+def open(file, mode="r", buffering=-1, encoding=None, errors=None, newline=None, closefd=True, opener=None):
+    parsed = _parse_mode(mode)
+    reading = parsed[0]
+    writing = parsed[1]
+    creating = parsed[2]
+    appending = parsed[3]
+    updating = parsed[4]
+    binary = parsed[5]
+    raw_mode = ""
+    if reading:
+        raw_mode = "r"
+    elif writing:
+        raw_mode = "w"
+    elif creating:
+        raw_mode = "x"
+    else:
+        raw_mode = "a"
+    if updating:
+        raw_mode = raw_mode + "+"
+    raw = FileIO(file, raw_mode + "b", closefd=closefd, opener=opener)
+    if binary and buffering == 0:
+        return raw
+    buf_size = DEFAULT_BUFFER_SIZE if buffering <= 1 else buffering
+    if updating:
+        buf = BufferedRandom(raw, buf_size)
+    elif reading:
+        buf = BufferedReader(raw, buf_size)
+    else:
+        buf = BufferedWriter(raw, buf_size)
+    if binary:
+        return buf
+    line_buf = buffering == 1
+    return TextIOWrapper(buf, encoding=encoding, errors=errors, newline=newline, line_buffering=line_buf)
+"#;
+
+pub(crate) const IO_SRC: &str = r#"
+from _io import (
+    DEFAULT_BUFFER_SIZE,
+    SEEK_SET,
+    SEEK_CUR,
+    SEEK_END,
+    UnsupportedOperation,
+    BlockingIOError,
+    _IOBase,
+    _RawIOBase,
+    _BufferedIOBase,
+    _TextIOBase,
+    FileIO,
+    BufferedReader,
+    BufferedWriter,
+    BufferedRandom,
+    TextIOWrapper,
+    BytesIO,
+    StringIO,
+    open,
+)
+
+IOBase = _IOBase
+RawIOBase = _RawIOBase
+BufferedIOBase = _BufferedIOBase
+TextIOBase = _TextIOBase
+"#;
+
 pub(crate) const VIRTUAL_STDLIB: &[(&str, &str)] = &[
     ("itertools", ITERTOOLS_SRC),
     ("_collections", _COLLECTIONS_SRC),
@@ -1355,6 +2584,8 @@ pub(crate) const VIRTUAL_STDLIB: &[(&str, &str)] = &[
     ("_weakref", _WEAKREF_SRC),
     ("types", TYPES_SRC),
     ("_collections_abc", _COLLECTIONS_ABC_SRC),
+    ("_io", _IO_SRC),
+    ("io", IO_SRC),
 ];
 
 pub(crate) fn lookup(name: &str) -> Option<&'static str> {

@@ -2884,7 +2884,10 @@ pub(super) fn emit_inst<'ctx>(
             values.insert(*dst, result);
         }
         ir::Inst::CallMethod { dst, obj, name, args, .. }
-            if name == "register" && tags.tag(*obj) == ir::tags::Tag::Class && args.len() == 1 =>
+            if name == "register"
+                && tags.tag(*obj) == ir::tags::Tag::Class
+                && args.len() == 1
+                && !state.classes.keys().any(|c| state.resolve_member(c, "register", false).is_some()) =>
         {
             let abc = lookup(values, *obj, &func.name)?;
             let sub = lookup(values, args[0], &func.name)?;

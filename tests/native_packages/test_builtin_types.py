@@ -97,10 +97,11 @@ for value in [Plain.A, Integer.A, Bits.A, Text.A]:
         with temporary_directory() as directory:
             script = Path(directory) / "builtin_subclass.py"
             env = dict(os.environ, PYIB_STRICT="1", PYIB_FRONTEND="bytecode", PYIB_PYTHON=sys.executable)
-            for base in ("int", "tuple"):
+            for base in ("int", "float"):
                 with self.subTest(base=base):
                     script.write_text("class Derived(" + base + "):\n pass\nprint(Derived())\n", encoding="utf-8")
-                    actual = subprocess.run([str(PYIB), "--jit", str(script)], env=env,
+                    binary = Path(directory) / f"builtin_subclass_{base}"
+                    actual = subprocess.run([str(PYIB), str(script), str(binary)], env=env,
                                             capture_output=True, timeout=60)
                     self.assertNotEqual(actual.returncode, 0)
                     self.assertIn(b"inheritance from native built-in type", actual.stderr)

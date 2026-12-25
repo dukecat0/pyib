@@ -1488,6 +1488,34 @@ double pyib_os_get_exec_path(void);
 double pyib_os_strerror(int32_t code);
 double pyib_os_getlogin(void);
 double pyib_os_cpu_count(void);
+double pyib_errno_errorcode(void);
+int32_t pyib_errno_value(const char *name, int32_t *found);
+int32_t pyib_posix_const(const char *name, int32_t *found);
+int32_t pyib_posix_open(double path, int32_t flags, int32_t mode, int32_t *out_errno);
+double pyib_posix_read(int32_t fd, int32_t n, int32_t *out_errno);
+int32_t pyib_posix_write(int32_t fd, double data, int32_t data_tag, int32_t *out_errno);
+int32_t pyib_posix_close(int32_t fd, int32_t *out_errno);
+double pyib_posix_lseek(int32_t fd, double offset, int32_t whence, int32_t *out_errno);
+int32_t pyib_posix_dup(int32_t fd, int32_t *out_errno);
+int32_t pyib_posix_dup2(int32_t fd, int32_t fd2, int32_t *out_errno);
+double pyib_posix_pipe(int32_t *out_errno);
+int32_t pyib_posix_isatty(int32_t fd);
+int32_t pyib_posix_ftruncate(int32_t fd, double length, int32_t *out_errno);
+int32_t pyib_posix_fsync(int32_t fd, int32_t *out_errno);
+int32_t pyib_posix_umask(int32_t mask);
+int32_t pyib_posix_fork(int32_t *out_errno);
+double pyib_posix_waitpid(int32_t pid, int32_t options, int32_t *out_errno);
+void pyib_posix_exit(int32_t status);
+int32_t pyib_posix_kill(int32_t pid, int32_t sig, int32_t *out_errno);
+int32_t pyib_posix_getpgrp(void);
+int32_t pyib_posix_setsid(int32_t *out_errno);
+int32_t pyib_posix_wifexited(int32_t status);
+int32_t pyib_posix_wexitstatus(int32_t status);
+int32_t pyib_posix_wifsignaled(int32_t status);
+int32_t pyib_posix_wtermsig(int32_t status);
+double pyib_posix_stat_tuple(double path, int32_t follow_symlinks, int32_t fd, int32_t is_fd, int32_t *out_errno);
+int32_t pyib_posix_putenv(double key, double val, int32_t *out_errno);
+int32_t pyib_posix_unsetenv(double key, int32_t *out_errno);
 
 /* --------------------------------------------- the process: clock and argv */
 

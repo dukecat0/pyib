@@ -678,23 +678,783 @@ pub(crate) fn emit_fsdecode<'ctx>(
 ) -> Result<RuntimeValue<'ctx>, String> {
     Ok(RuntimeValue::new(args[0].runtime.payload(), tag_const(state, TAG_STRING)))
 }
+fn emit_errno_check<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    instruction: &PyInstruction,
+    err_slot: PointerValue<'ctx>,
+    op_name: &str,
+) -> Result<(), String> {
+    let err = state
+        .builder
+        .build_load(state.i32_type, err_slot, "os_errno")
+        .map_err(builder_error)?
+        .into_int_value();
+    let failed = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::NE,
+            err,
+            state.i32_type.const_zero(),
+            "os_failed",
+        )
+        .map_err(builder_error)?;
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|b| b.get_parent())
+        .ok_or_else(|| "missing function for os errno check".to_owned())?;
+    let bad = state.context.append_basic_block(function, "os_err");
+    let ok = state.context.append_basic_block(function, "os_ok");
+    state
+        .builder
+        .build_conditional_branch(failed, bad, ok)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(bad);
+    let msg = format!("{op_name} failed");
+    if state.uses_exceptions {
+        let code = state.exc_classes.builtin_code("OSError").unwrap_or(17);
+        emit_raise_builtin(state, unit, instruction, code, &msg)?;
+    } else {
+        emit_trap(state, &format!("pyib: {msg}"))?;
+    }
+    state.builder.position_at_end(ok);
+    Ok(())
+}
+
+fn emit_i32_arg<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    val: RuntimeValue<'ctx>,
+    name: &str,
+) -> Result<IntValue<'ctx>, String> {
+    float_to_i32(state, val.payload(), name)
+}
+
+fn emit_i32_to_int<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    val: IntValue<'ctx>,
+    name: &str,
+) -> Result<RuntimeValue<'ctx>, String> {
+    Ok(RuntimeValue::new(
+        state
+            .builder
+            .build_signed_int_to_float(val, state.f64_type, name)
+            .map_err(builder_error)?,
+        tag_const(state, TAG_INT),
+    ))
+}
+
+fn emit_i32_to_bool<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    val: IntValue<'ctx>,
+    name: &str,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let nonzero = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::NE,
+            val,
+            state.i32_type.const_zero(),
+            name,
+        )
+        .map_err(builder_error)?;
+    let as_f64 = state
+        .builder
+        .build_unsigned_int_to_float(nonzero, state.f64_type, &format!("{name}_f64"))
+        .map_err(builder_error)?;
+    Ok(RuntimeValue::new(as_f64, tag_const(state, TAG_BOOL)))
+}
+
 pub(crate) fn emit_putenv<'ctx>(
     state: &mut CompilerState<'ctx>,
-    _unit: &mut UnitState<'ctx>,
-    _instruction: &PyInstruction,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let err_slot = entry_alloca(state, state.i32_type, "putenv_err")?;
+    state
+        .builder
+        .build_call(
+            state.rt.get("pyib_posix_putenv"),
+            &[
+                args[0].runtime.payload().into(),
+                args[1].runtime.payload().into(),
+                err_slot.into(),
+            ],
+            "putenv",
+        )
+        .map_err(builder_error)?;
+    emit_errno_check(state, unit, instruction, err_slot, "os.putenv()")?;
+    Ok(none_value(state))
+}
+
+pub(crate) fn emit_unsetenv<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let err_slot = entry_alloca(state, state.i32_type, "unsetenv_err")?;
+    state
+        .builder
+        .build_call(
+            state.rt.get("pyib_posix_unsetenv"),
+            &[args[0].runtime.payload().into(), err_slot.into()],
+            "unsetenv",
+        )
+        .map_err(builder_error)?;
+    emit_errno_check(state, unit, instruction, err_slot, "os.unsetenv()")?;
+    Ok(none_value(state))
+}
+
+pub(crate) fn emit_errno_errorcode<'ctx>(
+    state: &mut CompilerState<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let dict = state
+        .builder
+        .build_call(state.rt.get("pyib_errno_errorcode"), &[], "errno_errorcode")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or("pyib_errno_errorcode returned void")?
+        .into_float_value();
+    Ok(RuntimeValue::new(dict, tag_const(state, TAG_DICT)))
+}
+
+pub(crate) fn emit_errno_const<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    name: &'static str,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let raw = state
+        .builder
+        .build_global_string_ptr(name, "errno_name")
+        .map_err(builder_error)?
+        .as_pointer_value();
+    let found = entry_alloca(state, state.i32_type, "errno_found")?;
+    let val = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_errno_value"),
+            &[raw.into(), found.into()],
+            "errno_val",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or("pyib_errno_value returned void")?
+        .into_int_value();
+    emit_i32_to_int(state, val, "errno_val_f64")
+}
+
+pub(crate) fn emit_posix_const<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    name: &'static str,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let raw = state
+        .builder
+        .build_global_string_ptr(name, "posix_const_name")
+        .map_err(builder_error)?
+        .as_pointer_value();
+    let found = entry_alloca(state, state.i32_type, "posix_const_found")?;
+    let val = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_posix_const"),
+            &[raw.into(), found.into()],
+            "posix_const_val",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or("pyib_posix_const returned void")?
+        .into_int_value();
+    Ok(RuntimeValue::new(
+        state
+            .builder
+            .build_signed_int_to_float(val, state.f64_type, "posix_const_f64")
+            .map_err(builder_error)?,
+        tag_const(state, TAG_INT),
+    ))
+}
+
+pub(crate) fn emit_posix_open<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let flags = emit_i32_arg(state, args[1].runtime, "open_flags")?;
+    let mode = if args.len() >= 3 {
+        emit_i32_arg(state, args[2].runtime, "open_mode")?
+    } else {
+        state.i32_type.const_int(0o777, false)
+    };
+    let err_slot = entry_alloca(state, state.i32_type, "open_err")?;
+    let fd = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_posix_open"),
+            &[
+                args[0].runtime.payload().into(),
+                flags.into(),
+                mode.into(),
+                err_slot.into(),
+            ],
+            "posix_open",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, "pyib_posix_open returned void"))?
+        .into_int_value();
+    emit_errno_check(state, unit, instruction, err_slot, "os.open()")?;
+    emit_i32_to_int(state, fd, "posix_open_f64")
+}
+
+pub(crate) fn emit_posix_read<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let fd = emit_i32_arg(state, args[0].runtime, "read_fd")?;
+    let n = emit_i32_arg(state, args[1].runtime, "read_n")?;
+    let err_slot = entry_alloca(state, state.i32_type, "read_err")?;
+    let bytes = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_posix_read"),
+            &[fd.into(), n.into(), err_slot.into()],
+            "posix_read",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, "pyib_posix_read returned void"))?
+        .into_float_value();
+    emit_errno_check(state, unit, instruction, err_slot, "os.read()")?;
+    Ok(RuntimeValue::new(bytes, tag_const(state, TAG_BYTES)))
+}
+
+pub(crate) fn emit_posix_write<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let fd = emit_i32_arg(state, args[0].runtime, "write_fd")?;
+    let err_slot = entry_alloca(state, state.i32_type, "write_err")?;
+    let wrote = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_posix_write"),
+            &[
+                fd.into(),
+                args[1].runtime.payload().into(),
+                args[1].runtime.tag().into(),
+                err_slot.into(),
+            ],
+            "posix_write",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, "pyib_posix_write returned void"))?
+        .into_int_value();
+    emit_errno_check(state, unit, instruction, err_slot, "os.write()")?;
+    emit_i32_to_int(state, wrote, "posix_write_f64")
+}
+
+pub(crate) fn emit_posix_close<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let fd = emit_i32_arg(state, args[0].runtime, "close_fd")?;
+    let err_slot = entry_alloca(state, state.i32_type, "close_err")?;
+    state
+        .builder
+        .build_call(
+            state.rt.get("pyib_posix_close"),
+            &[fd.into(), err_slot.into()],
+            "posix_close",
+        )
+        .map_err(builder_error)?;
+    emit_errno_check(state, unit, instruction, err_slot, "os.close()")?;
+    Ok(none_value(state))
+}
+
+pub(crate) fn emit_posix_lseek<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let fd = emit_i32_arg(state, args[0].runtime, "lseek_fd")?;
+    let whence = emit_i32_arg(state, args[2].runtime, "lseek_whence")?;
+    let err_slot = entry_alloca(state, state.i32_type, "lseek_err")?;
+    let pos = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_posix_lseek"),
+            &[
+                fd.into(),
+                args[1].runtime.payload().into(),
+                whence.into(),
+                err_slot.into(),
+            ],
+            "posix_lseek",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, "pyib_posix_lseek returned void"))?
+        .into_float_value();
+    emit_errno_check(state, unit, instruction, err_slot, "os.lseek()")?;
+    Ok(RuntimeValue::new(pos, tag_const(state, TAG_INT)))
+}
+
+pub(crate) fn emit_posix_dup<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let fd = emit_i32_arg(state, args[0].runtime, "dup_fd")?;
+    let err_slot = entry_alloca(state, state.i32_type, "dup_err")?;
+    let out = state
+        .builder
+        .build_call(state.rt.get("pyib_posix_dup"), &[fd.into(), err_slot.into()], "posix_dup")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, "pyib_posix_dup returned void"))?
+        .into_int_value();
+    emit_errno_check(state, unit, instruction, err_slot, "os.dup()")?;
+    emit_i32_to_int(state, out, "posix_dup_f64")
+}
+
+pub(crate) fn emit_posix_dup2<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let fd = emit_i32_arg(state, args[0].runtime, "dup2_fd")?;
+    let fd2 = emit_i32_arg(state, args[1].runtime, "dup2_fd2")?;
+    let err_slot = entry_alloca(state, state.i32_type, "dup2_err")?;
+    let out = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_posix_dup2"),
+            &[fd.into(), fd2.into(), err_slot.into()],
+            "posix_dup2",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, "pyib_posix_dup2 returned void"))?
+        .into_int_value();
+    emit_errno_check(state, unit, instruction, err_slot, "os.dup2()")?;
+    emit_i32_to_int(state, out, "posix_dup2_f64")
+}
+
+pub(crate) fn emit_posix_pipe<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
     _args: &[StackValueInfo<'ctx>],
     _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
+    let err_slot = entry_alloca(state, state.i32_type, "pipe_err")?;
+    let tup = state
+        .builder
+        .build_call(state.rt.get("pyib_posix_pipe"), &[err_slot.into()], "posix_pipe")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, "pyib_posix_pipe returned void"))?
+        .into_float_value();
+    emit_errno_check(state, unit, instruction, err_slot, "os.pipe()")?;
+    Ok(RuntimeValue::new(tup, tag_const(state, TAG_TUPLE)))
+}
+
+pub(crate) fn emit_posix_isatty<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let fd = emit_i32_arg(state, args[0].runtime, "isatty_fd")?;
+    let res = state
+        .builder
+        .build_call(state.rt.get("pyib_posix_isatty"), &[fd.into()], "posix_isatty")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, "pyib_posix_isatty returned void"))?
+        .into_int_value();
+    emit_i32_to_bool(state, res, "posix_isatty_bool")
+}
+
+pub(crate) fn emit_posix_ftruncate<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let fd = emit_i32_arg(state, args[0].runtime, "ftruncate_fd")?;
+    let err_slot = entry_alloca(state, state.i32_type, "ftruncate_err")?;
+    state
+        .builder
+        .build_call(
+            state.rt.get("pyib_posix_ftruncate"),
+            &[fd.into(), args[1].runtime.payload().into(), err_slot.into()],
+            "posix_ftruncate",
+        )
+        .map_err(builder_error)?;
+    emit_errno_check(state, unit, instruction, err_slot, "os.ftruncate()")?;
     Ok(none_value(state))
 }
-pub(crate) fn emit_unsetenv<'ctx>(
+
+pub(crate) fn emit_posix_fsync<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let fd = emit_i32_arg(state, args[0].runtime, "fsync_fd")?;
+    let err_slot = entry_alloca(state, state.i32_type, "fsync_err")?;
+    state
+        .builder
+        .build_call(state.rt.get("pyib_posix_fsync"), &[fd.into(), err_slot.into()], "posix_fsync")
+        .map_err(builder_error)?;
+    emit_errno_check(state, unit, instruction, err_slot, "os.fsync()")?;
+    Ok(none_value(state))
+}
+
+pub(crate) fn emit_posix_umask<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let mask = emit_i32_arg(state, args[0].runtime, "umask_mask")?;
+    let prev = state
+        .builder
+        .build_call(state.rt.get("pyib_posix_umask"), &[mask.into()], "posix_umask")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, "pyib_posix_umask returned void"))?
+        .into_int_value();
+    emit_i32_to_int(state, prev, "posix_umask_f64")
+}
+
+pub(crate) fn emit_posix_fork<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    _args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let err_slot = entry_alloca(state, state.i32_type, "fork_err")?;
+    let pid = state
+        .builder
+        .build_call(state.rt.get("pyib_posix_fork"), &[err_slot.into()], "posix_fork")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, "pyib_posix_fork returned void"))?
+        .into_int_value();
+    emit_errno_check(state, unit, instruction, err_slot, "os.fork()")?;
+    emit_i32_to_int(state, pid, "posix_fork_f64")
+}
+
+pub(crate) fn emit_posix_waitpid<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let pid = emit_i32_arg(state, args[0].runtime, "waitpid_pid")?;
+    let options = if args.len() >= 2 {
+        emit_i32_arg(state, args[1].runtime, "waitpid_opts")?
+    } else {
+        state.i32_type.const_zero()
+    };
+    let err_slot = entry_alloca(state, state.i32_type, "waitpid_err")?;
+    let tup = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_posix_waitpid"),
+            &[pid.into(), options.into(), err_slot.into()],
+            "posix_waitpid",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, "pyib_posix_waitpid returned void"))?
+        .into_float_value();
+    emit_errno_check(state, unit, instruction, err_slot, "os.waitpid()")?;
+    Ok(RuntimeValue::new(tup, tag_const(state, TAG_TUPLE)))
+}
+
+pub(crate) fn emit_posix_exit<'ctx>(
     state: &mut CompilerState<'ctx>,
     _unit: &mut UnitState<'ctx>,
     _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let status = emit_i32_arg(state, args[0].runtime, "exit_status")?;
+    state
+        .builder
+        .build_call(state.rt.get("pyib_posix_exit"), &[status.into()], "")
+        .map_err(builder_error)?;
+    Ok(none_value(state))
+}
+
+pub(crate) fn emit_posix_kill<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let pid = emit_i32_arg(state, args[0].runtime, "kill_pid")?;
+    let sig = emit_i32_arg(state, args[1].runtime, "kill_sig")?;
+    let err_slot = entry_alloca(state, state.i32_type, "kill_err")?;
+    state
+        .builder
+        .build_call(
+            state.rt.get("pyib_posix_kill"),
+            &[pid.into(), sig.into(), err_slot.into()],
+            "posix_kill",
+        )
+        .map_err(builder_error)?;
+    emit_errno_check(state, unit, instruction, err_slot, "os.kill()")?;
+    Ok(none_value(state))
+}
+
+pub(crate) fn emit_posix_getpgrp<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
     _args: &[StackValueInfo<'ctx>],
     _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
-    Ok(none_value(state))
+    let res = state
+        .builder
+        .build_call(state.rt.get("pyib_posix_getpgrp"), &[], "posix_getpgrp")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, "pyib_posix_getpgrp returned void"))?
+        .into_int_value();
+    emit_i32_to_int(state, res, "posix_getpgrp_f64")
+}
+
+pub(crate) fn emit_posix_setsid<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    _args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let err_slot = entry_alloca(state, state.i32_type, "setsid_err")?;
+    let res = state
+        .builder
+        .build_call(state.rt.get("pyib_posix_setsid"), &[err_slot.into()], "posix_setsid")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, "pyib_posix_setsid returned void"))?
+        .into_int_value();
+    emit_errno_check(state, unit, instruction, err_slot, "os.setsid()")?;
+    emit_i32_to_int(state, res, "posix_setsid_f64")
+}
+
+pub(crate) fn emit_posix_wifexited<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let status = emit_i32_arg(state, args[0].runtime, "wifexited_st")?;
+    let res = state
+        .builder
+        .build_call(state.rt.get("pyib_posix_wifexited"), &[status.into()], "posix_wifexited")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, "pyib_posix_wifexited returned void"))?
+        .into_int_value();
+    emit_i32_to_bool(state, res, "posix_wifexited_bool")
+}
+
+pub(crate) fn emit_posix_wexitstatus<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let status = emit_i32_arg(state, args[0].runtime, "wexitstatus_st")?;
+    let res = state
+        .builder
+        .build_call(state.rt.get("pyib_posix_wexitstatus"), &[status.into()], "posix_wexitstatus")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, "pyib_posix_wexitstatus returned void"))?
+        .into_int_value();
+    emit_i32_to_int(state, res, "posix_wexitstatus_f64")
+}
+
+pub(crate) fn emit_posix_wifsignaled<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let status = emit_i32_arg(state, args[0].runtime, "wifsignaled_st")?;
+    let res = state
+        .builder
+        .build_call(state.rt.get("pyib_posix_wifsignaled"), &[status.into()], "posix_wifsignaled")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, "pyib_posix_wifsignaled returned void"))?
+        .into_int_value();
+    emit_i32_to_bool(state, res, "posix_wifsignaled_bool")
+}
+
+pub(crate) fn emit_posix_wtermsig<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let status = emit_i32_arg(state, args[0].runtime, "wtermsig_st")?;
+    let res = state
+        .builder
+        .build_call(state.rt.get("pyib_posix_wtermsig"), &[status.into()], "posix_wtermsig")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, "pyib_posix_wtermsig returned void"))?
+        .into_int_value();
+    emit_i32_to_int(state, res, "posix_wtermsig_f64")
+}
+
+fn emit_posix_stat_call<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    instruction: &PyInstruction,
+    path: FloatValue<'ctx>,
+    follow: i32,
+    fd: IntValue<'ctx>,
+    is_fd: i32,
+    op_name: &str,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let err_slot = entry_alloca(state, state.i32_type, "stat_err")?;
+    let tup = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_posix_stat_tuple"),
+            &[
+                path.into(),
+                state.i32_type.const_int(follow as u64, false).into(),
+                fd.into(),
+                state.i32_type.const_int(is_fd as u64, false).into(),
+                err_slot.into(),
+            ],
+            "posix_stat",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, "pyib_posix_stat_tuple returned void"))?
+        .into_float_value();
+    emit_errno_check(state, unit, instruction, err_slot, op_name)?;
+    Ok(RuntimeValue::new(tup, tag_const(state, TAG_TUPLE)))
+}
+
+pub(crate) fn emit_posix_stat<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    emit_posix_stat_call(
+        state,
+        unit,
+        instruction,
+        args[0].runtime.payload(),
+        1,
+        state.i32_type.const_zero(),
+        0,
+        "os.stat()",
+    )
+}
+
+pub(crate) fn emit_posix_lstat<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    emit_posix_stat_call(
+        state,
+        unit,
+        instruction,
+        args[0].runtime.payload(),
+        0,
+        state.i32_type.const_zero(),
+        0,
+        "os.lstat()",
+    )
+}
+
+pub(crate) fn emit_posix_fstat<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let fd = emit_i32_arg(state, args[0].runtime, "fstat_fd")?;
+    emit_posix_stat_call(
+        state,
+        unit,
+        instruction,
+        state.f64_type.const_zero(),
+        1,
+        fd,
+        1,
+        "os.fstat()",
+    )
 }
 
 /// `os.uname()`, `os.times()` and `os.getloadavg()`.

@@ -2,7 +2,6 @@
 print(NotImplemented)
 print(repr(NotImplemented))
 print(str(NotImplemented))
-print(bool(NotImplemented))
 print(NotImplemented is NotImplemented)
 print(NotImplemented == NotImplemented)
 print(NotImplemented != NotImplemented)

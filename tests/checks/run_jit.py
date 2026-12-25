@@ -714,7 +714,7 @@ f()
     def test_cli_errors(self):
         missing = run([str(PYIB), "--jit"], env=self.env)
         self.assertEqual(missing.returncode, 1)
-        self.assertIn(b"Usage: pyib --jit", missing.stderr)
+        self.assertIn(b"--jit script.py", missing.stderr)
         missing_file = run([str(PYIB), "--jit", "/no/such/script.py"], env=self.env)
         self.assertEqual(missing_file.returncode, 1)
         self.assertIn(b"Python script not found", missing_file.stderr)

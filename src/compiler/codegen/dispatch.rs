@@ -925,7 +925,9 @@ pub(super) fn dynamic_method_kind(state: &CompilerState<'_>, name: &str) -> Opti
 /// such call go to instance dispatch and fail on a str. `None` unless the
 /// kind is one `emit_builtin_method` can emit.
 pub(super) fn attribute_shadowed_builtin_kind(state: &CompilerState<'_>, name: &str) -> Option<BuiltinMethod> {
-    if !state.is_method_name(name) && !state.runtime_method_names.contains(name) {
+    if !state.runtime_method_names.contains(name)
+        || state.classes.keys().any(|class| state.resolve_member(class, name, false).is_some())
+    {
         return None;
     }
     builtin_method_kind_by_name(state, name).filter(|kind| matches!(kind,
@@ -1105,7 +1107,7 @@ pub(super) fn untyped_array_method(state: &CompilerState<'_>, tag: ir::tags::Tag
         && match method_kind(state, tag, name) {
             None => true,
             Some(kind) => matches!(kind, BuiltinMethod::Shared | BuiltinMethod::List
-                | BuiltinMethod::Str | BuiltinMethod::Dict | BuiltinMethod::Set),
+                | BuiltinMethod::Str | BuiltinMethod::Dict | BuiltinMethod::Set | BuiltinMethod::Bytes),
         }
 }
 

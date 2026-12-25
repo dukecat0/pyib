@@ -1081,6 +1081,34 @@ runtime_api! {
     fn pyib_os_strerror(code: I32) -> F64;
     fn pyib_os_getlogin() -> F64;
     fn pyib_os_cpu_count() -> F64;
+    fn pyib_errno_errorcode() -> F64;
+    fn pyib_errno_value(name: Ptr, found: Ptr) -> I32;
+    fn pyib_posix_const(name: Ptr, found: Ptr) -> I32;
+    fn pyib_posix_open(path: F64, flags: I32, mode: I32, out_errno: Ptr) -> I32;
+    fn pyib_posix_read(fd: I32, n: I32, out_errno: Ptr) -> F64;
+    fn pyib_posix_write(fd: I32, data: F64, data_tag: I32, out_errno: Ptr) -> I32;
+    fn pyib_posix_close(fd: I32, out_errno: Ptr) -> I32;
+    fn pyib_posix_lseek(fd: I32, offset: F64, whence: I32, out_errno: Ptr) -> F64;
+    fn pyib_posix_dup(fd: I32, out_errno: Ptr) -> I32;
+    fn pyib_posix_dup2(fd: I32, fd2: I32, out_errno: Ptr) -> I32;
+    fn pyib_posix_pipe(out_errno: Ptr) -> F64;
+    fn pyib_posix_isatty(fd: I32) -> I32;
+    fn pyib_posix_ftruncate(fd: I32, length: F64, out_errno: Ptr) -> I32;
+    fn pyib_posix_fsync(fd: I32, out_errno: Ptr) -> I32;
+    fn pyib_posix_umask(mask: I32) -> I32;
+    fn pyib_posix_fork(out_errno: Ptr) -> I32;
+    fn pyib_posix_waitpid(pid: I32, options: I32, out_errno: Ptr) -> F64;
+    fn pyib_posix_exit(status: I32) -> Void;
+    fn pyib_posix_kill(pid: I32, sig: I32, out_errno: Ptr) -> I32;
+    fn pyib_posix_getpgrp() -> I32;
+    fn pyib_posix_setsid(out_errno: Ptr) -> I32;
+    fn pyib_posix_wifexited(status: I32) -> I32;
+    fn pyib_posix_wexitstatus(status: I32) -> I32;
+    fn pyib_posix_wifsignaled(status: I32) -> I32;
+    fn pyib_posix_wtermsig(status: I32) -> I32;
+    fn pyib_posix_stat_tuple(path: F64, follow_symlinks: I32, fd: I32, is_fd: I32, out_errno: Ptr) -> F64;
+    fn pyib_posix_putenv(key: F64, val: F64, out_errno: Ptr) -> I32;
+    fn pyib_posix_unsetenv(key: F64, out_errno: Ptr) -> I32;
 
     // `time.time()` and `sys.argv` -- runtime/process.c. The wall clock is one
     // libc call with no buffer; `sys.argv` is built in the list tables from the

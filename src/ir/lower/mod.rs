@@ -341,6 +341,9 @@ struct Lowering<'a> {
     /// this is how a `MAKE_FUNCTION` asks for its own instance. See
     /// `resolve_unit_instance`.
     unit_instances: HashMap<String, usize>,
+    /// Function-local plain imports (`import math`, `import os.path`, `import m as a`)
+    /// whose binding name is only ever assigned directly from `IMPORT_NAME`.
+    local_module_refs: HashMap<String, String>,
 }
 
 /// The local a closure body keeps its cells in. Not a Python identifier, so it
@@ -746,6 +749,90 @@ pub fn runtime_class_bindings(units: &[CodeUnit]) -> HashSet<String> {
         .map(|name| format!("{}:{name}", unit.module))).collect()
 }
 
+/// Local variables in a function/method that are exclusively bound directly
+/// from a plain `import m` / `import pkg.sub` / `import m as a` statement
+/// (`level == 0`, `fromlist is None`).
+fn collect_local_module_refs(unit: &CodeUnit, symbols: &Symbols) -> HashMap<String, String> {
+    if unit.is_module_body || is_class_body(unit) {
+        return HashMap::new();
+    }
+    let params: HashSet<&str> = unit
+        .varnames
+        .iter()
+        .take(unit.arg_count)
+        .map(String::as_str)
+        .collect();
+    let significant: Vec<&PyInstruction> = unit
+        .instructions
+        .iter()
+        .filter(|i| !matches!(i.opname.as_str(), "CACHE" | "NOP" | "EXTENDED_ARG"))
+        .collect();
+    let mut found: HashMap<String, Option<String>> = HashMap::new();
+    for (index, instruction) in significant.iter().enumerate() {
+        match instruction.opname.as_str() {
+            "STORE_FAST" => {
+                let Some(local) = extract_name(instruction) else {
+                    continue;
+                };
+                if params.contains(local.as_str()) {
+                    found.insert(local, None);
+                    continue;
+                }
+                let from_import = index
+                    .checked_sub(1)
+                    .and_then(|prev| significant.get(prev))
+                    .filter(|prev| prev.opname == "IMPORT_NAME")
+                    .and_then(|imp| {
+                        let level = index
+                            .checked_sub(3)
+                            .and_then(|pos| significant.get(pos))
+                            .filter(|i| i.opname == "LOAD_CONST")
+                            .and_then(|i| i.argval.as_u64())
+                            .unwrap_or(0);
+                        let no_fromlist = index
+                            .checked_sub(2)
+                            .and_then(|pos| significant.get(pos))
+                            .is_some_and(|i| i.opname == "LOAD_CONST" && i.argval.is_null());
+                        if level != 0 || !no_fromlist {
+                            return None;
+                        }
+                        let source = extract_name(imp)?;
+                        if !symbols.is_module(&source) {
+                            return None;
+                        }
+                        let root = source.split('.').next().unwrap_or(&source);
+                        let bound = if local == root { root } else { source.as_str() };
+                        Some(bound.to_owned())
+                    });
+                match from_import {
+                    Some(module) => match found.get(&local) {
+                        None => {
+                            found.insert(local, Some(module));
+                        }
+                        Some(Some(existing)) if existing == &module => {}
+                        _ => {
+                            found.insert(local, None);
+                        }
+                    },
+                    None => {
+                        found.insert(local, None);
+                    }
+                }
+            }
+            "DELETE_FAST" | "LOAD_FAST_AND_CLEAR" | "MAKE_CELL" => {
+                if let Some(local) = extract_name(instruction) {
+                    found.insert(local, None);
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|m| (k, m)))
+        .collect()
+}
+
 pub fn lower_unit(
     unit: &CodeUnit,
     functions: &HashSet<String>,
@@ -924,6 +1011,7 @@ pub fn lower_unit(
         pending_genexp: Vec::new(),
         iter_values: BTreeSet::new(),
         unit_instances: HashMap::new(),
+        local_module_refs: collect_local_module_refs(unit, symbols),
     };
 
     // Reachable blocks in reverse postorder. Anything else is dead code, and

@@ -719,7 +719,7 @@ static Node *parse_atom(Parser *p) {
         if (esc == 'A') {
             return node_new(p, N_BOS);
         }
-        if (esc == 'Z') {
+        if (esc == 'Z' || esc == 'z') {
             return node_new(p, N_EOS);
         }
         int32_t index = class_new(p->prog);

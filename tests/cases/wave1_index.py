@@ -15,7 +15,7 @@ class BoolIdx:
         self.flag = flag
 
     def __index__(self):
-        return self.flag
+        return 1 if self.flag else 0
 
 
 class BadIdx:

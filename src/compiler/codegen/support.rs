@@ -303,7 +303,12 @@ ir::Inst::GetIter { iterable, .. } => {
                 // inherits, has to be a compiled method.
                 ir::Inst::CallSuper { name, class: Some(class), args, kwnames, .. } => {
                     let qualname = resolve_ir_name(state, module, class);
-                    if name == "register" && args.is_empty() && kwnames.is_empty() && state.classes.contains_key(&qualname) {
+                    if name == "register"
+                        && args.is_empty()
+                        && kwnames.is_empty()
+                        && state.classes.contains_key(&qualname)
+                        && state.resolve_member(&qualname, "register", false).is_none()
+                    {
                         continue;
                     }
                     match state.resolve_member(&qualname, name, false) {

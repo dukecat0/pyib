@@ -490,7 +490,10 @@ fn build_registry() -> Vec<StdlibModule> {
                 function("getloadavg", Arity::Exactly(0), TAG_TUPLE, emit_os_getloadavg)
                     .posix()
                     .with_lists(),
-            ],
+            ]
+            .into_iter()
+            .chain(posix_extra_members())
+            .collect(),
         ),
         // `numpy`, the v0 subset. The array is pyib's own -- runtime/arrays.c
         // rebuilds it rather than linking numpy. The opt-in C API layer does
@@ -1439,7 +1442,196 @@ fn build_registry() -> Vec<StdlibModule> {
             ],
         ),
         module("enum", Vec::new()),
+        module("errno", errno_members()),
+        module("posix", posix_module_members()),
     ]
+}
+
+fn errno_members() -> Vec<StdlibMember> {
+    macro_rules! err {
+        ($name:ident) => {{
+            fn emit<'ctx>(state: &mut CompilerState<'ctx>) -> Result<RuntimeValue<'ctx>, String> {
+                emit_errno_const(state, stringify!($name))
+            }
+            value(stringify!($name), TAG_INT, emit)
+        }};
+    }
+    vec![
+        value("errorcode", TAG_DICT, emit_errno_errorcode).with_dicts(),
+        err!(EPERM),
+        err!(ENOENT),
+        err!(ESRCH),
+        err!(EINTR),
+        err!(EIO),
+        err!(ENXIO),
+        err!(E2BIG),
+        err!(ENOEXEC),
+        err!(EBADF),
+        err!(ECHILD),
+        err!(EAGAIN),
+        err!(ENOMEM),
+        err!(EACCES),
+        err!(EFAULT),
+        err!(EBUSY),
+        err!(EEXIST),
+        err!(EXDEV),
+        err!(ENODEV),
+        err!(ENOTDIR),
+        err!(EISDIR),
+        err!(EINVAL),
+        err!(ENFILE),
+        err!(EMFILE),
+        err!(ENOTTY),
+        err!(ETXTBSY),
+        err!(EFBIG),
+        err!(ENOSPC),
+        err!(ESPIPE),
+        err!(EROFS),
+        err!(EMLINK),
+        err!(EPIPE),
+        err!(EDOM),
+        err!(ERANGE),
+        err!(EDEADLK),
+        err!(ENAMETOOLONG),
+        err!(ENOLCK),
+        err!(ENOSYS),
+        err!(ENOTEMPTY),
+        err!(ELOOP),
+        err!(EWOULDBLOCK),
+        err!(ENOMSG),
+        err!(EBADMSG),
+        err!(ECANCELED),
+        err!(ENODATA),
+        err!(ENOTSUP),
+        err!(EOPNOTSUPP),
+        err!(EOVERFLOW),
+        err!(EPROTO),
+        err!(EAFNOSUPPORT),
+        err!(EPROTONOSUPPORT),
+        err!(ENOBUFS),
+        err!(EISCONN),
+        err!(ENOTCONN),
+        err!(ETIMEDOUT),
+        err!(ECONNREFUSED),
+        err!(ECONNRESET),
+        err!(EHOSTUNREACH),
+        err!(ENETUNREACH),
+        err!(EADDRINUSE),
+        err!(EADDRNOTAVAIL),
+        err!(EALREADY),
+        err!(EINPROGRESS),
+    ]
+}
+
+fn posix_extra_members() -> Vec<StdlibMember> {
+    macro_rules! pconst {
+        ($name:ident) => {{
+            fn emit<'ctx>(state: &mut CompilerState<'ctx>) -> Result<RuntimeValue<'ctx>, String> {
+                emit_posix_const(state, stringify!($name))
+            }
+            value(stringify!($name), TAG_INT, emit).posix()
+        }};
+    }
+    vec![
+        pconst!(O_RDONLY),
+        pconst!(O_WRONLY),
+        pconst!(O_RDWR),
+        pconst!(O_CREAT),
+        pconst!(O_EXCL),
+        pconst!(O_TRUNC),
+        pconst!(O_APPEND),
+        pconst!(O_NONBLOCK),
+        pconst!(O_CLOEXEC),
+        pconst!(O_NOCTTY),
+        pconst!(O_DIRECTORY),
+        pconst!(O_NOFOLLOW),
+        pconst!(O_SYNC),
+        pconst!(SEEK_SET),
+        pconst!(SEEK_CUR),
+        pconst!(SEEK_END),
+        pconst!(WNOHANG),
+        pconst!(WUNTRACED),
+        function("open", Arity::Between(2, 3), TAG_INT, emit_posix_open).posix(),
+        function("read", Arity::Exactly(2), TAG_BYTES, emit_posix_read).posix().with_lists(),
+        function("write", Arity::Exactly(2), TAG_INT, emit_posix_write).posix().with_lists(),
+        function("close", Arity::Exactly(1), TAG_NONE, emit_posix_close).posix(),
+        function("lseek", Arity::Exactly(3), TAG_INT, emit_posix_lseek).posix(),
+        function("dup", Arity::Exactly(1), TAG_INT, emit_posix_dup).posix(),
+        function("dup2", Arity::Exactly(2), TAG_INT, emit_posix_dup2).posix(),
+        function("pipe", Arity::Exactly(0), TAG_TUPLE, emit_posix_pipe).posix().with_lists(),
+        function("isatty", Arity::Exactly(1), TAG_BOOL, emit_posix_isatty).posix(),
+        function("ftruncate", Arity::Exactly(2), TAG_NONE, emit_posix_ftruncate).posix(),
+        function("fsync", Arity::Exactly(1), TAG_NONE, emit_posix_fsync).posix(),
+        function("umask", Arity::Exactly(1), TAG_INT, emit_posix_umask).posix(),
+        function("fork", Arity::Exactly(0), TAG_INT, emit_posix_fork).posix(),
+        function("waitpid", Arity::Between(1, 2), TAG_TUPLE, emit_posix_waitpid).posix().with_lists(),
+        function("_exit", Arity::Exactly(1), TAG_NONE, emit_posix_exit).posix(),
+        function("kill", Arity::Exactly(2), TAG_NONE, emit_posix_kill).posix(),
+        function("getpgrp", Arity::Exactly(0), TAG_INT, emit_posix_getpgrp).posix(),
+        function("setsid", Arity::Exactly(0), TAG_INT, emit_posix_setsid).posix(),
+        function("WIFEXITED", Arity::Exactly(1), TAG_BOOL, emit_posix_wifexited).posix(),
+        function("WEXITSTATUS", Arity::Exactly(1), TAG_INT, emit_posix_wexitstatus).posix(),
+        function("WIFSIGNALED", Arity::Exactly(1), TAG_BOOL, emit_posix_wifsignaled).posix(),
+        function("WTERMSIG", Arity::Exactly(1), TAG_INT, emit_posix_wtermsig).posix(),
+        function("stat", Arity::Exactly(1), TAG_TUPLE, emit_posix_stat).posix().with_lists(),
+        function("lstat", Arity::Exactly(1), TAG_TUPLE, emit_posix_lstat).posix().with_lists(),
+        function("fstat", Arity::Exactly(1), TAG_TUPLE, emit_posix_fstat).posix().with_lists(),
+    ]
+}
+
+fn posix_module_members() -> Vec<StdlibMember> {
+    let mut members = vec![
+        value("environ", TAG_DICT, emit_environ_member).with_dicts(),
+        function("getuid", Arity::Exactly(0), TAG_FLOAT, emit_getuid).posix(),
+        function("getpid", Arity::Exactly(0), TAG_INT, emit_getpid).posix(),
+        function("getppid", Arity::Exactly(0), TAG_INT, emit_getppid).posix(),
+        function("getgid", Arity::Exactly(0), TAG_INT, emit_getgid).posix(),
+        function("getegid", Arity::Exactly(0), TAG_INT, emit_getegid).posix(),
+        function("geteuid", Arity::Exactly(0), TAG_INT, emit_geteuid).posix(),
+        function("ctermid", Arity::Exactly(0), TAG_STRING, emit_ctermid).posix(),
+        function("getlogin", Arity::Exactly(0), TAG_STRING, emit_getlogin).posix(),
+        function("strerror", Arity::Exactly(1), TAG_STRING, emit_strerror),
+        function("getcwd", Arity::Exactly(0), TAG_STRING, emit_getcwd).posix(),
+        function("getcwdb", Arity::Exactly(0), TAG_STRING, emit_getcwd).posix(),
+        function("chdir", Arity::Exactly(1), TAG_NONE, emit_chdir).posix(),
+        function("mkdir", Arity::Between(1, 2), TAG_NONE, emit_mkdir).posix(),
+        function("rmdir", Arity::Exactly(1), TAG_NONE, emit_rmdir).posix(),
+        function("remove", Arity::Exactly(1), TAG_NONE, emit_unlink).posix(),
+        function("unlink", Arity::Exactly(1), TAG_NONE, emit_unlink).posix(),
+        function("rename", Arity::Exactly(2), TAG_NONE, emit_rename).posix(),
+        function("replace", Arity::Exactly(2), TAG_NONE, emit_rename).posix(),
+        function("chmod", Arity::Exactly(2), TAG_NONE, emit_chmod).posix(),
+        function("symlink", Arity::Exactly(2), TAG_NONE, emit_symlink).posix(),
+        function("link", Arity::Exactly(2), TAG_NONE, emit_link).posix(),
+        function("readlink", Arity::Exactly(1), TAG_STRING, emit_readlink).posix(),
+        function("access", Arity::Exactly(2), TAG_BOOL, emit_access).posix(),
+        function("cpu_count", Arity::Exactly(0), TAG_INT, emit_cpu_count),
+        function("getpriority", Arity::Exactly(2), TAG_INT, emit_getpriority).posix(),
+        function("setpriority", Arity::Exactly(3), TAG_NONE, emit_setpriority).posix(),
+        function("putenv", Arity::Exactly(2), TAG_NONE, emit_putenv).posix(),
+        function("unsetenv", Arity::Exactly(1), TAG_NONE, emit_unsetenv).posix(),
+        integer("PRIO_PROCESS", 0),
+        integer("PRIO_PGRP", 1),
+        integer("PRIO_USER", 2),
+        integer("F_OK", 0),
+        integer("R_OK", 4),
+        integer("W_OK", 2),
+        integer("X_OK", 1),
+        function("listdir", Arity::Between(0, 1), TAG_LIST, emit_listdir)
+            .posix()
+            .with_lists(),
+        function("uname", Arity::Exactly(0), TAG_TUPLE, emit_os_uname)
+            .posix()
+            .with_lists(),
+        function("times", Arity::Exactly(0), TAG_TUPLE, emit_os_times)
+            .posix()
+            .with_lists(),
+        function("getloadavg", Arity::Exactly(0), TAG_TUPLE, emit_os_getloadavg)
+            .posix()
+            .with_lists(),
+    ];
+    members.extend(posix_extra_members());
+    members
 }
 
 pub(crate) fn registry() -> &'static [StdlibModule] {

@@ -639,9 +639,7 @@ except TypeError:
 
 REJECTIONS = {
     "generator_named": ('print(list((x := n) for n in range(3)))\n', "assignment expressions inside comprehensions"),
-    "generator_function_capture": ('def f(n):\n    def g():\n        yield n\n    return g\n', "generator functions with captured variables"),
     "stepped_slice_store": ('xs = [1, 2, 3]\nxs[::2] = [4, 5]\n', "stepped slice assignment"),
-    "nested_dynamic_defaults": ('def f(n):\n    def g(value=n):\n        return value\n    return g\n', "scalar constant defaults"),
     "comprehension_closure": ('print([lambda: x for x in range(3)])\n', "closures over comprehension targets"),
     "comprehension_named": ('print([(x := n) for n in range(3)])\n', "assignment expressions inside comprehensions"),
     "lambda_default_capture": ('def f(n):\n    return lambda value=n: value\n', "scalar constant defaults"),
@@ -651,7 +649,6 @@ REJECTIONS = {
     "nested_keyword_only_default": (
         'def outer():\n    def f(*, flag=True):\n        return flag\n    return f()\nprint(outer())\n',
         "keyword-only defaults on nested source functions"),
-    "with_yield": ('def f(p):\n    with open(p) as stream:\n        yield stream.read()\n', "yield inside with"),
 }
 
 

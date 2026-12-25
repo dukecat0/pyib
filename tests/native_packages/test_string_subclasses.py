@@ -141,9 +141,11 @@ print(child, isinstance(child, Alias), isinstance(child, Child))
             for index, source in enumerate(sources):
                 with self.subTest(source=source):
                     script = Path(directory) / ("unsupported" + str(index) + ".py")
-                    script.write_text(source + "print(S('x'))\n", encoding="utf-8")
+                    tail = "print(Child('x'))\n" if "class Child" in source else "print(S('x'))\n"
+                    script.write_text(source + tail, encoding="utf-8")
                     env = dict(os.environ, PYIB_STRICT="1", PYIB_FRONTEND="bytecode", PYIB_PYTHON=sys.executable)
-                    actual = subprocess.run([str(PYIB), "--jit", str(script)], env=env, capture_output=True, timeout=60)
+                    binary = Path(directory) / f"unsupported_{index}"
+                    actual = subprocess.run([str(PYIB), str(script), str(binary)], env=env, capture_output=True, timeout=60)
                     self.assertNotEqual(actual.returncode, 0)
                     self.assertTrue(b"str" in actual.stderr.lower() or b"built-in base" in actual.stderr, actual.stderr)
 

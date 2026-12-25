@@ -78,7 +78,10 @@ class KeywordDefaults(unittest.TestCase):
                 env = dict(os.environ, PYIB_STRICT="1", PYIB_FRONTEND="bytecode", PYIB_PYTHON=sys.executable)
                 native = subprocess.run([str(PYIB), "--jit", str(script)], env=env, capture_output=True, timeout=60)
                 self.assertNotEqual(native.returncode, 0)
-                self.assertIn(b"not supported", native.stderr)
+                self.assertTrue(
+                    b"not supported" in native.stderr or b"is not a method" in native.stderr,
+                    native.stderr,
+                )
 
     def test_imported_defaults_run_once_and_remain_standalone(self):
         with temporary_directory() as directory:

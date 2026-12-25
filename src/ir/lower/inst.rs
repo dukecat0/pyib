@@ -155,13 +155,17 @@ pub(super) fn lower_inst(
                 lowering.push(dst);
                 return Ok(());
             }
-            // A module reference is checked first and only for the loads that
-            // can carry one -- `LOAD_FAST` never names a module -- which is the
-            // order `emit_load` uses.
-            let module_ref = (instruction.opname != "LOAD_FAST")
-                .then(|| lowering.symbols.module_ref(&lowering.unit.module, &name))
-                .flatten()
-                .map(|source| Callee::ModuleRef(source.to_owned()));
+            // A module reference is checked first. Module-level imports use
+            // non-`LOAD_FAST` opcodes; function-local plain imports (`import math`)
+            // use `LOAD_FAST` and are tracked in `local_module_refs`.
+            let module_ref = if instruction.opname != "LOAD_FAST" {
+                lowering.symbols.module_ref(&lowering.unit.module, &name)
+            } else if next_is_attribute_load(lowering, instruction) {
+                lowering.local_module_refs.get(&name).map(String::as_str)
+            } else {
+                None
+            }
+            .map(|source| Callee::ModuleRef(source.to_owned()));
             // `LOAD_FAST` names a local slot, and a local of the same name as a
             // module function is not that function: a nested `def helper()`, or
             // a parameter called `helper`, shadows the module's `helper` for the
@@ -2819,6 +2823,14 @@ pub(super) fn next_attribute_is(lowering: &Lowering<'_>, instruction: &PyInstruc
         .and_then(|index| instructions.get(index + 1))
         .is_some_and(|next| matches!(next.opname.as_str(), "LOAD_ATTR" | "LOAD_METHOD")
             && name_of(next).as_deref() == Some(name))
+}
+
+/// Whether the instruction after `instruction` loads any attribute or method.
+pub(super) fn next_is_attribute_load(lowering: &Lowering<'_>, instruction: &PyInstruction) -> bool {
+    let instructions = &lowering.unit.instructions;
+    instructions.iter().position(|candidate| candidate.offset == instruction.offset)
+        .and_then(|index| instructions.get(index + 1))
+        .is_some_and(|next| matches!(next.opname.as_str(), "LOAD_ATTR" | "LOAD_METHOD"))
 }
 
 /// The class `C` of a `C.name(obj, ...)` call that is an instance method
