@@ -1724,3 +1724,59 @@ int32_t pyib_mmap_resize(int32_t id, double newsize, int32_t *out_errno) {
     return -1;
 #endif
 }
+
+double pyib_posix_urandom(double n_f) {
+    int64_t n = (int64_t)n_f;
+    double tup = pyib_list_new_reserved(2);
+    if (n < 0) {
+        const char *msg = "negative argument not allowed";
+        pyib_list_append(tup, 0.0, PYIB_TAG_NONE);
+        pyib_list_append(tup, pyib_str_new(msg, (int32_t)strlen(msg)), PYIB_TAG_STRING);
+        return tup;
+    }
+    double out = pyib_list_new_reserved((int32_t)(n > 0x7fffffffLL ? 0 : n));
+    if (n == 0) {
+        pyib_list_append(tup, out, PYIB_TAG_BYTES);
+        pyib_list_append(tup, 0.0, PYIB_TAG_NONE);
+        return tup;
+    }
+    unsigned char *buf = (unsigned char *)malloc((size_t)n);
+    if (!buf) {
+        const char *msg = "out of memory";
+        pyib_list_append(tup, 0.0, PYIB_TAG_NONE);
+        pyib_list_append(tup, pyib_str_new(msg, (int32_t)strlen(msg)), PYIB_TAG_STRING);
+        return tup;
+    }
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd < 0) {
+        const char *msg = strerror(errno);
+        free(buf);
+        pyib_list_append(tup, 0.0, PYIB_TAG_NONE);
+        pyib_list_append(tup, pyib_str_new(msg, (int32_t)strlen(msg)), PYIB_TAG_STRING);
+        return tup;
+    }
+    size_t got = 0;
+    while (got < (size_t)n) {
+        ssize_t r = read(fd, buf + got, (size_t)n - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            const char *msg = strerror(errno);
+            close(fd);
+            free(buf);
+            pyib_list_append(tup, 0.0, PYIB_TAG_NONE);
+            pyib_list_append(tup, pyib_str_new(msg, (int32_t)strlen(msg)), PYIB_TAG_STRING);
+            return tup;
+        }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    close(fd);
+    for (size_t i = 0; i < got; i++) {
+        pyib_list_append(out, (double)buf[i], PYIB_TAG_INT);
+    }
+    free(buf);
+    pyib_list_append(tup, out, PYIB_TAG_BYTES);
+    pyib_list_append(tup, 0.0, PYIB_TAG_NONE);
+    return tup;
+}
+

@@ -1169,6 +1169,9 @@ runtime_api! {
     fn pyib_sqlite_total_changes(handle_f: F64) -> F64;
     fn pyib_sqlite_exec_script(handle_f: F64, sql_id: F64) -> F64;
     fn pyib_sqlite_query(handle_f: F64, sql_id: F64, params: F64, params_tag: I32) -> F64;
+    fn pyib_posix_urandom(n_f: F64) -> F64;
+    fn pyib_random_getstate() -> F64;
+    fn pyib_random_setstate(lo_f: F64, hi_f: F64) -> Void;
 
     // `time.time()` and `sys.argv` -- runtime/process.c. The wall clock is one
     // libc call with no buffer; `sys.argv` is built in the list tables from the

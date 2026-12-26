@@ -236,3 +236,20 @@ double pyib_random_getrandbits(int32_t k) {
     if (k < 64) r &= ((1ULL << k) - 1);
     return (double)r;
 }
+
+double pyib_random_getstate(void) {
+    ensure_seeded();
+    double tup = pyib_list_new_reserved(2);
+    pyib_list_append(tup, (double)(uint32_t)(rng_state & 0xffffffffu), PYIB_TAG_INT);
+    pyib_list_append(tup, (double)(uint32_t)(rng_state >> 32), PYIB_TAG_INT);
+    return tup;
+}
+
+void pyib_random_setstate(double lo_f, double hi_f) {
+    uint64_t lo = (uint64_t)(uint32_t)(int64_t)lo_f;
+    uint64_t hi = (uint64_t)(uint32_t)(int64_t)hi_f;
+    rng_state = lo | (hi << 32);
+    if (rng_state == 0) rng_state = 0x853c49e6748fea9bULL;
+    rng_seeded = true;
+}
+

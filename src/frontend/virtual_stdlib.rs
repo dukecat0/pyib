@@ -4836,6 +4836,478 @@ def connect(database, timeout=5.0, detect_types=0, isolation_level="", check_sam
     return Connection(database, isolation_level=isolation_level)
 "#;
 
+const BASE64_SRC: &str = r#"
+import binascii
+
+_B32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+
+
+def _to_ascii_bytes(s):
+    out = []
+    for ch in s:
+        out.append(ord(ch))
+    return bytes(out)
+
+
+def _ensure_bytes(x):
+    if isinstance(x, str):
+        return _to_ascii_bytes(x)
+    return bytes(x)
+
+
+def _translate_bytes(data, src_a, src_b, dst_a, dst_b):
+    out = []
+    for b in data:
+        if b == src_a:
+            out.append(dst_a)
+        elif b == src_b:
+            out.append(dst_b)
+        else:
+            out.append(b)
+    return bytes(out)
+
+
+def b64encode(s, altchars=None):
+    encoded = binascii.b2a_base64(s, newline=False)
+    if altchars is not None:
+        return _translate_bytes(encoded, 43, 47, altchars[0], altchars[1])
+    return encoded
+
+
+def b64decode(s, altchars=None, validate=False):
+    b = _ensure_bytes(s)
+    if altchars is not None:
+        b = _translate_bytes(b, altchars[0], altchars[1], 43, 47)
+    return binascii.a2b_base64(b, strict_mode=validate)
+
+
+def standard_b64encode(s):
+    return b64encode(s)
+
+
+def standard_b64decode(s):
+    return b64decode(s)
+
+
+def urlsafe_b64encode(s):
+    return _translate_bytes(b64encode(s), 43, 47, 45, 95)
+
+
+def urlsafe_b64decode(s):
+    b = _ensure_bytes(s)
+    b = _translate_bytes(b, 45, 95, 43, 47)
+    return binascii.a2b_base64(b, strict_mode=False)
+
+
+def b16encode(s):
+    hex_b = binascii.hexlify(s)
+    out = []
+    for b in hex_b:
+        if 97 <= b <= 102:
+            out.append(b - 32)
+        else:
+            out.append(b)
+    return bytes(out)
+
+
+def b16decode(s, casefold=False):
+    b = _ensure_bytes(s)
+    if not casefold:
+        for c in b:
+            if 97 <= c <= 102:
+                raise binascii.Error("Non-base16 digit found")
+    return binascii.unhexlify(b)
+
+
+def b32encode(s):
+    b = _ensure_bytes(s)
+    n = len(b)
+    out = []
+    i = 0
+    while i < n:
+        rem = n - i
+        c0 = b[i]
+        c1 = b[i + 1] if rem > 1 else 0
+        c2 = b[i + 2] if rem > 2 else 0
+        c3 = b[i + 3] if rem > 3 else 0
+        c4 = b[i + 4] if rem > 4 else 0
+        val = (c0 << 32) | (c1 << 24) | (c2 << 16) | (c3 << 8) | c4
+        out.append(ord(_B32_ALPHABET[(val >> 35) & 31]))
+        out.append(ord(_B32_ALPHABET[(val >> 30) & 31]))
+        if rem == 1:
+            out.extend([61, 61, 61, 61, 61, 61])
+        else:
+            out.append(ord(_B32_ALPHABET[(val >> 25) & 31]))
+            out.append(ord(_B32_ALPHABET[(val >> 20) & 31]))
+            if rem == 2:
+                out.extend([61, 61, 61, 61])
+            else:
+                out.append(ord(_B32_ALPHABET[(val >> 15) & 31]))
+                if rem == 3:
+                    out.extend([61, 61, 61])
+                else:
+                    out.append(ord(_B32_ALPHABET[(val >> 10) & 31]))
+                    out.append(ord(_B32_ALPHABET[(val >> 5) & 31]))
+                    if rem == 4:
+                        out.append(61)
+                    else:
+                        out.append(ord(_B32_ALPHABET[val & 31]))
+        i += 5
+    return bytes(out)
+
+
+def b32decode(s, casefold=False):
+    b = _ensure_bytes(s)
+    if len(b) % 8 != 0:
+        raise binascii.Error("Incorrect padding")
+    out = []
+    i = 0
+    while i < len(b):
+        val = 0
+        pad = 0
+        for j in range(8):
+            ch = b[i + j]
+            if ch == 61:
+                pad += 1
+                val = val << 5
+            else:
+                if pad > 0:
+                    raise binascii.Error("Non-base32 digit found")
+                if casefold and 97 <= ch <= 122:
+                    ch -= 32
+                if 65 <= ch <= 90:
+                    digit = ch - 65
+                elif 50 <= ch <= 55:
+                    digit = ch - 24
+                else:
+                    raise binascii.Error("Non-base32 digit found")
+                val = (val << 5) | digit
+        if pad == 0:
+            emit = 5
+        elif pad == 1:
+            emit = 4
+        elif pad == 3:
+            emit = 3
+        elif pad == 4:
+            emit = 2
+        elif pad == 6:
+            emit = 1
+        else:
+            raise binascii.Error("Incorrect padding")
+        for k in range(emit):
+            shift = 32 - 8 * k
+            out.append((val >> shift) & 0xFF)
+        i += 8
+    return bytes(out)
+"#;
+
+const HMAC_SRC: &str = r#"
+import hashlib
+
+
+def compare_digest(a, b):
+    if isinstance(a, str) and isinstance(b, str):
+        if len(a) != len(b):
+            return False
+        diff = 0
+        for i in range(len(a)):
+            diff |= ord(a[i]) ^ ord(b[i])
+        return diff == 0
+    ba = bytes(a)
+    bb = bytes(b)
+    if len(ba) != len(bb):
+        return False
+    diff = 0
+    for i in range(len(ba)):
+        diff |= ba[i] ^ bb[i]
+    return diff == 0
+
+
+def _xor_bytes(data, mask):
+    out = []
+    for b in data:
+        out.append(b ^ mask)
+    return bytes(out)
+
+
+def _make_hash_obj(digestmod, data=None):
+    if isinstance(digestmod, str):
+        return hashlib.new(digestmod, data)
+    return digestmod(data)
+
+
+class HMAC:
+    def __init__(self, key, msg=None, digestmod="md5"):
+        if isinstance(digestmod, str):
+            self.name = "hmac-" + digestmod.lower()
+        else:
+            probe = digestmod(bytes([]))
+            self.name = "hmac-" + probe.name
+        self._digestmod = digestmod
+        self._outer = _make_hash_obj(digestmod)
+        self._inner = _make_hash_obj(digestmod)
+        self.block_size = self._inner.block_size
+        self.digest_size = self._inner.digest_size
+        k = bytes(key)
+        if len(k) > self.block_size:
+            k = _make_hash_obj(digestmod, k).digest()
+        if len(k) < self.block_size:
+            k = k + bytes([0] * (self.block_size - len(k)))
+        self._outer.update(_xor_bytes(k, 0x5C))
+        self._inner.update(_xor_bytes(k, 0x36))
+        if msg is not None:
+            self.update(msg)
+
+    def update(self, msg):
+        self._inner.update(msg)
+
+    def _current(self):
+        h = self._outer.copy()
+        h.update(self._inner.digest())
+        return h
+
+    def digest(self):
+        return self._current().digest()
+
+    def hexdigest(self):
+        return self._current().hexdigest()
+
+    def copy(self):
+        c = HMAC(bytes([]), None, self._digestmod)
+        c._outer = self._outer.copy()
+        c._inner = self._inner.copy()
+        return c
+
+
+def new(key, msg=None, digestmod="md5"):
+    return HMAC(key, msg, digestmod)
+
+
+def digest(key, msg, digestmod):
+    return HMAC(key, msg, digestmod).digest()
+"#;
+
+const GZIP_SRC: &str = r#"
+import io
+import zlib
+
+
+class BadGzipFile(OSError):
+    pass
+
+
+def compress(data, compresslevel=9, mtime=None):
+    return zlib.compress(data, compresslevel, 16 + zlib.MAX_WBITS)
+
+
+def decompress(data):
+    return zlib.decompress(data, 16 + zlib.MAX_WBITS)
+
+
+class GzipFile:
+    def __init__(self, filename=None, mode="rb", compresslevel=9):
+        self._filename = filename
+        self._mode = mode
+        self._level = compresslevel
+        self._closed = False
+        self._is_write = ("w" in mode) or ("a" in mode)
+        self._is_text = "t" in mode
+        self._chunks = []
+        self._data = bytes([])
+        self._pos = 0
+        if not self._is_write and filename is not None:
+            with io.open(filename, "rb") as f:
+                raw = f.read()
+            if len(raw) > 0:
+                self._data = decompress(raw)
+
+    def write(self, data):
+        if self._closed:
+            raise ValueError("I/O operation on closed file")
+        if self._is_text:
+            b = data.encode("utf-8")
+            self._chunks.append(b)
+            return len(data)
+        self._chunks.append(bytes(data))
+        return len(data)
+
+    def read(self, size=-1):
+        if self._closed:
+            raise ValueError("I/O operation on closed file")
+        if size is None or size < 0:
+            out = self._data[self._pos:]
+            self._pos = len(self._data)
+        else:
+            out = self._data[self._pos:self._pos + size]
+            self._pos += len(out)
+        if self._is_text:
+            return out.decode("utf-8")
+        return out
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        if self._is_write and self._filename is not None:
+            buf = []
+            for chunk in self._chunks:
+                for b in chunk:
+                    buf.append(b)
+            with io.open(self._filename, "wb") as f:
+                f.write(compress(bytes(buf), self._level))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+
+def open(filename, mode="rb", compresslevel=9):
+    return GzipFile(filename, mode, compresslevel)
+"#;
+
+const CALENDAR_SRC: &str = r#"
+import datetime
+
+MONDAY = 0
+TUESDAY = 1
+WEDNESDAY = 2
+THURSDAY = 3
+FRIDAY = 4
+SATURDAY = 5
+SUNDAY = 6
+
+_EPOCH_ORD = 719163
+_MDAYS = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+month_name = [
+    "", "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+]
+month_abbr = [
+    "", "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+]
+day_name = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+day_abbr = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+
+def isleap(year):
+    return year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+
+
+def leapdays(y1, y2):
+    y1 -= 1
+    y2 -= 1
+    return (y2 // 4 - y1 // 4) - (y2 // 100 - y1 // 100) + (y2 // 400 - y1 // 400)
+
+
+def weekday(year, month, day):
+    return datetime.date(year, month, day).weekday()
+
+
+def monthrange(year, month):
+    if month < 1 or month > 12:
+        raise ValueError("bad month number")
+    days = _MDAYS[month]
+    if month == 2 and isleap(year):
+        days = 29
+    return (weekday(year, month, 1), days)
+
+
+def monthcalendar(year, month):
+    first, ndays = monthrange(year, month)
+    weeks = []
+    week = [0] * first
+    day = 1
+    while day <= ndays:
+        week.append(day)
+        if len(week) == 7:
+            weeks.append(week)
+            week = []
+        day += 1
+    if len(week) > 0:
+        while len(week) < 7:
+            week.append(0)
+        weeks.append(week)
+    return weeks
+
+
+def timegm(tuple_time):
+    year = tuple_time[0]
+    month = tuple_time[1]
+    day = tuple_time[2]
+    hour = tuple_time[3]
+    minute = tuple_time[4]
+    second = tuple_time[5]
+    days = datetime.date(year, month, day).toordinal() - _EPOCH_ORD
+    return ((days * 24 + hour) * 60 + minute) * 60 + second
+"#;
+
+const SECRETS_SRC: &str = r#"
+import posix
+import binascii
+import base64
+from hmac import compare_digest
+
+DEFAULT_ENTROPY = 32
+
+
+def token_bytes(nbytes=None):
+    if nbytes is None:
+        nbytes = DEFAULT_ENTROPY
+    res = posix._urandom(nbytes)
+    if res[1] is not None:
+        raise OSError(res[1])
+    return res[0]
+
+
+def token_hex(nbytes=None):
+    return binascii.hexlify(token_bytes(nbytes)).decode("utf-8")
+
+
+def token_urlsafe(nbytes=None):
+    tok = base64.urlsafe_b64encode(token_bytes(nbytes)).decode("utf-8")
+    return tok.rstrip("=")
+
+
+def randbits(k):
+    if k < 0:
+        raise ValueError("number of bits must be non-negative")
+    if k == 0:
+        return 0
+    nbytes = (k + 7) // 8
+    raw = token_bytes(nbytes)
+    val = 0
+    for b in raw:
+        val = (val << 8) | b
+    extra = nbytes * 8 - k
+    return val >> extra
+
+
+def randbelow(exclusive_upper_bound):
+    if exclusive_upper_bound <= 0:
+        raise ValueError("Upper bound must be positive.")
+    k = 0
+    v = exclusive_upper_bound - 1
+    while v > 0:
+        k += 1
+        v = v >> 1
+    if k == 0:
+        return 0
+    while True:
+        r = randbits(k)
+        if r < exclusive_upper_bound:
+            return r
+
+
+def choice(seq):
+    if len(seq) == 0:
+        raise IndexError("Cannot choose from an empty sequence")
+    return seq[randbelow(len(seq))]
+"#;
+
 pub(crate) const VIRTUAL_STDLIB: &[(&str, &str)] = &[
     ("itertools", ITERTOOLS_SRC),
     ("_collections", _COLLECTIONS_SRC),
@@ -4856,6 +5328,11 @@ pub(crate) const VIRTUAL_STDLIB: &[(&str, &str)] = &[
     ("zlib", ZLIB_SRC),
     ("hashlib", HASHLIB_SRC),
     ("sqlite3", SQLITE3_SRC),
+    ("base64", BASE64_SRC),
+    ("hmac", HMAC_SRC),
+    ("gzip", GZIP_SRC),
+    ("calendar", CALENDAR_SRC),
+    ("secrets", SECRETS_SRC),
 ];
 
 pub(crate) fn lookup(name: &str) -> Option<&'static str> {

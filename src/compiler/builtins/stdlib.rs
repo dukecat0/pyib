@@ -763,7 +763,7 @@ fn build_registry() -> Vec<StdlibModule> {
                 integer("X", 64),
                 integer("ASCII", 256),
                 integer("A", 256),
-                function("compile", Arity::Between(1, 2), TAG_PATTERN, emit_re_compile),
+                function("compile", Arity::Between(1, 2), TAG_PATTERN, emit_re_compile).keywords(&["flags"]),
                 // A match or `None`, which is not one tag -- see `match_or_none`.
                 untagged_function("search", Arity::Between(2, 3), emit_re_search),
                 untagged_function("match", Arity::Between(2, 3), emit_re_match),
@@ -1457,6 +1457,9 @@ fn build_registry() -> Vec<StdlibModule> {
         module("_zlib", zlib_members()),
         module("_hashlib", hashlib_members()),
         module("_sqlite3", sqlite3_members()),
+        module("_random", random_raw_members()),
+        module("_csv", csv_raw_members()),
+        module("_json", json_raw_members()),
     ]
 }
 
@@ -1593,6 +1596,7 @@ fn posix_extra_members() -> Vec<StdlibMember> {
         function("execvp", Arity::Exactly(2), TAG_NONE, emit_posix_execvp).posix().with_lists(),
         function("execve", Arity::Exactly(3), TAG_NONE, emit_posix_execve).posix().with_lists().with_dicts(),
         function("_scandir_entries", Arity::Exactly(1), TAG_LIST, emit_posix_scandir_entries).posix().with_lists(),
+        function("_urandom", Arity::Exactly(1), TAG_TUPLE, emit_posix_urandom).posix().with_lists(),
     ]
 }
 
@@ -2017,6 +2021,55 @@ fn emit_sqlite_exec_script<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut Un
 }
 fn emit_sqlite_query<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
     call_rt_f64(state, inst, "pyib_sqlite_query", &[args[0].runtime.payload().into(), args[1].runtime.payload().into(), args[2].runtime.payload().into(), args[2].runtime.tag().into()], TAG_TUPLE)
+}
+
+fn emit_posix_urandom<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_posix_urandom", &[args[0].runtime.payload().into()], TAG_TUPLE)
+}
+
+fn emit_random_getstate<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, _args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_random_getstate", &[], TAG_TUPLE)
+}
+
+fn emit_random_setstate<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, _inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    state.builder.build_call(state.rt.get("pyib_random_setstate"), &[args[0].runtime.payload().into(), args[1].runtime.payload().into()], "random_setstate").map_err(builder_error)?;
+    Ok(RuntimeValue::new(state.f64_type.const_zero(), tag_const(state, TAG_NONE)))
+}
+
+fn random_raw_members() -> Vec<StdlibMember> {
+    vec![
+        function("seed", Arity::Between(0, 1), TAG_NONE, emit_random_seed),
+        function("random", Arity::Exactly(0), TAG_FLOAT, emit_random_random),
+        function("getrandbits", Arity::Exactly(1), TAG_INT, emit_random_getrandbits),
+        function("getstate", Arity::Exactly(0), TAG_TUPLE, emit_random_getstate).with_lists(),
+        function("setstate", Arity::Exactly(2), TAG_NONE, emit_random_setstate),
+    ]
+}
+
+fn csv_raw_members() -> Vec<StdlibMember> {
+    vec![
+        function("reader", Arity::Exactly(1), TAG_LIST, emit_csv_reader).posix().with_lists().keywords(&["delimiter"]),
+        function("DictReader", Arity::Exactly(1), TAG_LIST, emit_csv_dictreader).posix().with_lists().with_dicts().keywords(&["delimiter"]),
+        function("writer", Arity::Exactly(1), TAG_CSVWRITER, emit_csv_writer).posix().with_lists().keywords(&["delimiter"]),
+        function("DictWriter", Arity::Exactly(2), TAG_CSVWRITER, emit_csv_dictwriter).posix().with_lists().with_dicts().keywords(&["delimiter"]),
+        integer("QUOTE_MINIMAL", 0),
+        integer("QUOTE_ALL", 1),
+        integer("QUOTE_NONNUMERIC", 2),
+        integer("QUOTE_NONE", 3),
+        integer("QUOTE_STRINGS", 4),
+        integer("QUOTE_NOTNULL", 5),
+    ]
+}
+
+fn json_raw_members() -> Vec<StdlibMember> {
+    vec![
+        untagged_function("loads", Arity::Exactly(1), emit_json_loads).with_lists().with_dicts(),
+        untagged_function("load", Arity::Exactly(1), emit_json_load).with_lists().with_dicts(),
+        function("dumps", Arity::Between(1, 5), TAG_STRING, emit_json_dumps)
+            .keywords(&["indent", "sort_keys", "ensure_ascii", "separators"])
+            .with_lists()
+            .with_dicts(),
+    ]
 }
 
 fn posix_module_members() -> Vec<StdlibMember> {

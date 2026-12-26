@@ -1595,6 +1595,9 @@ double pyib_sqlite_in_transaction(double handle_f);
 double pyib_sqlite_total_changes(double handle_f);
 double pyib_sqlite_exec_script(double handle_f, double sql_id);
 double pyib_sqlite_query(double handle_f, double sql_id, double params, int32_t params_tag);
+double pyib_posix_urandom(double n_f);
+double pyib_random_getstate(void);
+void pyib_random_setstate(double lo_f, double hi_f);
 
 /* --------------------------------------------- the process: clock and argv */
 
