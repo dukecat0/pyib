@@ -897,7 +897,7 @@ path = os.path.realpath(sys.argv[1])
 root = os.path.dirname(path)
 main_module = "__main__"
 builtin_exports = json.loads(sys.argv[3]) if len(sys.argv) > 3 else {}
-virtual_stdlib = json.loads(sys.argv[4]) if len(sys.argv) > 4 else {}
+virtual_stdlib = globals().get("_PYIB_VIRTUAL_STDLIB", {})
 resolver = PackageResolver(root, json.loads(sys.argv[2]))
 
 
@@ -1196,13 +1196,6 @@ pub fn extract_code_units(script_path: &Path) -> Result<Vec<CodeUnit>, Box<dyn E
                 }
                 exports
             })?)
-            .arg(serde_json::to_string(&{
-                let mut vmap = std::collections::HashMap::new();
-                for (name, src) in crate::frontend::virtual_stdlib::VIRTUAL_STDLIB {
-                    vmap.insert(*name, *src);
-                }
-                vmap
-            })?)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -1214,8 +1207,18 @@ pub fn extract_code_units(script_path: &Path) -> Result<Vec<CodeUnit>, Box<dyn E
         };
         {
             use std::io::Write;
+            let mut vmap = std::collections::HashMap::new();
+            for (name, src) in crate::frontend::virtual_stdlib::VIRTUAL_STDLIB {
+                vmap.insert(*name, *src);
+            }
+            let vmap_json = serde_json::to_string(&vmap)?;
+            let vmap_literal = serde_json::to_string(&vmap_json)?;
+            let payload = EXTRACT_SCRIPT.replace(
+                "globals().get(\"_PYIB_VIRTUAL_STDLIB\", {})",
+                &format!("json.loads({vmap_literal})"),
+            );
             let mut stdin = child.stdin.take().ok_or("python stdin was not captured")?;
-            if let Err(err) = stdin.write_all(EXTRACT_SCRIPT.as_bytes()) {
+            if let Err(err) = stdin.write_all(payload.as_bytes()) {
                 if err.kind() != io::ErrorKind::BrokenPipe {
                     return Err(err.into());
                 }

@@ -175,17 +175,20 @@ const RUNTIME_SOURCES: &[&str] = &[
     "runtime/stdlib/collections.c",
     "runtime/stdlib/csv.c",
     "runtime/stdlib/files.c",
+    "runtime/stdlib/hashlib.c",
     "runtime/stdlib/json.c",
     "runtime/stdlib/os.c",
     "runtime/stdlib/process.c",
     "runtime/stdlib/random.c",
     "runtime/stdlib/readline.c",
     "runtime/stdlib/regex.c",
+    "runtime/stdlib/sqlite3_rt.c",
     "runtime/stdlib/stats.c",
     "runtime/stdlib/struct.c",
     "runtime/stdlib/tcl.c",
     "runtime/stdlib/thread_local.c",
     "runtime/stdlib/urllib.c",
+    "runtime/stdlib/zlib_rt.c",
 ];
 
 /// The pinned BigInt backend is embedded in both runtime forms. Enumerate the
@@ -309,6 +312,8 @@ fn main() {
     println!("cargo:rerun-if-changed=runtime");
     println!("cargo:rerun-if-changed=third_party/highway");
     println!("cargo:rerun-if-changed=third_party/libtommath");
+    println!("cargo:rerun-if-changed=third_party/zlib");
+    println!("cargo:rerun-if-changed=third_party/sqlite3");
     generate_numpy_unary_api();
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
         println!("cargo:rustc-link-lib=dl");
@@ -423,6 +428,8 @@ fn archive(name: &str, instrumented: bool) {
         .include("runtime/numpy")
         .include("runtime/capi")
         .include("third_party/libtommath")
+        .include("third_party/zlib")
+        .include("third_party/sqlite3")
         .flag("-include")
         .flag("third_party/libtommath/pyib_ltm_config.h")
         .opt_level(2)
@@ -441,6 +448,8 @@ fn archive(name: &str, instrumented: bool) {
         build.define("PYIB_HAVE_SIMD_SORT", Some("1"));
         build.objects(native_sort_objects(instrumented));
     }
+    build.objects(vendored_zlib_objects(instrumented));
+    build.objects(vendored_sqlite3_objects(instrumented));
     if let Some((inc, _)) = tcl_available() {
         build.include(inc);
         build.define("HAVE_TCL", Some("1"));
@@ -526,6 +535,79 @@ fn native_sort_objects(instrumented: bool) -> Vec<PathBuf> {
         // ASan enables Highway assertions even with NDEBUG. Supply upstream
         // inline diagnostics without pulling in a C++ runtime library.
         build.define("HWY_HEADER_ONLY", Some("1"));
+        for flag in SANITIZE_FLAGS {
+            build.flag(flag);
+        }
+    }
+    build.compile_intermediates()
+}
+
+fn vendored_zlib_objects(instrumented: bool) -> Vec<PathBuf> {
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join(if instrumented {
+        "zlib-native-san"
+    } else {
+        "zlib-native"
+    });
+    std::fs::create_dir_all(&out).expect("create zlib output directory");
+    let mut build = cc::Build::new();
+    build
+        .cargo_metadata(false)
+        .out_dir(out)
+        .include("third_party/zlib")
+        .opt_level(2)
+        .pic(true)
+        .warnings(false)
+        .flag_if_supported("-w")
+        .flag_if_supported("-ffunction-sections")
+        .flag_if_supported("-fdata-sections");
+    if instrumented {
+        for flag in SANITIZE_FLAGS {
+            build.flag(flag);
+        }
+    }
+    for src in [
+        "third_party/zlib/adler32.c",
+        "third_party/zlib/compress.c",
+        "third_party/zlib/crc32.c",
+        "third_party/zlib/deflate.c",
+        "third_party/zlib/inffast.c",
+        "third_party/zlib/inflate.c",
+        "third_party/zlib/inftrees.c",
+        "third_party/zlib/trees.c",
+        "third_party/zlib/uncompr.c",
+        "third_party/zlib/zutil.c",
+    ] {
+        build.file(src);
+    }
+    build.compile_intermediates()
+}
+
+fn vendored_sqlite3_objects(instrumented: bool) -> Vec<PathBuf> {
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join(if instrumented {
+        "sqlite3-native-san"
+    } else {
+        "sqlite3-native"
+    });
+    std::fs::create_dir_all(&out).expect("create sqlite3 output directory");
+    let mut build = cc::Build::new();
+    build
+        .cargo_metadata(false)
+        .out_dir(out)
+        .include("third_party/sqlite3")
+        .opt_level(2)
+        .pic(true)
+        .warnings(false)
+        .flag_if_supported("-w")
+        .flag_if_supported("-ffunction-sections")
+        .flag_if_supported("-fdata-sections")
+        .flag_if_supported("-pthread")
+        .define("SQLITE_THREADSAFE", Some("1"))
+        .define("SQLITE_OMIT_LOAD_EXTENSION", Some("1"))
+        .define("SQLITE_ENABLE_FTS5", Some("1"))
+        .define("SQLITE_ENABLE_JSON1", Some("1"))
+        .define("SQLITE_DEFAULT_MEMSTATUS", Some("0"))
+        .file("third_party/sqlite3/sqlite3.c");
+    if instrumented {
         for flag in SANITIZE_FLAGS {
             build.flag(flag);
         }
@@ -640,6 +722,8 @@ fn emit_bitcode() {
             "-Iruntime/numpy",
             "-Iruntime/capi",
             "-Ithird_party/libtommath",
+            "-Ithird_party/zlib",
+            "-Ithird_party/sqlite3",
             "-include",
             "third_party/libtommath/pyib_ltm_config.h",
             &source,

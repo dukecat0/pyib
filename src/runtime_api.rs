@@ -1144,6 +1144,31 @@ runtime_api! {
     fn pyib_struct_pack_into(fmt_id: F64, buf_id: F64, buf_tag: I32, offset_f: F64, args_id: F64) -> F64;
     fn pyib_struct_unpack_from(fmt_id: F64, buf_id: F64, buf_tag: I32, offset_f: F64, exact: I32) -> F64;
     fn pyib_struct_iter_unpack(fmt_id: F64, buf_id: F64, buf_tag: I32) -> F64;
+    fn pyib_zlib_version() -> F64;
+    fn pyib_zlib_adler32(data: F64, data_tag: I32, value_f: F64) -> F64;
+    fn pyib_zlib_crc32(data: F64, data_tag: I32, value_f: F64) -> F64;
+    fn pyib_zlib_compress(data: F64, data_tag: I32, level_f: F64, wbits_f: F64) -> F64;
+    fn pyib_zlib_decompress(data: F64, data_tag: I32, wbits_f: F64) -> F64;
+    fn pyib_zlib_compressobj_new(level_f: F64, method_f: F64, wbits_f: F64, memlevel_f: F64, strategy_f: F64, zdict: F64, zdict_tag: I32) -> F64;
+    fn pyib_zlib_compressobj_compress(handle_f: F64, data: F64, data_tag: I32) -> F64;
+    fn pyib_zlib_compressobj_flush(handle_f: F64, mode_f: F64) -> F64;
+    fn pyib_zlib_decompressobj_new(wbits_f: F64, zdict: F64, zdict_tag: I32) -> F64;
+    fn pyib_zlib_decompressobj_decompress(handle_f: F64, data: F64, data_tag: I32, max_len_f: F64) -> F64;
+    fn pyib_zlib_decompressobj_flush(handle_f: F64) -> F64;
+    fn pyib_zlib_obj_free(handle_f: F64) -> Void;
+    fn pyib_hash_new(name_id: F64, data: F64, data_tag: I32, digest_size_f: F64, key: F64, key_tag: I32, salt: F64, salt_tag: I32, person: F64, person_tag: I32) -> F64;
+    fn pyib_hash_update(handle_f: F64, data: F64, data_tag: I32) -> F64;
+    fn pyib_hash_digest(handle_f: F64) -> F64;
+    fn pyib_hash_copy(handle_f: F64) -> F64;
+    fn pyib_hash_info(handle_f: F64) -> F64;
+    fn pyib_hash_pbkdf2_hmac(name_id: F64, password: F64, pw_tag: I32, salt: F64, salt_tag: I32, iterations_f: F64, dklen_f: F64) -> F64;
+    fn pyib_sqlite_version() -> F64;
+    fn pyib_sqlite_open(path_id: F64) -> F64;
+    fn pyib_sqlite_close(handle_f: F64) -> F64;
+    fn pyib_sqlite_in_transaction(handle_f: F64) -> F64;
+    fn pyib_sqlite_total_changes(handle_f: F64) -> F64;
+    fn pyib_sqlite_exec_script(handle_f: F64, sql_id: F64) -> F64;
+    fn pyib_sqlite_query(handle_f: F64, sql_id: F64, params: F64, params_tag: I32) -> F64;
 
     // `time.time()` and `sys.argv` -- runtime/process.c. The wall clock is one
     // libc call with no buffer; `sys.argv` is built in the list tables from the

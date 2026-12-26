@@ -108,9 +108,9 @@ impl LinkPlan {
                 command.arg(fs::canonicalize(path)?);
             }
         }
-        if runtime == runtime::Linkage::Archive || needs.native_sort {
+        if runtime == runtime::Linkage::Archive || needs.native_sort || needs.sqlite {
             // -x is sticky. Bitcode programs only extract the table-free
-            // native SIMD members; their ordinary C runtime stays in the IR.
+            // native SIMD / sqlite3 members; their ordinary C runtime stays in the IR.
             command.args(["-x", "none"]).arg(runtime::archive_path()?);
         }
         if needs.tk {

@@ -4369,6 +4369,473 @@ def name(ch, default=None):
     raise ValueError("no such name")
 "##;
 
+const ZLIB_SRC: &str = r#"
+import _zlib
+
+
+class error(Exception):
+    pass
+
+
+ZLIB_VERSION = _zlib.version()
+ZLIB_RUNTIME_VERSION = ZLIB_VERSION
+MAX_WBITS = 15
+DEFLATED = 8
+DEF_BUF_SIZE = 16384
+DEF_MEM_LEVEL = 8
+Z_DEFAULT_COMPRESSION = -1
+Z_NO_COMPRESSION = 0
+Z_BEST_SPEED = 1
+Z_BEST_COMPRESSION = 9
+Z_NO_FLUSH = 0
+Z_PARTIAL_FLUSH = 1
+Z_SYNC_FLUSH = 2
+Z_FULL_FLUSH = 3
+Z_FINISH = 4
+Z_DEFAULT_STRATEGY = 0
+Z_FILTERED = 1
+Z_HUFFMAN_ONLY = 2
+Z_RLE = 3
+Z_FIXED = 4
+
+
+def _unwrap(pair):
+    val = pair[0]
+    err = pair[1]
+    if err is not None:
+        raise error(err)
+    return val
+
+
+def adler32(data, value=1):
+    return _unwrap(_zlib.adler32(data, value))
+
+
+def crc32(data, value=0):
+    return _unwrap(_zlib.crc32(data, value))
+
+
+def compress(data, level=-1, wbits=15):
+    return _unwrap(_zlib.compress(data, level, wbits))
+
+
+def decompress(data, wbits=15, bufsize=16384):
+    return _unwrap(_zlib.decompress(data, wbits))
+
+
+class Compress:
+    def __init__(self, handle):
+        self._handle = handle
+
+    def compress(self, data):
+        return _unwrap(_zlib.compressobj_compress(self._handle, data))
+
+    def flush(self, mode=4):
+        return _unwrap(_zlib.compressobj_flush(self._handle, mode))
+
+
+class Decompress:
+    def __init__(self, handle):
+        self._handle = handle
+        self.unused_data = bytes([])
+        self.unconsumed_tail = bytes([])
+        self.eof = False
+
+    def decompress(self, data, max_length=0):
+        res = _unwrap(_zlib.decompressobj_decompress(self._handle, data, max_length))
+        out = res[0]
+        self.unused_data = res[1]
+        self.unconsumed_tail = res[2]
+        self.eof = res[3]
+        return out
+
+    def flush(self, length=16384):
+        return _unwrap(_zlib.decompressobj_flush(self._handle))
+
+
+def compressobj(level=-1, method=8, wbits=15, memLevel=8, strategy=0, zdict=None):
+    handle = _unwrap(_zlib.compressobj_new(level, method, wbits, memLevel, strategy, zdict))
+    return Compress(handle)
+
+
+def decompressobj(wbits=15, zdict=None):
+    handle = _unwrap(_zlib.decompressobj_new(wbits, zdict))
+    return Decompress(handle)
+"#;
+
+const HASHLIB_SRC: &str = r#"
+import _hashlib
+
+
+algorithms_guaranteed = frozenset(["md5", "sha1", "sha224", "sha256", "sha384", "sha512", "blake2b", "blake2s"])
+algorithms_available = algorithms_guaranteed
+
+_HEX = "0123456789abcdef"
+
+
+def _bytes_to_hex(data):
+    parts = []
+    for b in data:
+        parts.append(_HEX[(b >> 4) & 0xF])
+        parts.append(_HEX[b & 0xF])
+    return "".join(parts)
+
+
+def _unwrap(pair):
+    val = pair[0]
+    err = pair[1]
+    if err is not None:
+        raise ValueError(err)
+    return val
+
+
+class _Hash:
+    def __init__(self, handle):
+        self._handle = handle
+        info = _unwrap(_hashlib.info(handle))
+        self.name = info[0]
+        self.digest_size = info[1]
+        self.block_size = info[2]
+
+    def update(self, data):
+        _unwrap(_hashlib.update(self._handle, data))
+
+    def digest(self):
+        return _unwrap(_hashlib.digest(self._handle))
+
+    def hexdigest(self):
+        return _bytes_to_hex(self.digest())
+
+    def copy(self):
+        new_handle = _unwrap(_hashlib.copy(self._handle))
+        return _Hash(new_handle)
+
+
+def _make_hash(name, data, digest_size=0, key=None, salt=None, person=None):
+    handle = _unwrap(_hashlib.new(name, data, digest_size, key, salt, person))
+    return _Hash(handle)
+
+
+def new(name, data=None, usedforsecurity=True):
+    return _make_hash(name, data)
+
+
+def md5(data=None, usedforsecurity=True):
+    return _make_hash("md5", data)
+
+
+def sha1(data=None, usedforsecurity=True):
+    return _make_hash("sha1", data)
+
+
+def sha224(data=None, usedforsecurity=True):
+    return _make_hash("sha224", data)
+
+
+def sha256(data=None, usedforsecurity=True):
+    return _make_hash("sha256", data)
+
+
+def sha384(data=None, usedforsecurity=True):
+    return _make_hash("sha384", data)
+
+
+def sha512(data=None, usedforsecurity=True):
+    return _make_hash("sha512", data)
+
+
+def blake2b(data=None, digest_size=64, key=None, salt=None, person=None, usedforsecurity=True):
+    return _make_hash("blake2b", data, digest_size, key, salt, person)
+
+
+def blake2s(data=None, digest_size=32, key=None, salt=None, person=None, usedforsecurity=True):
+    return _make_hash("blake2s", data, digest_size, key, salt, person)
+
+
+def pbkdf2_hmac(hash_name, password, salt, iterations, dklen=None):
+    if dklen is None:
+        dklen_val = 0
+    else:
+        dklen_val = dklen
+    return _unwrap(_hashlib.pbkdf2_hmac(hash_name, password, salt, iterations, dklen_val))
+"#;
+
+const SQLITE3_SRC: &str = r#"
+import _sqlite3
+
+
+class Warning(Exception):
+    pass
+
+
+class Error(Exception):
+    pass
+
+
+class InterfaceError(Error):
+    pass
+
+
+class DatabaseError(Error):
+    pass
+
+
+class DataError(DatabaseError):
+    pass
+
+
+class OperationalError(DatabaseError):
+    pass
+
+
+class IntegrityError(DatabaseError):
+    pass
+
+
+class InternalError(DatabaseError):
+    pass
+
+
+class ProgrammingError(DatabaseError):
+    pass
+
+
+class NotSupportedError(DatabaseError):
+    pass
+
+
+sqlite_version = _sqlite3.version()
+_vparts = sqlite_version.split(".")
+sqlite_version_info = (int(_vparts[0]), int(_vparts[1]), int(_vparts[2]))
+version = "2.6.0"
+paramstyle = "qmark"
+PARSE_DECLTYPES = 1
+PARSE_COLNAMES = 2
+
+
+def _raise_err(err):
+    code = err[0] & 0xFF
+    msg = err[1]
+    if code == 19:
+        raise IntegrityError(msg)
+    if code == 21 or code == 25:
+        raise ProgrammingError(msg)
+    if code == 1 or code == 5 or code == 6 or code == 8 or code == 14:
+        raise OperationalError(msg)
+    if code == 20:
+        raise InterfaceError(msg)
+    raise DatabaseError(msg)
+
+
+def _unwrap(pair):
+    val = pair[0]
+    err = pair[1]
+    if err is not None:
+        _raise_err(err)
+    return val
+
+
+def _is_dml(sql):
+    s = sql.lstrip()
+    if len(s) == 0:
+        return False
+    first = s.split()[0].upper()
+    return first in ("INSERT", "UPDATE", "DELETE", "REPLACE")
+
+
+class Row:
+    def __init__(self, cursor, values):
+        cols = []
+        if cursor.description is not None:
+            for d in cursor.description:
+                cols.append(d[0])
+        self._cols = cols
+        self._values = tuple(values)
+
+    def keys(self):
+        return list(self._cols)
+
+    def __len__(self):
+        return len(self._values)
+
+    def __iter__(self):
+        return iter(self._values)
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            for i in range(len(self._cols)):
+                if self._cols[i] == key:
+                    return self._values[i]
+            raise IndexError("No item with that key")
+        return self._values[key]
+
+    def __eq__(self, other):
+        if isinstance(other, Row):
+            return self._cols == other._cols and self._values == other._values
+        return False
+
+    def __repr__(self):
+        return repr(self._values)
+
+
+class Cursor:
+    def __init__(self, connection):
+        self.connection = connection
+        self.description = None
+        self.rowcount = -1
+        self.lastrowid = None
+        self._rows = []
+        self._pos = 0
+        self._closed = False
+
+    def execute(self, sql, parameters=None):
+        if self._closed:
+            raise ProgrammingError("Cannot operate on a closed cursor.")
+        if self.connection._closed:
+            raise ProgrammingError("Cannot operate on a closed database.")
+        if self.connection.isolation_level is not None:
+            if _is_dml(sql) and not self.connection.in_transaction:
+                _unwrap(_sqlite3.exec_script(self.connection._handle, "BEGIN"))
+        pack = _unwrap(_sqlite3.query(self.connection._handle, sql, parameters))
+        raw_rows = pack[0]
+        col_names = pack[1]
+        self.rowcount = pack[2]
+        self.lastrowid = pack[3]
+        if col_names is not None:
+            desc = []
+            for nm in col_names:
+                desc.append((nm, None, None, None, None, None, None))
+            self.description = tuple(desc)
+        else:
+            self.description = None
+        factory = self.connection.row_factory
+        if self.description is not None and factory is Row:
+            converted = []
+            for r in raw_rows:
+                converted.append(Row(self, r))
+            self._rows = converted
+        else:
+            self._rows = raw_rows
+        self._pos = 0
+        return self
+
+    def executemany(self, sql, seq_of_parameters):
+        total = 0
+        for params in seq_of_parameters:
+            self.execute(sql, params)
+            if self.rowcount >= 0:
+                total += self.rowcount
+        self.rowcount = total
+        return self
+
+    def executescript(self, sql_script):
+        if self.connection._closed:
+            raise ProgrammingError("Cannot operate on a closed database.")
+        _unwrap(_sqlite3.exec_script(self.connection._handle, sql_script))
+        self.description = None
+        self._rows = []
+        self._pos = 0
+        return self
+
+    def fetchone(self):
+        if self._pos >= len(self._rows):
+            return None
+        row = self._rows[self._pos]
+        self._pos += 1
+        return row
+
+    def fetchmany(self, size=1):
+        end = self._pos + size
+        if end > len(self._rows):
+            end = len(self._rows)
+        out = self._rows[self._pos:end]
+        self._pos = end
+        return out
+
+    def fetchall(self):
+        out = self._rows[self._pos:]
+        self._pos = len(self._rows)
+        return out
+
+    def close(self):
+        self._closed = True
+        self._rows = []
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        row = self.fetchone()
+        if row is None:
+            raise StopIteration
+        return row
+
+
+class Connection:
+    def __init__(self, database, isolation_level=""):
+        self._handle = _unwrap(_sqlite3.open(database))
+        self._closed = False
+        self.isolation_level = isolation_level
+        self.row_factory = None
+
+    @property
+    def in_transaction(self):
+        if self._closed:
+            return False
+        return _sqlite3.in_transaction(self._handle)
+
+    @property
+    def total_changes(self):
+        if self._closed:
+            return 0
+        return _sqlite3.total_changes(self._handle)
+
+    def cursor(self):
+        if self._closed:
+            raise ProgrammingError("Cannot operate on a closed database.")
+        return Cursor(self)
+
+    def execute(self, sql, parameters=None):
+        return self.cursor().execute(sql, parameters)
+
+    def executemany(self, sql, seq_of_parameters):
+        return self.cursor().executemany(sql, seq_of_parameters)
+
+    def executescript(self, sql_script):
+        return self.cursor().executescript(sql_script)
+
+    def commit(self):
+        if self._closed:
+            raise ProgrammingError("Cannot operate on a closed database.")
+        if self.in_transaction:
+            _unwrap(_sqlite3.exec_script(self._handle, "COMMIT"))
+
+    def rollback(self):
+        if self._closed:
+            raise ProgrammingError("Cannot operate on a closed database.")
+        if self.in_transaction:
+            _unwrap(_sqlite3.exec_script(self._handle, "ROLLBACK"))
+
+    def close(self):
+        if not self._closed:
+            self._closed = True
+            _unwrap(_sqlite3.close(self._handle))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is None:
+            self.commit()
+        else:
+            self.rollback()
+        return False
+
+
+def connect(database, timeout=5.0, detect_types=0, isolation_level="", check_same_thread=True):
+    return Connection(database, isolation_level=isolation_level)
+"#;
+
 pub(crate) const VIRTUAL_STDLIB: &[(&str, &str)] = &[
     ("itertools", ITERTOOLS_SRC),
     ("_collections", _COLLECTIONS_SRC),
@@ -4386,6 +4853,9 @@ pub(crate) const VIRTUAL_STDLIB: &[(&str, &str)] = &[
     ("_datetime", _DATETIME_SRC),
     ("datetime", DATETIME_SRC),
     ("unicodedata", UNICODEDATA_SRC),
+    ("zlib", ZLIB_SRC),
+    ("hashlib", HASHLIB_SRC),
+    ("sqlite3", SQLITE3_SRC),
 ];
 
 pub(crate) fn lookup(name: &str) -> Option<&'static str> {

@@ -1454,6 +1454,9 @@ fn build_registry() -> Vec<StdlibModule> {
         module("signal", signal_members()),
         module("_mmap", mmap_members()),
         module("_struct", struct_members()),
+        module("_zlib", zlib_members()),
+        module("_hashlib", hashlib_members()),
+        module("_sqlite3", sqlite3_members()),
     ]
 }
 
@@ -1864,6 +1867,156 @@ fn emit_struct_iter_unpack<'ctx>(
         .ok_or_else(|| error_at(instruction, "pyib_struct_iter_unpack returned void"))?
         .into_float_value();
     Ok(RuntimeValue::new(val, tag_const(state, TAG_TUPLE)))
+}
+
+fn call_rt_f64<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    instruction: &PyInstruction,
+    sym: &str,
+    args: &[inkwell::values::BasicMetadataValueEnum<'ctx>],
+    out_tag: u64,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let val = state
+        .builder
+        .build_call(state.rt.get(sym), args, sym)
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, format!("{sym} returned void")))?
+        .into_float_value();
+    Ok(RuntimeValue::new(val, tag_const(state, out_tag)))
+}
+
+fn zlib_members() -> Vec<StdlibMember> {
+    vec![
+        function("version", Arity::Exactly(0), TAG_STRING, emit_zlib_version),
+        function("adler32", Arity::Exactly(2), TAG_TUPLE, emit_zlib_adler32).with_lists(),
+        function("crc32", Arity::Exactly(2), TAG_TUPLE, emit_zlib_crc32).with_lists(),
+        function("compress", Arity::Exactly(3), TAG_TUPLE, emit_zlib_compress).with_lists(),
+        function("decompress", Arity::Exactly(2), TAG_TUPLE, emit_zlib_decompress).with_lists(),
+        function("compressobj_new", Arity::Exactly(6), TAG_TUPLE, emit_zlib_compressobj_new).with_lists(),
+        function("compressobj_compress", Arity::Exactly(2), TAG_TUPLE, emit_zlib_compressobj_compress).with_lists(),
+        function("compressobj_flush", Arity::Exactly(2), TAG_TUPLE, emit_zlib_compressobj_flush).with_lists(),
+        function("decompressobj_new", Arity::Exactly(2), TAG_TUPLE, emit_zlib_decompressobj_new).with_lists(),
+        function("decompressobj_decompress", Arity::Exactly(3), TAG_TUPLE, emit_zlib_decompressobj_decompress).with_lists(),
+        function("decompressobj_flush", Arity::Exactly(1), TAG_TUPLE, emit_zlib_decompressobj_flush).with_lists(),
+        function("obj_free", Arity::Exactly(1), TAG_NONE, emit_zlib_obj_free),
+    ]
+}
+
+fn emit_zlib_version<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, _args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_zlib_version", &[], TAG_STRING)
+}
+fn emit_zlib_adler32<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_zlib_adler32", &[args[0].runtime.payload().into(), args[0].runtime.tag().into(), args[1].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_zlib_crc32<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_zlib_crc32", &[args[0].runtime.payload().into(), args[0].runtime.tag().into(), args[1].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_zlib_compress<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_zlib_compress", &[args[0].runtime.payload().into(), args[0].runtime.tag().into(), args[1].runtime.payload().into(), args[2].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_zlib_decompress<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_zlib_decompress", &[args[0].runtime.payload().into(), args[0].runtime.tag().into(), args[1].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_zlib_compressobj_new<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_zlib_compressobj_new", &[args[0].runtime.payload().into(), args[1].runtime.payload().into(), args[2].runtime.payload().into(), args[3].runtime.payload().into(), args[4].runtime.payload().into(), args[5].runtime.payload().into(), args[5].runtime.tag().into()], TAG_TUPLE)
+}
+fn emit_zlib_compressobj_compress<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_zlib_compressobj_compress", &[args[0].runtime.payload().into(), args[1].runtime.payload().into(), args[1].runtime.tag().into()], TAG_TUPLE)
+}
+fn emit_zlib_compressobj_flush<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_zlib_compressobj_flush", &[args[0].runtime.payload().into(), args[1].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_zlib_decompressobj_new<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_zlib_decompressobj_new", &[args[0].runtime.payload().into(), args[1].runtime.payload().into(), args[1].runtime.tag().into()], TAG_TUPLE)
+}
+fn emit_zlib_decompressobj_decompress<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_zlib_decompressobj_decompress", &[args[0].runtime.payload().into(), args[1].runtime.payload().into(), args[1].runtime.tag().into(), args[2].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_zlib_decompressobj_flush<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_zlib_decompressobj_flush", &[args[0].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_zlib_obj_free<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, _inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    state.builder.build_call(state.rt.get("pyib_zlib_obj_free"), &[args[0].runtime.payload().into()], "zlib_obj_free").map_err(builder_error)?;
+    Ok(RuntimeValue::new(state.f64_type.const_zero(), tag_const(state, TAG_NONE)))
+}
+
+fn hashlib_members() -> Vec<StdlibMember> {
+    vec![
+        function("new", Arity::Exactly(6), TAG_TUPLE, emit_hash_new).with_lists(),
+        function("update", Arity::Exactly(2), TAG_TUPLE, emit_hash_update).with_lists(),
+        function("digest", Arity::Exactly(1), TAG_TUPLE, emit_hash_digest).with_lists(),
+        function("copy", Arity::Exactly(1), TAG_TUPLE, emit_hash_copy).with_lists(),
+        function("info", Arity::Exactly(1), TAG_TUPLE, emit_hash_info).with_lists(),
+        function("pbkdf2_hmac", Arity::Exactly(5), TAG_TUPLE, emit_hash_pbkdf2_hmac).with_lists(),
+    ]
+}
+
+fn emit_hash_new<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_hash_new", &[
+        args[0].runtime.payload().into(),
+        args[1].runtime.payload().into(), args[1].runtime.tag().into(),
+        args[2].runtime.payload().into(),
+        args[3].runtime.payload().into(), args[3].runtime.tag().into(),
+        args[4].runtime.payload().into(), args[4].runtime.tag().into(),
+        args[5].runtime.payload().into(), args[5].runtime.tag().into(),
+    ], TAG_TUPLE)
+}
+fn emit_hash_update<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_hash_update", &[args[0].runtime.payload().into(), args[1].runtime.payload().into(), args[1].runtime.tag().into()], TAG_TUPLE)
+}
+fn emit_hash_digest<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_hash_digest", &[args[0].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_hash_copy<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_hash_copy", &[args[0].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_hash_info<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_hash_info", &[args[0].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_hash_pbkdf2_hmac<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_hash_pbkdf2_hmac", &[
+        args[0].runtime.payload().into(),
+        args[1].runtime.payload().into(), args[1].runtime.tag().into(),
+        args[2].runtime.payload().into(), args[2].runtime.tag().into(),
+        args[3].runtime.payload().into(),
+        args[4].runtime.payload().into(),
+    ], TAG_TUPLE)
+}
+
+fn sqlite3_members() -> Vec<StdlibMember> {
+    vec![
+        function("version", Arity::Exactly(0), TAG_STRING, emit_sqlite_version),
+        function("open", Arity::Exactly(1), TAG_TUPLE, emit_sqlite_open).with_lists(),
+        function("close", Arity::Exactly(1), TAG_TUPLE, emit_sqlite_close).with_lists(),
+        function("in_transaction", Arity::Exactly(1), TAG_BOOL, emit_sqlite_in_transaction),
+        function("total_changes", Arity::Exactly(1), TAG_INT, emit_sqlite_total_changes),
+        function("exec_script", Arity::Exactly(2), TAG_TUPLE, emit_sqlite_exec_script).with_lists(),
+        function("query", Arity::Exactly(3), TAG_TUPLE, emit_sqlite_query).with_lists().with_dicts(),
+    ]
+}
+
+fn emit_sqlite_version<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, _args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_sqlite_version", &[], TAG_STRING)
+}
+fn emit_sqlite_open<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_sqlite_open", &[args[0].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_sqlite_close<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_sqlite_close", &[args[0].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_sqlite_in_transaction<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_sqlite_in_transaction", &[args[0].runtime.payload().into()], TAG_BOOL)
+}
+fn emit_sqlite_total_changes<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_sqlite_total_changes", &[args[0].runtime.payload().into()], TAG_INT)
+}
+fn emit_sqlite_exec_script<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_sqlite_exec_script", &[args[0].runtime.payload().into(), args[1].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_sqlite_query<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_sqlite_query", &[args[0].runtime.payload().into(), args[1].runtime.payload().into(), args[2].runtime.payload().into(), args[2].runtime.tag().into()], TAG_TUPLE)
 }
 
 fn posix_module_members() -> Vec<StdlibMember> {

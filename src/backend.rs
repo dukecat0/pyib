@@ -54,12 +54,21 @@ pub(crate) struct LinkRequirements {
     pub(crate) tk: bool,
     pub(crate) readline: bool,
     pub(crate) native_sort: bool,
+    pub(crate) sqlite: bool,
 }
 
 impl LinkRequirements {
     fn include(&mut self, name: &std::ffi::CStr) {
         let bytes = name.to_bytes();
         self.native_sort |= bytes == b"pyib_sort_simd_target" || bytes == b"pyib_sort_simd_f64";
+        self.sqlite |= bytes.starts_with(b"pyib_sqlite_")
+            || bytes.starts_with(b"sqlite3_")
+            || bytes.starts_with(b"pyib_zlib_")
+            || bytes == b"deflateInit2_"
+            || bytes == b"inflateInit2_"
+            || bytes == b"adler32"
+            || bytes == b"crc32"
+            || bytes == b"zlibVersion";
         self.tk |= bytes.starts_with(b"Tcl_")
             || bytes.starts_with(b"Tk_")
             || name
@@ -232,6 +241,7 @@ mod tests {
                     tk: false,
                     readline: true,
                     native_sort: false,
+                    sqlite: false,
                 },
                 "missing readline dependency for {name}",
             );
@@ -291,6 +301,7 @@ mod tests {
                 tk: true,
                 readline: true,
                 native_sort: false,
+                sqlite: false,
             }
         );
     }

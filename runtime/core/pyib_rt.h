@@ -1562,6 +1562,39 @@ double pyib_struct_pack_into(double fmt_id, double buf_id, int32_t buf_tag,
 double pyib_struct_unpack_from(double fmt_id, double buf_id, int32_t buf_tag,
                                double offset_f, int32_t exact);
 double pyib_struct_iter_unpack(double fmt_id, double buf_id, int32_t buf_tag);
+double pyib_zlib_version(void);
+double pyib_zlib_adler32(double data, int32_t data_tag, double value_f);
+double pyib_zlib_crc32(double data, int32_t data_tag, double value_f);
+double pyib_zlib_compress(double data, int32_t data_tag, double level_f, double wbits_f);
+double pyib_zlib_decompress(double data, int32_t data_tag, double wbits_f);
+double pyib_zlib_compressobj_new(double level_f, double method_f, double wbits_f,
+                                 double memlevel_f, double strategy_f,
+                                 double zdict, int32_t zdict_tag);
+double pyib_zlib_compressobj_compress(double handle_f, double data, int32_t data_tag);
+double pyib_zlib_compressobj_flush(double handle_f, double mode_f);
+double pyib_zlib_decompressobj_new(double wbits_f, double zdict, int32_t zdict_tag);
+double pyib_zlib_decompressobj_decompress(double handle_f, double data, int32_t data_tag,
+                                          double max_len_f);
+double pyib_zlib_decompressobj_flush(double handle_f);
+void pyib_zlib_obj_free(double handle_f);
+double pyib_hash_new(double name_id, double data, int32_t data_tag,
+                     double digest_size_f, double key, int32_t key_tag,
+                     double salt, int32_t salt_tag,
+                     double person, int32_t person_tag);
+double pyib_hash_update(double handle_f, double data, int32_t data_tag);
+double pyib_hash_digest(double handle_f);
+double pyib_hash_copy(double handle_f);
+double pyib_hash_info(double handle_f);
+double pyib_hash_pbkdf2_hmac(double name_id, double password, int32_t pw_tag,
+                             double salt, int32_t salt_tag,
+                             double iterations_f, double dklen_f);
+double pyib_sqlite_version(void);
+double pyib_sqlite_open(double path_id);
+double pyib_sqlite_close(double handle_f);
+double pyib_sqlite_in_transaction(double handle_f);
+double pyib_sqlite_total_changes(double handle_f);
+double pyib_sqlite_exec_script(double handle_f, double sql_id);
+double pyib_sqlite_query(double handle_f, double sql_id, double params, int32_t params_tag);
 
 /* --------------------------------------------- the process: clock and argv */
 
