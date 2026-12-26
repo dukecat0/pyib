@@ -72,7 +72,9 @@ pub(crate) fn execute(
 
     // Prepare fallible Rust inputs before allocating JIT resources.
     let runtime_timer = crate::telemetry::Span::new("orc_runtime_link");
-    let archive = if compiled.runtime() == crate::runtime::Linkage::Bitcode {
+    let archive = if compiled.runtime() == crate::runtime::Linkage::Bitcode
+        && !compiled.link_requirements().sqlite
+    {
         None
     } else {
         let path = crate::runtime::archive_path()

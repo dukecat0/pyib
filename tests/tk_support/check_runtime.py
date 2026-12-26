@@ -30,7 +30,7 @@ def main():
     if sanitize:
         command += ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']
     command += [*runtime_include_flags(root), str(root / 'tests/tk_support/trace_runtime.c')]
-    command += [str(p) for p in runtime_c_sources(root, exclude=('collect.c',))]
+    command += [str(p) for p in runtime_c_sources(root, exclude=('collect.c', 'sqlite3_rt.c', 'zlib_rt.c'))]
     command += list(map(str, dependency_sources))
     command += shlex.split(package.stdout) + shlex.split(os.environ.get('LDFLAGS', ''))
     command += ['-Wl,-dead_strip' if sys.platform == 'darwin' else '-Wl,--gc-sections', '-lm', '-o', str(binary)]
