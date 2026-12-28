@@ -123,6 +123,11 @@ impl LinkPlan {
                 command.args(args);
             }
         }
+        if needs.ssl {
+            if let Some(args) = ssl_link_args() {
+                command.args(args);
+            }
+        }
         if !cfg!(any(target_os = "macos", target_os = "windows")) {
             command.arg("-lm");
         }
@@ -399,6 +404,36 @@ fn readline_link_args() -> Option<Vec<String>> {
         }
         .to_owned(),
     );
+    Some(args)
+}
+
+fn ssl_link_args() -> Option<Vec<String>> {
+    if !cfg!(pyib_openssl) {
+        return None;
+    }
+    let mut args = Vec::new();
+    if let Ok(out) = Command::new("pkg-config")
+        .args(["--libs-only-L", "openssl"])
+        .output()
+    {
+        if out.status.success() {
+            for tok in String::from_utf8_lossy(&out.stdout).split_whitespace() {
+                if let Some(dir) = tok.strip_prefix("-L") {
+                    args.push("-L".to_owned());
+                    args.push(dir.to_owned());
+                }
+            }
+        }
+    }
+    for prefix in ["/opt/homebrew/opt/openssl@3", "/usr/local/opt/openssl@3"] {
+        let lib = format!("{prefix}/lib");
+        if Path::new(&lib).exists() && !args.contains(&lib) {
+            args.push("-L".to_owned());
+            args.push(lib);
+        }
+    }
+    args.push("-lssl".to_owned());
+    args.push("-lcrypto".to_owned());
     Some(args)
 }
 

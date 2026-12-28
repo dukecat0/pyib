@@ -182,7 +182,10 @@ const RUNTIME_SOURCES: &[&str] = &[
     "runtime/stdlib/random.c",
     "runtime/stdlib/readline.c",
     "runtime/stdlib/regex.c",
+    "runtime/stdlib/select_rt.c",
+    "runtime/stdlib/socket_rt.c",
     "runtime/stdlib/sqlite3_rt.c",
+    "runtime/stdlib/ssl_rt.c",
     "runtime/stdlib/stats.c",
     "runtime/stdlib/struct.c",
     "runtime/stdlib/tcl.c",
@@ -251,6 +254,51 @@ fn readline_available() -> Option<(&'static str, Option<String>, Option<String>)
                     }
                 }
             }
+        }
+    }
+    None
+}
+
+fn openssl_available() -> Option<(Option<String>, Option<String>)> {
+    if let Ok(out) = Command::new("pkg-config")
+        .args(["--cflags-only-I", "openssl"])
+        .output()
+    {
+        if out.status.success() {
+            let mut inc = None;
+            for tok in String::from_utf8_lossy(&out.stdout).split_whitespace() {
+                if let Some(dir) = tok.strip_prefix("-I") {
+                    if Path::new(&format!("{dir}/openssl/ssl.h")).exists() {
+                        inc = Some(dir.to_owned());
+                        break;
+                    }
+                }
+            }
+            let libdir = Command::new("pkg-config")
+                .args(["--libs-only-L", "openssl"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .split_whitespace()
+                        .find_map(|tok| tok.strip_prefix("-L").map(str::to_owned))
+                });
+            if inc.is_some() || Path::new("/usr/include/openssl/ssl.h").exists() {
+                return Some((inc, libdir));
+            }
+        }
+    }
+    for prefix in ["/opt/homebrew/opt/openssl@3", "/usr/local/opt/openssl@3", "/usr"] {
+        let inc = format!("{prefix}/include");
+        if Path::new(&format!("{inc}/openssl/ssl.h")).exists() {
+            let lib = format!("{prefix}/lib");
+            let libdir = if prefix != "/usr" && Path::new(&lib).exists() {
+                Some(lib)
+            } else {
+                None
+            };
+            return Some((if prefix == "/usr" { None } else { Some(inc) }, libdir));
         }
     }
     None
@@ -325,6 +373,7 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(pyib_tk)");
     println!("cargo::rustc-check-cfg=cfg(pyib_readline)");
     println!("cargo::rustc-check-cfg=cfg(pyib_readline_editline)");
+    println!("cargo::rustc-check-cfg=cfg(pyib_openssl)");
     println!("cargo::rustc-check-cfg=cfg(pyib_native_sort)");
 
     if native_sort_enabled() {
@@ -336,6 +385,26 @@ fn main() {
     }
     let tcl = tcl_available();
     let readline = readline_available();
+    let openssl = openssl_available();
+    if openssl.is_some() {
+        println!("cargo:rustc-cfg=pyib_openssl");
+        if let Ok(out) = Command::new("pkg-config")
+            .args(["--libs-only-L", "openssl"])
+            .output()
+        {
+            let s = String::from_utf8_lossy(&out.stdout);
+            for tok in s.split_whitespace() {
+                if let Some(dir) = tok.strip_prefix("-L") {
+                    println!("cargo:rustc-link-search=native={dir}");
+                }
+            }
+        }
+        if let Some((_, Some(libdir))) = &openssl {
+            println!("cargo:rustc-link-search=native={libdir}");
+        }
+        println!("cargo:rustc-link-lib=ssl");
+        println!("cargo:rustc-link-lib=crypto");
+    }
     if readline.is_some() {
         println!("cargo:rustc-cfg=pyib_readline");
         if matches!(readline, Some(("editline", _, _))) {
@@ -478,6 +547,13 @@ fn archive(name: &str, instrumented: bool) {
             build.define("HAVE_READLINE", Some("1"));
         }
         None => {}
+    }
+    if let Some((inc, _)) = openssl_available() {
+        if let Some(inc) = inc {
+            build.include(&inc);
+            println!("cargo:rerun-if-changed={inc}/openssl/ssl.h");
+        }
+        build.define("HAVE_OPENSSL", Some("1"));
     }
     if instrumented {
         build.cargo_metadata(false);
@@ -688,6 +764,7 @@ fn emit_bitcode() {
     // query from the stub while pyib itself, linked against the archive, saw
     // the real module. The two builds of one runtime have to agree.
     let readline = readline_available();
+    let openssl = openssl_available();
     // A Homebrew clang is keg-only and knows no SDK: DEVELOPER_DIR pointed at
     // Command Line Tools that have been deleted makes every system header
     // unfindable (`'stdlib.h' file not found`), which this loop surfaced as
@@ -752,6 +829,12 @@ fn emit_bitcode() {
                 }
             }
             None => {}
+        }
+        if let Some((inc, _)) = &openssl {
+            if let Some(inc) = inc {
+                cmd.arg(format!("-I{inc}"));
+            }
+            cmd.arg("-DHAVE_OPENSSL=1");
         }
         let status = cmd.status();
         match status {

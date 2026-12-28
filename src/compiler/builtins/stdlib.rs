@@ -1460,6 +1460,9 @@ fn build_registry() -> Vec<StdlibModule> {
         module("_random", random_raw_members()),
         module("_csv", csv_raw_members()),
         module("_json", json_raw_members()),
+        module("_socket", socket_raw_members()),
+        module("_select", select_raw_members()),
+        module("_ssl", ssl_raw_members()),
     ]
 }
 
@@ -2044,6 +2047,249 @@ fn random_raw_members() -> Vec<StdlibMember> {
         function("getstate", Arity::Exactly(0), TAG_TUPLE, emit_random_getstate).with_lists(),
         function("setstate", Arity::Exactly(2), TAG_NONE, emit_random_setstate),
     ]
+}
+
+fn socket_raw_members() -> Vec<StdlibMember> {
+    vec![
+        function("const", Arity::Exactly(1), TAG_INT, emit_socket_const).posix(),
+        function("create", Arity::Exactly(3), TAG_TUPLE, emit_socket_create).posix().with_lists(),
+        function("socketpair", Arity::Exactly(3), TAG_TUPLE, emit_socket_socketpair).posix().with_lists(),
+        function("close", Arity::Exactly(1), TAG_TUPLE, emit_socket_close).posix().with_lists(),
+        function("shutdown", Arity::Exactly(2), TAG_TUPLE, emit_socket_shutdown).posix().with_lists(),
+        function("bind", Arity::Exactly(3), TAG_TUPLE, emit_socket_bind).posix().with_lists(),
+        function("listen", Arity::Exactly(2), TAG_TUPLE, emit_socket_listen).posix().with_lists(),
+        function("accept", Arity::Exactly(3), TAG_TUPLE, emit_socket_accept).posix().with_lists(),
+        function("connect", Arity::Exactly(4), TAG_TUPLE, emit_socket_connect).posix().with_lists(),
+        function("send", Arity::Exactly(4), TAG_TUPLE, emit_socket_send).posix().with_lists(),
+        function("sendto", Arity::Exactly(6), TAG_TUPLE, emit_socket_sendto).posix().with_lists(),
+        function("recv", Arity::Exactly(4), TAG_TUPLE, emit_socket_recv).posix().with_lists(),
+        function("recvfrom", Arity::Exactly(5), TAG_TUPLE, emit_socket_recvfrom).posix().with_lists(),
+        function("getsockname", Arity::Exactly(2), TAG_TUPLE, emit_socket_getsockname).posix().with_lists(),
+        function("getpeername", Arity::Exactly(2), TAG_TUPLE, emit_socket_getpeername).posix().with_lists(),
+        function("setsockopt_int", Arity::Exactly(4), TAG_TUPLE, emit_socket_setsockopt_int).posix().with_lists(),
+        function("getsockopt_int", Arity::Exactly(3), TAG_TUPLE, emit_socket_getsockopt_int).posix().with_lists(),
+        function("setblocking", Arity::Exactly(2), TAG_TUPLE, emit_socket_setblocking).posix().with_lists(),
+        function("getaddrinfo", Arity::Exactly(6), TAG_TUPLE, emit_socket_getaddrinfo).posix().with_lists(),
+        function("gethostname", Arity::Exactly(0), TAG_TUPLE, emit_socket_gethostname).posix().with_lists(),
+        function("inet_aton", Arity::Exactly(1), TAG_TUPLE, emit_socket_inet_aton).posix().with_lists(),
+        function("inet_ntoa", Arity::Exactly(1), TAG_TUPLE, emit_socket_inet_ntoa).posix().with_lists(),
+        function("htons", Arity::Exactly(1), TAG_INT, emit_socket_htons).posix(),
+        function("ntohs", Arity::Exactly(1), TAG_INT, emit_socket_ntohs).posix(),
+        function("htonl", Arity::Exactly(1), TAG_INT, emit_socket_htonl).posix(),
+        function("ntohl", Arity::Exactly(1), TAG_INT, emit_socket_ntohl).posix(),
+        function("dup", Arity::Exactly(1), TAG_TUPLE, emit_socket_dup).posix().with_lists(),
+    ]
+}
+
+fn select_raw_members() -> Vec<StdlibMember> {
+    vec![
+        function("const", Arity::Exactly(1), TAG_INT, emit_select_const).posix(),
+        function("select", Arity::Exactly(4), TAG_TUPLE, emit_select_select).posix().with_lists(),
+        function("poll", Arity::Exactly(3), TAG_TUPLE, emit_select_poll).posix().with_lists(),
+        function("epoll_create", Arity::Exactly(1), TAG_TUPLE, emit_epoll_create).posix().with_lists(),
+        function("epoll_ctl", Arity::Exactly(4), TAG_TUPLE, emit_epoll_ctl).posix().with_lists(),
+        function("epoll_wait", Arity::Exactly(3), TAG_TUPLE, emit_epoll_wait).posix().with_lists(),
+    ]
+}
+
+fn emit_socket_const<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_socket_const", &[args[0].runtime.payload().into()], TAG_INT)
+}
+fn emit_socket_create<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_socket_create", &[args[0].runtime.payload().into(), args[1].runtime.payload().into(), args[2].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_socket_socketpair<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_socket_socketpair", &[args[0].runtime.payload().into(), args[1].runtime.payload().into(), args[2].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_socket_close<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_socket_close", &[args[0].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_socket_shutdown<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_socket_shutdown", &[args[0].runtime.payload().into(), args[1].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_socket_bind<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_socket_bind", &[args[0].runtime.payload().into(), args[1].runtime.payload().into(), args[2].runtime.payload().into(), args[2].runtime.tag().into()], TAG_TUPLE)
+}
+fn emit_socket_listen<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_socket_listen", &[args[0].runtime.payload().into(), args[1].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_socket_accept<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_socket_accept", &[args[0].runtime.payload().into(), args[1].runtime.payload().into(), args[2].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_socket_connect<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_socket_connect", &[args[0].runtime.payload().into(), args[1].runtime.payload().into(), args[2].runtime.payload().into(), args[2].runtime.tag().into(), args[3].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_socket_send<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_socket_send", &[args[0].runtime.payload().into(), args[1].runtime.payload().into(), args[1].runtime.tag().into(), args[2].runtime.payload().into(), args[3].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_socket_sendto<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_socket_sendto", &[args[0].runtime.payload().into(), args[1].runtime.payload().into(), args[1].runtime.tag().into(), args[2].runtime.payload().into(), args[3].runtime.payload().into(), args[4].runtime.payload().into(), args[4].runtime.tag().into(), args[5].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_socket_recv<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_socket_recv", &[args[0].runtime.payload().into(), args[1].runtime.payload().into(), args[2].runtime.payload().into(), args[3].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_socket_recvfrom<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_socket_recvfrom", &[args[0].runtime.payload().into(), args[1].runtime.payload().into(), args[2].runtime.payload().into(), args[3].runtime.payload().into(), args[4].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_socket_getsockname<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_socket_getsockname", &[args[0].runtime.payload().into(), args[1].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_socket_getpeername<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_socket_getpeername", &[args[0].runtime.payload().into(), args[1].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_socket_setsockopt_int<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_socket_setsockopt_int", &[args[0].runtime.payload().into(), args[1].runtime.payload().into(), args[2].runtime.payload().into(), args[3].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_socket_getsockopt_int<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_socket_getsockopt_int", &[args[0].runtime.payload().into(), args[1].runtime.payload().into(), args[2].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_socket_setblocking<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_socket_setblocking", &[args[0].runtime.payload().into(), args[1].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_socket_getaddrinfo<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_socket_getaddrinfo", &[args[0].runtime.payload().into(), args[0].runtime.tag().into(), args[1].runtime.payload().into(), args[1].runtime.tag().into(), args[2].runtime.payload().into(), args[3].runtime.payload().into(), args[4].runtime.payload().into(), args[5].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_socket_gethostname<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, _args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_socket_gethostname", &[], TAG_TUPLE)
+}
+fn emit_socket_inet_aton<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_socket_inet_aton", &[args[0].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_socket_inet_ntoa<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_socket_inet_ntoa", &[args[0].runtime.payload().into(), args[0].runtime.tag().into()], TAG_TUPLE)
+}
+fn emit_socket_htons<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_socket_htons", &[args[0].runtime.payload().into()], TAG_INT)
+}
+fn emit_socket_ntohs<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_socket_ntohs", &[args[0].runtime.payload().into()], TAG_INT)
+}
+fn emit_socket_htonl<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_socket_htonl", &[args[0].runtime.payload().into()], TAG_INT)
+}
+fn emit_socket_ntohl<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_socket_ntohl", &[args[0].runtime.payload().into()], TAG_INT)
+}
+fn emit_socket_dup<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_socket_dup", &[args[0].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_select_const<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_select_const", &[args[0].runtime.payload().into()], TAG_INT)
+}
+fn emit_select_select<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_select_select", &[args[0].runtime.payload().into(), args[1].runtime.payload().into(), args[2].runtime.payload().into(), args[3].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_select_poll<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_select_poll", &[args[0].runtime.payload().into(), args[1].runtime.payload().into(), args[2].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_epoll_create<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_epoll_create", &[args[0].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_epoll_ctl<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_epoll_ctl", &[args[0].runtime.payload().into(), args[1].runtime.payload().into(), args[2].runtime.payload().into(), args[3].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_epoll_wait<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_epoll_wait", &[args[0].runtime.payload().into(), args[1].runtime.payload().into(), args[2].runtime.payload().into()], TAG_TUPLE)
+}
+
+fn ssl_raw_members() -> Vec<StdlibMember> {
+    vec![
+        function("const", Arity::Exactly(1), TAG_INT, emit_ssl_const).posix(),
+        function("openssl_version", Arity::Exactly(0), TAG_TUPLE, emit_ssl_openssl_version).posix().with_lists(),
+        function("ctx_new", Arity::Exactly(1), TAG_TUPLE, emit_ssl_ctx_new).posix().with_lists(),
+        function("ctx_free", Arity::Exactly(1), TAG_NONE, emit_ssl_ctx_free).posix(),
+        function("ctx_set_verify", Arity::Exactly(2), TAG_TUPLE, emit_ssl_ctx_set_verify).posix().with_lists(),
+        function("ctx_set_check_hostname", Arity::Exactly(2), TAG_TUPLE, emit_ssl_ctx_set_check_hostname).posix().with_lists(),
+        function("ctx_load_default_verify_paths", Arity::Exactly(1), TAG_TUPLE, emit_ssl_ctx_load_default_verify_paths).posix().with_lists(),
+        function("ctx_load_verify_locations", Arity::Exactly(3), TAG_TUPLE, emit_ssl_ctx_load_verify_locations).posix().with_lists(),
+        function("ctx_load_cert_chain", Arity::Exactly(4), TAG_TUPLE, emit_ssl_ctx_load_cert_chain).posix().with_lists(),
+        function("ctx_set_alpn_protocols", Arity::Exactly(2), TAG_TUPLE, emit_ssl_ctx_set_alpn_protocols).posix().with_lists(),
+        function("ctx_set_ciphers", Arity::Exactly(2), TAG_TUPLE, emit_ssl_ctx_set_ciphers).posix().with_lists(),
+        function("ctx_set_min_proto_version", Arity::Exactly(2), TAG_TUPLE, emit_ssl_ctx_set_min_proto_version).posix().with_lists(),
+        function("ssl_new", Arity::Exactly(4), TAG_TUPLE, emit_ssl_new).posix().with_lists(),
+        function("handshake", Arity::Exactly(1), TAG_TUPLE, emit_ssl_handshake).posix().with_lists(),
+        function("read", Arity::Exactly(2), TAG_TUPLE, emit_ssl_read).posix().with_lists(),
+        function("write", Arity::Exactly(2), TAG_TUPLE, emit_ssl_write).posix().with_lists(),
+        function("shutdown", Arity::Exactly(1), TAG_TUPLE, emit_ssl_shutdown).posix().with_lists(),
+        function("free", Arity::Exactly(1), TAG_NONE, emit_ssl_free).posix(),
+        function("version", Arity::Exactly(1), TAG_TUPLE, emit_ssl_version).posix().with_lists(),
+        function("cipher", Arity::Exactly(1), TAG_TUPLE, emit_ssl_cipher).posix().with_lists(),
+        function("selected_alpn", Arity::Exactly(1), TAG_TUPLE, emit_ssl_selected_alpn).posix().with_lists(),
+        function("getpeercert", Arity::Exactly(2), TAG_TUPLE, emit_ssl_getpeercert).posix().with_lists().with_dicts(),
+        function("pending", Arity::Exactly(1), TAG_TUPLE, emit_ssl_pending).posix().with_lists(),
+    ]
+}
+
+fn emit_ssl_const<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_ssl_const", &[args[0].runtime.payload().into()], TAG_INT)
+}
+fn emit_ssl_openssl_version<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, _args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_ssl_openssl_version", &[], TAG_TUPLE)
+}
+fn emit_ssl_ctx_new<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_ssl_ctx_new", &[args[0].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_ssl_ctx_free<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, _inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    state.builder.build_call(state.rt.get("pyib_ssl_ctx_free"), &[args[0].runtime.payload().into()], "ssl_ctx_free").map_err(builder_error)?;
+    Ok(RuntimeValue::new(state.f64_type.const_zero(), tag_const(state, TAG_NONE)))
+}
+fn emit_ssl_ctx_set_verify<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_ssl_ctx_set_verify", &[args[0].runtime.payload().into(), args[1].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_ssl_ctx_set_check_hostname<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_ssl_ctx_set_check_hostname", &[args[0].runtime.payload().into(), args[1].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_ssl_ctx_load_default_verify_paths<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_ssl_ctx_load_default_verify_paths", &[args[0].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_ssl_ctx_load_verify_locations<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_ssl_ctx_load_verify_locations", &[args[0].runtime.payload().into(), args[1].runtime.payload().into(), args[1].runtime.tag().into(), args[2].runtime.payload().into(), args[2].runtime.tag().into()], TAG_TUPLE)
+}
+fn emit_ssl_ctx_load_cert_chain<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_ssl_ctx_load_cert_chain", &[args[0].runtime.payload().into(), args[1].runtime.payload().into(), args[2].runtime.payload().into(), args[2].runtime.tag().into(), args[3].runtime.payload().into(), args[3].runtime.tag().into()], TAG_TUPLE)
+}
+fn emit_ssl_ctx_set_alpn_protocols<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_ssl_ctx_set_alpn_protocols", &[args[0].runtime.payload().into(), args[1].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_ssl_ctx_set_ciphers<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_ssl_ctx_set_ciphers", &[args[0].runtime.payload().into(), args[1].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_ssl_ctx_set_min_proto_version<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_ssl_ctx_set_min_proto_version", &[args[0].runtime.payload().into(), args[1].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_ssl_new<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_ssl_new", &[args[0].runtime.payload().into(), args[1].runtime.payload().into(), args[2].runtime.payload().into(), args[3].runtime.payload().into(), args[3].runtime.tag().into()], TAG_TUPLE)
+}
+fn emit_ssl_handshake<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_ssl_handshake", &[args[0].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_ssl_read<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_ssl_read", &[args[0].runtime.payload().into(), args[1].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_ssl_write<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_ssl_write", &[args[0].runtime.payload().into(), args[1].runtime.payload().into(), args[1].runtime.tag().into()], TAG_TUPLE)
+}
+fn emit_ssl_shutdown<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_ssl_shutdown", &[args[0].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_ssl_free<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, _inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    state.builder.build_call(state.rt.get("pyib_ssl_free"), &[args[0].runtime.payload().into()], "ssl_free").map_err(builder_error)?;
+    Ok(RuntimeValue::new(state.f64_type.const_zero(), tag_const(state, TAG_NONE)))
+}
+fn emit_ssl_version<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_ssl_version", &[args[0].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_ssl_cipher<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_ssl_cipher", &[args[0].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_ssl_selected_alpn<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_ssl_selected_alpn", &[args[0].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_ssl_getpeercert<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_ssl_getpeercert", &[args[0].runtime.payload().into(), args[1].runtime.payload().into()], TAG_TUPLE)
+}
+fn emit_ssl_pending<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, inst: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    call_rt_f64(state, inst, "pyib_ssl_pending", &[args[0].runtime.payload().into()], TAG_TUPLE)
 }
 
 fn csv_raw_members() -> Vec<StdlibMember> {

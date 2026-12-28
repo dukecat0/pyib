@@ -8769,6 +8769,1089 @@ def is_tarfile(name):
         return False
 "##;
 
+const SOCKET_SRC: &str = r##"
+import _socket
+
+AF_UNSPEC = _socket.const("AF_UNSPEC")
+AF_INET = _socket.const("AF_INET")
+AF_INET6 = _socket.const("AF_INET6")
+AF_UNIX = _socket.const("AF_UNIX")
+SOCK_STREAM = _socket.const("SOCK_STREAM")
+SOCK_DGRAM = _socket.const("SOCK_DGRAM")
+SOCK_RAW = _socket.const("SOCK_RAW")
+IPPROTO_IP = _socket.const("IPPROTO_IP")
+IPPROTO_TCP = _socket.const("IPPROTO_TCP")
+IPPROTO_UDP = _socket.const("IPPROTO_UDP")
+SOL_SOCKET = _socket.const("SOL_SOCKET")
+SO_REUSEADDR = _socket.const("SO_REUSEADDR")
+SO_REUSEPORT = _socket.const("SO_REUSEPORT")
+SO_KEEPALIVE = _socket.const("SO_KEEPALIVE")
+SO_BROADCAST = _socket.const("SO_BROADCAST")
+SO_RCVBUF = _socket.const("SO_RCVBUF")
+SO_SNDBUF = _socket.const("SO_SNDBUF")
+SO_ERROR = _socket.const("SO_ERROR")
+TCP_NODELAY = _socket.const("TCP_NODELAY")
+SHUT_RD = _socket.const("SHUT_RD")
+SHUT_WR = _socket.const("SHUT_WR")
+SHUT_RDWR = _socket.const("SHUT_RDWR")
+MSG_PEEK = _socket.const("MSG_PEEK")
+MSG_DONTWAIT = _socket.const("MSG_DONTWAIT")
+SOMAXCONN = _socket.const("SOMAXCONN")
+AI_PASSIVE = _socket.const("AI_PASSIVE")
+AI_CANONNAME = _socket.const("AI_CANONNAME")
+AI_NUMERICHOST = _socket.const("AI_NUMERICHOST")
+
+
+class error(OSError):
+    pass
+
+
+class herror(OSError):
+    pass
+
+
+class gaierror(OSError):
+    pass
+
+
+class timeout(OSError):
+    pass
+
+
+_default_timeout = None
+
+
+def _unwrap(pair):
+    val = pair[0]
+    err = pair[1]
+    if err is not None:
+        kind = err[0]
+        msg = err[2]
+        if kind == 1:
+            raise timeout(msg)
+        if kind == 2:
+            raise gaierror(msg)
+        if kind == 3:
+            raise ValueError(msg)
+        raise OSError(msg)
+    return val
+
+
+def _join_bytes(chunks):
+    buf = []
+    for chunk in chunks:
+        for b in chunk:
+            buf.append(b)
+    return bytes(buf)
+
+
+def getdefaulttimeout():
+    return _default_timeout
+
+
+def setdefaulttimeout(val):
+    global _default_timeout
+    if val is None:
+        _default_timeout = None
+    else:
+        fv = float(val)
+        if fv < 0.0:
+            raise ValueError("Timeout value out of range")
+        _default_timeout = fv
+
+
+class _SocketFile:
+    def __init__(self, sock, mode="r"):
+        self._sock = sock
+        self._mode = mode
+        self._binary = "b" in mode
+        self._writable = ("w" in mode) or ("a" in mode) or ("+" in mode)
+        self._buf = bytes([])
+        self._closed = False
+
+    def read(self, size=-1):
+        if self._closed:
+            raise ValueError("I/O operation on closed file")
+        if size is None or size < 0:
+            chunks = []
+            if len(self._buf) > 0:
+                chunks.append(self._buf)
+                self._buf = bytes([])
+            while True:
+                data = self._sock.recv(65536)
+                if len(data) == 0:
+                    break
+                chunks.append(data)
+            out = _join_bytes(chunks)
+        else:
+            chunks = []
+            need = size
+            if len(self._buf) > 0:
+                take = self._buf[:need]
+                self._buf = self._buf[len(take):]
+                chunks.append(take)
+                need -= len(take)
+            while need > 0:
+                data = self._sock.recv(need)
+                if len(data) == 0:
+                    break
+                chunks.append(data)
+                need -= len(data)
+            out = _join_bytes(chunks)
+        if self._binary:
+            return out
+        return out.decode("utf-8")
+
+    def readline(self, size=-1):
+        if self._closed:
+            raise ValueError("I/O operation on closed file")
+        while True:
+            i = 0
+            n = len(self._buf)
+            while i < n:
+                if size is not None and size >= 0 and i >= size:
+                    out = self._buf[:size]
+                    self._buf = self._buf[size:]
+                    if self._binary:
+                        return out
+                    return out.decode("utf-8")
+                if self._buf[i] == 10:
+                    out = self._buf[:i + 1]
+                    self._buf = self._buf[i + 1:]
+                    if self._binary:
+                        return out
+                    return out.decode("utf-8")
+                i += 1
+            if size is not None and size >= 0 and n >= size:
+                out = self._buf[:size]
+                self._buf = self._buf[size:]
+                if self._binary:
+                    return out
+                return out.decode("utf-8")
+            chunk = self._sock.recv(4096)
+            if len(chunk) == 0:
+                out = self._buf
+                self._buf = bytes([])
+                if self._binary:
+                    return out
+                return out.decode("utf-8")
+            self._buf = _join_bytes([self._buf, chunk])
+
+    def readlines(self):
+        lines = []
+        while True:
+            line = self.readline()
+            if len(line) == 0:
+                break
+            lines.append(line)
+        return lines
+
+    def write(self, data):
+        if self._closed or not self._writable:
+            raise ValueError("I/O operation on closed or read-only file")
+        if self._binary:
+            if isinstance(data, bytes):
+                raw = data
+            else:
+                raw = bytes(data)
+        else:
+            raw = data.encode("utf-8")
+        self._sock.sendall(raw)
+        return len(data)
+
+    def writelines(self, lines):
+        for line in lines:
+            self.write(line)
+
+    def flush(self):
+        return None
+
+    def close(self):
+        self._closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+
+class socket:
+    def __init__(self, family=-1, type=-1, proto=-1, fileno=None):
+        if family == -1:
+            family = AF_INET
+        if type == -1:
+            type = SOCK_STREAM
+        if proto == -1:
+            proto = 0
+        self.family = family
+        self.type = type
+        self.proto = proto
+        self._closed = False
+        if _default_timeout is None:
+            self._timeout = -1.0
+        else:
+            self._timeout = _default_timeout
+        if fileno is None:
+            self._fd = _unwrap(_socket.create(family, type, proto))
+        else:
+            self._fd = int(fileno)
+        if self._timeout == 0.0:
+            _unwrap(_socket.setblocking(self._fd, 0))
+
+    def fileno(self):
+        return self._fd
+
+    def _effective_timeout(self):
+        if self._timeout < 0.0:
+            return -1.0
+        return self._timeout
+
+    def gettimeout(self):
+        if self._timeout < 0.0:
+            return None
+        return self._timeout
+
+    def settimeout(self, value):
+        if value is None:
+            self._timeout = -1.0
+            _unwrap(_socket.setblocking(self._fd, 1))
+        else:
+            fv = float(value)
+            if fv < 0.0:
+                raise ValueError("Timeout value out of range")
+            self._timeout = fv
+            if fv == 0.0:
+                _unwrap(_socket.setblocking(self._fd, 0))
+            else:
+                _unwrap(_socket.setblocking(self._fd, 1))
+
+    def setblocking(self, flag):
+        if flag:
+            self.settimeout(None)
+        else:
+            self.settimeout(0.0)
+
+    def getblocking(self):
+        return self._timeout != 0.0
+
+    def bind(self, address):
+        _unwrap(_socket.bind(self._fd, self.family, address))
+
+    def listen(self, backlog=128):
+        _unwrap(_socket.listen(self._fd, backlog))
+
+    def accept(self):
+        pair = _unwrap(_socket.accept(self._fd, self.family, self._effective_timeout()))
+        conn = socket(self.family, self.type, self.proto, fileno=pair[0])
+        if _default_timeout is None:
+            conn.settimeout(None)
+        else:
+            conn.settimeout(_default_timeout)
+        return (conn, pair[1])
+
+    def connect(self, address):
+        _unwrap(_socket.connect(self._fd, self.family, address, self._effective_timeout()))
+
+    def connect_ex(self, address):
+        pair = _socket.connect(self._fd, self.family, address, self._effective_timeout())
+        if pair[1] is None:
+            return 0
+        return pair[1][1]
+
+    def send(self, data, flags=0):
+        return _unwrap(_socket.send(self._fd, data, flags, self._effective_timeout()))
+
+    def sendall(self, data, flags=0):
+        if isinstance(data, bytes):
+            raw = data
+        else:
+            raw = bytes(data)
+        total = len(raw)
+        sent = 0
+        while sent < total:
+            n = self.send(raw[sent:], flags)
+            if n <= 0:
+                raise OSError("socket connection broken")
+            sent += n
+
+    def sendto(self, data, address):
+        return _unwrap(_socket.sendto(self._fd, data, 0, self.family, address, self._effective_timeout()))
+
+    def recv(self, bufsize, flags=0):
+        return _unwrap(_socket.recv(self._fd, bufsize, flags, self._effective_timeout()))
+
+    def recvfrom(self, bufsize, flags=0):
+        return _unwrap(_socket.recvfrom(self._fd, bufsize, flags, self.family, self._effective_timeout()))
+
+    def recv_into(self, buffer, nbytes=0, flags=0):
+        cap = nbytes if nbytes > 0 else len(buffer)
+        data = self.recv(cap, flags)
+        n = len(data)
+        i = 0
+        while i < n:
+            buffer[i] = data[i]
+            i += 1
+        return n
+
+    def getsockname(self):
+        return _unwrap(_socket.getsockname(self._fd, self.family))
+
+    def getpeername(self):
+        return _unwrap(_socket.getpeername(self._fd, self.family))
+
+    def setsockopt(self, level, optname, value):
+        if isinstance(value, bool):
+            val = 1 if value else 0
+        else:
+            val = int(value)
+        _unwrap(_socket.setsockopt_int(self._fd, level, optname, val))
+
+    def getsockopt(self, level, optname):
+        return _unwrap(_socket.getsockopt_int(self._fd, level, optname))
+
+    def shutdown(self, how):
+        _unwrap(_socket.shutdown(self._fd, how))
+
+    def dup(self):
+        nfd = _unwrap(_socket.dup(self._fd))
+        return socket(self.family, self.type, self.proto, fileno=nfd)
+
+    def makefile(self, mode="r", buffering=None, encoding=None, errors=None, newline=None):
+        return _SocketFile(self, mode)
+
+    def close(self):
+        if not self._closed:
+            self._closed = True
+            fd = self._fd
+            self._fd = -1
+            if fd >= 0:
+                _unwrap(_socket.close(fd))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+
+def socketpair(family=-1, type=-1, proto=0):
+    if family == -1:
+        family = AF_UNIX
+    if type == -1:
+        type = SOCK_STREAM
+    pair = _unwrap(_socket.socketpair(family, type, proto))
+    return (socket(family, type, proto, fileno=pair[0]), socket(family, type, proto, fileno=pair[1]))
+
+
+def getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    return _unwrap(_socket.getaddrinfo(host, port, family, type, proto, flags))
+
+
+def gethostname():
+    return _unwrap(_socket.gethostname())
+
+
+def gethostbyname(hostname):
+    infos = getaddrinfo(hostname, None, AF_INET, SOCK_STREAM)
+    if len(infos) == 0:
+        raise gaierror("Name or service not known")
+    return infos[0][4][0]
+
+
+def inet_aton(ip_string):
+    return _unwrap(_socket.inet_aton(ip_string))
+
+
+def inet_ntoa(packed_ip):
+    return _unwrap(_socket.inet_ntoa(packed_ip))
+
+
+def htons(x):
+    return _socket.htons(x)
+
+
+def ntohs(x):
+    return _socket.ntohs(x)
+
+
+def htonl(x):
+    return _socket.htonl(x)
+
+
+def ntohl(x):
+    return _socket.ntohl(x)
+
+
+def create_connection(address, timeout=None, source_address=None):
+    host = address[0]
+    port = address[1]
+    last_err = None
+    infos = getaddrinfo(host, port, 0, SOCK_STREAM)
+    for info in infos:
+        af = info[0]
+        socktype = info[1]
+        proto = info[2]
+        sa = info[4]
+        sock = None
+        try:
+            sock = socket(af, socktype, proto)
+            if timeout is not None:
+                sock.settimeout(timeout)
+            if source_address is not None:
+                sock.bind(source_address)
+            sock.connect(sa)
+            return sock
+        except OSError as e:
+            last_err = e
+            if sock is not None:
+                sock.close()
+    if last_err is not None:
+        raise last_err
+    raise OSError("getaddrinfo returns an empty list")
+"##;
+
+const SELECT_SRC: &str = r##"
+import _select
+import posix
+
+POLLIN = _select.const("POLLIN")
+POLLPRI = _select.const("POLLPRI")
+POLLOUT = _select.const("POLLOUT")
+POLLERR = _select.const("POLLERR")
+POLLHUP = _select.const("POLLHUP")
+POLLNVAL = _select.const("POLLNVAL")
+
+EPOLLIN = _select.const("EPOLLIN")
+EPOLLPRI = _select.const("EPOLLPRI")
+EPOLLOUT = _select.const("EPOLLOUT")
+EPOLLERR = _select.const("EPOLLERR")
+EPOLLHUP = _select.const("EPOLLHUP")
+EPOLLET = _select.const("EPOLLET")
+EPOLLONESHOT = _select.const("EPOLLONESHOT")
+EPOLL_CLOEXEC = _select.const("EPOLL_CLOEXEC")
+_EPOLL_CTL_ADD = _select.const("EPOLL_CTL_ADD")
+_EPOLL_CTL_DEL = _select.const("EPOLL_CTL_DEL")
+_EPOLL_CTL_MOD = _select.const("EPOLL_CTL_MOD")
+
+
+class error(OSError):
+    pass
+
+
+def _unwrap(pair):
+    val = pair[0]
+    err = pair[1]
+    if err is not None:
+        kind = err[0]
+        msg = err[2]
+        if kind == 3:
+            raise ValueError(msg)
+        raise OSError(msg)
+    return val
+
+
+def _to_fd(obj):
+    if isinstance(obj, int):
+        return obj
+    return obj.fileno()
+
+
+def select(rlist, wlist, xlist, timeout=None):
+    rfds = []
+    rmap = {}
+    for o in rlist:
+        fd = _to_fd(o)
+        rfds.append(fd)
+        rmap[fd] = o
+    wfds = []
+    wmap = {}
+    for o in wlist:
+        fd = _to_fd(o)
+        wfds.append(fd)
+        wmap[fd] = o
+    xfds = []
+    xmap = {}
+    for o in xlist:
+        fd = _to_fd(o)
+        xfds.append(fd)
+        xmap[fd] = o
+    t = -1.0 if timeout is None else float(timeout)
+    res = _unwrap(_select.select(rfds, wfds, xfds, t))
+    r_out = []
+    for fd in res[0]:
+        r_out.append(rmap[fd])
+    w_out = []
+    for fd in res[1]:
+        w_out.append(wmap[fd])
+    x_out = []
+    for fd in res[2]:
+        x_out.append(xmap[fd])
+    return (r_out, w_out, x_out)
+
+
+class poll:
+    def __init__(self):
+        self._mask_map = {}
+
+    def register(self, fd, eventmask=None):
+        if eventmask is None:
+            eventmask = POLLIN | POLLPRI | POLLOUT
+        self._mask_map[_to_fd(fd)] = int(eventmask)
+
+    def modify(self, fd, eventmask):
+        k = _to_fd(fd)
+        if k not in self._mask_map:
+            raise OSError("No such file descriptor registered")
+        self._mask_map[k] = int(eventmask)
+
+    def unregister(self, fd):
+        k = _to_fd(fd)
+        if k not in self._mask_map:
+            raise KeyError(k)
+        del self._mask_map[k]
+
+    def poll(self, timeout=None):
+        fds = []
+        evs = []
+        for fd in self._mask_map:
+            fds.append(fd)
+            evs.append(self._mask_map[fd])
+        t = -1.0 if timeout is None else float(timeout)
+        return _unwrap(_select.poll(fds, evs, t))
+
+
+class epoll:
+    def __init__(self, sizehint=-1, flags=0):
+        self._epfd = _unwrap(_select.epoll_create(flags))
+        self.closed = False
+
+    def fileno(self):
+        return self._epfd
+
+    def register(self, fd, eventmask=None):
+        if eventmask is None:
+            eventmask = EPOLLIN | EPOLLPRI | EPOLLOUT
+        _unwrap(_select.epoll_ctl(self._epfd, _EPOLL_CTL_ADD, _to_fd(fd), int(eventmask)))
+
+    def modify(self, fd, eventmask):
+        _unwrap(_select.epoll_ctl(self._epfd, _EPOLL_CTL_MOD, _to_fd(fd), int(eventmask)))
+
+    def unregister(self, fd):
+        _unwrap(_select.epoll_ctl(self._epfd, _EPOLL_CTL_DEL, _to_fd(fd), 0))
+
+    def poll(self, timeout=-1, maxevents=-1):
+        t = -1.0 if timeout is None else float(timeout) * 1000.0
+        return _unwrap(_select.epoll_wait(self._epfd, maxevents, t))
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            posix.close(self._epfd)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+"##;
+
+const SELECTORS_SRC: &str = r##"
+import select
+
+EVENT_READ = 1
+EVENT_WRITE = 2
+
+
+class SelectorKey:
+    def __init__(self, fileobj, fd, events, data):
+        self.fileobj = fileobj
+        self.fd = fd
+        self.events = events
+        self.data = data
+
+    def __repr__(self):
+        return "SelectorKey(fileobj=" + repr(self.fileobj) + ", fd=" + repr(self.fd) + ", events=" + repr(self.events) + ", data=" + repr(self.data) + ")"
+
+
+def _fileobj_to_fd(fileobj):
+    if isinstance(fileobj, int):
+        return fileobj
+    return int(fileobj.fileno())
+
+
+class BaseSelector:
+    def __init__(self):
+        self._fd_to_key = {}
+
+    def register(self, fileobj, events, data=None):
+        fd = _fileobj_to_fd(fileobj)
+        if fd in self._fd_to_key:
+            raise KeyError(repr(fileobj) + " (FD " + str(fd) + ") is already registered")
+        key = SelectorKey(fileobj, fd, events, data)
+        self._fd_to_key[fd] = key
+        return key
+
+    def unregister(self, fileobj):
+        fd = _fileobj_to_fd(fileobj)
+        if fd not in self._fd_to_key:
+            raise KeyError(repr(fileobj) + " is not registered")
+        key = self._fd_to_key[fd]
+        del self._fd_to_key[fd]
+        return key
+
+    def modify(self, fileobj, events, data=None):
+        self.unregister(fileobj)
+        return self.register(fileobj, events, data)
+
+    def get_key(self, fileobj):
+        fd = _fileobj_to_fd(fileobj)
+        if fd not in self._fd_to_key:
+            raise KeyError(repr(fileobj) + " is not registered")
+        return self._fd_to_key[fd]
+
+    def get_map(self):
+        return dict(self._fd_to_key)
+
+    def close(self):
+        self._fd_to_key = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+
+class SelectSelector(BaseSelector):
+    def select(self, timeout=None):
+        rlist = []
+        wlist = []
+        for fd in self._fd_to_key:
+            key = self._fd_to_key[fd]
+            if key.events & EVENT_READ:
+                rlist.append(fd)
+            if key.events & EVENT_WRITE:
+                wlist.append(fd)
+        res = select.select(rlist, wlist, [], timeout)
+        r_set = set(res[0])
+        w_set = set(res[1])
+        ready = []
+        for fd in self._fd_to_key:
+            ev = 0
+            if fd in r_set:
+                ev = ev | EVENT_READ
+            if fd in w_set:
+                ev = ev | EVENT_WRITE
+            if ev != 0:
+                ready.append((self._fd_to_key[fd], ev))
+        return ready
+
+
+class PollSelector(BaseSelector):
+    def __init__(self):
+        BaseSelector.__init__(self)
+        self._poller = select.poll()
+
+    def register(self, fileobj, events, data=None):
+        key = BaseSelector.register(self, fileobj, events, data)
+        mask = 0
+        if events & EVENT_READ:
+            mask = mask | select.POLLIN
+        if events & EVENT_WRITE:
+            mask = mask | select.POLLOUT
+        self._poller.register(key.fd, mask)
+        return key
+
+    def unregister(self, fileobj):
+        key = BaseSelector.unregister(self, fileobj)
+        self._poller.unregister(key.fd)
+        return key
+
+    def select(self, timeout=None):
+        t_ms = None if timeout is None else timeout * 1000.0
+        pairs = self._poller.poll(t_ms)
+        ready = []
+        for pair in pairs:
+            fd = pair[0]
+            rev = pair[1]
+            ev = 0
+            if rev & ~select.POLLOUT:
+                ev = ev | EVENT_READ
+            if rev & ~select.POLLIN:
+                ev = ev | EVENT_WRITE
+            if fd in self._fd_to_key:
+                ready.append((self._fd_to_key[fd], ev))
+        return ready
+
+
+class DefaultSelector(PollSelector):
+    pass
+"##;
+
+const SSL_SRC: &str = r##"
+import _ssl
+import socket
+
+PROTOCOL_TLS = _ssl.const("PROTOCOL_TLS")
+PROTOCOL_SSLv23 = _ssl.const("PROTOCOL_SSLv23")
+PROTOCOL_TLS_CLIENT = _ssl.const("PROTOCOL_TLS_CLIENT")
+PROTOCOL_TLS_SERVER = _ssl.const("PROTOCOL_TLS_SERVER")
+CERT_NONE = _ssl.const("CERT_NONE")
+CERT_OPTIONAL = _ssl.const("CERT_OPTIONAL")
+CERT_REQUIRED = _ssl.const("CERT_REQUIRED")
+HAS_SNI = _ssl.const("HAS_SNI") != 0
+HAS_ALPN = _ssl.const("HAS_ALPN") != 0
+HAS_TLSv1_2 = _ssl.const("HAS_TLSv1_2") != 0
+HAS_TLSv1_3 = _ssl.const("HAS_TLSv1_3") != 0
+TLS1_2_VERSION = _ssl.const("TLS1_2_VERSION")
+TLS1_3_VERSION = _ssl.const("TLS1_3_VERSION")
+
+OPENSSL_VERSION = ""
+
+
+class SSLError(OSError):
+    pass
+
+
+class SSLZeroReturnError(SSLError):
+    pass
+
+
+class SSLWantReadError(SSLError):
+    pass
+
+
+class SSLWantWriteError(SSLError):
+    pass
+
+
+class SSLCertVerificationError(SSLError):
+    pass
+
+
+class Purpose:
+    SERVER_AUTH = 1
+    CLIENT_AUTH = 2
+
+
+def _unwrap(pair):
+    val = pair[0]
+    err = pair[1]
+    if err is not None:
+        kind = err[0]
+        msg = err[2]
+        if kind == 1:
+            raise SSLZeroReturnError(msg)
+        if kind == 2:
+            raise SSLWantReadError(msg)
+        if kind == 3:
+            raise SSLWantWriteError(msg)
+        if kind == 4:
+            raise SSLCertVerificationError(msg)
+        if kind == 5:
+            raise ValueError(msg)
+        raise SSLError(msg)
+    return val
+
+
+def _init_version():
+    global OPENSSL_VERSION
+    pair = _ssl.openssl_version()
+    if pair[1] is None:
+        OPENSSL_VERSION = pair[0]
+
+
+_init_version()
+
+
+def _join_bytes(chunks):
+    buf = []
+    for chunk in chunks:
+        for b in chunk:
+            buf.append(b)
+    return bytes(buf)
+
+
+class _SSLSocketFile:
+    def __init__(self, ssock, mode="r"):
+        self._sock = ssock
+        self._mode = mode
+        self._binary = "b" in mode
+        self._writable = ("w" in mode) or ("a" in mode) or ("+" in mode)
+        self._buf = bytes([])
+        self._closed = False
+
+    def read(self, size=-1):
+        if self._closed:
+            raise ValueError("I/O operation on closed file")
+        if size is None or size < 0:
+            chunks = []
+            if len(self._buf) > 0:
+                chunks.append(self._buf)
+                self._buf = bytes([])
+            while True:
+                data = self._sock.read(65536)
+                if len(data) == 0:
+                    break
+                chunks.append(data)
+            out = _join_bytes(chunks)
+        else:
+            chunks = []
+            need = size
+            if len(self._buf) > 0:
+                take = self._buf[:need]
+                self._buf = self._buf[len(take):]
+                chunks.append(take)
+                need -= len(take)
+            while need > 0:
+                data = self._sock.read(need)
+                if len(data) == 0:
+                    break
+                chunks.append(data)
+                need -= len(data)
+            out = _join_bytes(chunks)
+        if self._binary:
+            return out
+        return out.decode("utf-8")
+
+    def readline(self, size=-1):
+        if self._closed:
+            raise ValueError("I/O operation on closed file")
+        while True:
+            i = 0
+            n = len(self._buf)
+            while i < n:
+                if size is not None and size >= 0 and i >= size:
+                    out = self._buf[:size]
+                    self._buf = self._buf[size:]
+                    if self._binary:
+                        return out
+                    return out.decode("utf-8")
+                if self._buf[i] == 10:
+                    out = self._buf[:i + 1]
+                    self._buf = self._buf[i + 1:]
+                    if self._binary:
+                        return out
+                    return out.decode("utf-8")
+                i += 1
+            if size is not None and size >= 0 and n >= size:
+                out = self._buf[:size]
+                self._buf = self._buf[size:]
+                if self._binary:
+                    return out
+                return out.decode("utf-8")
+            chunk = self._sock.read(4096)
+            if len(chunk) == 0:
+                out = self._buf
+                self._buf = bytes([])
+                if self._binary:
+                    return out
+                return out.decode("utf-8")
+            self._buf = _join_bytes([self._buf, chunk])
+
+    def write(self, data):
+        if self._closed or not self._writable:
+            raise ValueError("I/O operation on closed or read-only file")
+        if self._binary:
+            raw = data if isinstance(data, bytes) else bytes(data)
+        else:
+            raw = data.encode("utf-8")
+        self._sock.sendall(raw)
+        return len(data)
+
+    def flush(self):
+        return None
+
+    def close(self):
+        self._closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+
+class SSLSocket:
+    def __init__(self, sock, context, server_side=False, server_hostname=None, do_handshake_on_connect=True):
+        self._sock = sock
+        self.context = context
+        self.server_side = server_side
+        self.server_hostname = server_hostname
+        self._closed = False
+        self._ssl_id = _unwrap(_ssl.ssl_new(context._ctx_id, sock.fileno(), 1 if server_side else 0, server_hostname))
+        if do_handshake_on_connect:
+            self.do_handshake()
+
+    def fileno(self):
+        return self._sock.fileno()
+
+    def do_handshake(self):
+        _unwrap(_ssl.handshake(self._ssl_id))
+
+    def read(self, n=1024):
+        return _unwrap(_ssl.read(self._ssl_id, n))
+
+    def recv(self, buflen=1024, flags=0):
+        return self.read(buflen)
+
+    def write(self, data):
+        return _unwrap(_ssl.write(self._ssl_id, data))
+
+    def send(self, data, flags=0):
+        return self.write(data)
+
+    def sendall(self, data, flags=0):
+        raw = data if isinstance(data, bytes) else bytes(data)
+        total = len(raw)
+        sent = 0
+        while sent < total:
+            n = self.write(raw[sent:])
+            if n <= 0:
+                raise SSLError("SSL connection broken")
+            sent += n
+
+    def recv_into(self, buffer, nbytes=0, flags=0):
+        cap = nbytes if nbytes > 0 else len(buffer)
+        data = self.read(cap)
+        n = len(data)
+        i = 0
+        while i < n:
+            buffer[i] = data[i]
+            i += 1
+        return n
+
+    def pending(self):
+        return _unwrap(_ssl.pending(self._ssl_id))
+
+    def version(self):
+        return _unwrap(_ssl.version(self._ssl_id))
+
+    def cipher(self):
+        return _unwrap(_ssl.cipher(self._ssl_id))
+
+    def selected_alpn_protocol(self):
+        return _unwrap(_ssl.selected_alpn(self._ssl_id))
+
+    def getpeercert(self, binary_form=False):
+        return _unwrap(_ssl.getpeercert(self._ssl_id, 1 if binary_form else 0))
+
+    def getsockname(self):
+        return self._sock.getsockname()
+
+    def getpeername(self):
+        return self._sock.getpeername()
+
+    def settimeout(self, value):
+        self._sock.settimeout(value)
+
+    def gettimeout(self):
+        return self._sock.gettimeout()
+
+    def makefile(self, mode="r", buffering=None, encoding=None, errors=None, newline=None):
+        return _SSLSocketFile(self, mode)
+
+    def unwrap(self):
+        _unwrap(_ssl.shutdown(self._ssl_id))
+        if self._ssl_id > 0:
+            _ssl.free(self._ssl_id)
+            self._ssl_id = 0
+        return self._sock
+
+    def shutdown(self, how):
+        self._sock.shutdown(how)
+
+    def close(self):
+        if not self._closed:
+            self._closed = True
+            if self._ssl_id > 0:
+                try:
+                    _ssl.shutdown(self._ssl_id)
+                except SSLError:
+                    pass
+                _ssl.free(self._ssl_id)
+                self._ssl_id = 0
+            self._sock.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+
+class SSLContext:
+    def __init__(self, protocol=-1):
+        if protocol == -1:
+            protocol = PROTOCOL_TLS_CLIENT
+        self.protocol = protocol
+        self._ctx_id = _unwrap(_ssl.ctx_new(protocol))
+        if protocol == PROTOCOL_TLS_CLIENT:
+            self._verify_mode = CERT_REQUIRED
+            self._check_hostname = True
+        else:
+            self._verify_mode = CERT_NONE
+            self._check_hostname = False
+
+    @property
+    def verify_mode(self):
+        return self._verify_mode
+
+    @verify_mode.setter
+    def verify_mode(self, value):
+        _unwrap(_ssl.ctx_set_verify(self._ctx_id, value))
+        self._verify_mode = value
+
+    @property
+    def check_hostname(self):
+        return self._check_hostname
+
+    @check_hostname.setter
+    def check_hostname(self, value):
+        flag = 1 if value else 0
+        _unwrap(_ssl.ctx_set_check_hostname(self._ctx_id, flag))
+        self._check_hostname = bool(value)
+
+    def load_default_verify_paths(self):
+        _unwrap(_ssl.ctx_load_default_verify_paths(self._ctx_id))
+
+    def load_verify_locations(self, cafile=None, capath=None, cadata=None):
+        _unwrap(_ssl.ctx_load_verify_locations(self._ctx_id, cafile, capath))
+
+    def load_cert_chain(self, certfile, keyfile=None, password=None):
+        _unwrap(_ssl.ctx_load_cert_chain(self._ctx_id, certfile, keyfile, password))
+
+    def set_alpn_protocols(self, protocols):
+        _unwrap(_ssl.ctx_set_alpn_protocols(self._ctx_id, list(protocols)))
+
+    def set_ciphers(self, ciphers):
+        _unwrap(_ssl.ctx_set_ciphers(self._ctx_id, ciphers))
+
+    def wrap_socket(self, sock, server_side=False, do_handshake_on_connect=True, server_hostname=None):
+        return SSLSocket(sock, self, server_side=server_side, server_hostname=server_hostname, do_handshake_on_connect=do_handshake_on_connect)
+
+
+def create_default_context(purpose=1, cafile=None, capath=None, cadata=None):
+    if purpose == 1:
+        ctx = SSLContext(PROTOCOL_TLS_CLIENT)
+        if cafile is not None or capath is not None:
+            ctx.load_verify_locations(cafile=cafile, capath=capath)
+        else:
+            ctx.load_default_verify_paths()
+        return ctx
+    ctx = SSLContext(PROTOCOL_TLS_SERVER)
+    if cafile is not None or capath is not None:
+        ctx.load_verify_locations(cafile=cafile, capath=capath)
+    return ctx
+"##;
+
 pub(crate) const VIRTUAL_STDLIB: &[(&str, &str)] = &[
     ("itertools", ITERTOOLS_SRC),
     ("_collections", _COLLECTIONS_SRC),
@@ -8804,6 +9887,10 @@ pub(crate) const VIRTUAL_STDLIB: &[(&str, &str)] = &[
     ("logging", LOGGING_SRC),
     ("zipfile", ZIPFILE_SRC),
     ("tarfile", TARFILE_SRC),
+    ("socket", SOCKET_SRC),
+    ("select", SELECT_SRC),
+    ("selectors", SELECTORS_SRC),
+    ("ssl", SSL_SRC),
 ];
 
 pub(crate) fn lookup(name: &str) -> Option<&'static str> {

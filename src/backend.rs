@@ -55,6 +55,7 @@ pub(crate) struct LinkRequirements {
     pub(crate) readline: bool,
     pub(crate) native_sort: bool,
     pub(crate) sqlite: bool,
+    pub(crate) ssl: bool,
 }
 
 impl LinkRequirements {
@@ -69,6 +70,18 @@ impl LinkRequirements {
             || bytes == b"adler32"
             || bytes == b"crc32"
             || bytes == b"zlibVersion";
+        self.ssl |= bytes.starts_with(b"pyib_ssl_")
+            || bytes.starts_with(b"SSL_")
+            || bytes.starts_with(b"TLS_")
+            || bytes.starts_with(b"X509_")
+            || bytes.starts_with(b"ASN1_")
+            || bytes.starts_with(b"BIO_")
+            || bytes.starts_with(b"BN_")
+            || bytes.starts_with(b"ERR_")
+            || bytes.starts_with(b"OBJ_")
+            || bytes.starts_with(b"OPENSSL_")
+            || bytes.starts_with(b"OpenSSL_")
+            || bytes == b"i2d_X509";
         self.tk |= bytes.starts_with(b"Tcl_")
             || bytes.starts_with(b"Tk_")
             || name
@@ -242,6 +255,7 @@ mod tests {
                     readline: true,
                     native_sort: false,
                     sqlite: false,
+                    ssl: false,
                 },
                 "missing readline dependency for {name}",
             );
@@ -302,8 +316,23 @@ mod tests {
                 readline: true,
                 native_sort: false,
                 sqlite: false,
+                ssl: false,
             }
         );
+    }
+
+    #[test]
+    fn ssl_requirements_follow_archive_and_bitcode_symbols() {
+        for name in ["pyib_ssl_ctx_new", "SSL_connect", "X509_free"] {
+            let context = CompilationContext::new();
+            let module = context.llvm().create_module("ssl-link");
+            module.add_function(name, context.llvm().void_type().fn_type(&[], false), None);
+            let compiled = Compiled::new(&context, module, Linkage::Bitcode, None);
+            assert!(
+                compiled.link_requirements().ssl,
+                "missing ssl dependency for {name}"
+            );
+        }
     }
 
     #[test]

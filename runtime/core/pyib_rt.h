@@ -1678,4 +1678,72 @@ double pyib_weakref_get(double ref_id, int32_t *out_tag);
 double pyib_weakref_count_for(double value, int32_t tag);
 double pyib_weakref_ids_for(double value, int32_t tag);
 
+/* Native `_socket` primitives (runtime/stdlib/socket_rt.c). */
+double pyib_socket_const(double name_id);
+double pyib_socket_create(double family_f, double type_f, double proto_f);
+double pyib_socket_socketpair(double family_f, double type_f, double proto_f);
+double pyib_socket_close(double fd_f);
+double pyib_socket_shutdown(double fd_f, double how_f);
+double pyib_socket_bind(double fd_f, double family_f, double addr, int32_t addr_tag);
+double pyib_socket_listen(double fd_f, double backlog_f);
+double pyib_socket_accept(double fd_f, double family_f, double timeout_f);
+double pyib_socket_connect(double fd_f, double family_f, double addr, int32_t addr_tag, double timeout_f);
+double pyib_socket_send(double fd_f, double data, int32_t data_tag, double flags_f, double timeout_f);
+double pyib_socket_sendto(double fd_f, double data, int32_t data_tag, double flags_f,
+                          double family_f, double addr, int32_t addr_tag, double timeout_f);
+double pyib_socket_recv(double fd_f, double bufsize_f, double flags_f, double timeout_f);
+double pyib_socket_recvfrom(double fd_f, double bufsize_f, double flags_f, double family_f, double timeout_f);
+double pyib_socket_getsockname(double fd_f, double family_f);
+double pyib_socket_getpeername(double fd_f, double family_f);
+double pyib_socket_setsockopt_int(double fd_f, double level_f, double opt_f, double val_f);
+double pyib_socket_getsockopt_int(double fd_f, double level_f, double opt_f);
+double pyib_socket_setblocking(double fd_f, double blocking_f);
+double pyib_socket_getaddrinfo(double host, int32_t host_tag, double port, int32_t port_tag,
+                               double family_f, double type_f, double proto_f, double flags_f);
+double pyib_socket_gethostname(void);
+double pyib_socket_inet_aton(double ip_id);
+double pyib_socket_inet_ntoa(double data, int32_t data_tag);
+double pyib_socket_htons(double x_f);
+double pyib_socket_ntohs(double x_f);
+double pyib_socket_htonl(double x_f);
+double pyib_socket_ntohl(double x_f);
+double pyib_socket_dup(double fd_f);
+
+/* Native `_select` primitives (runtime/stdlib/select_rt.c). */
+double pyib_select_const(double name_id);
+double pyib_select_select(double rlist_id, double wlist_id, double xlist_id, double timeout_f);
+double pyib_select_poll(double fds_id, double events_id, double timeout_ms_f);
+double pyib_epoll_create(double flags_f);
+double pyib_epoll_ctl(double epfd_f, double op_f, double fd_f, double events_f);
+double pyib_epoll_wait(double epfd_f, double maxevents_f, double timeout_ms_f);
+
+/* Native `_ssl` primitives (runtime/stdlib/ssl_rt.c). */
+double pyib_ssl_const(double name_id);
+double pyib_ssl_openssl_version(void);
+double pyib_ssl_ctx_new(double protocol_f);
+void pyib_ssl_ctx_free(double ctx_id_f);
+double pyib_ssl_ctx_set_verify(double ctx_id_f, double mode_f);
+double pyib_ssl_ctx_set_check_hostname(double ctx_id_f, double flag_f);
+double pyib_ssl_ctx_load_default_verify_paths(double ctx_id_f);
+double pyib_ssl_ctx_load_verify_locations(double ctx_id_f, double cafile, int32_t cafile_tag,
+                                          double capath, int32_t capath_tag);
+double pyib_ssl_ctx_load_cert_chain(double ctx_id_f, double certfile_id,
+                                    double keyfile, int32_t keyfile_tag,
+                                    double password, int32_t password_tag);
+double pyib_ssl_ctx_set_alpn_protocols(double ctx_id_f, double protos_id);
+double pyib_ssl_ctx_set_ciphers(double ctx_id_f, double ciphers_id);
+double pyib_ssl_ctx_set_min_proto_version(double ctx_id_f, double ver_f);
+double pyib_ssl_new(double ctx_id_f, double fd_f, double server_side_f,
+                    double server_hostname, int32_t host_tag);
+double pyib_ssl_handshake(double ssl_id_f);
+double pyib_ssl_read(double ssl_id_f, double nbytes_f);
+double pyib_ssl_write(double ssl_id_f, double data, int32_t data_tag);
+double pyib_ssl_shutdown(double ssl_id_f);
+void pyib_ssl_free(double ssl_id_f);
+double pyib_ssl_version(double ssl_id_f);
+double pyib_ssl_cipher(double ssl_id_f);
+double pyib_ssl_selected_alpn(double ssl_id_f);
+double pyib_ssl_getpeercert(double ssl_id_f, double binary_form_f);
+double pyib_ssl_pending(double ssl_id_f);
+
 #endif /* PYIB_RT_H */
