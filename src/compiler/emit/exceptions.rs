@@ -396,7 +396,7 @@ pub(crate) fn store_exc_type<'ctx>(
 ) -> Result<(), String> {
     state
         .builder
-        .build_store(state.exc_type_ptr, value)
+        .build_store(emit_exec_field_ptr(state, ExecField::ExcType)?, value)
         .map_err(builder_error)?;
     Ok(())
 }
@@ -411,7 +411,7 @@ pub(crate) fn store_raised<'ctx>(
     store_exc_type(state, code)?;
     state
         .builder
-        .build_store(state.exc_value_ptr, instance)
+        .build_store(emit_exec_field_ptr(state, ExecField::ExcValue)?, instance)
         .map_err(builder_error)?;
     Ok(())
 }
@@ -1483,7 +1483,7 @@ pub(crate) fn emit_propagation_check<'ctx>(
         .ok_or_else(|| error_at(instruction, "no current function for exception check"))?;
     let code = state
         .builder
-        .build_load(state.i32_type, state.exc_type_ptr, "exc_check")
+        .build_load(state.i32_type, emit_exec_field_ptr(state, ExecField::ExcType)?, "exc_check")
         .map_err(builder_error)?
         .into_int_value();
     let raised = state
@@ -1578,12 +1578,12 @@ pub(crate) fn emit_reraise_current<'ctx>(
 ) -> Result<(), String> {
     let code = state
         .builder
-        .build_load(state.i32_type, state.exc_current_ptr, "reraise_code")
+        .build_load(state.i32_type, emit_exec_field_ptr(state, ExecField::ExcCurrent)?, "reraise_code")
         .map_err(builder_error)?
         .into_int_value();
     let instance = state
         .builder
-        .build_load(state.i32_type, state.exc_current_value_ptr, "reraise_value")
+        .build_load(state.i32_type, emit_exec_field_ptr(state, ExecField::ExcCurrentValue)?, "reraise_value")
         .map_err(builder_error)?
         .into_int_value();
     let function = state
@@ -1658,7 +1658,7 @@ pub(crate) fn emit_catch_current<'ctx>(
 ) -> Result<RuntimeValue<'ctx>, String> {
     let instance = state
         .builder
-        .build_load(state.i32_type, state.exc_value_ptr, "catch_value")
+        .build_load(state.i32_type, emit_exec_field_ptr(state, ExecField::ExcValue)?, "catch_value")
         .map_err(builder_error)?
         .into_int_value();
     store_exc_type(state, state.i32_type.const_zero())?;
@@ -1676,12 +1676,12 @@ pub(crate) fn emit_push_exception<'ctx>(
 ) -> Result<RuntimeValue<'ctx>, String> {
     let code = state
         .builder
-        .build_load(state.i32_type, state.exc_current_ptr, "previous_code")
+        .build_load(state.i32_type, emit_exec_field_ptr(state, ExecField::ExcCurrent)?, "previous_code")
         .map_err(builder_error)?
         .into_int_value();
     let id = state
         .builder
-        .build_load(state.i32_type, state.exc_current_value_ptr, "previous_id")
+        .build_load(state.i32_type, emit_exec_field_ptr(state, ExecField::ExcCurrentValue)?, "previous_id")
         .map_err(builder_error)?
         .into_int_value();
     let function = state
@@ -1734,11 +1734,11 @@ pub(crate) fn emit_push_exception<'ctx>(
     let incoming_code = emit_exc_field(state, state.exc_codes_ptr, incoming_id, "handler_code")?;
     state
         .builder
-        .build_store(state.exc_current_ptr, incoming_code)
+        .build_store(emit_exec_field_ptr(state, ExecField::ExcCurrent)?, incoming_code)
         .map_err(builder_error)?;
     state
         .builder
-        .build_store(state.exc_current_value_ptr, incoming_id)
+        .build_store(emit_exec_field_ptr(state, ExecField::ExcCurrentValue)?, incoming_id)
         .map_err(builder_error)?;
     Ok(RuntimeValue::new(
         value_phi.as_basic_value().into_float_value(),
@@ -1780,11 +1780,11 @@ pub(crate) fn emit_restore_exception<'ctx>(
     state.builder.position_at_end(empty);
     state
         .builder
-        .build_store(state.exc_current_ptr, state.i32_type.const_zero())
+        .build_store(emit_exec_field_ptr(state, ExecField::ExcCurrent)?, state.i32_type.const_zero())
         .map_err(builder_error)?;
     state
         .builder
-        .build_store(state.exc_current_value_ptr, state.i32_type.const_zero())
+        .build_store(emit_exec_field_ptr(state, ExecField::ExcCurrentValue)?, state.i32_type.const_zero())
         .map_err(builder_error)?;
     state
         .builder
@@ -1795,11 +1795,11 @@ pub(crate) fn emit_restore_exception<'ctx>(
     let code = emit_exc_field(state, state.exc_codes_ptr, id, "restore_code")?;
     state
         .builder
-        .build_store(state.exc_current_ptr, code)
+        .build_store(emit_exec_field_ptr(state, ExecField::ExcCurrent)?, code)
         .map_err(builder_error)?;
     state
         .builder
-        .build_store(state.exc_current_value_ptr, id)
+        .build_store(emit_exec_field_ptr(state, ExecField::ExcCurrentValue)?, id)
         .map_err(builder_error)?;
     state
         .builder
@@ -1843,7 +1843,7 @@ pub(crate) fn emit_release_handled_exception<'ctx>(
         .ok_or_else(|| "no current function to release a handled exception in".to_owned())?;
     let id = state
         .builder
-        .build_load(state.i32_type, state.exc_current_value_ptr, "handled_value")
+        .build_load(state.i32_type, emit_exec_field_ptr(state, ExecField::ExcCurrentValue)?, "handled_value")
         .map_err(builder_error)?
         .into_int_value();
     let code = emit_exc_field(state, state.exc_codes_ptr, id, "handled_code")?;
@@ -2056,7 +2056,7 @@ pub(crate) fn emit_uncaught_report<'ctx>(
 ) -> Result<(), String> {
     let code = state
         .builder
-        .build_load(state.i32_type, state.exc_type_ptr, "main_exc")
+        .build_load(state.i32_type, emit_exec_field_ptr(state, ExecField::ExcType)?, "main_exc")
         .map_err(builder_error)?
         .into_int_value();
     let raised = state
@@ -2142,7 +2142,7 @@ pub(crate) fn emit_uncaught_report<'ctx>(
     state.builder.position_at_end(message_bb);
     let instance = state
         .builder
-        .build_load(state.i32_type, state.exc_value_ptr, "uncaught_instance")
+        .build_load(state.i32_type, emit_exec_field_ptr(state, ExecField::ExcValue)?, "uncaught_instance")
         .map_err(builder_error)?
         .into_int_value();
     let message_id = emit_exc_value_field(state, state.exc_messages_ptr, instance, "uncaught_message_id")?;

@@ -7,12 +7,24 @@
 
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 
+_Static_assert(offsetof(PyibExecState, current_closure) == 0, "current_closure offset");
+_Static_assert(offsetof(PyibExecState, gen_sent_value) == 8, "gen_sent_value offset");
+_Static_assert(offsetof(PyibExecState, gen_done) == 16, "gen_done offset");
+_Static_assert(offsetof(PyibExecState, gen_sent_tag) == 20, "gen_sent_tag offset");
+_Static_assert(offsetof(PyibExecState, exc_type) == 24, "exc_type offset");
+_Static_assert(offsetof(PyibExecState, exc_value) == 28, "exc_value offset");
+_Static_assert(offsetof(PyibExecState, exc_current) == 32, "exc_current offset");
+_Static_assert(offsetof(PyibExecState, exc_current_value) == 36, "exc_current_value offset");
+
 int32_t pyib_multithreaded = 0;
+int32_t pyib_exec_uses_tls = 0;
 volatile int32_t pyib_gc_stop_requested = 0;
+PyibExecState pyib_exec_state_main = {0};
 
 static pthread_once_t sync_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t table_mutex;
@@ -72,10 +84,24 @@ static PyibThreadState *get_thread_state(void) {
     return st;
 }
 
+static pthread_t main_pthread;
+static int32_t main_pthread_set = 0;
+
 void pyib_runtime_enable_multithreading(void) {
     sync_checked(pthread_once(&sync_once, sync_init), "pthread_once");
+    if (!__atomic_load_n(&main_pthread_set, __ATOMIC_ACQUIRE)) {
+        main_pthread = pthread_self();
+        __atomic_store_n(&main_pthread_set, 1, __ATOMIC_RELEASE);
+    }
     pyib_thread_register();
     __atomic_store_n(&pyib_multithreaded, 1, __ATOMIC_RELEASE);
+}
+
+int32_t pyib_thread_is_main_hint(void) {
+    if (!__atomic_load_n(&main_pthread_set, __ATOMIC_ACQUIRE)) {
+        return 1;
+    }
+    return pthread_equal(pthread_self(), main_pthread) ? 1 : 0;
 }
 
 int32_t pyib_runtime_is_multithreaded(void) {
@@ -237,4 +263,84 @@ void pyib_gc_stw_end(void) {
     stw_epoch++;
     sync_checked(pthread_cond_broadcast(&stw_resume), "stw broadcast");
     sync_checked(pthread_mutex_unlock(&stw_mutex), "stw unlock");
+}
+
+/* ---- Per-thread compiler execution state ---- */
+
+static pthread_once_t exec_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t exec_list_mutex;
+static pthread_key_t exec_state_key;
+static PyibExecState *exec_state_head = &pyib_exec_state_main;
+
+static void exec_state_destroy(void *raw) {
+    PyibExecState *es = (PyibExecState *)raw;
+    if (es == NULL || !es->is_heap) {
+        return;
+    }
+    sync_checked(pthread_mutex_lock(&exec_list_mutex), "exec_list unlink lock");
+    PyibExecState **pp = &exec_state_head;
+    while (*pp != NULL && *pp != es) {
+        pp = &(*pp)->next;
+    }
+    if (*pp == es) {
+        *pp = es->next;
+    }
+    sync_checked(pthread_mutex_unlock(&exec_list_mutex), "exec_list unlink unlock");
+    free(es);
+}
+
+static void exec_tls_init(void) {
+    sync_checked(pthread_mutex_init(&exec_list_mutex, NULL), "exec_list_mutex init");
+    sync_checked(pthread_key_create(&exec_state_key, exec_state_destroy), "exec_state_key create");
+}
+
+void pyib_exec_set_tls_mode(void) {
+    sync_checked(pthread_once(&exec_once, exec_tls_init), "exec_once");
+    /* Bind calling (main) thread to the static main struct so state written
+     * before spawning any worker is preserved seamlessly. */
+    if (pthread_getspecific(exec_state_key) == NULL) {
+        sync_checked(pthread_setspecific(exec_state_key, &pyib_exec_state_main), "exec main tls");
+    }
+    __atomic_store_n(&pyib_exec_uses_tls, 1, __ATOMIC_RELEASE);
+}
+
+PyibExecState *pyib_exec_state_slow(void) {
+    sync_checked(pthread_once(&exec_once, exec_tls_init), "exec_once");
+    PyibExecState *es = (PyibExecState *)pthread_getspecific(exec_state_key);
+    if (es != NULL) {
+        return es;
+    }
+    es = (PyibExecState *)calloc(1, sizeof(PyibExecState));
+    if (es == NULL) {
+        fprintf(stderr, "pyib: out of memory allocating exec state\n");
+        exit(1);
+    }
+    es->is_heap = 1;
+    sync_checked(pthread_mutex_lock(&exec_list_mutex), "exec_list link lock");
+    es->next = exec_state_head;
+    exec_state_head = es;
+    sync_checked(pthread_mutex_unlock(&exec_list_mutex), "exec_list link unlock");
+    sync_checked(pthread_setspecific(exec_state_key, es), "exec_state setspecific");
+    return es;
+}
+
+PyibExecState *pyib_exec_state(void) {
+    return pyib_exec_state_inline();
+}
+
+void pyib_exec_gc_roots(void (*visit_exc)(void *ctx, int32_t exc_id), void *ctx) {
+    if (!__atomic_load_n(&pyib_exec_uses_tls, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    sync_checked(pthread_once(&exec_once, exec_tls_init), "exec_once");
+    sync_checked(pthread_mutex_lock(&exec_list_mutex), "exec_list gc lock");
+    for (PyibExecState *cur = exec_state_head; cur != NULL; cur = cur->next) {
+        if (cur->exc_value > 0) {
+            visit_exc(ctx, cur->exc_value);
+        }
+        if (cur->exc_current_value > 0) {
+            visit_exc(ctx, cur->exc_current_value);
+        }
+    }
+    sync_checked(pthread_mutex_unlock(&exec_list_mutex), "exec_list gc unlock");
 }

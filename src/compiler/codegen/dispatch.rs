@@ -394,7 +394,8 @@ pub(super) fn emit_lookup_with_getattr<'ctx>(
         store(state, supplied)?;
         state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
     } else {
-        let pending = state.builder.build_load(state.i32_type, state.exc_type_ptr, "getattr_raised")
+        let exc_ptr = emit_exec_field_ptr(state, ExecField::ExcType)?;
+        let pending = state.builder.build_load(state.i32_type, exc_ptr, "getattr_raised")
             .map_err(builder_error)?.into_int_value();
         let pending = state.builder.build_int_compare(inkwell::IntPredicate::NE, pending,
             state.i32_type.const_zero(), "getattr_did_raise").map_err(builder_error)?;

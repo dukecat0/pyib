@@ -418,6 +418,15 @@ fn compile_units_inner<'ctx>(
     }) || import_names.values().any(|name| name.contains("readline"))
         || module_refs.values().any(|name| name.contains("readline"))
         || aliases.values().any(|name| name.contains("readline"));
+    let uses_thread_spawn = units.iter().any(|unit| {
+        unit.instructions.iter().any(|instr| {
+            matches!(
+                instr.opname.as_str(),
+                "IMPORT_FROM" | "LOAD_ATTR" | "LOAD_METHOD" | "LOAD_GLOBAL" | "LOAD_NAME"
+            ) && extract_name(instr).as_deref() == Some("start_new_thread")
+        })
+    }) || import_names.values().any(|name| name == "start_new_thread")
+        || aliases.values().any(|name| name == "start_new_thread");
     let (mut uses_list, uses_dict, uses_set) = declarations.capabilities;
     // A source unit has no opcodes for the scan above to read, so the frontend
     // answers the same question from the HIR it walked.
@@ -1446,6 +1455,7 @@ fn compile_units_inner<'ctx>(
         uses_exceptions,
         defer_propagation: false,
         uses_dynamic_attributes: uses_dynamic_attributes(units),
+        uses_thread_spawn,
         pending_compare_join: None,
         outline_calls: false,
         outlined_calls: HashMap::new(),
@@ -1967,16 +1977,10 @@ fn compile_units_inner<'ctx>(
     // run, so `sys.argv` builds its list from the real `main`'s `argc`/`argv`.
     // Both globals are runtime-owned (runtime/process.c), so the collector
     // never needs to see them: they are set once and never change.
-    let uses_thread_spawn = units.iter().any(|unit| {
-        unit.instructions.iter().any(|instr| {
-            matches!(
-                instr.opname.as_str(),
-                "IMPORT_FROM" | "LOAD_ATTR" | "LOAD_METHOD" | "LOAD_GLOBAL" | "LOAD_NAME"
-            ) && extract_name(instr).as_deref() == Some("start_new_thread")
-        })
-    }) || state.import_names.values().any(|name| name == "start_new_thread")
-        || state.aliases.values().any(|name| name == "start_new_thread");
     let needs_runtime_guard = uses_thread_spawn || state.classes.values().any(|info| info.native_local);
+    if uses_thread_spawn {
+        state.builder.build_call(state.rt.get("pyib_exec_set_tls_mode"), &[], "").map_err(builder_error)?;
+    }
     if needs_runtime_guard {
         state.builder.build_call(state.rt.get("pyib_runtime_enter"), &[], "").map_err(builder_error)?;
     }

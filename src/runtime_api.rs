@@ -623,6 +623,8 @@ runtime_api! {
     fn pyib_thread_rlock_acquire(id: I32, blocking: I32, timeout: F64) -> I32;
     fn pyib_thread_rlock_release(id: I32) -> I32;
     fn pyib_thread_rlock_locked(id: I32) -> I32;
+    fn pyib_exec_set_tls_mode() -> Void;
+    fn pyib_exec_state() -> Ptr;
     fn pyib_local_new(class_index: I32, slot_count: I32, initialize: Ptr) -> F64;
     fn pyib_local_attrs(object: F64) -> F64;
     fn pyib_local_construct(object: F64) -> F64;

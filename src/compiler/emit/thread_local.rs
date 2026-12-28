@@ -83,8 +83,9 @@ pub(crate) fn emit_local_initializers<'ctx>(state: &mut CompilerState<'ctx>) -> 
             emit_condition_error_check(state, &unit, &placeholder_instruction("CALL", 0), invalid,
                 EXC_CODE_TYPE, "__init__() should return None")?;
         }
-        let status = if state.uses_exceptions {
-            state.builder.build_load(state.i32_type, state.exc_type_ptr, "local_exception")
+    let status = if state.uses_exceptions {
+            let exc_ptr = emit_exec_field_ptr(state, ExecField::ExcType)?;
+            state.builder.build_load(state.i32_type, exc_ptr, "local_exception")
                 .map_err(builder_error)?.into_int_value()
         } else { state.i32_type.const_zero() };
         state.builder.build_return(Some(&status)).map_err(builder_error)?;
@@ -97,6 +98,68 @@ pub(crate) fn emit_local_base<'ctx>(
     instruction: &PyInstruction, _args: &[StackValueInfo<'ctx>], _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
     Err(error_at(instruction, "threading.local is supported as a native class base; direct local() construction is not supported"))
+}
+
+/// Fields of `PyibExecState` (offsets verified by `_Static_assert` in `runtime/core/sync.c`).
+#[derive(Clone, Copy)]
+pub(crate) enum ExecField {
+    CurrentClosure,
+    GenSentValue,
+    GenDone,
+    GenSentTag,
+    ExcType,
+    ExcValue,
+    ExcCurrent,
+    ExcCurrentValue,
+}
+
+/// Return a pointer to the requested per-thread execution-state field.
+/// Programs that never spawn threads read/write the static LLVM global directly
+/// with zero overhead; programs that spawn threads route through `pyib_exec_state()`.
+pub(crate) fn emit_exec_field_ptr<'ctx>(
+    state: &CompilerState<'ctx>,
+    field: ExecField,
+) -> Result<PointerValue<'ctx>, String> {
+    if !state.uses_thread_spawn {
+        return Ok(match field {
+            ExecField::CurrentClosure => state.current_closure_ptr,
+            ExecField::GenSentValue => state.gen_sent_value_ptr,
+            ExecField::GenDone => state.gen_done_ptr,
+            ExecField::GenSentTag => state.gen_sent_tag_ptr,
+            ExecField::ExcType => state.exc_type_ptr,
+            ExecField::ExcValue => state.exc_value_ptr,
+            ExecField::ExcCurrent => state.exc_current_ptr,
+            ExecField::ExcCurrentValue => state.exc_current_value_ptr,
+        });
+    }
+    let (offset, label) = match field {
+        ExecField::CurrentClosure => (0u64, "tls_current_closure"),
+        ExecField::GenSentValue => (8u64, "tls_gen_sent_value"),
+        ExecField::GenDone => (16u64, "tls_gen_done"),
+        ExecField::GenSentTag => (20u64, "tls_gen_sent_tag"),
+        ExecField::ExcType => (24u64, "tls_exc_type"),
+        ExecField::ExcValue => (28u64, "tls_exc_value"),
+        ExecField::ExcCurrent => (32u64, "tls_exc_current"),
+        ExecField::ExcCurrentValue => (36u64, "tls_exc_current_value"),
+    };
+    let base = state
+        .builder
+        .build_call(state.rt.get("pyib_exec_state"), &[], "exec_state")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or("pyib_exec_state returned void")?
+        .into_pointer_value();
+    if offset == 0 {
+        return Ok(base);
+    }
+    let i8_type = state.context.i8_type();
+    unsafe {
+        state
+            .builder
+            .build_in_bounds_gep(i8_type, base, &[state.i32_type.const_int(offset, false)], label)
+            .map_err(builder_error)
+    }
 }
 
 /// Emit the C-to-Python trampoline called by spawned OS threads in
@@ -179,9 +242,10 @@ pub(crate) fn emit_thread_dispatch<'ctx>(
 
     state.builder.position_at_end(done_bb);
     if state.uses_exceptions {
+        let exc_ptr = emit_exec_field_ptr(state, ExecField::ExcType)?;
         state
             .builder
-            .build_store(state.exc_type_ptr, state.i32_type.const_zero())
+            .build_store(exc_ptr, state.i32_type.const_zero())
             .map_err(builder_error)?;
     }
     state.builder.build_return(None).map_err(builder_error)?;

@@ -820,6 +820,10 @@ pub(crate) struct CompilerState<'ctx> {
     /// The program names attributes at run time or reads `__dict__`: every
     /// class has a `$dict` slot, and an attribute miss looks there.
     pub(crate) uses_dynamic_attributes: bool,
+    /// True when the program references `_thread.start_new_thread`; gates
+    /// per-thread `PyibExecState` access so single-thread programs use direct
+    /// static globals with zero overhead.
+    pub(crate) uses_thread_spawn: bool,
     /// Class code of the exception in flight, or 0 when none is.
     pub(crate) exc_type_ptr: PointerValue<'ctx>,
     /// Instance id of the exception in flight. Read by the landing pad, which

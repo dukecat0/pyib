@@ -138,9 +138,10 @@ pub(crate) fn emit_tcl_trace_dispatch<'ctx>(
         .build_unconditional_branch(invoke_bb)
         .map_err(builder_error)?;
     state.builder.position_at_end(closure_bb);
+    let closure_ptr = emit_exec_field_ptr(state, ExecField::CurrentClosure)?;
     state
         .builder
-        .build_store(state.current_closure_ptr, callable.payload())
+        .build_store(closure_ptr, callable.payload())
         .map_err(builder_error)?;
     let closure_index = emit_list_load_index(state, &unit, callable, state.i32_type.const_zero())?;
     state
@@ -229,11 +230,12 @@ pub(crate) fn emit_tcl_trace_dispatch<'ctx>(
     state
         .builder
         .position_at_end(state.context.append_basic_block(outer, "entry"));
+    let closure_ptr = emit_exec_field_ptr(state, ExecField::CurrentClosure)?;
     let saved = state
         .builder
         .build_load(
             state.f64_type,
-            state.current_closure_ptr,
+            closure_ptr,
             "trace_saved_closure",
         )
         .map_err(builder_error)?;
@@ -275,7 +277,7 @@ pub(crate) fn emit_tcl_trace_dispatch<'ctx>(
         .map_err(builder_error)?;
     state
         .builder
-        .build_store(state.current_closure_ptr, saved)
+        .build_store(emit_exec_field_ptr(state, ExecField::CurrentClosure)?, saved)
         .map_err(builder_error)?;
     state
         .builder

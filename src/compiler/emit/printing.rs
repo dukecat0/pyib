@@ -45,7 +45,8 @@ pub(crate) fn emit_print_call<'ctx>(
         if let Some(after) = after {
             let function = after.get_parent().unwrap();
             let next = state.context.append_basic_block(function, "print_next");
-            let code = state.builder.build_load(state.i32_type, state.exc_type_ptr, "print_exception")
+            let exc_ptr = emit_exec_field_ptr(state, ExecField::ExcType)?;
+            let code = state.builder.build_load(state.i32_type, exc_ptr, "print_exception")
                 .map_err(builder_error)?.into_int_value();
             let failed = state.builder.build_int_compare(inkwell::IntPredicate::NE, code,
                 state.i32_type.const_zero(), "print_failed").map_err(builder_error)?;

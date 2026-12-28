@@ -2554,9 +2554,10 @@ fn emit_call_value_inline<'ctx>(
         // The same two steps the `Tag::Closure` arm takes: the cells go into
         // the global the callee reads at entry, and the index the function
         // switch needs is the closure's first element rather than its payload.
+        let closure_ptr = emit_exec_field_ptr(state, ExecField::CurrentClosure)?;
         state
             .builder
-            .build_store(state.current_closure_ptr, callee.runtime.payload())
+            .build_store(closure_ptr, callee.runtime.payload())
             .map_err(builder_error)?;
         let index = emit_list_load_index(state, unit, callee.runtime, state.i32_type.const_zero())?;
         // A load helper may introduce blocks: the phi must name the actual

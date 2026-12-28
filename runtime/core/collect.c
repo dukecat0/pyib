@@ -125,34 +125,105 @@ static int32_t *pyib_gc_gen_free_head = NULL;
  * This is the whole of the "spill only what the analysis already computed"
  * idea, and it is one push per live value once per iteration rather than a
  * statepoint at every call. */
+#include <pthread.h>
+
 typedef struct {
     double value;
     int32_t tag;
 } PyibRoot;
 
-static PyibRoot *pyib_gc_stack = NULL;
-static int32_t pyib_gc_stack_len = 0;
-static int32_t pyib_gc_stack_capacity = 0;
-/* Roots of a suspended module caller survive each collection in its direct
- * callee. Deeper callers are not enumerated yet, so their loops cannot collect. */
-static int32_t pyib_gc_preserved = 0;
-static int32_t pyib_gc_function_depth = 0;
+typedef struct PyibGcRootStack {
+    PyibRoot *entries;
+    int32_t len;
+    int32_t capacity;
+    /* Roots of a suspended module caller survive each collection in its direct
+     * callee. Deeper callers are not enumerated yet, so their loops cannot collect. */
+    int32_t preserved;
+    int32_t function_depth;
+    int32_t is_heap;
+    struct PyibGcRootStack *next;
+} PyibGcRootStack;
 
-int32_t pyib_gc_roots_mark(void) { return pyib_gc_preserved; }
-void pyib_gc_roots_preserve(void) { pyib_gc_preserved = pyib_gc_stack_len; }
+static PyibGcRootStack main_root_stack = {0};
+static pthread_once_t roots_tls_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t roots_list_mutex;
+static pthread_key_t roots_tls_key;
+static PyibGcRootStack *root_stack_head = &main_root_stack;
+
+static void root_stack_destroy(void *raw) {
+    PyibGcRootStack *st = (PyibGcRootStack *)raw;
+    if (st == NULL || !st->is_heap) {
+        return;
+    }
+    (void)pthread_mutex_lock(&roots_list_mutex);
+    PyibGcRootStack **pp = &root_stack_head;
+    while (*pp != NULL && *pp != st) {
+        pp = &(*pp)->next;
+    }
+    if (*pp == st) {
+        *pp = st->next;
+    }
+    (void)pthread_mutex_unlock(&roots_list_mutex);
+    free(st->entries);
+    free(st);
+}
+
+static void roots_tls_init(void) {
+    (void)pthread_mutex_init(&roots_list_mutex, NULL);
+    (void)pthread_key_create(&roots_tls_key, root_stack_destroy);
+}
+
+static PyibGcRootStack *root_stack_slow(void) {
+    (void)pthread_once(&roots_tls_once, roots_tls_init);
+    PyibGcRootStack *st = (PyibGcRootStack *)pthread_getspecific(roots_tls_key);
+    if (st != NULL) {
+        return st;
+    }
+    if (pyib_thread_is_main_hint() == 1) {
+        (void)pthread_setspecific(roots_tls_key, &main_root_stack);
+        return &main_root_stack;
+    }
+    st = (PyibGcRootStack *)calloc(1, sizeof(PyibGcRootStack));
+    if (st == NULL) {
+        return &main_root_stack;
+    }
+    st->is_heap = 1;
+    (void)pthread_mutex_lock(&roots_list_mutex);
+    st->next = root_stack_head;
+    root_stack_head = st;
+    (void)pthread_mutex_unlock(&roots_list_mutex);
+    (void)pthread_setspecific(roots_tls_key, st);
+    return st;
+}
+
+static inline PyibGcRootStack *root_stack_current(void) {
+    if (__builtin_expect(!pyib_multithreaded, 1)) {
+        return &main_root_stack;
+    }
+    return root_stack_slow();
+}
+
+int32_t pyib_gc_roots_mark(void) { return root_stack_current()->preserved; }
+void pyib_gc_roots_preserve(void) {
+    PyibGcRootStack *st = root_stack_current();
+    st->preserved = st->len;
+}
 void pyib_gc_roots_restore(int32_t mark) {
-    pyib_gc_preserved = mark;
-    pyib_gc_stack_len = mark;
+    PyibGcRootStack *st = root_stack_current();
+    st->preserved = mark;
+    st->len = mark;
 }
 int32_t pyib_gc_function_enter(void) {
-    int32_t depth = pyib_gc_function_depth;
-    pyib_gc_function_depth++;
+    PyibGcRootStack *st = root_stack_current();
+    int32_t depth = st->function_depth;
+    st->function_depth++;
     return depth;
 }
-void pyib_gc_function_leave(int32_t depth) { pyib_gc_function_depth = depth; }
+void pyib_gc_function_leave(int32_t depth) { root_stack_current()->function_depth = depth; }
 bool pyib_gc_can_collect(bool module) {
-    return !pyib_gc_disabled && (module ? pyib_gc_function_depth == 0 :
-        pyib_gc_function_depth == 1 && pyib_gc_preserved > 0);
+    PyibGcRootStack *st = root_stack_current();
+    return !pyib_gc_disabled && (module ? st->function_depth == 0 :
+        st->function_depth == 1 && st->preserved > 0);
 }
 
 void pyib_gc_init(const double *const *global_values, const int32_t *const *global_tags,
@@ -253,33 +324,29 @@ void pyib_gc_unpin(int32_t slot) {
 }
 
 void pyib_gc_root_push(double value, int32_t tag) {
-    if (pyib_gc_stack_len == pyib_gc_stack_capacity) {
-        int32_t capacity = pyib_gc_stack_capacity ? pyib_gc_stack_capacity * 2 : 32;
-        PyibRoot *grown = (PyibRoot *)realloc(pyib_gc_stack, (size_t)capacity * sizeof(PyibRoot));
+    PyibGcRootStack *st = root_stack_current();
+    if (st->len == st->capacity) {
+        int32_t capacity = st->capacity ? st->capacity * 2 : 32;
+        PyibRoot *grown = (PyibRoot *)realloc(st->entries, (size_t)capacity * sizeof(PyibRoot));
         if (grown == NULL) {
             /* Dropping a root would let the sweep free something live, which is
              * a wrong answer rather than a shortage. Refusing to collect is the
-             * safe failure.
-             *
-             * The threshold goes out of reach with it, so the inline test at
-             * the loop header stops firing too -- otherwise a disabled
-             * collector would still pay a root push per live value per
-             * iteration to reach a `pyib_gc_safepoint` that does nothing but
-             * reset them. */
+             * safe failure. */
             pyib_gc_disabled = 1;
             pyib_gc_threshold = INT32_MAX;
             return;
         }
-        pyib_gc_stack = grown;
-        pyib_gc_stack_capacity = capacity;
+        st->entries = grown;
+        st->capacity = capacity;
     }
-    pyib_gc_stack[pyib_gc_stack_len].value = value;
-    pyib_gc_stack[pyib_gc_stack_len].tag = tag;
-    pyib_gc_stack_len++;
+    st->entries[st->len].value = value;
+    st->entries[st->len].tag = tag;
+    st->len++;
 }
 
 void pyib_gc_roots_reset(void) {
-    pyib_gc_stack_len = pyib_gc_preserved;
+    PyibGcRootStack *st = root_stack_current();
+    st->len = st->preserved;
 }
 
 /* ----------------------------------------------------------------- policy */
@@ -702,6 +769,10 @@ static void mark_generator(PyibMarks *marks, double packed) {
     mark_values(marks, values[id], tags[id], slots);
 }
 
+static void mark_exception_cb(void *ctx, int32_t exc_id) {
+    mark_exception((PyibMarks *)ctx, exc_id);
+}
+
 static void mark_roots(PyibMarks *marks) {
     if (pyib_empty_tuple >= 0) mark_value(marks, pyib_empty_tuple, PYIB_TAG_TUPLE);
     for (int32_t i = 0; i < pyib_class_dict_count; i++) {
@@ -717,8 +788,19 @@ static void mark_roots(PyibMarks *marks) {
     for (int32_t i = 0; i < pyib_gc_global_count; i++) {
         mark_value(marks, *pyib_gc_global_values[i], *pyib_gc_global_tags[i]);
     }
-    for (int32_t i = 0; i < pyib_gc_stack_len; i++) {
-        mark_value(marks, pyib_gc_stack[i].value, pyib_gc_stack[i].tag);
+    if (__builtin_expect(!pyib_multithreaded, 1)) {
+        for (int32_t i = 0; i < main_root_stack.len; i++) {
+            mark_value(marks, main_root_stack.entries[i].value, main_root_stack.entries[i].tag);
+        }
+    } else {
+        (void)pthread_once(&roots_tls_once, roots_tls_init);
+        (void)pthread_mutex_lock(&roots_list_mutex);
+        for (PyibGcRootStack *st = root_stack_head; st != NULL; st = st->next) {
+            for (int32_t i = 0; i < st->len; i++) {
+                mark_value(marks, st->entries[i].value, st->entries[i].tag);
+            }
+        }
+        (void)pthread_mutex_unlock(&roots_list_mutex);
     }
     if (pyib_gc_exc_value != NULL) {
         mark_exception(marks, *pyib_gc_exc_value);
@@ -726,6 +808,7 @@ static void mark_roots(PyibMarks *marks) {
     if (pyib_gc_exc_current_value != NULL) {
         mark_exception(marks, *pyib_gc_exc_current_value);
     }
+    pyib_exec_gc_roots(mark_exception_cb, marks);
     /* `os.environ`, stored by index (a generation-0 id: the dict lives for the
      * whole program and is never recycled). */
     if (pyib_gc_env_dict != NULL && *pyib_gc_env_dict >= 0) {
@@ -740,16 +823,9 @@ static void mark_roots(PyibMarks *marks) {
             mark_value(marks, packed, PYIB_TAG_TUPLE);
         }
     }
-    /* Every row a region owns until frame exit, even if no local currently
-     * references it. Function-loop collection must preserve this ownership:
-     * region exit will release these rows later. */
-    int32_t tracked = pyib_region_tracked_count();
-    for (int32_t i = 0; i < tracked; i++) {
-        double packed;
-        int32_t kind;
-        pyib_region_tracked_at(i, &packed, &kind);
-        mark_value(marks, packed, kind);
-    }
+    /* Every row any thread's region owns until frame exit, even if no local
+     * currently references it. */
+    pyib_region_trace_all(mark_retained, marks);
 }
 
 /* ------------------------------------------------------------------ sweep */

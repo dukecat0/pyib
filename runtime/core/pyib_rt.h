@@ -1056,6 +1056,9 @@ void pyib_local_thread_clear(void);
  * their owning object. Active initializers do root their own receiver. */
 void pyib_local_gc_roots(PyibLocalRetain retain, void *context);
 void pyib_thread_gc_roots(PyibLocalRetain retain, void *context);
+void pyib_region_trace_all(PyibLocalRetain retain, void *context);
+void pyib_exec_set_tls_mode(void);
+void *pyib_exec_state(void);
 void pyib_local_gc_trace(double object, PyibLocalSlotsVisit visit, PyibLocalRetain retain, void *context);
 void pyib_local_forget(double object);
 void pyib_locals_free_all(void);

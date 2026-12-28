@@ -516,7 +516,7 @@ pub(crate) fn emit_make_generator<'ctx>(
     if let Some(slot) = info.closure_slot {
         let closure = state
             .builder
-            .build_load(state.f64_type, state.current_closure_ptr, "gen_closure")
+            .build_load(state.f64_type, emit_exec_field_ptr(state, ExecField::CurrentClosure)?, "gen_closure")
             .map_err(builder_error)?
             .into_float_value();
         let value_slot = emit_frame_slot(
@@ -732,7 +732,7 @@ pub(crate) fn emit_generator_step<'ctx>(
         .map_err(builder_error)?;
     state
         .builder
-        .build_store(state.gen_done_ptr, state.i32_type.const_int(1, false))
+        .build_store(emit_exec_field_ptr(state, ExecField::GenDone)?, state.i32_type.const_int(1, false))
         .map_err(builder_error)?;
     state
         .builder
@@ -752,11 +752,11 @@ pub(crate) fn emit_generator_step<'ctx>(
     if let Some(delivered) = delivered {
         state
             .builder
-            .build_store(state.gen_sent_value_ptr, delivered.payload())
+            .build_store(emit_exec_field_ptr(state, ExecField::GenSentValue)?, delivered.payload())
             .map_err(builder_error)?;
         state
             .builder
-            .build_store(state.gen_sent_tag_ptr, delivered.tag())
+            .build_store(emit_exec_field_ptr(state, ExecField::GenSentTag)?, delivered.tag())
             .map_err(builder_error)?;
     }
     let kind_slot = gen_i32_slot(state, state.gen_kind_ptr, id, "gen_step_kind_slot")?;
@@ -833,7 +833,7 @@ pub(crate) fn emit_generator_step<'ctx>(
     state.builder.position_at_end(after_bb);
     let done = state
         .builder
-        .build_load(state.i32_type, state.gen_done_ptr, "gen_step_done")
+        .build_load(state.i32_type, emit_exec_field_ptr(state, ExecField::GenDone)?, "gen_step_done")
         .map_err(builder_error)?
         .into_int_value();
     let finished = state
@@ -1261,7 +1261,7 @@ pub(crate) fn emit_generator_done<'ctx>(
 ) -> Result<IntValue<'ctx>, String> {
     let done = state
         .builder
-        .build_load(state.i32_type, state.gen_done_ptr, "gen_done")
+        .build_load(state.i32_type, emit_exec_field_ptr(state, ExecField::GenDone)?, "gen_done")
         .map_err(builder_error)?
         .into_int_value();
     state

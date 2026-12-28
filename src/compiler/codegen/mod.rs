@@ -1294,9 +1294,10 @@ fn emit_terminator<'ctx>(
             // stop -- `emit_unit_return`'s generator path, which this cannot
             // call because the rest of it runs the end-of-program cleanup.
             if gen_state_ptr.is_some() {
+                let gen_done_ptr = emit_exec_field_ptr(state, ExecField::GenDone)?;
                 state
                     .builder
-                    .build_store(state.gen_done_ptr, state.i32_type.const_int(1, false))
+                    .build_store(gen_done_ptr, state.i32_type.const_int(1, false))
                     .map_err(builder_error)?;
             }
             // Otherwise `emit_unit_return`'s non-generator, no-cleanup path:
@@ -1504,7 +1505,7 @@ fn emit_terminator<'ctx>(
         // has to stay alive.
         ir::Terminator::Propagate => {
             if gen_state_ptr.is_some() {
-                state.builder.build_store(state.gen_done_ptr, state.i32_type.const_int(1, false))
+                state.builder.build_store(emit_exec_field_ptr(state, ExecField::GenDone)?, state.i32_type.const_int(1, false))
                     .map_err(builder_error)?;
             }
             emit_exc_return(state)?;
@@ -1534,7 +1535,7 @@ fn emit_terminator<'ctx>(
                 .map_err(builder_error)?;
             state
                 .builder
-                .build_store(state.gen_done_ptr, state.i32_type.const_zero())
+                .build_store(emit_exec_field_ptr(state, ExecField::GenDone)?, state.i32_type.const_zero())
                 .map_err(builder_error)?;
             emit_tagged_return(state, runtime)?;
         }

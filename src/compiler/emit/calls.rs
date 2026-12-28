@@ -2194,9 +2194,10 @@ pub(crate) fn emit_value_call_dispatch<'ctx>(
             pop_value(state, unit)
         }
         Some(TAG_CLOSURE) => {
+            let closure_ptr = emit_exec_field_ptr(state, ExecField::CurrentClosure)?;
             state
                 .builder
-                .build_store(state.current_closure_ptr, callee.runtime.payload())
+                .build_store(closure_ptr, callee.runtime.payload())
                 .map_err(builder_error)?;
             let index =
                 emit_list_load_index(state, unit, callee.runtime, state.i32_type.const_zero())?;

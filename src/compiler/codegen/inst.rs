@@ -47,12 +47,12 @@ pub(super) fn emit_inst<'ctx>(
         ir::Inst::SentValue { dst } => {
             let value = state
                 .builder
-                .build_load(state.f64_type, state.gen_sent_value_ptr, "gen_sent_value")
+                .build_load(state.f64_type, emit_exec_field_ptr(state, ExecField::GenSentValue)?, "gen_sent_value")
                 .map_err(builder_error)?
                 .into_float_value();
             let tag = state
                 .builder
-                .build_load(state.i32_type, state.gen_sent_tag_ptr, "gen_sent_tag")
+                .build_load(state.i32_type, emit_exec_field_ptr(state, ExecField::GenSentTag)?, "gen_sent_tag")
                 .map_err(builder_error)?
                 .into_int_value();
             values.insert(*dst, RuntimeValue::new(value, tag));
@@ -63,11 +63,11 @@ pub(super) fn emit_inst<'ctx>(
             let value = lookup(values, *val, &func.name)?;
             state
                 .builder
-                .build_store(state.gen_sent_value_ptr, value.payload())
+                .build_store(emit_exec_field_ptr(state, ExecField::GenSentValue)?, value.payload())
                 .map_err(builder_error)?;
             state
                 .builder
-                .build_store(state.gen_sent_tag_ptr, value.tag())
+                .build_store(emit_exec_field_ptr(state, ExecField::GenSentTag)?, value.tag())
                 .map_err(builder_error)?;
         }
         ir::Inst::Const { dst, value } => {
@@ -278,7 +278,7 @@ pub(super) fn emit_inst<'ctx>(
             } else {
                 state
                     .builder
-                    .build_load(state.f64_type, state.current_closure_ptr, "bound_closure")
+                    .build_load(state.f64_type, emit_exec_field_ptr(state, ExecField::CurrentClosure)?, "bound_closure")
                     .map_err(builder_error)?
                     .into_float_value()
             };
@@ -4212,7 +4212,7 @@ pub(super) fn emit_inst<'ctx>(
                 ir::tags::Tag::Closure => {
                     state
                         .builder
-                        .build_store(state.current_closure_ptr, callee_info.runtime.payload())
+                        .build_store(emit_exec_field_ptr(state, ExecField::CurrentClosure)?, callee_info.runtime.payload())
                         .map_err(builder_error)?;
                     let index = emit_list_load_index(
                         state,

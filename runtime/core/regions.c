@@ -17,17 +17,11 @@
 
 #include "pyib_rt.h"
 
+#include "sync.h"
+
+#include <pthread.h>
 #include <stdlib.h>
 
-/* One entry per tracked allocation, in allocation order. A region is a *range*
- * of this log rather than a structure of its own, so entering one costs a read
- * and leaving one costs a walk of what it added.
- *
- * `kind` is the value's tag, and every kind names a table this file can release
- * whole. That was not always true: an instance used to arrive as the id of its
- * attribute *storage* under a negative pseudo-kind, because the object table
- * was the generated module's and this file could not name it. The table is the
- * runtime's now, so an instance arrives as itself. */
 typedef struct {
     double id;
     int32_t kind;
@@ -39,49 +33,131 @@ typedef struct {
     bool deep;
 } PyibTracked;
 
-static PyibTracked *pyib_region_log = NULL;
-static int32_t pyib_region_log_len = 0;
-static int32_t pyib_region_log_capacity = 0;
+typedef struct PyibRegionLog {
+    PyibTracked *entries;
+    int32_t len;
+    int32_t capacity;
+    int32_t is_heap;
+    struct PyibRegionLog *next;
+} PyibRegionLog;
+
+static PyibRegionLog main_region_log = {0};
+static pthread_once_t region_tls_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t region_list_mutex;
+static pthread_key_t region_tls_key;
+static PyibRegionLog *region_log_head = &main_region_log;
+
+static void region_log_destroy(void *raw) {
+    PyibRegionLog *log = (PyibRegionLog *)raw;
+    if (log == NULL || !log->is_heap) {
+        return;
+    }
+    (void)pthread_mutex_lock(&region_list_mutex);
+    PyibRegionLog **pp = &region_log_head;
+    while (*pp != NULL && *pp != log) {
+        pp = &(*pp)->next;
+    }
+    if (*pp == log) {
+        *pp = log->next;
+    }
+    (void)pthread_mutex_unlock(&region_list_mutex);
+    free(log->entries);
+    free(log);
+}
+
+static void region_tls_init(void) {
+    (void)pthread_mutex_init(&region_list_mutex, NULL);
+    (void)pthread_key_create(&region_tls_key, region_log_destroy);
+}
+
+static PyibRegionLog *region_log_slow(void) {
+    (void)pthread_once(&region_tls_once, region_tls_init);
+    PyibRegionLog *log = (PyibRegionLog *)pthread_getspecific(region_tls_key);
+    if (log != NULL) {
+        return log;
+    }
+    if (main_region_log.next == NULL && region_log_head == &main_region_log && pyib_thread_is_main_hint() == 1) {
+        (void)pthread_setspecific(region_tls_key, &main_region_log);
+        return &main_region_log;
+    }
+    log = (PyibRegionLog *)calloc(1, sizeof(PyibRegionLog));
+    if (log == NULL) {
+        return &main_region_log;
+    }
+    log->is_heap = 1;
+    (void)pthread_mutex_lock(&region_list_mutex);
+    log->next = region_log_head;
+    region_log_head = log;
+    (void)pthread_mutex_unlock(&region_list_mutex);
+    (void)pthread_setspecific(region_tls_key, log);
+    return log;
+}
+
+static inline PyibRegionLog *region_current_log(void) {
+    if (__builtin_expect(!pyib_multithreaded, 1)) {
+        return &main_region_log;
+    }
+    return region_log_slow();
+}
 
 int32_t pyib_region_enter(void) {
-    return pyib_region_log_len;
+    return region_current_log()->len;
 }
 
 /* The log, for the collector to trace as a root set. Every entry is a row some
  * frame still owns and has not yet let go of, so a sweep must not take it. */
 int32_t pyib_region_tracked_count(void) {
-    return pyib_region_log_len;
+    return region_current_log()->len;
 }
 
 void pyib_region_tracked_at(int32_t index, double *out_id, int32_t *out_kind) {
-    if (index < 0 || index >= pyib_region_log_len) {
+    PyibRegionLog *log = region_current_log();
+    if (index < 0 || index >= log->len) {
         *out_id = 0;
         *out_kind = 0;
         return;
     }
-    *out_id = pyib_region_log[index].id;
-    *out_kind = pyib_region_log[index].kind;
+    *out_id = log->entries[index].id;
+    *out_kind = log->entries[index].kind;
+}
+
+void pyib_region_trace_all(PyibLocalRetain retain, void *context) {
+    if (__builtin_expect(!pyib_multithreaded, 1)) {
+        for (int32_t i = 0; i < main_region_log.len; i++) {
+            retain(context, main_region_log.entries[i].id, main_region_log.entries[i].kind);
+        }
+        return;
+    }
+    (void)pthread_once(&region_tls_once, region_tls_init);
+    (void)pthread_mutex_lock(&region_list_mutex);
+    for (PyibRegionLog *log = region_log_head; log != NULL; log = log->next) {
+        for (int32_t i = 0; i < log->len; i++) {
+            retain(context, log->entries[i].id, log->entries[i].kind);
+        }
+    }
+    (void)pthread_mutex_unlock(&region_list_mutex);
 }
 
 /* Append one entry, or drop it if the log cannot grow. */
 static void pyib_region_log_push(double id, int32_t kind, bool deep) {
-    if (pyib_region_log_len == pyib_region_log_capacity) {
-        int32_t capacity = pyib_region_log_capacity ? pyib_region_log_capacity * 2 : 64;
+    PyibRegionLog *log = region_current_log();
+    if (log->len == log->capacity) {
+        int32_t capacity = log->capacity ? log->capacity * 2 : 64;
         PyibTracked *grown =
-            (PyibTracked *)realloc(pyib_region_log, (size_t)capacity * sizeof(PyibTracked));
+            (PyibTracked *)realloc(log->entries, (size_t)capacity * sizeof(PyibTracked));
         if (grown == NULL) {
             /* Losing the log loses only the reclamation, so dropping the entry
              * leaks rather than corrupts. Any other response here would turn a
              * memory shortage into a wrong answer. */
             return;
         }
-        pyib_region_log = grown;
-        pyib_region_log_capacity = capacity;
+        log->entries = grown;
+        log->capacity = capacity;
     }
-    pyib_region_log[pyib_region_log_len].id = id;
-    pyib_region_log[pyib_region_log_len].kind = kind;
-    pyib_region_log[pyib_region_log_len].deep = deep;
-    pyib_region_log_len++;
+    log->entries[log->len].id = id;
+    log->entries[log->len].kind = kind;
+    log->entries[log->len].deep = deep;
+    log->len++;
 }
 
 void pyib_region_track(double id, int32_t tag) {
@@ -204,14 +280,15 @@ static void pyib_release_deep(double id) {
 /* The walk, kept out of line so the check below stays small enough to inline
  * when the runtime is linked as bitcode. */
 __attribute__((noinline)) static void region_release_from(int32_t mark) {
-    for (int32_t index = pyib_region_log_len - 1; index >= mark; index--) {
-        if (pyib_region_log[index].deep) {
-            pyib_release_deep(pyib_region_log[index].id);
+    PyibRegionLog *log = region_current_log();
+    for (int32_t index = log->len - 1; index >= mark; index--) {
+        if (log->entries[index].deep) {
+            pyib_release_deep(log->entries[index].id);
             continue;
         }
-        pyib_release(pyib_region_log[index].id, pyib_region_log[index].kind);
+        pyib_release(log->entries[index].id, log->entries[index].kind);
     }
-    pyib_region_log_len = mark;
+    log->len = mark;
 }
 
 /* A loop region exits once per iteration, and most iterations log nothing:
@@ -219,7 +296,8 @@ __attribute__((noinline)) static void region_release_from(int32_t mark) {
  * common case is a compare, not a call. `mark == len` releases nothing, which
  * is why it may return before the walk. */
 void pyib_region_exit(int32_t mark) {
-    if (mark < 0 || mark >= pyib_region_log_len) {
+    PyibRegionLog *log = region_current_log();
+    if (mark < 0 || mark >= log->len) {
         return;
     }
     region_release_from(mark);
