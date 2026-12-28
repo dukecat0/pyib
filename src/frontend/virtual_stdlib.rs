@@ -6555,6 +6555,2220 @@ def load(fp):
     return loads(data)
 "##;
 
+const SUBPROCESS_SRC: &str = r##"
+import os
+import posix
+import signal
+
+PIPE = -1
+STDOUT = -2
+DEVNULL = -3
+
+
+class SubprocessError(Exception):
+    pass
+
+
+class CalledProcessError(SubprocessError):
+    pass
+
+
+class TimeoutExpired(SubprocessError):
+    pass
+
+
+class CompletedProcess:
+    def __init__(self, args, returncode, stdout=None, stderr=None):
+        self.args = args
+        self._args = args
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+    def check_returncode(self):
+        if self.returncode != 0:
+            raise CalledProcessError("Command " + repr(self._args) + " returned non-zero exit status " + str(self.returncode) + ".")
+
+    def __repr__(self):
+        parts = [
+            "args=" + repr(self._args),
+            "returncode=" + repr(self.returncode),
+        ]
+        if self.stdout is not None:
+            parts.append("stdout=" + repr(self.stdout))
+        if self.stderr is not None:
+            parts.append("stderr=" + repr(self.stderr))
+        return "CompletedProcess(" + ", ".join(parts) + ")"
+
+
+def _str_replace(text, old, new):
+    parts = []
+    start = 0
+    step = len(old)
+    if step == 0:
+        return text
+    while True:
+        idx = text.find(old, start)
+        if idx < 0:
+            parts.append(text[start:])
+            break
+        parts.append(text[start:idx])
+        parts.append(new)
+        start = idx + step
+    return "".join(parts)
+
+
+def _join_bytes(chunks):
+    buf = []
+    for chunk in chunks:
+        for b in chunk:
+            buf.append(b)
+    return bytes(buf)
+
+
+def _read_all_fd(fd):
+    chunks = []
+    while True:
+        data = posix.read(fd, 65536)
+        if len(data) == 0:
+            break
+        chunks.append(data)
+    return _join_bytes(chunks)
+
+
+def _write_all_fd(fd, data):
+    raw = data
+    if isinstance(data, str):
+        raw = data.encode("utf-8")
+    elif not isinstance(data, bytes):
+        raw = bytes(data)
+    total = len(raw)
+    pos = 0
+    while pos < total:
+        n = posix.write(fd, raw[pos:])
+        if n <= 0:
+            break
+        pos += n
+
+
+def _is_exec_file(path):
+    try:
+        st = posix.stat(path)
+        mode = st[0]
+        if (mode & 0o170000) != 0o100000:
+            return False
+        return (mode & 0o111) != 0
+    except OSError:
+        return False
+
+
+def _which(name, env=None):
+    if "/" in name:
+        return name
+    path_val = None
+    if env is not None and "PATH" in env:
+        path_val = env["PATH"]
+    else:
+        path_val = os.getenv("PATH")
+    if path_val is None or len(path_val) == 0:
+        path_val = "/usr/bin:/bin"
+    for d in path_val.split(":"):
+        base = d if len(d) > 0 else "."
+        cand = os.path.join(base, name)
+        if _is_exec_file(cand):
+            return cand
+    return name
+
+
+def _returncode_from_status(status):
+    if posix.WIFEXITED(status):
+        return posix.WEXITSTATUS(status)
+    if posix.WIFSIGNALED(status):
+        return -posix.WTERMSIG(status)
+    return status
+
+
+def _decode_output(raw, text_mode, encoding):
+    if raw is None:
+        return None
+    if text_mode:
+        if encoding is not None and encoding != "utf-8" and encoding != "utf8" and encoding != "UTF-8":
+            raise ValueError("Unsupported encoding: " + str(encoding))
+        s = raw.decode("utf-8")
+        return _str_replace(_str_replace(s, "\r\n", "\n"), "\r", "\n")
+    return raw
+
+
+def _fd_from_arg(arg):
+    if isinstance(arg, int):
+        return arg
+    return arg.fileno()
+
+
+def _close_safe(fd):
+    if fd is not None and fd >= 0:
+        try:
+            posix.close(fd)
+        except OSError:
+            pass
+
+
+class _PipeHandle:
+    def __init__(self, fd, writable, text_mode, encoding):
+        self._fd = fd
+        self._writable = writable
+        self._text = text_mode
+        self._encoding = encoding if encoding is not None else "utf-8"
+        self.closed = False
+
+    def fileno(self):
+        return self._fd
+
+    def write(self, data):
+        if self.closed or not self._writable:
+            raise ValueError("I/O operation on closed or unreadable pipe")
+        if self._text and isinstance(data, str):
+            if self._encoding != "utf-8" and self._encoding != "utf8" and self._encoding != "UTF-8":
+                raise ValueError("Unsupported encoding: " + str(self._encoding))
+            raw = data.encode("utf-8")
+        elif isinstance(data, bytes):
+            raw = data
+        else:
+            raw = bytes(data)
+        _write_all_fd(self._fd, raw)
+        return len(data)
+
+    def read(self, size=-1):
+        if self.closed or self._writable:
+            raise ValueError("I/O operation on closed or unwritable pipe")
+        if size is None or size < 0:
+            raw = _read_all_fd(self._fd)
+        else:
+            raw = posix.read(self._fd, size)
+        return _decode_output(raw, self._text, self._encoding)
+
+    def flush(self):
+        return None
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            _close_safe(self._fd)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+
+class Popen:
+    def __init__(
+        self,
+        args,
+        bufsize=-1,
+        executable=None,
+        stdin=None,
+        stdout=None,
+        stderr=None,
+        cwd=None,
+        env=None,
+        shell=False,
+        text=None,
+        universal_newlines=None,
+        encoding=None,
+        errors=None,
+    ):
+        self.args = args
+        self.returncode = None
+        self.pid = -1
+        self.stdin = None
+        self.stdout = None
+        self.stderr = None
+        self._encoding = encoding if encoding is not None else "utf-8"
+        self._text = bool(text) or bool(universal_newlines) or (encoding is not None)
+
+        if shell:
+            if isinstance(args, str):
+                argv = ["/bin/sh", "-c", args]
+            else:
+                parts = []
+                for a in args:
+                    parts.append(str(a))
+                argv = ["/bin/sh", "-c"] + parts
+        else:
+            if isinstance(args, str):
+                argv = [args]
+            else:
+                argv = []
+                for a in args:
+                    argv.append(str(a))
+
+        prog = executable if executable is not None else argv[0]
+
+        in_r = -1
+        in_w = -1
+        out_r = -1
+        out_w = -1
+        err_r = -1
+        err_w = -1
+        close_in_r = False
+        close_out_w = False
+        close_err_w = False
+
+        if stdin == PIPE:
+            p = posix.pipe()
+            in_r = p[0]
+            in_w = p[1]
+            close_in_r = True
+        elif stdin == DEVNULL:
+            in_r = posix.open(os.devnull, posix.O_RDONLY)
+            close_in_r = True
+        elif stdin is not None:
+            in_r = _fd_from_arg(stdin)
+
+        if stdout == PIPE:
+            p = posix.pipe()
+            out_r = p[0]
+            out_w = p[1]
+            close_out_w = True
+        elif stdout == DEVNULL:
+            out_w = posix.open(os.devnull, posix.O_WRONLY)
+            close_out_w = True
+        elif stdout is not None:
+            out_w = _fd_from_arg(stdout)
+
+        err_to_out = False
+        if stderr == PIPE:
+            p = posix.pipe()
+            err_r = p[0]
+            err_w = p[1]
+            close_err_w = True
+        elif stderr == STDOUT:
+            err_to_out = True
+        elif stderr == DEVNULL:
+            err_w = posix.open(os.devnull, posix.O_WRONLY)
+            close_err_w = True
+        elif stderr is not None:
+            err_w = _fd_from_arg(stderr)
+
+        pid = posix.fork()
+        if pid == 0:
+            try:
+                if in_r >= 0:
+                    if in_r != 0:
+                        posix.dup2(in_r, 0)
+                    if close_in_r:
+                        _close_safe(in_r)
+                if in_w >= 0:
+                    _close_safe(in_w)
+
+                if out_w >= 0:
+                    if out_w != 1:
+                        posix.dup2(out_w, 1)
+                    if close_out_w:
+                        _close_safe(out_w)
+                if out_r >= 0:
+                    _close_safe(out_r)
+
+                if err_to_out:
+                    posix.dup2(1, 2)
+                elif err_w >= 0:
+                    if err_w != 2:
+                        posix.dup2(err_w, 2)
+                    if close_err_w:
+                        _close_safe(err_w)
+                if err_r >= 0:
+                    _close_safe(err_r)
+
+                if cwd is not None:
+                    os.chdir(cwd)
+
+                if env is not None:
+                    env_dict = {}
+                    for k in env:
+                        env_dict[str(k)] = str(env[k])
+                    resolved = _which(prog, env_dict)
+                    posix.execve(resolved, argv, env_dict)
+                else:
+                    if executable is not None and "/" in prog:
+                        posix.execv(prog, argv)
+                    else:
+                        posix.execvp(prog, argv)
+            except Exception:
+                posix._exit(127)
+            posix._exit(127)
+
+        self.pid = pid
+        if close_in_r:
+            _close_safe(in_r)
+        if close_out_w:
+            _close_safe(out_w)
+        if close_err_w:
+            _close_safe(err_w)
+
+        if in_w >= 0:
+            self.stdin = _PipeHandle(in_w, True, self._text, self._encoding)
+        if out_r >= 0:
+            self.stdout = _PipeHandle(out_r, False, self._text, self._encoding)
+        if err_r >= 0:
+            self.stderr = _PipeHandle(err_r, False, self._text, self._encoding)
+
+    def poll(self):
+        if self.returncode is not None:
+            return self.returncode
+        res = posix.waitpid(self.pid, posix.WNOHANG)
+        if res[0] == 0:
+            return None
+        self.returncode = _returncode_from_status(res[1])
+        return self.returncode
+
+    def wait(self, timeout=None):
+        if self.returncode is not None:
+            return self.returncode
+        res = posix.waitpid(self.pid, 0)
+        self.returncode = _returncode_from_status(res[1])
+        return self.returncode
+
+    def communicate(self, input=None, timeout=None):
+        out_data = None
+        err_data = None
+        if self.stdin is not None:
+            if input is not None:
+                self.stdin.write(input)
+            self.stdin.close()
+        if self.stdout is not None:
+            out_data = self.stdout.read()
+            self.stdout.close()
+        if self.stderr is not None:
+            err_data = self.stderr.read()
+            self.stderr.close()
+        self.wait(timeout)
+        return (out_data, err_data)
+
+    def send_signal(self, sig):
+        if self.returncode is None:
+            posix.kill(self.pid, sig)
+
+    def terminate(self):
+        self.send_signal(signal.SIGTERM)
+
+    def kill(self):
+        self.send_signal(signal.SIGKILL)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self.stdout is not None:
+            self.stdout.close()
+        if self.stderr is not None:
+            self.stderr.close()
+        if self.stdin is not None:
+            self.stdin.close()
+        self.wait()
+        return False
+
+
+def run(
+    args,
+    stdin=None,
+    input=None,
+    stdout=None,
+    stderr=None,
+    capture_output=False,
+    shell=False,
+    cwd=None,
+    timeout=None,
+    check=False,
+    encoding=None,
+    errors=None,
+    text=None,
+    env=None,
+    universal_newlines=None,
+    executable=None,
+):
+    if input is not None:
+        if stdin is not None:
+            raise ValueError("stdin and input arguments may not both be used.")
+        stdin = PIPE
+    if capture_output:
+        if stdout is not None or stderr is not None:
+            raise ValueError("stdout and stderr arguments may not be used with capture_output.")
+        stdout = PIPE
+        stderr = PIPE
+
+    proc = Popen(
+        args,
+        executable=executable,
+        stdin=stdin,
+        stdout=stdout,
+        stderr=stderr,
+        cwd=cwd,
+        env=env,
+        shell=shell,
+        text=text,
+        universal_newlines=universal_newlines,
+        encoding=encoding,
+        errors=errors,
+    )
+    pair = proc.communicate(input=input, timeout=timeout)
+    out = pair[0]
+    err = pair[1]
+    rc = proc.returncode
+    if check and rc != 0:
+        raise CalledProcessError("Command " + repr(args) + " returned non-zero exit status " + str(rc) + ".")
+    return CompletedProcess(args, rc, out, err)
+
+
+def call(args, stdin=None, stdout=None, stderr=None, shell=False, cwd=None, env=None, timeout=None, executable=None):
+    return run(
+        args,
+        stdin=stdin,
+        stdout=stdout,
+        stderr=stderr,
+        shell=shell,
+        cwd=cwd,
+        env=env,
+        timeout=timeout,
+        executable=executable,
+    ).returncode
+
+
+def check_call(args, stdin=None, stdout=None, stderr=None, shell=False, cwd=None, env=None, timeout=None, executable=None):
+    rc = call(args, stdin=stdin, stdout=stdout, stderr=stderr, shell=shell, cwd=cwd, env=env, timeout=timeout, executable=executable)
+    if rc != 0:
+        raise CalledProcessError("Command " + repr(args) + " returned non-zero exit status " + str(rc) + ".")
+    return 0
+
+
+def check_output(
+    args,
+    stdin=None,
+    stderr=None,
+    shell=False,
+    cwd=None,
+    env=None,
+    timeout=None,
+    encoding=None,
+    errors=None,
+    text=None,
+    universal_newlines=None,
+    executable=None,
+):
+    cp = run(
+        args,
+        stdin=stdin,
+        stdout=PIPE,
+        stderr=stderr,
+        shell=shell,
+        cwd=cwd,
+        env=env,
+        timeout=timeout,
+        check=True,
+        encoding=encoding,
+        errors=errors,
+        text=text,
+        universal_newlines=universal_newlines,
+        executable=executable,
+    )
+    return cp.stdout
+"##;
+
+const LOGGING_SRC: &str = r##"
+import io
+import os
+import sys
+import time
+
+CRITICAL = 50
+FATAL = 50
+ERROR = 40
+WARNING = 30
+WARN = 30
+INFO = 20
+DEBUG = 10
+NOTSET = 0
+
+_levelToName = {
+    CRITICAL: "CRITICAL",
+    ERROR: "ERROR",
+    WARNING: "WARNING",
+    INFO: "INFO",
+    DEBUG: "DEBUG",
+    NOTSET: "NOTSET",
+}
+
+_nameToLevel = {
+    "CRITICAL": CRITICAL,
+    "FATAL": FATAL,
+    "ERROR": ERROR,
+    "WARNING": WARNING,
+    "WARN": WARNING,
+    "INFO": INFO,
+    "DEBUG": DEBUG,
+    "NOTSET": NOTSET,
+}
+
+_startTime = time.time()
+BASIC_FORMAT = "%(levelname)s:%(name)s:%(message)s"
+
+
+def _str_replace(text, old, new):
+    parts = []
+    start = 0
+    step = len(old)
+    if step == 0:
+        return text
+    while True:
+        idx = text.find(old, start)
+        if idx < 0:
+            parts.append(text[start:])
+            break
+        parts.append(text[start:idx])
+        parts.append(new)
+        start = idx + step
+    return "".join(parts)
+
+
+def getLevelName(level):
+    if isinstance(level, int):
+        if level in _levelToName:
+            return _levelToName[level]
+        return "Level " + str(level)
+    if isinstance(level, str):
+        if level in _nameToLevel:
+            return _nameToLevel[level]
+        return "Level " + level
+    return "Level " + str(level)
+
+
+def addLevelName(level, levelName):
+    _levelToName[level] = levelName
+    _nameToLevel[levelName] = level
+
+
+def _check_level(level):
+    if isinstance(level, int):
+        return level
+    if isinstance(level, str):
+        if level in _nameToLevel:
+            return _nameToLevel[level]
+        raise ValueError("Unknown level: " + repr(level))
+    raise TypeError("Level not an integer or a valid string: " + repr(level))
+
+
+def _pad2(n):
+    if n < 10:
+        return "0" + str(n)
+    return str(n)
+
+
+def _pad3(n):
+    if n < 10:
+        return "00" + str(n)
+    if n < 100:
+        return "0" + str(n)
+    return str(n)
+
+
+def _civil_from_days(z):
+    z = z + 719468
+    era = z // 146097 if z >= 0 else (z - 146096) // 146097
+    doe = z - era * 146097
+    yoe = (doe - doe // 1460 + doe // 36524 - doe // 146096) // 365
+    y = yoe + era * 400
+    doy = doe - (365 * yoe + yoe // 4 - yoe // 100)
+    mp = (5 * doy + 2) // 153
+    d = doy - (153 * mp + 2) // 5 + 1
+    m = mp + 3 if mp < 10 else mp - 9
+    if m <= 2:
+        y += 1
+    return (y, m, d)
+
+
+def _format_utc_time(created, datefmt=None):
+    secs = int(created)
+    msecs = int((created - secs) * 1000.0)
+    if msecs < 0:
+        msecs = 0
+    if msecs >= 1000:
+        msecs = 999
+    days = secs // 86400
+    rem = secs - days * 86400
+    hour = rem // 3600
+    rem = rem - hour * 3600
+    minute = rem // 60
+    second = rem - minute * 60
+    ymd = _civil_from_days(days)
+    y = ymd[0]
+    mo = ymd[1]
+    d = ymd[2]
+    if datefmt is not None:
+        out = datefmt
+        out = _str_replace(out, "%Y", str(y))
+        out = _str_replace(out, "%m", _pad2(mo))
+        out = _str_replace(out, "%d", _pad2(d))
+        out = _str_replace(out, "%H", _pad2(hour))
+        out = _str_replace(out, "%M", _pad2(minute))
+        out = _str_replace(out, "%S", _pad2(second))
+        return out
+    return str(y) + "-" + _pad2(mo) + "-" + _pad2(d) + " " + _pad2(hour) + ":" + _pad2(minute) + ":" + _pad2(second) + "," + _pad3(msecs)
+
+
+def _percent_format(fmt, args):
+    if isinstance(args, tuple) and len(args) == 1 and isinstance(args[0], dict):
+        mapping = args[0]
+        parts = []
+        i = 0
+        n = len(fmt)
+        while i < n:
+            ch = fmt[i]
+            if ch == "%" and i + 1 < n:
+                nxt = fmt[i + 1]
+                if nxt == "%":
+                    parts.append("%")
+                    i += 2
+                    continue
+                if nxt == "(":
+                    end = fmt.find(")", i + 2)
+                    if end >= 0 and end + 1 < n:
+                        key = fmt[i + 2:end]
+                        spec = fmt[end + 1]
+                        if key in mapping:
+                            val = mapping[key]
+                            if spec == "r":
+                                parts.append(repr(val))
+                            else:
+                                parts.append(str(val))
+                            i = end + 2
+                            continue
+            parts.append(ch)
+            i += 1
+        return "".join(parts)
+
+    if isinstance(args, tuple) or isinstance(args, list):
+        items = args
+    else:
+        items = (args,)
+    parts = []
+    i = 0
+    n = len(fmt)
+    arg_idx = 0
+    while i < n:
+        ch = fmt[i]
+        if ch == "%" and i + 1 < n:
+            nxt = fmt[i + 1]
+            if nxt == "%":
+                parts.append("%")
+                i += 2
+                continue
+            j = i + 1
+            while j < n and fmt[j] in "-+ #0123456789.":
+                j += 1
+            if j < n and fmt[j] in "sdiuxXoefgGcr":
+                spec = fmt[j]
+                if arg_idx < len(items):
+                    val = items[arg_idx]
+                    arg_idx += 1
+                    if spec == "r":
+                        parts.append(repr(val))
+                    elif spec == "d" or spec == "i" or spec == "u":
+                        parts.append(str(int(val)))
+                    else:
+                        parts.append(str(val))
+                    i = j + 1
+                    continue
+        parts.append(ch)
+        i += 1
+    return "".join(parts)
+
+
+class LogRecord:
+    def __init__(self, name, level, pathname, lineno, msg, args, exc_info, func=None, sinfo=None):
+        ct = time.time()
+        self.name = name
+        self.msg = msg
+        self.args = args
+        self._args = args
+        self.levelname = getLevelName(level)
+        self.levelno = level
+        self.pathname = pathname
+        self.filename = os.path.basename(pathname)
+        stem = os.path.splitext(self.filename)[0]
+        self.module = stem
+        self.exc_info = exc_info
+        self.exc_text = None
+        self.stack_info = sinfo
+        self.lineno = lineno
+        self.funcName = func
+        self.created = ct
+        self.msecs = int((ct - int(ct)) * 1000.0)
+        self.relativeCreated = (ct - _startTime) * 1000.0
+        self.process = os.getpid()
+        self.asctime = ""
+
+    def getMessage(self):
+        msg = str(self.msg)
+        if self._args:
+            return _percent_format(msg, self._args)
+        return msg
+
+
+class Formatter:
+    def __init__(self, fmt=None, datefmt=None, style="%"):
+        if fmt is None:
+            if style == "{":
+                self._fmt = "{message}"
+            elif style == "$":
+                self._fmt = "$message"
+            else:
+                self._fmt = "%(message)s"
+        else:
+            self._fmt = fmt
+        self.datefmt = datefmt
+        self._style = style
+
+    def usesTime(self):
+        if self._style == "{":
+            return "{asctime" in self._fmt
+        if self._style == "$":
+            return ("$asctime" in self._fmt) or ("${asctime}" in self._fmt)
+        return "%(asctime)" in self._fmt
+
+    def formatTime(self, record, datefmt=None):
+        df = datefmt if datefmt is not None else self.datefmt
+        return _format_utc_time(record.created, df)
+
+    def formatMessage(self, record):
+        msg = record.getMessage()
+        func = record.funcName if record.funcName is not None else ""
+        if self._style == "%":
+            out = self._fmt
+            out = _str_replace(out, "%(name)s", str(record.name))
+            out = _str_replace(out, "%(levelname)s", str(record.levelname))
+            out = _str_replace(out, "%(levelno)d", str(record.levelno))
+            out = _str_replace(out, "%(levelno)s", str(record.levelno))
+            out = _str_replace(out, "%(message)s", msg)
+            out = _str_replace(out, "%(asctime)s", str(record.asctime))
+            out = _str_replace(out, "%(pathname)s", str(record.pathname))
+            out = _str_replace(out, "%(filename)s", str(record.filename))
+            out = _str_replace(out, "%(module)s", str(record.module))
+            out = _str_replace(out, "%(lineno)d", str(record.lineno))
+            out = _str_replace(out, "%(lineno)s", str(record.lineno))
+            out = _str_replace(out, "%(funcName)s", str(func))
+            out = _str_replace(out, "%(process)d", str(record.process))
+            return out
+        if self._style == "{":
+            out = self._fmt
+            out = _str_replace(out, "{name}", str(record.name))
+            out = _str_replace(out, "{levelname}", str(record.levelname))
+            out = _str_replace(out, "{levelno}", str(record.levelno))
+            out = _str_replace(out, "{message}", msg)
+            out = _str_replace(out, "{asctime}", str(record.asctime))
+            out = _str_replace(out, "{pathname}", str(record.pathname))
+            out = _str_replace(out, "{filename}", str(record.filename))
+            out = _str_replace(out, "{module}", str(record.module))
+            out = _str_replace(out, "{lineno}", str(record.lineno))
+            out = _str_replace(out, "{funcName}", str(func))
+            out = _str_replace(out, "{process}", str(record.process))
+            return out
+        if self._style == "$":
+            out = self._fmt
+            out = _str_replace(out, "${name}", str(record.name))
+            out = _str_replace(out, "$name", str(record.name))
+            out = _str_replace(out, "${levelname}", str(record.levelname))
+            out = _str_replace(out, "$levelname", str(record.levelname))
+            out = _str_replace(out, "${levelno}", str(record.levelno))
+            out = _str_replace(out, "$levelno", str(record.levelno))
+            out = _str_replace(out, "${message}", msg)
+            out = _str_replace(out, "$message", msg)
+            out = _str_replace(out, "${asctime}", str(record.asctime))
+            out = _str_replace(out, "$asctime", str(record.asctime))
+            return out
+        raise ValueError("Style must be one of: %, {, $")
+
+    def format(self, record):
+        if self.usesTime():
+            record.asctime = self.formatTime(record, self.datefmt)
+        return self.formatMessage(record)
+
+
+_defaultFormatter = Formatter()
+
+
+class Filter:
+    def __init__(self, name=""):
+        self.name = name
+        self.nlen = len(name)
+
+    def filter(self, record):
+        if self.nlen == 0:
+            return True
+        if self.name == record.name:
+            return True
+        if not record.name.startswith(self.name):
+            return False
+        return record.name[self.nlen] == "."
+
+
+class Handler:
+    def __init__(self, level=0):
+        self.level = _check_level(level)
+        self.formatter = None
+        self.filters = []
+        self._name = None
+
+    def get_name(self):
+        return self._name
+
+    def set_name(self, name):
+        self._name = name
+
+    def setLevel(self, level):
+        self.level = _check_level(level)
+
+    def setFormatter(self, fmt):
+        self.formatter = fmt
+
+    def addFilter(self, flt):
+        if flt not in self.filters:
+            self.filters.append(flt)
+
+    def removeFilter(self, flt):
+        if flt in self.filters:
+            self.filters.remove(flt)
+
+    def filter(self, record):
+        for f in self.filters:
+            if not f.filter(record):
+                return False
+        return True
+
+    def format(self, record):
+        fmt = self.formatter if self.formatter is not None else _defaultFormatter
+        return fmt.format(record)
+
+    def emit(self, record):
+        raise NotImplementedError("emit must be implemented by Handler subclasses")
+
+    def handle(self, record):
+        rv = self.filter(record)
+        if rv:
+            self.emit(record)
+        return rv
+
+    def flush(self):
+        return None
+
+    def close(self):
+        return None
+
+
+class StreamHandler(Handler):
+    terminator = "\n"
+
+    def __init__(self, stream=None):
+        Handler.__init__(self)
+        if stream is None:
+            self.stream = sys.stderr
+        else:
+            self.stream = stream
+
+    def setStream(self, stream):
+        result = self.stream
+        self.flush()
+        self.stream = stream
+        return result
+
+    def emit(self, record):
+        msg = self.format(record)
+        stream = self.stream
+        stream.write(msg + self.terminator)
+        self.flush()
+
+    def flush(self):
+        if self.stream is not None and hasattr(self.stream, "flush"):
+            self.stream.flush()
+
+
+class FileHandler(StreamHandler):
+    def __init__(self, filename, mode="a", encoding=None, delay=False):
+        self.baseFilename = os.path.abspath(filename)
+        self.mode = mode
+        self.encoding = encoding if encoding is not None else "utf-8"
+        self.delay = delay
+        if delay:
+            Handler.__init__(self)
+            self.stream = None
+        else:
+            StreamHandler.__init__(self, self._open())
+
+    def _open(self):
+        return io.open(self.baseFilename, self.mode, encoding=self.encoding)
+
+    def emit(self, record):
+        if self.stream is None:
+            self.stream = self._open()
+        StreamHandler.emit(self, record)
+
+    def close(self):
+        stream = self.stream
+        self.stream = None
+        if stream is not None:
+            stream.flush()
+            stream.close()
+
+
+class NullHandler(Handler):
+    def handle(self, record):
+        return None
+
+    def emit(self, record):
+        return None
+
+
+class Logger:
+    def __init__(self, name, level=0):
+        self.name = name
+        self.level = _check_level(level)
+        self.parent = None
+        self.propagate = True
+        self.handlers = []
+        self.filters = []
+        self.disabled = False
+
+    def setLevel(self, level):
+        self.level = _check_level(level)
+
+    def getEffectiveLevel(self):
+        logger = self
+        while logger is not None:
+            if logger.level != NOTSET:
+                return logger.level
+            logger = logger.parent
+        return NOTSET
+
+    def isEnabledFor(self, level):
+        if self.disabled:
+            return False
+        return level >= self.getEffectiveLevel()
+
+    def addFilter(self, flt):
+        if flt not in self.filters:
+            self.filters.append(flt)
+
+    def removeFilter(self, flt):
+        if flt in self.filters:
+            self.filters.remove(flt)
+
+    def filter(self, record):
+        for f in self.filters:
+            if not f.filter(record):
+                return False
+        return True
+
+    def addHandler(self, hdlr):
+        if hdlr not in self.handlers:
+            self.handlers.append(hdlr)
+
+    def removeHandler(self, hdlr):
+        if hdlr in self.handlers:
+            self.handlers.remove(hdlr)
+
+    def hasHandlers(self):
+        c = self
+        while c is not None:
+            if len(c.handlers) > 0:
+                return True
+            if not c.propagate:
+                break
+            c = c.parent
+        return False
+
+    def getChild(self, suffix):
+        if self.name == "root":
+            return getLogger(suffix)
+        return getLogger(self.name + "." + suffix)
+
+    def makeRecord(self, name, level, fn, lno, msg, args, exc_info, func=None, extra=None, sinfo=None):
+        return LogRecord(name, level, fn, lno, msg, args, exc_info, func=func, sinfo=sinfo)
+
+    def callHandlers(self, record):
+        c = self
+        while c is not None:
+            for hdlr in c.handlers:
+                if record.levelno >= hdlr.level:
+                    hdlr.handle(record)
+            if not c.propagate:
+                break
+            c = c.parent
+
+    def handle(self, record):
+        if not self.disabled and self.filter(record):
+            self.callHandlers(record)
+
+    def _log(self, level, msg, args, exc_info=None, extra=None, stack_info=False):
+        record = self.makeRecord(self.name, level, "(unknown)", 0, msg, args, exc_info)
+        self.handle(record)
+
+    def debug(self, msg, *args):
+        if self.isEnabledFor(DEBUG):
+            self._log(DEBUG, msg, args)
+
+    def info(self, msg, *args):
+        if self.isEnabledFor(INFO):
+            self._log(INFO, msg, args)
+
+    def warning(self, msg, *args):
+        if self.isEnabledFor(WARNING):
+            self._log(WARNING, msg, args)
+
+    def warn(self, msg, *args):
+        self.warning(msg, *args)
+
+    def error(self, msg, *args):
+        if self.isEnabledFor(ERROR):
+            self._log(ERROR, msg, args)
+
+    def critical(self, msg, *args):
+        if self.isEnabledFor(CRITICAL):
+            self._log(CRITICAL, msg, args)
+
+    def fatal(self, msg, *args):
+        self.critical(msg, *args)
+
+    def exception(self, msg, *args):
+        if self.isEnabledFor(ERROR):
+            self._log(ERROR, msg, args)
+
+    def log(self, level, msg, *args):
+        lvl = _check_level(level)
+        if self.isEnabledFor(lvl):
+            self._log(lvl, msg, args)
+
+
+root = Logger("root", WARNING)
+_loggers = {}
+
+
+def _fixup_parents(logger):
+    name = logger.name
+    i = name.rfind(".")
+    rv = None
+    while i > 0 and rv is None:
+        substr = name[:i]
+        if substr in _loggers:
+            rv = _loggers[substr]
+        else:
+            i = substr.rfind(".")
+    if rv is None:
+        rv = root
+    logger.parent = rv
+
+
+def _fixup_children(parent):
+    prefix = parent.name + "."
+    for name in _loggers:
+        child = _loggers[name]
+        if name.startswith(prefix):
+            if child.parent is None or child.parent is root or len(child.parent.name) < len(parent.name):
+                child.parent = parent
+
+
+def getLogger(name=None):
+    if name is None or len(name) == 0 or name == "root":
+        return root
+    if name in _loggers:
+        return _loggers[name]
+    logger = Logger(name, NOTSET)
+    _loggers[name] = logger
+    _fixup_parents(logger)
+    _fixup_children(logger)
+    return logger
+
+
+def basicConfig(
+    filename=None,
+    filemode="a",
+    format=None,
+    datefmt=None,
+    style="%",
+    level=None,
+    stream=None,
+    handlers=None,
+    force=False,
+):
+    if force:
+        for h in list(root.handlers):
+            root.removeHandler(h)
+            h.close()
+    if len(root.handlers) == 0:
+        if handlers is not None and (filename is not None or stream is not None):
+            raise ValueError("'stream' or 'filename' should not be specified together with 'handlers'")
+        if handlers is None:
+            if filename is not None:
+                h = FileHandler(filename, filemode)
+            else:
+                h = StreamHandler(stream)
+            handlers = [h]
+        fmt_str = format if format is not None else BASIC_FORMAT
+        fmt = Formatter(fmt_str, datefmt, style)
+        for h in handlers:
+            if h.formatter is None:
+                h.setFormatter(fmt)
+            root.addHandler(h)
+    if level is not None:
+        root.setLevel(level)
+
+
+def debug(msg, *args):
+    if len(root.handlers) == 0:
+        basicConfig()
+    root.debug(msg, *args)
+
+
+def info(msg, *args):
+    if len(root.handlers) == 0:
+        basicConfig()
+    root.info(msg, *args)
+
+
+def warning(msg, *args):
+    if len(root.handlers) == 0:
+        basicConfig()
+    root.warning(msg, *args)
+
+
+def warn(msg, *args):
+    warning(msg, *args)
+
+
+def error(msg, *args):
+    if len(root.handlers) == 0:
+        basicConfig()
+    root.error(msg, *args)
+
+
+def critical(msg, *args):
+    if len(root.handlers) == 0:
+        basicConfig()
+    root.critical(msg, *args)
+
+
+def fatal(msg, *args):
+    critical(msg, *args)
+
+
+def exception(msg, *args):
+    if len(root.handlers) == 0:
+        basicConfig()
+    root.exception(msg, *args)
+
+
+def log(level, msg, *args):
+    if len(root.handlers) == 0:
+        basicConfig()
+    root.log(level, msg, *args)
+"##;
+
+const ZIPFILE_SRC: &str = r##"
+import io
+import os
+import posix
+import struct
+import zlib
+
+ZIP_STORED = 0
+ZIP_DEFLATED = 8
+ZIP64_LIMIT = 2147483647
+
+_LOCAL_SIG = 0x04034B50
+_CD_SIG = 0x02014B50
+_EOCD_SIG = 0x06054B50
+
+
+class BadZipFile(Exception):
+    pass
+
+
+class LargeZipFile(Exception):
+    pass
+
+
+def _join_bytes(chunks):
+    buf = []
+    for chunk in chunks:
+        for b in chunk:
+            buf.append(b)
+    return bytes(buf)
+
+
+def _to_bytes(data):
+    if isinstance(data, str):
+        return data.encode("utf-8")
+    if isinstance(data, bytes):
+        return data
+    return bytes(data)
+
+
+def _makedirs(path):
+    if len(path) == 0:
+        return
+    parts = path.split("/")
+    cur = "/" if path.startswith("/") else ""
+    for part in parts:
+        if len(part) == 0 or part == ".":
+            continue
+        if len(cur) == 0 or cur == "/":
+            cur = cur + part
+        else:
+            cur = cur + "/" + part
+        try:
+            st = posix.stat(cur)
+            if (st[0] & 0o170000) != 0o040000:
+                raise OSError("Path exists and is not a directory: " + cur)
+        except OSError:
+            os.mkdir(cur)
+
+
+def _find_eocd(data):
+    n = len(data)
+    if n < 22:
+        return -1
+    limit = n - 65557
+    if limit < 0:
+        limit = 0
+    pos = n - 22
+    while pos >= limit:
+        if data[pos] == 0x50 and data[pos + 1] == 0x4B and data[pos + 2] == 0x05 and data[pos + 3] == 0x06:
+            return pos
+        pos -= 1
+    return -1
+
+
+def _dos_date_time(dt):
+    year = dt[0]
+    month = dt[1]
+    day = dt[2]
+    hour = dt[3]
+    minute = dt[4]
+    second = dt[5]
+    if year < 1980:
+        year = 1980
+    dosdate = ((year - 1980) << 9) | (month << 5) | day
+    dostime = (hour << 11) | (minute << 5) | (second // 2)
+    return (dostime, dosdate)
+
+
+def _unpack_dos_dt(dostime, dosdate):
+    year = ((dosdate >> 9) & 0x7F) + 1980
+    month = (dosdate >> 5) & 0x0F
+    day = dosdate & 0x1F
+    hour = (dostime >> 11) & 0x1F
+    minute = (dostime >> 5) & 0x3F
+    second = (dostime & 0x1F) * 2
+    return (year, month, day, hour, minute, second)
+
+
+class ZipInfo:
+    def __init__(self, filename="NoName", date_time=None):
+        self.filename = filename
+        if date_time is None:
+            self.date_time = (1980, 1, 1, 0, 0, 0)
+        else:
+            self.date_time = date_time
+        self.compress_type = ZIP_STORED
+        self.comment = bytes([])
+        self.extra = bytes([])
+        self.create_system = 3
+        self.create_version = 20
+        self.extract_version = 20
+        self.reserved = 0
+        self.flag_bits = 0
+        self.volume = 0
+        self.internal_attr = 0
+        self.external_attr = 0
+        self.header_offset = 0
+        self.CRC = 0
+        self.compress_size = 0
+        self.file_size = 0
+
+    def is_dir(self):
+        return self.filename.endswith("/")
+
+
+class ZipFile:
+    def __init__(self, file, mode="r", compression=0, allowZip64=True, compresslevel=None):
+        is_path = isinstance(file, str)
+        self.filename = file if is_path else None
+        self.mode = mode
+        self.compression = compression
+        self.compresslevel = compresslevel
+        self._allowZip64 = allowZip64
+        if not is_path:
+            self._fileobj = file
+        self._closed = False
+        self._modified = False
+        self.comment = bytes([])
+        self._infos = []
+        self._by_name = {}
+        self._raw_data = {}
+
+        if mode == "r":
+            if is_path:
+                with io.open(file, "rb") as f:
+                    data = f.read()
+            else:
+                data = file.read()
+            self._load_archive(data)
+        elif mode == "a":
+            exists = False
+            data = bytes([])
+            if is_path:
+                try:
+                    with io.open(file, "rb") as f:
+                        data = f.read()
+                    exists = True
+                except OSError:
+                    exists = False
+            else:
+                data = file.read()
+                exists = len(data) > 0
+            if exists and len(data) > 0:
+                self._load_archive(data)
+        elif mode == "w" or mode == "x":
+            if mode == "x" and self.filename is not None:
+                if os.path.exists(self.filename):
+                    raise OSError("File exists: " + self.filename)
+            self._modified = True
+        else:
+            raise ValueError("ZipFile requires mode 'r', 'w', 'x', or 'a'")
+
+    def _load_archive(self, data):
+        eocd_pos = _find_eocd(data)
+        if eocd_pos < 0:
+            raise BadZipFile("File is not a zip file")
+        eocd = struct.unpack("<IHHHHIIH", data[eocd_pos:eocd_pos + 22])
+        entries_count = eocd[4]
+        cd_size = eocd[5]
+        cd_offset = eocd[6]
+        comment_len = eocd[7]
+        if eocd_pos + 22 + comment_len <= len(data):
+            self.comment = data[eocd_pos + 22:eocd_pos + 22 + comment_len]
+        if cd_offset + cd_size > len(data):
+            raise BadZipFile("Truncated central directory")
+        pos = cd_offset
+        i = 0
+        while i < entries_count:
+            if pos + 46 > len(data):
+                raise BadZipFile("Truncated central directory entry")
+            hdr = struct.unpack("<IHHHHHHIIIHHHHHII", data[pos:pos + 46])
+            if hdr[0] != _CD_SIG:
+                raise BadZipFile("Bad magic number for central directory")
+            fn_len = hdr[10]
+            ex_len = hdr[11]
+            cm_len = hdr[12]
+            name_bytes = data[pos + 46:pos + 46 + fn_len]
+            extra_bytes = data[pos + 46 + fn_len:pos + 46 + fn_len + ex_len]
+            comment_bytes = data[pos + 46 + fn_len + ex_len:pos + 46 + fn_len + ex_len + cm_len]
+            pos = pos + 46 + fn_len + ex_len + cm_len
+
+            info = ZipInfo(name_bytes.decode("utf-8"), _unpack_dos_dt(hdr[5], hdr[6]))
+            info.create_version = hdr[1] & 0xFF
+            info.create_system = (hdr[1] >> 8) & 0xFF
+            info.extract_version = hdr[2]
+            info.flag_bits = hdr[3]
+            info.compress_type = hdr[4]
+            info.CRC = hdr[7]
+            info.compress_size = hdr[8]
+            info.file_size = hdr[9]
+            info.extra = extra_bytes
+            info.comment = comment_bytes
+            info.volume = hdr[13]
+            info.internal_attr = hdr[14]
+            info.external_attr = hdr[15]
+            info.header_offset = hdr[16]
+
+            lpos = info.header_offset
+            if lpos + 30 > len(data):
+                raise BadZipFile("Truncated local file header")
+            lhdr = struct.unpack("<IHHHHHIIIHH", data[lpos:lpos + 30])
+            if lhdr[0] != _LOCAL_SIG:
+                raise BadZipFile("Bad magic number for file header")
+            lfn_len = lhdr[9]
+            lex_len = lhdr[10]
+            dstart = lpos + 30 + lfn_len + lex_len
+            dend = dstart + info.compress_size
+            if dend > len(data):
+                raise BadZipFile("Truncated file data")
+
+            self._infos.append(info)
+            self._by_name[info.filename] = info
+            self._raw_data[info.filename] = data[dstart:dend]
+            i += 1
+
+    def namelist(self):
+        names = []
+        for info in self._infos:
+            names.append(info.filename)
+        return names
+
+    def infolist(self):
+        return list(self._infos)
+
+    def getinfo(self, name):
+        if name not in self._by_name:
+            raise KeyError("There is no item named " + repr(name) + " in the archive")
+        return self._by_name[name]
+
+    def read(self, name, pwd=None):
+        if isinstance(name, ZipInfo):
+            info = name
+        else:
+            info = self.getinfo(name)
+        raw = self._raw_data[info.filename]
+        if info.compress_type == ZIP_STORED:
+            out = raw
+        elif info.compress_type == ZIP_DEFLATED:
+            out = zlib.decompress(raw, -15)
+        else:
+            raise NotImplementedError("Unsupported compression method: " + str(info.compress_type))
+        crc = zlib.crc32(out) & 0xFFFFFFFF
+        if crc != (info.CRC & 0xFFFFFFFF):
+            raise BadZipFile("Bad CRC-32 for file " + repr(info.filename))
+        return out
+
+    def writestr(self, zinfo_or_arcname, data, compress_type=None, compresslevel=None):
+        if self._closed:
+            raise ValueError("Attempt to write to ZIP archive that was already closed")
+        if self.mode == "r":
+            raise ValueError("Attempt to write to ZIP archive opened in read mode")
+        if isinstance(zinfo_or_arcname, ZipInfo):
+            info = zinfo_or_arcname
+        else:
+            info = ZipInfo(zinfo_or_arcname)
+            info.compress_type = self.compression
+        if compress_type is not None:
+            info.compress_type = compress_type
+        raw = _to_bytes(data)
+        info.file_size = len(raw)
+        info.CRC = zlib.crc32(raw) & 0xFFFFFFFF
+        lvl = compresslevel if compresslevel is not None else self.compresslevel
+        if lvl is None:
+            lvl = -1
+        if info.compress_type == ZIP_STORED:
+            comp = raw
+        elif info.compress_type == ZIP_DEFLATED:
+            comp = zlib.compress(raw, lvl, -15)
+        else:
+            raise NotImplementedError("Unsupported compression method: " + str(info.compress_type))
+        info.compress_size = len(comp)
+        if info.filename in self._by_name:
+            idx = 0
+            while idx < len(self._infos):
+                if self._infos[idx].filename == info.filename:
+                    self._infos[idx] = info
+                    break
+                idx += 1
+        else:
+            self._infos.append(info)
+        self._by_name[info.filename] = info
+        self._raw_data[info.filename] = comp
+        self._modified = True
+
+    def write(self, filename, arcname=None, compress_type=None, compresslevel=None):
+        name = arcname if arcname is not None else filename
+        st = posix.stat(filename)
+        if (st[0] & 0o170000) == 0o040000:
+            if not name.endswith("/"):
+                name = name + "/"
+            info = ZipInfo(name)
+            info.compress_type = ZIP_STORED
+            self.writestr(info, bytes([]))
+            return
+        with io.open(filename, "rb") as f:
+            data = f.read()
+        info = ZipInfo(name)
+        info.compress_type = compress_type if compress_type is not None else self.compression
+        self.writestr(info, data, compress_type=info.compress_type, compresslevel=compresslevel)
+
+    def extract(self, member, path=None, pwd=None):
+        if isinstance(member, ZipInfo):
+            info = member
+        else:
+            info = self.getinfo(member)
+        base = path if path is not None else os.getcwd()
+        rel = info.filename
+        while rel.startswith("/"):
+            rel = rel[1:]
+        target = os.path.join(base, rel)
+        if info.is_dir():
+            _makedirs(target)
+            return target
+        parent = os.path.dirname(target)
+        if len(parent) > 0:
+            _makedirs(parent)
+        data = self.read(info, pwd=pwd)
+        with io.open(target, "wb") as f:
+            f.write(data)
+        return target
+
+    def extractall(self, path=None, members=None, pwd=None):
+        items = members if members is not None else self._infos
+        for item in items:
+            self.extract(item, path=path, pwd=pwd)
+
+    def testzip(self):
+        for info in self._infos:
+            try:
+                self.read(info)
+            except BadZipFile:
+                return info.filename
+        return None
+
+    def _build_archive(self):
+        chunks = []
+        cd_chunks = []
+        offset = 0
+        for info in self._infos:
+            name_b = info.filename.encode("utf-8")
+            comp = self._raw_data[info.filename]
+            dt = _dos_date_time(info.date_time)
+            dostime = dt[0]
+            dosdate = dt[1]
+            info.header_offset = offset
+            local_hdr = struct.pack(
+                "<IHHHHHIIIHH",
+                _LOCAL_SIG,
+                info.extract_version,
+                info.flag_bits,
+                info.compress_type,
+                dostime,
+                dosdate,
+                info.CRC & 0xFFFFFFFF,
+                len(comp),
+                info.file_size,
+                len(name_b),
+                len(info.extra),
+            )
+            chunks.append(local_hdr)
+            chunks.append(name_b)
+            chunks.append(info.extra)
+            chunks.append(comp)
+            offset = offset + len(local_hdr) + len(name_b) + len(info.extra) + len(comp)
+
+            ver_made = ((info.create_system & 0xFF) << 8) | (info.create_version & 0xFF)
+            cd_hdr = struct.pack(
+                "<IHHHHHHIIIHHHHHII",
+                _CD_SIG,
+                ver_made,
+                info.extract_version,
+                info.flag_bits,
+                info.compress_type,
+                dostime,
+                dosdate,
+                info.CRC & 0xFFFFFFFF,
+                len(comp),
+                info.file_size,
+                len(name_b),
+                len(info.extra),
+                len(info.comment),
+                info.volume,
+                info.internal_attr,
+                info.external_attr,
+                info.header_offset,
+            )
+            cd_chunks.append(cd_hdr)
+            cd_chunks.append(name_b)
+            cd_chunks.append(info.extra)
+            cd_chunks.append(info.comment)
+
+        cd_data = _join_bytes(cd_chunks)
+        cd_offset = offset
+        count = len(self._infos)
+        eocd = struct.pack(
+            "<IHHHHIIH",
+            _EOCD_SIG,
+            0,
+            0,
+            count,
+            count,
+            len(cd_data),
+            cd_offset,
+            len(self.comment),
+        )
+        chunks.append(cd_data)
+        chunks.append(eocd)
+        chunks.append(self.comment)
+        return _join_bytes(chunks)
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        if self._modified:
+            blob = self._build_archive()
+            if self.filename is not None:
+                with io.open(self.filename, "wb") as f:
+                    f.write(blob)
+            else:
+                self._fileobj.write(blob)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+
+def is_zipfile(filename):
+    try:
+        if isinstance(filename, str):
+            with io.open(filename, "rb") as f:
+                data = f.read()
+        else:
+            pos = filename.tell()
+            data = filename.read()
+            filename.seek(pos)
+        return _find_eocd(data) >= 0
+    except Exception:
+        return False
+"##;
+
+const TARFILE_SRC: &str = r##"
+import io
+import os
+import posix
+import zlib
+
+REGTYPE = bytes([48])
+AREGTYPE = bytes([0])
+LNKTYPE = bytes([49])
+SYMTYPE = bytes([50])
+CHRTYPE = bytes([51])
+BLKTYPE = bytes([52])
+DIRTYPE = bytes([53])
+FIFOTYPE = bytes([54])
+
+BLOCKSIZE = 512
+RECORDSIZE = 10240
+USTAR_FORMAT = 0
+GNU_FORMAT = 1
+DEFAULT_FORMAT = 1
+ENCODING = "utf-8"
+
+
+class TarError(Exception):
+    pass
+
+
+class ReadError(TarError):
+    pass
+
+
+class CompressionError(TarError):
+    pass
+
+
+def _join_bytes(chunks):
+    buf = []
+    for chunk in chunks:
+        for b in chunk:
+            buf.append(b)
+    return bytes(buf)
+
+
+def _to_bytes(data):
+    if isinstance(data, str):
+        return data.encode("utf-8")
+    if isinstance(data, bytes):
+        return data
+    return bytes(data)
+
+
+def _makedirs(path):
+    if len(path) == 0:
+        return
+    parts = path.split("/")
+    cur = "/" if path.startswith("/") else ""
+    for part in parts:
+        if len(part) == 0 or part == ".":
+            continue
+        if len(cur) == 0 or cur == "/":
+            cur = cur + part
+        else:
+            cur = cur + "/" + part
+        try:
+            st = posix.stat(cur)
+            if (st[0] & 0o170000) != 0o040000:
+                raise OSError("Path exists and is not a directory: " + cur)
+        except OSError:
+            os.mkdir(cur)
+
+
+def _is_zero_block(block):
+    for b in block:
+        if b != 0:
+            return False
+    return True
+
+
+def _strip_nul_field(raw):
+    end = len(raw)
+    i = 0
+    while i < end:
+        if raw[i] == 0:
+            end = i
+            break
+        i += 1
+    return raw[:end].decode("utf-8")
+
+
+def _parse_octal(raw):
+    s = ""
+    for b in raw:
+        if b == 0:
+            break
+        if b == 32:
+            if len(s) > 0:
+                break
+            continue
+        s = s + chr(b)
+    if len(s) == 0:
+        return 0
+    val = 0
+    for ch in s:
+        d = ord(ch) - 48
+        if d < 0 or d > 7:
+            raise ReadError("Invalid octal field in tar header")
+        val = val * 8 + d
+    return val
+
+
+def _format_octal(val, length):
+    if val < 0:
+        val = 0
+    digits = ""
+    if val == 0:
+        digits = "0"
+    else:
+        v = val
+        while v > 0:
+            digits = chr(48 + (v & 7)) + digits
+            v = v >> 3
+    pad_len = length - 1 - len(digits)
+    if pad_len < 0:
+        pad_len = 0
+    s = ("0" * pad_len) + digits
+    buf = []
+    for ch in s:
+        buf.append(ord(ch))
+    buf.append(0)
+    while len(buf) < length:
+        buf.append(0)
+    return buf[:length]
+
+
+def _write_field(hdr, offset, length, text):
+    raw = text.encode("utf-8")
+    n = len(raw)
+    if n > length:
+        n = length
+    i = 0
+    while i < n:
+        hdr[offset + i] = raw[i]
+        i += 1
+
+
+def _calc_checksum(block):
+    total = 0
+    i = 0
+    while i < 512:
+        if i >= 148 and i < 156:
+            total += 32
+        else:
+            total += block[i]
+        i += 1
+    return total
+
+
+class _TarMemberReader:
+    def __init__(self, data):
+        self._data = data
+        self._pos = 0
+        self.closed = False
+
+    def read(self, size=-1):
+        if self.closed:
+            raise ValueError("I/O operation on closed file")
+        if size is None or size < 0:
+            out = self._data[self._pos:]
+            self._pos = len(self._data)
+            return out
+        out = self._data[self._pos:self._pos + size]
+        self._pos += len(out)
+        return out
+
+    def readline(self):
+        if self.closed:
+            raise ValueError("I/O operation on closed file")
+        n = len(self._data)
+        if self._pos >= n:
+            return bytes([])
+        i = self._pos
+        while i < n:
+            if self._data[i] == 10:
+                out = self._data[self._pos:i + 1]
+                self._pos = i + 1
+                return out
+            i += 1
+        out = self._data[self._pos:]
+        self._pos = n
+        return out
+
+    def close(self):
+        self.closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+
+class TarInfo:
+    def __init__(self, name=""):
+        self.name = name
+        self.mode = 0o644
+        self.uid = 0
+        self.gid = 0
+        self.size = 0
+        self.mtime = 0
+        self.chksum = 0
+        self.type = REGTYPE
+        self.linkname = ""
+        self.uname = ""
+        self.gname = ""
+        self.devmajor = 0
+        self.devminor = 0
+        self.offset = 0
+        self.offset_data = 0
+
+    def isfile(self):
+        return self.type == REGTYPE or self.type == AREGTYPE
+
+    def isreg(self):
+        return self.isfile()
+
+    def isdir(self):
+        return self.type == DIRTYPE
+
+    def issym(self):
+        return self.type == SYMTYPE
+
+    def islnk(self):
+        return self.type == LNKTYPE
+
+    def tobuf(self, format=1, encoding="utf-8", errors="surrogateescape"):
+        hdr = [0] * 512
+        _write_field(hdr, 0, 100, self.name)
+        mode_b = _format_octal(self.mode & 0o7777, 8)
+        uid_b = _format_octal(self.uid, 8)
+        gid_b = _format_octal(self.gid, 8)
+        size_b = _format_octal(self.size, 12)
+        mtime_b = _format_octal(int(self.mtime), 12)
+        i = 0
+        while i < 8:
+            hdr[100 + i] = mode_b[i]
+            hdr[108 + i] = uid_b[i]
+            hdr[116 + i] = gid_b[i]
+            i += 1
+        i = 0
+        while i < 12:
+            hdr[124 + i] = size_b[i]
+            hdr[136 + i] = mtime_b[i]
+            i += 1
+        t = self.type
+        if isinstance(t, str):
+            hdr[156] = ord(t[0])
+        elif len(t) > 0:
+            hdr[156] = t[0]
+        else:
+            hdr[156] = 48
+        _write_field(hdr, 157, 100, self.linkname)
+        _write_field(hdr, 257, 6, "ustar")
+        hdr[262] = 0
+        hdr[263] = 48
+        hdr[264] = 48
+        _write_field(hdr, 265, 32, self.uname)
+        _write_field(hdr, 297, 32, self.gname)
+        dmaj = _format_octal(self.devmajor, 8)
+        dmin = _format_octal(self.devminor, 8)
+        i = 0
+        while i < 8:
+            hdr[329 + i] = dmaj[i]
+            hdr[337 + i] = dmin[i]
+            i += 1
+        chksum = _calc_checksum(hdr)
+        chk_b = _format_octal(chksum, 7)
+        i = 0
+        while i < 7:
+            hdr[148 + i] = chk_b[i]
+            i += 1
+        hdr[155] = 32
+        return bytes(hdr)
+
+
+def _parse_header(block, offset):
+    if len(block) < 512 or _is_zero_block(block):
+        return None
+    stored = _parse_octal(block[148:156])
+    computed = _calc_checksum(block)
+    if stored != computed:
+        raise ReadError("Invalid tar header checksum")
+    info = TarInfo()
+    name = _strip_nul_field(block[0:100])
+    prefix = _strip_nul_field(block[345:500])
+    if len(prefix) > 0 and block[257:262] == bytes([117, 115, 116, 97, 114]):
+        info.name = prefix + "/" + name
+    else:
+        info.name = name
+    info.mode = _parse_octal(block[100:108])
+    info.uid = _parse_octal(block[108:116])
+    info.gid = _parse_octal(block[116:124])
+    info.size = _parse_octal(block[124:136])
+    info.mtime = _parse_octal(block[136:148])
+    info.chksum = stored
+    info.type = bytes([block[156]])
+    if info.type == AREGTYPE:
+        if info.name.endswith("/"):
+            info.type = DIRTYPE
+        else:
+            info.type = REGTYPE
+    info.linkname = _strip_nul_field(block[157:257])
+    info.uname = _strip_nul_field(block[265:297])
+    info.gname = _strip_nul_field(block[297:329])
+    info.devmajor = _parse_octal(block[329:337])
+    info.devminor = _parse_octal(block[337:345])
+    info.offset = offset
+    info.offset_data = offset + 512
+    return info
+
+
+class TarFile:
+    def __init__(self, name=None, mode="r", fileobj=None, format=1, compresslevel=9):
+        self.name = name
+        self.mode = mode
+        self.format = format
+        self._fileobj = fileobj
+        self._compresslevel = compresslevel
+        self._closed = False
+        self._members = []
+        self._by_name = {}
+        self._data_map = {}
+        self._chunks = []
+
+        parts = mode.split(":")
+        base_mode = parts[0]
+        comp = parts[1] if len(parts) > 1 else ""
+        if base_mode != "r" and base_mode != "w" and base_mode != "x":
+            raise ValueError("Unsupported tarfile mode: " + repr(mode))
+        if comp != "" and comp != "gz" and comp != "*":
+            raise CompressionError("Unsupported compression: " + repr(comp))
+        self._write_mode = (base_mode == "w" or base_mode == "x")
+        self._gzip = (comp == "gz")
+
+        if base_mode == "x" and name is not None and os.path.exists(name):
+            raise OSError("File exists: " + name)
+
+        if not self._write_mode:
+            if fileobj is not None:
+                raw = fileobj.read()
+            elif name is not None:
+                with io.open(name, "rb") as f:
+                    raw = f.read()
+            else:
+                raise ValueError("TarFile requires a name or fileobj")
+            is_gz = (comp == "gz") or ((comp == "" or comp == "*") and len(raw) >= 2 and raw[0] == 0x1F and raw[1] == 0x8B)
+            if is_gz:
+                raw = zlib.decompress(raw, 16 + zlib.MAX_WBITS)
+            self._load(raw)
+
+    def _load(self, data):
+        pos = 0
+        n = len(data)
+        while pos + 512 <= n:
+            block = data[pos:pos + 512]
+            if _is_zero_block(block):
+                break
+            info = _parse_header(block, pos)
+            if info is None:
+                break
+            dstart = pos + 512
+            dend = dstart + info.size
+            if dend > n:
+                raise ReadError("Truncated tar archive")
+            self._members.append(info)
+            self._by_name[info.name] = info
+            self._data_map[info.name] = data[dstart:dend]
+            padded = ((info.size + 511) // 512) * 512
+            pos = dstart + padded
+
+    def getmembers(self):
+        return list(self._members)
+
+    def getnames(self):
+        names = []
+        for m in self._members:
+            names.append(m.name)
+        return names
+
+    def getmember(self, name):
+        if name not in self._by_name:
+            raise KeyError("filename " + repr(name) + " not found")
+        return self._by_name[name]
+
+    def extractfile(self, member):
+        if isinstance(member, TarInfo):
+            info = member
+        else:
+            info = self.getmember(member)
+        if not info.isfile():
+            return None
+        return _TarMemberReader(self._data_map[info.name])
+
+    def extract(self, member, path=".", set_attrs=True):
+        if isinstance(member, TarInfo):
+            info = member
+        else:
+            info = self.getmember(member)
+        rel = info.name
+        while rel.startswith("/"):
+            rel = rel[1:]
+        target = os.path.join(path, rel)
+        if info.isdir():
+            _makedirs(target)
+        elif info.issym():
+            parent = os.path.dirname(target)
+            if len(parent) > 0:
+                _makedirs(parent)
+            os.symlink(info.linkname, target)
+        elif info.isfile():
+            parent = os.path.dirname(target)
+            if len(parent) > 0:
+                _makedirs(parent)
+            with io.open(target, "wb") as f:
+                f.write(self._data_map[info.name])
+            if set_attrs:
+                try:
+                    os.chmod(target, info.mode)
+                except OSError:
+                    pass
+
+    def extractall(self, path=".", members=None):
+        items = members if members is not None else self._members
+        for item in items:
+            self.extract(item, path=path)
+
+    def gettarinfo(self, name=None, arcname=None, fileobj=None):
+        if name is None and fileobj is not None:
+            return TarInfo("")
+        if arcname is None:
+            arcname = name
+        st = posix.lstat(name)
+        info = TarInfo(arcname)
+        info.mode = st[0] & 0o7777
+        info.uid = st[4]
+        info.gid = st[5]
+        info.mtime = int(st[8])
+        ftype = st[0] & 0o170000
+        if ftype == 0o040000:
+            info.type = DIRTYPE
+            info.size = 0
+        elif ftype == 0o120000:
+            info.type = SYMTYPE
+            info.linkname = os.readlink(name)
+            info.size = 0
+        else:
+            info.type = REGTYPE
+            info.size = st[6]
+        return info
+
+    def addfile(self, tarinfo, fileobj=None):
+        if self._closed:
+            raise ValueError("I/O operation on closed TarFile")
+        if not self._write_mode:
+            raise ValueError("Cannot add to TarFile opened for reading")
+        data = bytes([])
+        if fileobj is not None and tarinfo.size > 0:
+            data = _to_bytes(fileobj.read(tarinfo.size))
+            tarinfo.size = len(data)
+        self._chunks.append(tarinfo.tobuf(self.format))
+        if len(data) > 0:
+            self._chunks.append(data)
+            rem = len(data) % 512
+            if rem != 0:
+                self._chunks.append(bytes([0] * (512 - rem)))
+        self._members.append(tarinfo)
+        self._by_name[tarinfo.name] = tarinfo
+        self._data_map[tarinfo.name] = data
+
+    def add(self, name, arcname=None, recursive=True):
+        if arcname is None:
+            arcname = name
+        info = self.gettarinfo(name, arcname)
+        if info.isfile():
+            with io.open(name, "rb") as f:
+                self.addfile(info, f)
+        elif info.isdir():
+            self.addfile(info)
+            if recursive:
+                for entry in sorted(os.listdir(name)):
+                    child_path = os.path.join(name, entry)
+                    child_arc = os.path.join(arcname, entry)
+                    self.add(child_path, child_arc, recursive=True)
+        else:
+            self.addfile(info)
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        if self._write_mode:
+            self._chunks.append(bytes([0] * 1024))
+            raw = _join_bytes(self._chunks)
+            if self._gzip:
+                raw = zlib.compress(raw, self._compresslevel, 16 + zlib.MAX_WBITS)
+            if self._fileobj is not None:
+                self._fileobj.write(raw)
+            elif self.name is not None:
+                with io.open(self.name, "wb") as f:
+                    f.write(raw)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+
+def open(name=None, mode="r", fileobj=None, bufsize=10240, compresslevel=9):
+    return TarFile(name=name, mode=mode, fileobj=fileobj, compresslevel=compresslevel)
+
+
+def is_tarfile(name):
+    try:
+        with TarFile(name, "r:*") as tf:
+            return len(tf.getmembers()) >= 0
+    except Exception:
+        return False
+"##;
+
 pub(crate) const VIRTUAL_STDLIB: &[(&str, &str)] = &[
     ("itertools", ITERTOOLS_SRC),
     ("_collections", _COLLECTIONS_SRC),
@@ -6586,6 +8800,10 @@ pub(crate) const VIRTUAL_STDLIB: &[(&str, &str)] = &[
     ("shutil", SHUTIL_SRC),
     ("configparser", CONFIGPARSER_SRC),
     ("tomllib", TOMLLIB_SRC),
+    ("subprocess", SUBPROCESS_SRC),
+    ("logging", LOGGING_SRC),
+    ("zipfile", ZIPFILE_SRC),
+    ("tarfile", TARFILE_SRC),
 ];
 
 pub(crate) fn lookup(name: &str) -> Option<&'static str> {
