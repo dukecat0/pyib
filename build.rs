@@ -137,6 +137,7 @@ const RUNTIME_SOURCES: &[&str] = &[
     "runtime/core/shortest_float.c",
     "runtime/core/sort.c",
     "runtime/core/strings.c",
+    "runtime/core/sync.c",
     "runtime/core/trap.c",
     "runtime/core/unicode_printable.c",
     // CPython C API compatibility layer
@@ -190,6 +191,7 @@ const RUNTIME_SOURCES: &[&str] = &[
     "runtime/stdlib/struct.c",
     "runtime/stdlib/tcl.c",
     "runtime/stdlib/thread_local.c",
+    "runtime/stdlib/thread_rt.c",
     "runtime/stdlib/urllib.c",
     "runtime/stdlib/zlib_rt.c",
 ];

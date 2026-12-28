@@ -152,6 +152,7 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
         "cannot convert float NaN to integer",
         "cannot convert float infinity to integer",
         "dictionary changed size during iteration",
+        "release unlocked lock",
         "list index out of range",
         "tuple index out of range",
         "list assignment index out of range",

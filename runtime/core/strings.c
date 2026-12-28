@@ -273,6 +273,7 @@ void pyib_str_table_init(const char *const *data, const int32_t *lengths, int32_
  * loop, so `lower`, `upper` and `replace` below all build in place and adopt.
  */
 double pyib_str_adopt(char *buffer, int32_t length) {
+    pyib_table_lock();
     int32_t id = str_take_row();
     buffer[length] = '\0';
     pyib_string_ptrs[id] = buffer;
@@ -284,7 +285,9 @@ double pyib_str_adopt(char *buffer, int32_t length) {
      * the row rather than left to the release. */
     pyib_string_hashes[id] = 0;
     string_classes[id] = PYIB_TYPE_STR;
-    return pyib_id_pack(id, pyib_string_gens[id]);
+    double packed = pyib_id_pack(id, pyib_string_gens[id]);
+    pyib_table_unlock();
+    return packed;
 }
 
 double pyib_str_new(const char *data, int32_t length) {
@@ -481,7 +484,8 @@ double pyib_str_char_at(double subject, int32_t index) {
 
     int32_t offset = 0;
     int32_t seen = 0;
-    if (cursor_subject == subject && cursor_bytes == bytes && cursor_index <= index) {
+    if (__builtin_expect(!pyib_multithreaded, 1)
+        && cursor_subject == subject && cursor_bytes == bytes && cursor_index <= index) {
         offset = cursor_offset;
         seen = cursor_index;
     }
@@ -492,10 +496,12 @@ double pyib_str_char_at(double subject, int32_t index) {
         }
         seen++;
     }
-    cursor_subject = subject;
-    cursor_bytes = bytes;
-    cursor_index = index;
-    cursor_offset = offset;
+    if (__builtin_expect(!pyib_multithreaded, 1)) {
+        cursor_subject = subject;
+        cursor_bytes = bytes;
+        cursor_index = index;
+        cursor_offset = offset;
+    }
     int32_t width = 1;
     while (offset + width < length && ((unsigned char)bytes[offset + width] & 0xC0) == 0x80) {
         width++;

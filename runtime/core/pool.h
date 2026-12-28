@@ -35,6 +35,8 @@
 #ifndef PYIB_POOL_H
 #define PYIB_POOL_H
 
+#include "sync.h"
+
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -66,6 +68,10 @@ extern size_t pyib_pool_left __attribute__((visibility("hidden")));
 /* Start a new chunk and carve `size` from it. Once per 64KB, so genuinely cold. */
 void *pyib_pool_new_chunk(size_t size);
 
+/* Per-thread free-list arena slow paths, used only when pyib_multithreaded != 0. */
+void *pyib_pool_alloc_mt(size_t bytes);
+void pyib_pool_free_mt(void *block, size_t bytes);
+
 /* Move a block into a bigger class, carrying `used` bytes of live prefix. */
 void *pyib_pool_grow(void *block, size_t bytes, size_t used, size_t next_bytes);
 
@@ -81,6 +87,9 @@ static inline int32_t pyib_pool_class(size_t bytes) {
 }
 
 static inline void *pyib_pool_alloc(size_t bytes) {
+    if (__builtin_expect(pyib_multithreaded, 0)) {
+        return pyib_pool_alloc_mt(bytes);
+    }
     int32_t class_index = pyib_pool_class(bytes);
     if (class_index < 0) {
         return malloc(bytes);
@@ -102,6 +111,10 @@ static inline void *pyib_pool_alloc(size_t bytes) {
 
 static inline void pyib_pool_free(void *block, size_t bytes) {
     if (block == NULL) {
+        return;
+    }
+    if (__builtin_expect(pyib_multithreaded, 0)) {
+        pyib_pool_free_mt(block, bytes);
         return;
     }
     int32_t class_index = pyib_pool_class(bytes);

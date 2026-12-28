@@ -661,6 +661,7 @@ fn build_registry() -> Vec<StdlibModule> {
                 function("time", Arity::Exactly(0), TAG_FLOAT, call_time_time).posix(),
                 function("monotonic", Arity::Exactly(0), TAG_FLOAT, call_time_monotonic).posix(),
                 function("perf_counter", Arity::Exactly(0), TAG_FLOAT, call_time_monotonic).posix(),
+                function("sleep", Arity::Exactly(1), TAG_NONE, call_time_sleep).posix(),
             ],
         ),
         module("threading", vec![untagged_function("local", Arity::AtLeast(0), emit_local_base).posix()]),
@@ -668,7 +669,17 @@ fn build_registry() -> Vec<StdlibModule> {
             "_thread",
             vec![
                 untagged_function("_local", Arity::AtLeast(0), emit_local_base).posix(),
-                function("get_ident", Arity::Exactly(0), TAG_INT, call_thread_get_ident),
+                function("get_ident", Arity::Exactly(0), TAG_INT, call_thread_get_ident).posix(),
+                function("start_new_thread", Arity::Exactly(2), TAG_INT, call_thread_start_new_thread).posix().with_lists(),
+                function("_lock_new", Arity::Exactly(0), TAG_INT, call_thread_lock_new).posix(),
+                function("_lock_acquire", Arity::Exactly(3), TAG_BOOL, call_thread_lock_acquire).posix(),
+                function("_lock_release", Arity::Exactly(1), TAG_NONE, call_thread_lock_release).posix(),
+                function("_lock_locked", Arity::Exactly(1), TAG_BOOL, call_thread_lock_locked).posix(),
+                function("_rlock_new", Arity::Exactly(0), TAG_INT, call_thread_rlock_new).posix(),
+                function("_rlock_acquire", Arity::Exactly(3), TAG_BOOL, call_thread_rlock_acquire).posix(),
+                function("_rlock_release", Arity::Exactly(1), TAG_NONE, call_thread_rlock_release).posix(),
+                function("_rlock_locked", Arity::Exactly(1), TAG_BOOL, call_thread_rlock_locked).posix(),
+                number("TIMEOUT_MAX", 9_223_372_036.0),
             ],
         ),
         module(
@@ -2580,17 +2591,242 @@ fn call_time_monotonic<'ctx>(
     Ok(RuntimeValue::new(value, tag_const(state, TAG_FLOAT)))
 }
 
-fn call_thread_get_ident<'ctx>(
+fn call_time_sleep<'ctx>(
     state: &mut CompilerState<'ctx>,
     _unit: &mut UnitState<'ctx>,
     _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let secs = args[0].runtime.payload();
+    state
+        .builder
+        .build_call(state.rt.get("pyib_time_sleep"), &[secs.into()], "")
+        .map_err(builder_error)?;
+    Ok(RuntimeValue::new(
+        state.f64_type.const_float(0.0),
+        tag_const(state, TAG_NONE),
+    ))
+}
+
+fn call_thread_get_ident<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
     _args: &[StackValueInfo<'ctx>],
     _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
+    let id = state
+        .builder
+        .build_call(state.rt.get("pyib_thread_get_ident"), &[], "thread_ident")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, "pyib_thread_get_ident returned void"))?
+        .into_float_value();
+    Ok(RuntimeValue::new(id, tag_const(state, TAG_INT)))
+}
+
+fn call_thread_start_new_thread<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let func = args[0].runtime;
+    let fargs = args[1].runtime;
+    let id = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_thread_start_new_thread"),
+            &[
+                func.payload().into(),
+                func.tag().into(),
+                fargs.payload().into(),
+                fargs.tag().into(),
+            ],
+            "thread_start",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, "pyib_thread_start_new_thread returned void"))?
+        .into_float_value();
+    Ok(RuntimeValue::new(id, tag_const(state, TAG_INT)))
+}
+
+fn call_thread_sync_new<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    instruction: &PyInstruction,
+    symbol: &str,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let id = state
+        .builder
+        .build_call(state.rt.get(symbol), &[], symbol)
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, &format!("{symbol} returned void")))?
+        .into_float_value();
+    Ok(RuntimeValue::new(id, tag_const(state, TAG_INT)))
+}
+
+fn call_thread_sync_acquire<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    symbol: &str,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let id = state
+        .builder
+        .build_float_to_signed_int(args[0].runtime.payload(), state.i32_type, "lock_id")
+        .map_err(builder_error)?;
+    let blocking = state
+        .builder
+        .build_float_to_signed_int(args[1].runtime.payload(), state.i32_type, "lock_blocking")
+        .map_err(builder_error)?;
+    let timeout = args[2].runtime.payload();
+    let ok = state
+        .builder
+        .build_call(
+            state.rt.get(symbol),
+            &[id.into(), blocking.into(), timeout.into()],
+            symbol,
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, &format!("{symbol} returned void")))?
+        .into_int_value();
+    let as_f64 = state
+        .builder
+        .build_signed_int_to_float(ok, state.f64_type, "lock_ok_f64")
+        .map_err(builder_error)?;
+    Ok(RuntimeValue::new(as_f64, tag_const(state, TAG_BOOL)))
+}
+
+fn call_thread_sync_release<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    symbol: &str,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let id = state
+        .builder
+        .build_float_to_signed_int(args[0].runtime.payload(), state.i32_type, "lock_id")
+        .map_err(builder_error)?;
+    let rc = state
+        .builder
+        .build_call(state.rt.get(symbol), &[id.into()], symbol)
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, &format!("{symbol} returned void")))?
+        .into_int_value();
+    let failed = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::SLT,
+            rc,
+            state.i32_type.const_zero(),
+            "lock_rel_failed",
+        )
+        .map_err(builder_error)?;
+    emit_condition_error_check(
+        state,
+        unit,
+        instruction,
+        failed,
+        EXC_CODE_RUNTIME,
+        "release unlocked lock",
+    )?;
     Ok(RuntimeValue::new(
-        state.f64_type.const_float(1.0),
-        tag_const(state, TAG_INT),
+        state.f64_type.const_float(0.0),
+        tag_const(state, TAG_NONE),
     ))
+}
+
+fn call_thread_sync_locked<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    symbol: &str,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let id = state
+        .builder
+        .build_float_to_signed_int(args[0].runtime.payload(), state.i32_type, "lock_id")
+        .map_err(builder_error)?;
+    let locked = state
+        .builder
+        .build_call(state.rt.get(symbol), &[id.into()], symbol)
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, &format!("{symbol} returned void")))?
+        .into_int_value();
+    let as_f64 = state
+        .builder
+        .build_signed_int_to_float(locked, state.f64_type, "lock_locked_f64")
+        .map_err(builder_error)?;
+    Ok(RuntimeValue::new(as_f64, tag_const(state, TAG_BOOL)))
+}
+
+fn call_thread_lock_new<'ctx>(
+    state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction, _args: &[StackValueInfo<'ctx>], _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    call_thread_sync_new(state, instruction, "pyib_thread_lock_new")
+}
+
+fn call_thread_lock_acquire<'ctx>(
+    state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    call_thread_sync_acquire(state, instruction, args, "pyib_thread_lock_acquire")
+}
+
+fn call_thread_lock_release<'ctx>(
+    state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    call_thread_sync_release(state, unit, instruction, args, "pyib_thread_lock_release")
+}
+
+fn call_thread_lock_locked<'ctx>(
+    state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    call_thread_sync_locked(state, instruction, args, "pyib_thread_lock_locked")
+}
+
+fn call_thread_rlock_new<'ctx>(
+    state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction, _args: &[StackValueInfo<'ctx>], _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    call_thread_sync_new(state, instruction, "pyib_thread_rlock_new")
+}
+
+fn call_thread_rlock_acquire<'ctx>(
+    state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    call_thread_sync_acquire(state, instruction, args, "pyib_thread_rlock_acquire")
+}
+
+fn call_thread_rlock_release<'ctx>(
+    state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    call_thread_sync_release(state, unit, instruction, args, "pyib_thread_rlock_release")
+}
+
+fn call_thread_rlock_locked<'ctx>(
+    state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    call_thread_sync_locked(state, instruction, args, "pyib_thread_rlock_locked")
 }
 
 fn call_weakref_new<'ctx>(

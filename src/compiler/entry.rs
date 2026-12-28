@@ -1967,7 +1967,17 @@ fn compile_units_inner<'ctx>(
     // run, so `sys.argv` builds its list from the real `main`'s `argc`/`argv`.
     // Both globals are runtime-owned (runtime/process.c), so the collector
     // never needs to see them: they are set once and never change.
-    if state.classes.values().any(|info| info.native_local) {
+    let uses_thread_spawn = units.iter().any(|unit| {
+        unit.instructions.iter().any(|instr| {
+            matches!(
+                instr.opname.as_str(),
+                "IMPORT_FROM" | "LOAD_ATTR" | "LOAD_METHOD" | "LOAD_GLOBAL" | "LOAD_NAME"
+            ) && extract_name(instr).as_deref() == Some("start_new_thread")
+        })
+    }) || state.import_names.values().any(|name| name == "start_new_thread")
+        || state.aliases.values().any(|name| name == "start_new_thread");
+    let needs_runtime_guard = uses_thread_spawn || state.classes.values().any(|info| info.native_local);
+    if needs_runtime_guard {
         state.builder.build_call(state.rt.get("pyib_runtime_enter"), &[], "").map_err(builder_error)?;
     }
     let argc = main_fn
@@ -2403,6 +2413,17 @@ fn compile_units_inner<'ctx>(
             )
             .map_err(builder_error)?;
     }
+    if uses_thread_spawn {
+        let dispatch = emit_thread_dispatch(&mut state)?;
+        state
+            .builder
+            .build_call(
+                state.rt.get("pyib_thread_register_dispatch"),
+                &[dispatch.as_global_value().as_pointer_value().into()],
+                "",
+            )
+            .map_err(builder_error)?;
+    }
     // Run every module body, imports before the module that imports them, so a
     // name is initialised before any importer can read it.
     for body in &module_bodies {
@@ -2421,6 +2442,8 @@ fn compile_units_inner<'ctx>(
     }
     if state.classes.values().any(|info| info.native_local) {
         state.builder.build_call(state.rt.get("pyib_local_thread_clear"), &[], "").map_err(builder_error)?;
+    }
+    if needs_runtime_guard {
         state.builder.build_call(state.rt.get("pyib_runtime_leave"), &[], "").map_err(builder_error)?;
     }
     // No Python values escape main. Release remaining integer limbs before

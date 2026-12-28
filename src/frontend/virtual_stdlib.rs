@@ -9852,6 +9852,2429 @@ def create_default_context(purpose=1, cafile=None, capath=None, cadata=None):
     return ctx
 "##;
 
+const IPADDRESS_SRC: &str = r##"
+IPV4LENGTH = 32
+IPV6LENGTH = 128
+
+
+class AddressValueError(ValueError):
+    pass
+
+
+class NetmaskValueError(ValueError):
+    pass
+
+
+def _parse_ipv4_int(s):
+    parts = s.split(".")
+    if len(parts) != 4:
+        raise AddressValueError("Expected 4 octets in " + repr(s))
+    val = 0
+    for part in parts:
+        if len(part) == 0:
+            raise AddressValueError("Empty octet in " + repr(s))
+        if len(part) > 1 and part[0] == "0":
+            raise AddressValueError("Leading zeros are not permitted in " + repr(part))
+        for ch in part:
+            if ch < "0" or ch > "9":
+                raise AddressValueError("Only decimal digits permitted in " + repr(part))
+        oct_val = int(part)
+        if oct_val < 0 or oct_val > 255:
+            raise AddressValueError("Octet out of range in " + repr(s))
+        val = (val << 8) | oct_val
+    return val
+
+
+def _format_ipv4(val):
+    a = (val >> 24) & 0xFF
+    b = (val >> 16) & 0xFF
+    c = (val >> 8) & 0xFF
+    d = val & 0xFF
+    return str(a) + "." + str(b) + "." + str(c) + "." + str(d)
+
+
+def _hex_group(val):
+    digits = "0123456789abcdef"
+    if val == 0:
+        return "0"
+    out = ""
+    v = val
+    while v > 0:
+        out = digits[v & 0xF] + out
+        v = v >> 4
+    return out
+
+
+def _hex_group_pad(val):
+    s = _hex_group(val)
+    while len(s) < 4:
+        s = "0" + s
+    return s
+
+
+def _parse_hex_group(s):
+    if len(s) == 0 or len(s) > 4:
+        raise AddressValueError("Invalid IPv6 hextet: " + repr(s))
+    val = 0
+    for ch in s:
+        o = ord(ch)
+        if o >= 48 and o <= 57:
+            d = o - 48
+        elif o >= 65 and o <= 70:
+            d = o - 55
+        elif o >= 97 and o <= 102:
+            d = o - 87
+        else:
+            raise AddressValueError("Invalid hex digit in " + repr(s))
+        val = (val << 4) | d
+    return val
+
+
+def _parse_ipv6_int(s):
+    if len(s) == 0:
+        raise AddressValueError("Address cannot be empty")
+    if "%" in s:
+        s = s[:s.find("%")]
+    parts = s.split("::")
+    if len(parts) > 2:
+        raise AddressValueError("At most one '::' permitted in " + repr(s))
+    if len(parts) == 2:
+        left = parts[0].split(":") if len(parts[0]) > 0 else []
+        right = parts[1].split(":") if len(parts[1]) > 0 else []
+        missing = 8 - len(left) - len(right)
+        if missing < 1:
+            raise AddressValueError("Too many parts in " + repr(s))
+        groups = left + (["0"] * missing) + right
+    else:
+        groups = s.split(":")
+        if len(groups) != 8:
+            raise AddressValueError("Expected 8 hextets in " + repr(s))
+    val = 0
+    for g in groups:
+        val = (val << 16) | _parse_hex_group(g)
+    return val
+
+
+def _ipv6_groups(val):
+    groups = []
+    shift = 112
+    i = 0
+    while i < 8:
+        groups.append((val >> shift) & 0xFFFF)
+        shift -= 16
+        i += 1
+    return groups
+
+
+def _format_ipv6_compressed(val):
+    groups = _ipv6_groups(val)
+    best_start = -1
+    best_len = 0
+    cur_start = -1
+    cur_len = 0
+    i = 0
+    while i < 8:
+        if groups[i] == 0:
+            if cur_start < 0:
+                cur_start = i
+                cur_len = 1
+            else:
+                cur_len += 1
+            if cur_len > best_len:
+                best_start = cur_start
+                best_len = cur_len
+        else:
+            cur_start = -1
+            cur_len = 0
+        i += 1
+    if best_len < 2:
+        parts = []
+        for g in groups:
+            parts.append(_hex_group(g))
+        return ":".join(parts)
+    left = []
+    i = 0
+    while i < best_start:
+        left.append(_hex_group(groups[i]))
+        i += 1
+    right = []
+    i = best_start + best_len
+    while i < 8:
+        right.append(_hex_group(groups[i]))
+        i += 1
+    return ":".join(left) + "::" + ":".join(right)
+
+
+def _format_ipv6_exploded(val):
+    groups = _ipv6_groups(val)
+    parts = []
+    for g in groups:
+        parts.append(_hex_group_pad(g))
+    return ":".join(parts)
+
+
+def _int_to_bytes_be(val, length):
+    buf = [0] * length
+    v = val
+    i = length - 1
+    while i >= 0:
+        buf[i] = v & 0xFF
+        v = v >> 8
+        i -= 1
+    return bytes(buf)
+
+
+def _bytes_to_int_be(raw):
+    val = 0
+    for b in raw:
+        val = (val << 8) | b
+    return val
+
+
+def _prefix_mask(prefixlen, total_bits):
+    if prefixlen <= 0:
+        return 0
+    if prefixlen >= total_bits:
+        return (1 << total_bits) - 1
+    return ((1 << prefixlen) - 1) << (total_bits - prefixlen)
+
+
+def _parse_prefixlen(s, max_bits):
+    if len(s) == 0:
+        raise NetmaskValueError("Empty prefix length")
+    for ch in s:
+        if ch < "0" or ch > "9":
+            raise NetmaskValueError("Invalid prefix length: " + repr(s))
+    n = int(s)
+    if n < 0 or n > max_bits:
+        raise NetmaskValueError("Prefix length out of range: " + repr(s))
+    return n
+
+
+class IPv4Address:
+    def __init__(self, address):
+        self.version = 4
+        self.max_prefixlen = 32
+        if isinstance(address, IPv4Address):
+            self._ip = address._ip
+        elif isinstance(address, int):
+            if address < 0 or address > 0xFFFFFFFF:
+                raise AddressValueError("IPv4 integer out of range")
+            self._ip = address
+        elif isinstance(address, bytes):
+            if len(address) != 4:
+                raise AddressValueError("IPv4 bytes must have length 4")
+            self._ip = _bytes_to_int_be(address)
+        elif isinstance(address, str):
+            self._ip = _parse_ipv4_int(address)
+        else:
+            raise AddressValueError("Unsupported IPv4 address: " + repr(address))
+
+    @property
+    def packed(self):
+        return _int_to_bytes_be(self._ip, 4)
+
+    @property
+    def exploded(self):
+        return _format_ipv4(self._ip)
+
+    @property
+    def compressed(self):
+        return _format_ipv4(self._ip)
+
+    @property
+    def is_loopback(self):
+        return (self._ip & 0xFF000000) == 0x7F000000
+
+    @property
+    def is_unspecified(self):
+        return self._ip == 0
+
+    @property
+    def is_multicast(self):
+        return (self._ip & 0xF0000000) == 0xE0000000
+
+    @property
+    def is_link_local(self):
+        return (self._ip & 0xFFFF0000) == 0xA9FE0000
+
+    @property
+    def is_private(self):
+        if (self._ip & 0xFF000000) == 0x0A000000:
+            return True
+        if (self._ip & 0xFFF00000) == 0xAC100000:
+            return True
+        if (self._ip & 0xFFFF0000) == 0xC0A80000:
+            return True
+        if self.is_loopback or self.is_link_local or self.is_unspecified:
+            return True
+        return False
+
+    @property
+    def is_global(self):
+        return (not self.is_private) and (not self.is_multicast)
+
+    def __int__(self):
+        return self._ip
+
+    def __str__(self):
+        return _format_ipv4(self._ip)
+
+    def __repr__(self):
+        return "IPv4Address(" + repr(_format_ipv4(self._ip)) + ")"
+
+    def __eq__(self, other):
+        if isinstance(other, IPv4Address):
+            return self._ip == other._ip
+        return False
+
+    def __lt__(self, other):
+        if isinstance(other, IPv4Address):
+            return self._ip < other._ip
+        raise TypeError("Cannot compare IPv4Address with incompatible type")
+
+    def __le__(self, other):
+        if isinstance(other, IPv4Address):
+            return self._ip <= other._ip
+        raise TypeError("Cannot compare IPv4Address with incompatible type")
+
+    def __gt__(self, other):
+        if isinstance(other, IPv4Address):
+            return self._ip > other._ip
+        raise TypeError("Cannot compare IPv4Address with incompatible type")
+
+    def __ge__(self, other):
+        if isinstance(other, IPv4Address):
+            return self._ip >= other._ip
+        raise TypeError("Cannot compare IPv4Address with incompatible type")
+
+    def __hash__(self):
+        return hash(self._ip)
+
+    def __add__(self, other):
+        return IPv4Address(self._ip + int(other))
+
+    def __sub__(self, other):
+        if isinstance(other, IPv4Address):
+            return self._ip - other._ip
+        return IPv4Address(self._ip - int(other))
+
+
+class IPv6Address:
+    def __init__(self, address):
+        self.version = 6
+        self.max_prefixlen = 128
+        if isinstance(address, IPv6Address):
+            self._ip = address._ip
+        elif isinstance(address, int):
+            if address < 0 or address >= (1 << 128):
+                raise AddressValueError("IPv6 integer out of range")
+            self._ip = address
+        elif isinstance(address, bytes):
+            if len(address) != 16:
+                raise AddressValueError("IPv6 bytes must have length 16")
+            self._ip = _bytes_to_int_be(address)
+        elif isinstance(address, str):
+            self._ip = _parse_ipv6_int(address)
+        else:
+            raise AddressValueError("Unsupported IPv6 address: " + repr(address))
+
+    @property
+    def packed(self):
+        return _int_to_bytes_be(self._ip, 16)
+
+    @property
+    def exploded(self):
+        return _format_ipv6_exploded(self._ip)
+
+    @property
+    def compressed(self):
+        return _format_ipv6_compressed(self._ip)
+
+    @property
+    def is_loopback(self):
+        return self._ip == 1
+
+    @property
+    def is_unspecified(self):
+        return self._ip == 0
+
+    @property
+    def is_multicast(self):
+        return (self._ip >> 120) == 0xFF
+
+    @property
+    def is_link_local(self):
+        return (self._ip >> 118) == 0x3FA
+
+    @property
+    def is_private(self):
+        if (self._ip >> 121) == 0x7E:
+            return True
+        if self.is_loopback or self.is_link_local or self.is_unspecified:
+            return True
+        return False
+
+    def __int__(self):
+        return self._ip
+
+    def __str__(self):
+        return _format_ipv6_compressed(self._ip)
+
+    def __repr__(self):
+        return "IPv6Address(" + repr(_format_ipv6_compressed(self._ip)) + ")"
+
+    def __eq__(self, other):
+        if isinstance(other, IPv6Address):
+            return self._ip == other._ip
+        return False
+
+    def __lt__(self, other):
+        if isinstance(other, IPv6Address):
+            return self._ip < other._ip
+        raise TypeError("Cannot compare IPv6Address with incompatible type")
+
+    def __hash__(self):
+        return hash(self._ip)
+
+
+class IPv4Network:
+    def __init__(self, address, strict=True):
+        self.version = 4
+        self.max_prefixlen = 32
+        s = str(address)
+        slash = s.find("/")
+        if slash < 0:
+            addr_part = s
+            prefix = 32
+        else:
+            addr_part = s[:slash]
+            prefix = _parse_prefixlen(s[slash + 1:], 32)
+        raw_ip = _parse_ipv4_int(addr_part)
+        mask = _prefix_mask(prefix, 32)
+        net_ip = raw_ip & mask
+        if strict and raw_ip != net_ip:
+            raise ValueError(s + " has host bits set")
+        self.prefixlen = prefix
+        self._mask = mask
+        self._hostmask = 0xFFFFFFFF ^ mask
+        self.network_address = IPv4Address(net_ip)
+        self.broadcast_address = IPv4Address(net_ip | self._hostmask)
+        self.netmask = IPv4Address(mask)
+        self.hostmask = IPv4Address(self._hostmask)
+        self.num_addresses = 1 << (32 - prefix)
+
+    @property
+    def with_prefixlen(self):
+        return str(self.network_address) + "/" + str(self.prefixlen)
+
+    def __contains__(self, other):
+        if not isinstance(other, IPv4Address):
+            return False
+        return (other._ip & self._mask) == self.network_address._ip
+
+    def overlaps(self, other):
+        if not isinstance(other, IPv4Network):
+            raise TypeError("Expected IPv4Network")
+        return (other.network_address._ip in self) or (other.broadcast_address._ip in self) or (self.network_address._ip in other)
+
+    def _contains_int(self, ip):
+        return (ip & self._mask) == self.network_address._ip
+
+    def hosts(self):
+        if self.prefixlen == 32:
+            return [self.network_address]
+        if self.prefixlen == 31:
+            return [self.network_address, self.broadcast_address]
+        out = []
+        cur = self.network_address._ip + 1
+        end = self.broadcast_address._ip
+        while cur < end:
+            out.append(IPv4Address(cur))
+            cur += 1
+        return out
+
+    def subnets(self, prefixlen_diff=1):
+        new_prefix = self.prefixlen + prefixlen_diff
+        if new_prefix > 32:
+            raise ValueError("new prefix must be <= 32")
+        step = 1 << (32 - new_prefix)
+        out = []
+        cur = self.network_address._ip
+        end = self.broadcast_address._ip
+        while cur <= end:
+            out.append(IPv4Network(str(IPv4Address(cur)) + "/" + str(new_prefix)))
+            cur += step
+        return out
+
+    def __str__(self):
+        return self.with_prefixlen
+
+    def __repr__(self):
+        return "IPv4Network(" + repr(self.with_prefixlen) + ")"
+
+    def __eq__(self, other):
+        if isinstance(other, IPv4Network):
+            return self.network_address._ip == other.network_address._ip and self.prefixlen == other.prefixlen
+        return False
+
+
+class IPv6Network:
+    def __init__(self, address, strict=True):
+        self.version = 6
+        self.max_prefixlen = 128
+        s = str(address)
+        slash = s.find("/")
+        if slash < 0:
+            addr_part = s
+            prefix = 128
+        else:
+            addr_part = s[:slash]
+            prefix = _parse_prefixlen(s[slash + 1:], 128)
+        raw_ip = _parse_ipv6_int(addr_part)
+        mask = _prefix_mask(prefix, 128)
+        full = (1 << 128) - 1
+        net_ip = raw_ip & mask
+        if strict and raw_ip != net_ip:
+            raise ValueError(s + " has host bits set")
+        self.prefixlen = prefix
+        self._mask = mask
+        self._hostmask = full ^ mask
+        self.network_address = IPv6Address(net_ip)
+        self.broadcast_address = IPv6Address(net_ip | self._hostmask)
+        self.netmask = IPv6Address(mask)
+        self.num_addresses = 1 << (128 - prefix)
+
+    @property
+    def with_prefixlen(self):
+        return str(self.network_address) + "/" + str(self.prefixlen)
+
+    def __contains__(self, other):
+        if not isinstance(other, IPv6Address):
+            return False
+        return (other._ip & self._mask) == self.network_address._ip
+
+    def overlaps(self, other):
+        if not isinstance(other, IPv6Network):
+            raise TypeError("Expected IPv6Network")
+        return (
+            ((other.network_address._ip & self._mask) == self.network_address._ip)
+            or ((self.network_address._ip & other._mask) == other.network_address._ip)
+        )
+
+    def __str__(self):
+        return self.with_prefixlen
+
+    def __repr__(self):
+        return "IPv6Network(" + repr(self.with_prefixlen) + ")"
+
+    def __eq__(self, other):
+        if isinstance(other, IPv6Network):
+            return self.network_address._ip == other.network_address._ip and self.prefixlen == other.prefixlen
+        return False
+
+
+def ip_address(address):
+    if isinstance(address, IPv4Address) or isinstance(address, IPv6Address):
+        return address
+    if isinstance(address, int):
+        if address >= 0 and address <= 0xFFFFFFFF:
+            return IPv4Address(address)
+        return IPv6Address(address)
+    if isinstance(address, bytes):
+        if len(address) == 4:
+            return IPv4Address(address)
+        if len(address) == 16:
+            return IPv6Address(address)
+        raise ValueError("Invalid byte length for IP address")
+    s = str(address)
+    if ":" in s:
+        return IPv6Address(s)
+    return IPv4Address(s)
+
+
+def ip_network(address, strict=True):
+    s = str(address)
+    if ":" in s:
+        return IPv6Network(s, strict=strict)
+    return IPv4Network(s, strict=strict)
+"##;
+
+const HTTP_SRC: &str = r##"
+OK = 200
+CREATED = 201
+ACCEPTED = 202
+NO_CONTENT = 204
+MOVED_PERMANENTLY = 301
+FOUND = 302
+SEE_OTHER = 303
+NOT_MODIFIED = 304
+TEMPORARY_REDIRECT = 307
+PERMANENT_REDIRECT = 308
+BAD_REQUEST = 400
+UNAUTHORIZED = 401
+FORBIDDEN = 403
+NOT_FOUND = 404
+METHOD_NOT_ALLOWED = 405
+INTERNAL_SERVER_ERROR = 500
+NOT_IMPLEMENTED = 501
+BAD_GATEWAY = 502
+SERVICE_UNAVAILABLE = 503
+"##;
+
+const HTTP_CLIENT_SRC: &str = r##"
+import socket
+import ssl
+
+HTTP_PORT = 80
+HTTPS_PORT = 443
+
+responses = {
+    200: "OK",
+    201: "Created",
+    202: "Accepted",
+    204: "No Content",
+    301: "Moved Permanently",
+    302: "Found",
+    303: "See Other",
+    304: "Not Modified",
+    307: "Temporary Redirect",
+    308: "Permanent Redirect",
+    400: "Bad Request",
+    401: "Unauthorized",
+    403: "Forbidden",
+    404: "Not Found",
+    405: "Method Not Allowed",
+    500: "Internal Server Error",
+    501: "Not Implemented",
+    502: "Bad Gateway",
+    503: "Service Unavailable",
+}
+
+
+class HTTPException(Exception):
+    pass
+
+
+class NotConnected(HTTPException):
+    pass
+
+
+class InvalidURL(HTTPException):
+    pass
+
+
+class UnknownProtocol(HTTPException):
+    pass
+
+
+class BadStatusLine(HTTPException):
+    pass
+
+
+class IncompleteRead(HTTPException):
+    pass
+
+
+def _join_bytes(chunks):
+    buf = []
+    for chunk in chunks:
+        for b in chunk:
+            buf.append(b)
+    return bytes(buf)
+
+
+def _strip_crlf(line):
+    n = len(line)
+    if n >= 2 and line[n - 2] == "\r" and line[n - 1] == "\n":
+        return line[:n - 2]
+    if n >= 1 and (line[n - 1] == "\n" or line[n - 1] == "\r"):
+        return line[:n - 1]
+    return line
+
+
+def _parse_hex_int(s):
+    s = s.strip()
+    semi = s.find(";")
+    if semi >= 0:
+        s = s[:semi].strip()
+    if len(s) == 0:
+        raise BadStatusLine("Invalid chunk size")
+    val = 0
+    for ch in s:
+        o = ord(ch)
+        if o >= 48 and o <= 57:
+            d = o - 48
+        elif o >= 65 and o <= 70:
+            d = o - 55
+        elif o >= 97 and o <= 102:
+            d = o - 87
+        else:
+            raise BadStatusLine("Invalid hex digit in chunk size")
+        val = (val << 4) | d
+    return val
+
+
+class HTTPMessage:
+    def __init__(self):
+        self._items = []
+
+    def add_header(self, name, value):
+        self._items.append((name, value))
+
+    def __setitem__(self, name, value):
+        self._items.append((name, value))
+
+    def __getitem__(self, name):
+        low = name.lower()
+        for pair in self._items:
+            if pair[0].lower() == low:
+                return pair[1]
+        return None
+
+    def get(self, name, default=None):
+        val = self[name]
+        if val is None:
+            return default
+        return val
+
+    def get_all(self, name, default=None):
+        low = name.lower()
+        out = []
+        for pair in self._items:
+            if pair[0].lower() == low:
+                out.append(pair[1])
+        if len(out) == 0:
+            return default
+        return out
+
+    def items(self):
+        return list(self._items)
+
+    def keys(self):
+        out = []
+        for pair in self._items:
+            out.append(pair[0])
+        return out
+
+    def values(self):
+        out = []
+        for pair in self._items:
+            out.append(pair[1])
+        return out
+
+    def __contains__(self, name):
+        low = name.lower()
+        for pair in self._items:
+            if pair[0].lower() == low:
+                return True
+        return False
+
+    def __len__(self):
+        return len(self._items)
+
+    def get_content_type(self):
+        ct = self.get("Content-Type", "text/plain")
+        semi = ct.find(";")
+        if semi >= 0:
+            ct = ct[:semi]
+        return ct.strip().lower()
+
+
+def _read_line_from_sock(sock, buf_holder):
+    buf = buf_holder[0]
+    while True:
+        i = 0
+        n = len(buf)
+        while i < n:
+            if buf[i] == 10:
+                line = buf[:i + 1]
+                buf_holder[0] = buf[i + 1:]
+                return line
+            i += 1
+        chunk = sock.recv(4096)
+        if len(chunk) == 0:
+            buf_holder[0] = bytes([])
+            return buf
+        buf = _join_bytes([buf, chunk])
+
+
+def _read_exact_from_sock(sock, buf_holder, count):
+    chunks = []
+    need = count
+    buf = buf_holder[0]
+    if len(buf) > 0:
+        take = buf[:need]
+        buf_holder[0] = buf[len(take):]
+        chunks.append(take)
+        need -= len(take)
+    while need > 0:
+        chunk = sock.recv(need if need < 65536 else 65536)
+        if len(chunk) == 0:
+            break
+        chunks.append(chunk)
+        need -= len(chunk)
+    return _join_bytes(chunks)
+
+
+def _read_all_from_sock(sock, buf_holder):
+    chunks = []
+    if len(buf_holder[0]) > 0:
+        chunks.append(buf_holder[0])
+        buf_holder[0] = bytes([])
+    while True:
+        chunk = sock.recv(65536)
+        if len(chunk) == 0:
+            break
+        chunks.append(chunk)
+    return _join_bytes(chunks)
+
+
+def _read_headers_from_holder(sock, buf_holder):
+    msg = HTTPMessage()
+    while True:
+        raw = _read_line_from_sock(sock, buf_holder)
+        if len(raw) == 0:
+            break
+        line = _strip_crlf(raw.decode("utf-8"))
+        if len(line) == 0:
+            break
+        colon = line.find(":")
+        if colon > 0:
+            k = line[:colon].strip()
+            v = line[colon + 1:].strip()
+            msg.add_header(k, v)
+    return msg
+
+
+class HTTPResponse:
+    def __init__(self, sock, method=None):
+        self._sock = sock
+        self._method = method if method is not None else "GET"
+        self._buf = [bytes([])]
+        self._body = None
+        self._pos = 0
+        self.closed = False
+        self.version = 11
+        self.status = 0
+        self.code = 0
+        self.reason = ""
+        self.headers = HTTPMessage()
+        self.msg = self.headers
+
+    def begin(self):
+        raw = _read_line_from_sock(self._sock, self._buf)
+        if len(raw) == 0:
+            raise BadStatusLine("Empty status line")
+        line = _strip_crlf(raw.decode("utf-8"))
+        if not line.startswith("HTTP/"):
+            raise BadStatusLine(line)
+        parts = line.split(" ", 2)
+        if len(parts) < 2:
+            raise BadStatusLine(line)
+        ver_str = parts[0]
+        if ver_str == "HTTP/1.0":
+            self.version = 10
+        else:
+            self.version = 11
+        self.status = int(parts[1])
+        self.code = self.status
+        self.reason = parts[2] if len(parts) > 2 else ""
+        self.headers = _read_headers_from_holder(self._sock, self._buf)
+        self.msg = self.headers
+
+    def _load_body(self):
+        if self._body is not None:
+            return self._body
+        if self._method == "HEAD" or self.status == 204 or self.status == 304 or (self.status >= 100 and self.status < 200):
+            self._body = bytes([])
+            return self._body
+        te = self.headers.get("Transfer-Encoding", "")
+        if "chunked" in te.lower():
+            chunks = []
+            while True:
+                sz_raw = _read_line_from_sock(self._sock, self._buf)
+                if len(sz_raw) == 0:
+                    break
+                sz = _parse_hex_int(_strip_crlf(sz_raw.decode("utf-8")))
+                if sz == 0:
+                    _read_line_from_sock(self._sock, self._buf)
+                    break
+                chunks.append(_read_exact_from_sock(self._sock, self._buf, sz))
+                _read_line_from_sock(self._sock, self._buf)
+            self._body = _join_bytes(chunks)
+            return self._body
+        cl = self.headers.get("Content-Length")
+        if cl is not None:
+            n = int(cl.strip())
+            self._body = _read_exact_from_sock(self._sock, self._buf, n)
+            return self._body
+        self._body = _read_all_from_sock(self._sock, self._buf)
+        return self._body
+
+    def read(self, amt=None):
+        body = self._load_body()
+        if amt is None or amt < 0:
+            out = body[self._pos:]
+            self._pos = len(body)
+            return out
+        out = body[self._pos:self._pos + amt]
+        self._pos += len(out)
+        return out
+
+    def getheader(self, name, default=None):
+        return self.headers.get(name, default)
+
+    def getheaders(self):
+        return self.headers.items()
+
+    def close(self):
+        self.closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+
+class HTTPConnection:
+    def __init__(self, host, port=None, timeout=None, source_address=None):
+        self.host = host
+        self.port = HTTP_PORT if port is None else int(port)
+        self.timeout = timeout
+        self.source_address = source_address
+        self._sock = None
+        self._last_method = "GET"
+        self._debuglevel = 0
+
+    def set_debuglevel(self, level):
+        self._debuglevel = level
+
+    def connect(self):
+        self._sock = socket.create_connection((self.host, self.port), self.timeout, self.source_address)
+
+    def request(self, method, url, body=None, headers=None):
+        if self._sock is None:
+            self.connect()
+        self._last_method = method
+        hdrs = {}
+        has_host = False
+        has_cl = False
+        has_conn = False
+        if headers is not None:
+            for k in headers:
+                low = k.lower()
+                if low == "host":
+                    has_host = True
+                elif low == "content-length":
+                    has_cl = True
+                elif low == "connection":
+                    has_conn = True
+                hdrs[k] = headers[k]
+        if not has_host:
+            if (self.port == 80):
+                hdrs["Host"] = self.host
+            else:
+                hdrs["Host"] = self.host + ":" + str(self.port)
+        payload = bytes([])
+        if body is not None:
+            if isinstance(body, str):
+                payload = body.encode("utf-8")
+            elif isinstance(body, bytes):
+                payload = body
+            else:
+                payload = bytes(body)
+            if not has_cl:
+                hdrs["Content-Length"] = str(len(payload))
+        if not has_conn:
+            hdrs["Connection"] = "close"
+        target = url if len(url) > 0 else "/"
+        lines = [method + " " + target + " HTTP/1.1\r\n"]
+        for k in hdrs:
+            lines.append(k + ": " + str(hdrs[k]) + "\r\n")
+        lines.append("\r\n")
+        head_bytes = "".join(lines).encode("utf-8")
+        self._sock.sendall(head_bytes)
+        if len(payload) > 0:
+            self._sock.sendall(payload)
+
+    def getresponse(self):
+        if self._sock is None:
+            raise NotConnected("Not connected")
+        resp = HTTPResponse(self._sock, method=self._last_method)
+        resp.begin()
+        return resp
+
+    def close(self):
+        if self._sock is not None:
+            self._sock.close()
+            self._sock = None
+
+
+class HTTPSConnection(HTTPConnection):
+    def __init__(self, host, port=None, timeout=None, source_address=None, context=None):
+        self.host = host
+        self.port = HTTPS_PORT if port is None else int(port)
+        self.timeout = timeout
+        self.source_address = source_address
+        self._sock = None
+        self._last_method = "GET"
+        self._debuglevel = 0
+        self._has_ctx = context is not None
+        if context is not None:
+            self._context = context
+
+    def connect(self):
+        raw = socket.create_connection((self.host, self.port), self.timeout, self.source_address)
+        if self._has_ctx:
+            ctx = self._context
+        else:
+            ctx = ssl.create_default_context()
+        self._sock = ctx.wrap_socket(raw, server_hostname=self.host)
+"##;
+
+const HTTP_SERVER_SRC: &str = r##"
+import http.client
+import socket
+
+
+def _join_bytes(chunks):
+    buf = []
+    for chunk in chunks:
+        for b in chunk:
+            buf.append(b)
+    return bytes(buf)
+
+
+def _strip_crlf(line):
+    n = len(line)
+    if n >= 2 and line[n - 2] == "\r" and line[n - 1] == "\n":
+        return line[:n - 2]
+    if n >= 1 and (line[n - 1] == "\n" or line[n - 1] == "\r"):
+        return line[:n - 1]
+    return line
+
+
+class _ConnReader:
+    def __init__(self, sock):
+        self._sock = sock
+        self._buf = bytes([])
+
+    def readline(self):
+        while True:
+            i = 0
+            n = len(self._buf)
+            while i < n:
+                if self._buf[i] == 10:
+                    out = self._buf[:i + 1]
+                    self._buf = self._buf[i + 1:]
+                    return out
+                i += 1
+            chunk = self._sock.recv(4096)
+            if len(chunk) == 0:
+                out = self._buf
+                self._buf = bytes([])
+                return out
+            self._buf = _join_bytes([self._buf, chunk])
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            chunks = []
+            if len(self._buf) > 0:
+                chunks.append(self._buf)
+                self._buf = bytes([])
+            while True:
+                chunk = self._sock.recv(65536)
+                if len(chunk) == 0:
+                    break
+                chunks.append(chunk)
+            return _join_bytes(chunks)
+        chunks = []
+        need = size
+        if len(self._buf) > 0:
+            take = self._buf[:need]
+            self._buf = self._buf[len(take):]
+            chunks.append(take)
+            need -= len(take)
+        while need > 0:
+            chunk = self._sock.recv(need if need < 65536 else 65536)
+            if len(chunk) == 0:
+                break
+            chunks.append(chunk)
+            need -= len(chunk)
+        return _join_bytes(chunks)
+
+
+class _ConnWriter:
+    def __init__(self, sock):
+        self._sock = sock
+
+    def write(self, data):
+        raw = data.encode("utf-8") if isinstance(data, str) else (data if isinstance(data, bytes) else bytes(data))
+        self._sock.sendall(raw)
+        return len(raw)
+
+    def flush(self):
+        return None
+
+
+class BaseHTTPRequestHandler:
+    protocol_version = "HTTP/1.0"
+
+    def __init__(self, request, client_address, server):
+        self.connection = request
+        self.client_address = client_address
+        self.server = server
+        self.rfile = _ConnReader(request)
+        self.wfile = _ConnWriter(request)
+        self.command = ""
+        self.path = ""
+        self.request_version = ""
+        self.headers = http.client.HTTPMessage()
+        self._headers_buf = []
+        self.handle_one_request()
+
+    def parse_request(self):
+        raw = self.rfile.readline()
+        if len(raw) == 0:
+            return False
+        line = _strip_crlf(raw.decode("utf-8"))
+        parts = line.split(" ")
+        if len(parts) < 2:
+            self.send_error(400, "Bad request syntax")
+            return False
+        self.command = parts[0]
+        self.path = parts[1]
+        self.request_version = parts[2] if len(parts) > 2 else "HTTP/0.9"
+        hdrs = http.client.HTTPMessage()
+        while True:
+            hraw = self.rfile.readline()
+            if len(hraw) == 0:
+                break
+            hline = _strip_crlf(hraw.decode("utf-8"))
+            if len(hline) == 0:
+                break
+            colon = hline.find(":")
+            if colon > 0:
+                hdrs.add_header(hline[:colon].strip(), hline[colon + 1:].strip())
+        self.headers = hdrs
+        return True
+
+    def handle_one_request(self):
+        if not self.parse_request():
+            return
+        cmd = self.command
+        if cmd == "GET":
+            self.do_GET()
+        elif cmd == "HEAD":
+            self.do_HEAD()
+        elif cmd == "POST":
+            self.do_POST()
+        elif cmd == "PUT":
+            self.do_PUT()
+        elif cmd == "DELETE":
+            self.do_DELETE()
+        elif cmd == "OPTIONS":
+            self.do_OPTIONS()
+        elif cmd == "PATCH":
+            self.do_PATCH()
+        else:
+            self.send_error(501, "Unsupported method")
+
+    def do_GET(self):
+        self.send_error(501, "Unsupported method")
+
+    def do_HEAD(self):
+        self.send_error(501, "Unsupported method")
+
+    def do_POST(self):
+        self.send_error(501, "Unsupported method")
+
+    def do_PUT(self):
+        self.send_error(501, "Unsupported method")
+
+    def do_DELETE(self):
+        self.send_error(501, "Unsupported method")
+
+    def do_OPTIONS(self):
+        self.send_error(501, "Unsupported method")
+
+    def do_PATCH(self):
+        self.send_error(501, "Unsupported method")
+
+    def send_response(self, code, message=None):
+        self.log_message("%s %s %d", self.command, self.path, code)
+        if message is None:
+            if code in http.client.responses:
+                message = http.client.responses[code]
+            else:
+                message = ""
+        self._headers_buf.append(self.protocol_version + " " + str(code) + " " + message + "\r\n")
+
+    def send_header(self, keyword, value):
+        self._headers_buf.append(str(keyword) + ": " + str(value) + "\r\n")
+
+    def end_headers(self):
+        self._headers_buf.append("\r\n")
+        self.wfile.write("".join(self._headers_buf).encode("utf-8"))
+        self._headers_buf = []
+
+    def send_error(self, code, message=None):
+        if message is None:
+            message = http.client.responses.get(code, "Error")
+        body = (str(code) + " " + message + "\n").encode("utf-8")
+        self.send_response(code, message)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def log_message(self, format, *args):
+        return None
+
+
+class HTTPServer:
+    def __init__(self, server_address, RequestHandlerClass):
+        self.RequestHandlerClass = RequestHandlerClass
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(server_address)
+        self._sock.listen(5)
+        self.server_address = self._sock.getsockname()
+        self.server_port = self.server_address[1]
+        self._shutdown = False
+
+    def handle_request(self):
+        pair = self._sock.accept()
+        conn = pair[0]
+        addr = pair[1]
+        try:
+            self.RequestHandlerClass(conn, addr, self)
+        finally:
+            conn.close()
+
+    def serve_forever(self):
+        self._shutdown = False
+        while not self._shutdown:
+            self.handle_request()
+
+    def shutdown(self):
+        self._shutdown = True
+
+    def server_close(self):
+        self._sock.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.server_close()
+        return False
+"##;
+
+const URLLIB_REQUEST_SRC: &str = r##"
+import http.client
+import io
+import os
+import ssl
+
+
+class URLError(OSError):
+    pass
+
+
+class HTTPError(URLError):
+    pass
+
+
+def _split_url(url):
+    sep = url.find("://")
+    if sep < 0:
+        raise ValueError("unknown url type: " + repr(url))
+    scheme = url[:sep].lower()
+    rest = url[sep + 3:]
+    frag_idx = rest.find("#")
+    if frag_idx >= 0:
+        rest = rest[:frag_idx]
+    slash = rest.find("/")
+    qmark = rest.find("?")
+    cut = -1
+    if slash >= 0 and qmark >= 0:
+        cut = slash if slash < qmark else qmark
+    elif slash >= 0:
+        cut = slash
+    elif qmark >= 0:
+        cut = qmark
+    if cut < 0:
+        netloc = rest
+        path = "/"
+    else:
+        netloc = rest[:cut]
+        path = rest[cut:]
+        if not path.startswith("/"):
+            path = "/" + path
+    return (scheme, netloc, path)
+
+
+def _split_host_port(netloc, default_port):
+    if netloc.startswith("["):
+        end = netloc.find("]")
+        if end < 0:
+            raise ValueError("Invalid IPv6 URL host: " + repr(netloc))
+        host = netloc[1:end]
+        if end + 1 < len(netloc) and netloc[end + 1] == ":":
+            port = int(netloc[end + 2:])
+        else:
+            port = default_port
+        return (host, port)
+    colon = netloc.rfind(":")
+    if colon >= 0:
+        host = netloc[:colon]
+        port = int(netloc[colon + 1:])
+        return (host, port)
+    return (netloc, default_port)
+
+
+class _FileURLResponse:
+    def __init__(self, path, url):
+        self._path = path
+        self.url = url
+        self.status = None
+        self.code = None
+        self.headers = http.client.HTTPMessage()
+        with io.open(path, "rb") as f:
+            self._data = f.read()
+        self._pos = 0
+        self.closed = False
+
+    def read(self, amt=None):
+        if amt is None or amt < 0:
+            out = self._data[self._pos:]
+            self._pos = len(self._data)
+            return out
+        out = self._data[self._pos:self._pos + amt]
+        self._pos += len(out)
+        return out
+
+    def geturl(self):
+        return self.url
+
+    def getcode(self):
+        return self.status
+
+    def close(self):
+        self.closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+
+class _HTTPURLResponse:
+    def __init__(self, conn, resp, url):
+        self._conn = conn
+        self._resp = resp
+        self.url = url
+        self.status = resp.status
+        self.code = resp.status
+        self.reason = resp.reason
+        self.headers = resp.headers
+
+    def read(self, amt=None):
+        return self._resp.read(amt)
+
+    def getheader(self, name, default=None):
+        return self._resp.getheader(name, default)
+
+    def geturl(self):
+        return self.url
+
+    def getcode(self):
+        return self.status
+
+    def close(self):
+        self._resp.close()
+        self._conn.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+
+class Request:
+    def __init__(self, url, data=None, headers=None, method=None):
+        self.full_url = url
+        self.data = data
+        self.headers = {}
+        if headers is not None:
+            for k in headers:
+                self.headers[k] = headers[k]
+        self._method = method
+
+    def add_header(self, key, val):
+        self.headers[key] = val
+
+    def get_header(self, header_name, default=None):
+        low = header_name.lower()
+        for k in self.headers:
+            if k.lower() == low:
+                return self.headers[k]
+        return default
+
+    def get_method(self):
+        if self._method is not None:
+            return self._method
+        if self.data is not None:
+            return "POST"
+        return "GET"
+
+
+def urlopen(url, data=None, timeout=None, cafile=None, capath=None, context=None):
+    if isinstance(url, Request):
+        cur_url = url.full_url
+        method = url.get_method()
+        req_data = data if data is not None else url.data
+        req_headers = dict(url.headers)
+    else:
+        cur_url = url
+        req_data = data
+        method = "POST" if data is not None else "GET"
+        req_headers = {}
+
+    redirects = 0
+    while True:
+        parts = _split_url(cur_url)
+        scheme = parts[0]
+        netloc = parts[1]
+        path = parts[2]
+        if scheme == "file":
+            file_path = path if len(netloc) == 0 else (netloc + path)
+            if not os.path.exists(file_path):
+                raise URLError("File not found: " + file_path)
+            return _FileURLResponse(file_path, cur_url)
+        if scheme == "http":
+            hp = _split_host_port(netloc, 80)
+            conn = http.client.HTTPConnection(hp[0], hp[1], timeout=timeout)
+        elif scheme == "https":
+            hp = _split_host_port(netloc, 443)
+            if context is None and (cafile is not None or capath is not None):
+                ctx = ssl.create_default_context(cafile=cafile, capath=capath)
+            else:
+                ctx = context
+            conn = http.client.HTTPSConnection(hp[0], hp[1], timeout=timeout, context=ctx)
+        else:
+            raise URLError("unknown url type: " + repr(scheme))
+
+        conn.request(method, path, body=req_data, headers=req_headers)
+        resp = conn.getresponse()
+        if resp.status in (301, 302, 303, 307, 308):
+            loc = resp.getheader("Location")
+            if loc is not None and redirects < 10:
+                redirects += 1
+                resp.close()
+                conn.close()
+                if "://" in loc:
+                    cur_url = loc
+                elif loc.startswith("/"):
+                    cur_url = scheme + "://" + netloc + loc
+                else:
+                    cur_url = scheme + "://" + netloc + "/" + loc
+                if resp.status in (301, 302, 303) and method == "POST":
+                    method = "GET"
+                    req_data = None
+                continue
+        if resp.status >= 400:
+            code = resp.status
+            reason = resp.reason
+            resp.close()
+            conn.close()
+            raise HTTPError("HTTP Error " + str(code) + ": " + reason)
+        return _HTTPURLResponse(conn, resp, cur_url)
+"##;
+
+const EMAIL_SRC: &str = r##"
+# Minimal package root for email.message / email.parser without circular imports.
+"##;
+
+const EMAIL_MESSAGE_SRC: &str = r##"
+import base64
+import quopri
+
+
+def _str_replace(text, old, new):
+    parts = []
+    start = 0
+    step = len(old)
+    if step == 0:
+        return text
+    while True:
+        idx = text.find(old, start)
+        if idx < 0:
+            parts.append(text[start:])
+            break
+        parts.append(text[start:idx])
+        parts.append(new)
+        start = idx + step
+    return "".join(parts)
+
+
+def _extract_param(header_val, param_name, lowercase=False):
+    if header_val is None:
+        return None
+    target = param_name.lower()
+    parts = header_val.split(";")
+    i = 1
+    while i < len(parts):
+        seg = parts[i].strip()
+        eq = seg.find("=")
+        if eq > 0:
+            k = seg[:eq].strip().lower()
+            if k == target:
+                v = seg[eq + 1:].strip()
+                if len(v) >= 2 and v[0] == "\"" and v[len(v) - 1] == "\"":
+                    v = v[1:len(v) - 1]
+                if lowercase:
+                    return v.lower()
+                return v
+        i += 1
+    return None
+
+
+class Message:
+    def __init__(self):
+        self._headers = []
+        self._payload = ""
+        self._default_type = "text/plain"
+        self._is_multipart = False
+        self._parts = []
+
+    def __setitem__(self, name, val):
+        self._headers.append((str(name), str(val)))
+
+    def __getitem__(self, name):
+        low = name.lower()
+        for pair in self._headers:
+            if pair[0].lower() == low:
+                return pair[1]
+        return None
+
+    def __delitem__(self, name):
+        low = name.lower()
+        kept = []
+        for pair in self._headers:
+            if pair[0].lower() != low:
+                kept.append(pair)
+        self._headers = kept
+
+    def __contains__(self, name):
+        low = name.lower()
+        for pair in self._headers:
+            if pair[0].lower() == low:
+                return True
+        return False
+
+    def __len__(self):
+        return len(self._headers)
+
+    def get(self, name, failobj=None):
+        val = self[name]
+        if val is None:
+            return failobj
+        return val
+
+    def get_all(self, name, failobj=None):
+        low = name.lower()
+        out = []
+        for pair in self._headers:
+            if pair[0].lower() == low:
+                out.append(pair[1])
+        if len(out) == 0:
+            return failobj
+        return out
+
+    def add_header(self, _name, _value):
+        self._headers.append((str(_name), str(_value)))
+
+    def replace_header(self, _name, _value):
+        low = _name.lower()
+        i = 0
+        while i < len(self._headers):
+            if self._headers[i][0].lower() == low:
+                self._headers[i] = (str(_name), str(_value))
+                return
+            i += 1
+        raise KeyError(_name)
+
+    def keys(self):
+        out = []
+        for pair in self._headers:
+            out.append(pair[0])
+        return out
+
+    def values(self):
+        out = []
+        for pair in self._headers:
+            out.append(pair[1])
+        return out
+
+    def items(self):
+        return list(self._headers)
+
+    def get_default_type(self):
+        return self._default_type
+
+    def set_default_type(self, ctype):
+        self._default_type = ctype
+
+    def get_content_type(self):
+        raw = self.get("Content-Type")
+        if raw is None:
+            return self._default_type
+        semi = raw.find(";")
+        if semi >= 0:
+            raw = raw[:semi]
+        ct = raw.strip().lower()
+        if "/" not in ct:
+            return self._default_type
+        return ct
+
+    def get_content_maintype(self):
+        ct = self.get_content_type()
+        return ct.split("/", 1)[0]
+
+    def get_content_subtype(self):
+        ct = self.get_content_type()
+        parts = ct.split("/", 1)
+        return parts[1] if len(parts) > 1 else ""
+
+    def get_content_charset(self, failobj=None):
+        raw = self.get("Content-Type")
+        cs = _extract_param(raw, "charset", True)
+        if cs is None:
+            return failobj
+        return cs
+
+    def get_boundary(self, failobj=None):
+        raw = self.get("Content-Type")
+        b = _extract_param(raw, "boundary")
+        if b is None:
+            return failobj
+        return b
+
+    def is_multipart(self):
+        return self._is_multipart or self.get_content_maintype() == "multipart"
+
+    def set_payload(self, payload, charset=None):
+        if isinstance(payload, list):
+            self._is_multipart = True
+            self._parts = payload
+            self._payload = ""
+        else:
+            self._is_multipart = False
+            self._parts = []
+            self._payload = payload
+        if charset is not None:
+            if "Content-Type" not in self:
+                self["Content-Type"] = "text/plain; charset=\"" + str(charset) + "\""
+
+    def get_payload(self, i=None, decode=False):
+        if self._is_multipart:
+            if i is None:
+                return list(self._parts)
+            return self._parts[i]
+        if i is not None:
+            raise TypeError("Expected list, got payload scalar")
+        if not decode:
+            return self._payload
+        cte = self.get("Content-Transfer-Encoding", "").strip().lower()
+        raw = self._payload.encode("utf-8") if isinstance(self._payload, str) else self._payload
+        if cte == "base64":
+            return base64.b64decode(raw)
+        if cte == "quoted-printable":
+            return quopri.decodestring(raw)
+        return raw
+
+    def attach(self, payload):
+        if not self._is_multipart:
+            self._is_multipart = True
+            self._parts = []
+        self._parts.append(payload)
+
+    def as_string(self):
+        lines = []
+        for pair in self._headers:
+            lines.append(pair[0] + ": " + pair[1] + "\n")
+        lines.append("\n")
+        if self._is_multipart:
+            boundary = self.get_boundary("pyib_boundary")
+            for part in self._parts:
+                lines.append("--" + boundary + "\n")
+                lines.append(part.as_string())
+                if not lines[len(lines) - 1].endswith("\n"):
+                    lines.append("\n")
+            lines.append("--" + boundary + "--\n")
+        else:
+            if isinstance(self._payload, bytes):
+                lines.append(self._payload.decode("utf-8"))
+            else:
+                lines.append(str(self._payload))
+        return "".join(lines)
+
+    def as_bytes(self):
+        return self.as_string().encode("utf-8")
+
+    def __str__(self):
+        return self.as_string()
+
+
+class EmailMessage(Message):
+    def __init__(self):
+        self._headers = []
+        self._payload = ""
+        self._default_type = "text/plain"
+        self._is_multipart = False
+        self._parts = []
+
+    def set_content(self, content, subtype="plain", charset="utf-8"):
+        self._is_multipart = False
+        self._parts = []
+        if "Content-Type" in self:
+            del self["Content-Type"]
+        if isinstance(content, bytes):
+            self["Content-Type"] = "application/octet-stream"
+            self["Content-Transfer-Encoding"] = "base64"
+            self._payload = base64.b64encode(content).decode("utf-8")
+        else:
+            self["Content-Type"] = "text/" + subtype + "; charset=\"" + charset + "\""
+            text = str(content)
+            if not text.endswith("\n"):
+                text = text + "\n"
+            self._payload = text
+
+    def get_content(self):
+        if self._is_multipart:
+            return list(self._parts)
+        cte = self.get("Content-Transfer-Encoding", "").strip().lower()
+        if cte == "base64":
+            raw = self._payload.encode("utf-8") if isinstance(self._payload, str) else self._payload
+            return base64.b64decode(raw)
+        if cte == "quoted-printable":
+            raw = self._payload.encode("utf-8") if isinstance(self._payload, str) else self._payload
+            return quopri.decodestring(raw).decode("utf-8")
+        return self._payload
+"##;
+
+const EMAIL_PARSER_SRC: &str = r##"
+import email.message
+
+
+def _normalize_newlines(text):
+    parts = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\r":
+            if i + 1 < n and text[i + 1] == "\n":
+                i += 1
+            parts.append("\n")
+        else:
+            parts.append(ch)
+        i += 1
+    return "".join(parts)
+
+
+def _parse_message_str(text, headersonly=False):
+    norm = _normalize_newlines(text)
+    msg = email.message.Message()
+    sep = norm.find("\n\n")
+    if sep < 0:
+        header_block = norm
+        body = ""
+    else:
+        header_block = norm[:sep]
+        body = norm[sep + 2:]
+
+    cur_name = None
+    cur_val = ""
+    for line in header_block.split("\n"):
+        if len(line) == 0:
+            continue
+        if line[0] == " " or line[0] == "\t":
+            if cur_name is not None:
+                cur_val = cur_val + " " + line.strip()
+        else:
+            if cur_name is not None:
+                msg.add_header(cur_name, cur_val)
+            colon = line.find(":")
+            if colon > 0:
+                cur_name = line[:colon].strip()
+                cur_val = line[colon + 1:].strip()
+            else:
+                cur_name = None
+                cur_val = ""
+    if cur_name is not None:
+        msg.add_header(cur_name, cur_val)
+
+    if headersonly:
+        return msg
+
+    boundary = msg.get_boundary()
+    if msg.get_content_maintype() == "multipart" and boundary is not None:
+        marker = "--" + boundary
+        end_marker = marker + "--"
+        raw_parts = body.split(marker)
+        parsed = []
+        i = 1
+        while i < len(raw_parts):
+            chunk = raw_parts[i]
+            if chunk.startswith("--"):
+                break
+            if chunk.startswith("\n"):
+                chunk = chunk[1:]
+            if chunk.endswith("\n"):
+                chunk = chunk[:len(chunk) - 1]
+            if chunk != end_marker:
+                parsed.append(_parse_message_str(chunk, False))
+            i += 1
+        msg.set_payload(parsed)
+    else:
+        msg.set_payload(body)
+    return msg
+
+
+class Parser:
+    def __init__(self):
+        self._headersonly = False
+
+    def parsestr(self, text, headersonly=False):
+        return _parse_message_str(text, headersonly or self._headersonly)
+
+    def parse(self, fp, headersonly=False):
+        return self.parsestr(fp.read(), headersonly=headersonly)
+
+
+class HeaderParser(Parser):
+    def __init__(self):
+        self._headersonly = True
+
+
+class BytesParser:
+    def __init__(self):
+        self._headersonly = False
+
+    def parsebytes(self, text, headersonly=False):
+        return _parse_message_str(text.decode("utf-8"), headersonly or self._headersonly)
+
+    def parse(self, fp, headersonly=False):
+        return self.parsebytes(fp.read(), headersonly=headersonly)
+"##;
+
+const FTPLIB_SRC: &str = r##"
+import socket
+
+FTP_PORT = 21
+MAXLINE = 8192
+
+
+class Error(Exception):
+    pass
+
+
+class error_reply(Error):
+    pass
+
+
+class error_temp(Error):
+    pass
+
+
+class error_perm(Error):
+    pass
+
+
+class error_proto(Error):
+    pass
+
+
+def _join_bytes(chunks):
+    buf = []
+    for chunk in chunks:
+        for b in chunk:
+            buf.append(b)
+    return bytes(buf)
+
+
+def _strip_crlf(line):
+    n = len(line)
+    if n >= 2 and line[n - 2] == "\r" and line[n - 1] == "\n":
+        return line[:n - 2]
+    if n >= 1 and (line[n - 1] == "\n" or line[n - 1] == "\r"):
+        return line[:n - 1]
+    return line
+
+
+def _is_digits3(s):
+    if len(s) < 3:
+        return False
+    return (s[0] >= "0" and s[0] <= "9") and (s[1] >= "0" and s[1] <= "9") and (s[2] >= "0" and s[2] <= "9")
+
+
+def parse227(resp):
+    if len(resp) < 3 or resp[:3] != "227":
+        raise error_reply(resp)
+    start = resp.find("(")
+    end = resp.find(")", start + 1 if start >= 0 else 0)
+    if start < 0 or end < 0:
+        raise error_proto(resp)
+    nums = resp[start + 1:end].split(",")
+    if len(nums) != 6:
+        raise error_proto(resp)
+    host = nums[0].strip() + "." + nums[1].strip() + "." + nums[2].strip() + "." + nums[3].strip()
+    port = (int(nums[4].strip()) << 8) + int(nums[5].strip())
+    return (host, port)
+
+
+def _parse_resp_prefix(resp, prefix):
+    if not resp.startswith(prefix):
+        raise error_reply(resp)
+    q1 = resp.find("\"")
+    if q1 < 0:
+        return None
+    q2 = resp.find("\"", q1 + 1)
+    if q2 < 0:
+        return None
+    return resp[q1 + 1:q2]
+
+
+class FTP:
+    def __init__(self, host="", user="", passwd="", acct="", timeout=None):
+        self.host = ""
+        self.port = FTP_PORT
+        self.timeout = timeout
+        self.sock = None
+        self._buf = bytes([])
+        self.welcome = ""
+        self.passiveserver = True
+        if len(host) > 0:
+            self.connect(host)
+            if len(user) > 0:
+                self.login(user, passwd, acct)
+
+    def _readline(self):
+        while True:
+            i = 0
+            n = len(self._buf)
+            while i < n:
+                if self._buf[i] == 10:
+                    line = self._buf[:i + 1]
+                    self._buf = self._buf[i + 1:]
+                    return line.decode("utf-8")
+                i += 1
+            chunk = self.sock.recv(4096)
+            if len(chunk) == 0:
+                raise EOFError("FTP connection closed")
+            self._buf = _join_bytes([self._buf, chunk])
+
+    def _getmultiline(self):
+        line = _strip_crlf(self._readline())
+        if len(line) >= 4 and line[3] == "-":
+            code = line[:3]
+            lines = [line]
+            while True:
+                nextline = _strip_crlf(self._readline())
+                lines.append(nextline)
+                if len(nextline) >= 4 and nextline[:3] == code and nextline[3] == " ":
+                    break
+            return "\n".join(lines)
+        return line
+
+    def _getresp(self):
+        resp = self._getmultiline()
+        if len(resp) == 0:
+            raise error_proto("Empty FTP response")
+        c = resp[0]
+        if c == "1" or c == "2" or c == "3":
+            return resp
+        if c == "4":
+            raise error_temp(resp)
+        if c == "5":
+            raise error_perm(resp)
+        raise error_proto(resp)
+
+    def _putcmd(self, line):
+        self.sock.sendall((line + "\r\n").encode("utf-8"))
+
+    def connect(self, host="", port=0, timeout=-999):
+        if len(host) > 0:
+            self.host = host
+        if port > 0:
+            self.port = port
+        if timeout != -999:
+            self.timeout = timeout
+        self.sock = socket.create_connection((self.host, self.port), self.timeout)
+        self._buf = bytes([])
+        self.welcome = self._getresp()
+        return self.welcome
+
+    def sendcmd(self, cmd):
+        self._putcmd(cmd)
+        return self._getresp()
+
+    def voidcmd(self, cmd):
+        resp = self.sendcmd(cmd)
+        if resp[0] != "2":
+            raise error_reply(resp)
+        return resp
+
+    def login(self, user="anonymous", passwd="", acct=""):
+        if len(user) == 0:
+            user = "anonymous"
+        resp = self.sendcmd("USER " + user)
+        if resp[0] == "3":
+            resp = self.sendcmd("PASS " + passwd)
+        if resp[0] == "3":
+            resp = self.sendcmd("ACCT " + acct)
+        if resp[0] != "2":
+            raise error_reply(resp)
+        return resp
+
+    def pwd(self):
+        resp = self.voidcmd("PWD")
+        val = _parse_resp_prefix(resp, "257")
+        return val if val is not None else resp
+
+    def cwd(self, dirname):
+        return self.voidcmd("CWD " + dirname)
+
+    def mkd(self, dirname):
+        resp = self.voidcmd("MKD " + dirname)
+        val = _parse_resp_prefix(resp, "257")
+        return val if val is not None else dirname
+
+    def rmd(self, dirname):
+        return self.voidcmd("RMD " + dirname)
+
+    def delete(self, filename):
+        return self.voidcmd("DELE " + filename)
+
+    def rename(self, fromname, toname):
+        resp = self.sendcmd("RNFR " + fromname)
+        if resp[0] != "3":
+            raise error_reply(resp)
+        return self.voidcmd("RNTO " + toname)
+
+    def size(self, filename):
+        resp = self.sendcmd("SIZE " + filename)
+        if resp[:3] == "213":
+            return int(resp[3:].strip())
+        return None
+
+    def noop(self):
+        return self.voidcmd("NOOP")
+
+    def makepasv(self):
+        return parse227(self.sendcmd("PASV"))
+
+    def ntransfercmd(self, cmd):
+        hp = self.makepasv()
+        conn = socket.create_connection(hp, self.timeout)
+        resp = self.sendcmd(cmd)
+        if resp[0] != "1":
+            conn.close()
+            raise error_reply(resp)
+        return conn
+
+    def retrbinary(self, cmd, callback, blocksize=8192):
+        self.voidcmd("TYPE I")
+        conn = self.ntransfercmd(cmd)
+        try:
+            while True:
+                data = conn.recv(blocksize)
+                if len(data) == 0:
+                    break
+                callback(data)
+        finally:
+            conn.close()
+        return self._getresp()
+
+    def retrlines(self, cmd, callback=None):
+        self.voidcmd("TYPE A")
+        conn = self.ntransfercmd(cmd)
+        chunks = []
+        try:
+            while True:
+                data = conn.recv(8192)
+                if len(data) == 0:
+                    break
+                chunks.append(data)
+        finally:
+            conn.close()
+        text = _join_bytes(chunks).decode("utf-8")
+        for line in text.split("\n"):
+            cleaned = _strip_crlf(line)
+            if len(cleaned) == 0:
+                continue
+            if callback is not None:
+                callback(cleaned)
+        return self._getresp()
+
+    def storbinary(self, cmd, fp, blocksize=8192):
+        self.voidcmd("TYPE I")
+        conn = self.ntransfercmd(cmd)
+        try:
+            while True:
+                buf = fp.read(blocksize)
+                if len(buf) == 0:
+                    break
+                conn.sendall(buf)
+        finally:
+            conn.close()
+        return self._getresp()
+
+    def quit(self):
+        resp = self.voidcmd("QUIT")
+        self.close()
+        return resp
+
+    def close(self):
+        if self.sock is not None:
+            self.sock.close()
+            self.sock = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self.sock is not None:
+            try:
+                self.quit()
+            except Exception:
+                self.close()
+        return False
+"##;
+
+const SMTPLIB_SRC: &str = r##"
+import socket
+import ssl
+
+SMTP_PORT = 25
+SMTP_SSL_PORT = 465
+
+
+class SMTPException(OSError):
+    pass
+
+
+class SMTPServerDisconnected(SMTPException):
+    pass
+
+
+class SMTPResponseException(SMTPException):
+    pass
+
+
+class SMTPSenderRefused(SMTPResponseException):
+    pass
+
+
+class SMTPRecipientsRefused(SMTPException):
+    pass
+
+
+class SMTPDataError(SMTPResponseException):
+    pass
+
+
+class SMTPAuthenticationError(SMTPResponseException):
+    pass
+
+
+class SMTPHeloError(SMTPResponseException):
+    pass
+
+
+def _join_bytes(chunks):
+    buf = []
+    for chunk in chunks:
+        for b in chunk:
+            buf.append(b)
+    return bytes(buf)
+
+
+def _strip_crlf(line):
+    n = len(line)
+    if n >= 2 and line[n - 2] == "\r" and line[n - 1] == "\n":
+        return line[:n - 2]
+    if n >= 1 and (line[n - 1] == "\n" or line[n - 1] == "\r"):
+        return line[:n - 1]
+    return line
+
+
+def _quoteaddr(addr):
+    if "<" in addr and ">" in addr:
+        return addr
+    return "<" + addr + ">"
+
+
+def _quotedata(data):
+    out = []
+    i = 0
+    n = len(data)
+    lines = []
+    start = 0
+    while i < n:
+        if data[i] == "\r":
+            lines.append(data[start:i])
+            if i + 1 < n and data[i + 1] == "\n":
+                i += 1
+            start = i + 1
+        elif data[i] == "\n":
+            lines.append(data[start:i])
+            start = i + 1
+        i += 1
+    if start < n:
+        lines.append(data[start:])
+    for line in lines:
+        if line.startswith("."):
+            out.append("." + line + "\r\n")
+        else:
+            out.append(line + "\r\n")
+    out.append(".\r\n")
+    return "".join(out)
+
+
+class SMTP:
+    def __init__(self, host="", port=0, local_hostname=None, timeout=None):
+        self.host = host
+        self.port = port if port > 0 else SMTP_PORT
+        self.local_hostname = local_hostname if local_hostname is not None else "localhost"
+        self.timeout = timeout
+        self.sock = None
+        self._buf = bytes([])
+        self.helo_resp = None
+        self.ehlo_resp = None
+        self.esmtp_features = {}
+        self.does_esmtp = False
+        if len(host) > 0:
+            self.connect(host, self.port)
+
+    def _readline(self):
+        while True:
+            i = 0
+            n = len(self._buf)
+            while i < n:
+                if self._buf[i] == 10:
+                    line = self._buf[:i + 1]
+                    self._buf = self._buf[i + 1:]
+                    return line
+                i += 1
+            chunk = self.sock.recv(4096)
+            if len(chunk) == 0:
+                raise SMTPServerDisconnected("Connection unexpectedly closed")
+            self._buf = _join_bytes([self._buf, chunk])
+
+    def _send(self, raw):
+        if self.sock is None:
+            raise SMTPServerDisconnected("please run connect() first")
+        self.sock.sendall(raw)
+
+    def putcmd(self, cmd, args=""):
+        if len(args) == 0:
+            line = cmd + "\r\n"
+        else:
+            line = cmd + " " + args + "\r\n"
+        self._send(line.encode("utf-8"))
+
+    def getreply(self):
+        if self.sock is None:
+            raise SMTPServerDisconnected("please run connect() first")
+        resp_lines = []
+        errcode = -1
+        while True:
+            raw = self._readline()
+            line = _strip_crlf(raw.decode("utf-8"))
+            if len(line) < 3:
+                raise SMTPServerDisconnected("Invalid SMTP reply: " + line)
+            errcode = int(line[:3])
+            resp_lines.append(line[4:] if len(line) > 4 else "")
+            if len(line) < 4 or line[3] != "-":
+                break
+        return (errcode, "\n".join(resp_lines).encode("utf-8"))
+
+    def docmd(self, cmd, args=""):
+        self.putcmd(cmd, args)
+        return self.getreply()
+
+    def connect(self, host="localhost", port=0):
+        self.host = host
+        self.port = port if port > 0 else SMTP_PORT
+        self.sock = socket.create_connection((self.host, self.port), self.timeout)
+        self._buf = bytes([])
+        return self.getreply()
+
+    def helo(self, name=""):
+        h = name if len(name) > 0 else self.local_hostname
+        res = self.docmd("HELO", h)
+        self.helo_resp = res[1]
+        return res
+
+    def ehlo(self, name=""):
+        h = name if len(name) > 0 else self.local_hostname
+        res = self.docmd("EHLO", h)
+        code = res[0]
+        msg = res[1]
+        self.ehlo_resp = msg
+        self.esmtp_features = {}
+        if code == 250:
+            self.does_esmtp = True
+            lines = msg.decode("utf-8").split("\n")
+            i = 1
+            while i < len(lines):
+                ln = lines[i].strip()
+                if len(ln) > 0:
+                    sp = ln.find(" ")
+                    if sp > 0:
+                        self.esmtp_features[ln[:sp].lower()] = ln[sp + 1:].strip()
+                    else:
+                        self.esmtp_features[ln.lower()] = ""
+                i += 1
+        return res
+
+    def has_extn(self, opt):
+        return opt.lower() in self.esmtp_features
+
+    def ehlo_or_helo_if_needed(self):
+        if self.helo_resp is None and self.ehlo_resp is None:
+            res = self.ehlo()
+            if res[0] < 200 or res[0] >= 300:
+                res2 = self.helo()
+                if res2[0] < 200 or res2[0] >= 300:
+                    raise SMTPHeloError("HELO/EHLO failed: " + str(res2[0]))
+
+    def mail(self, sender):
+        return self.docmd("MAIL", "FROM:" + _quoteaddr(sender))
+
+    def rcpt(self, recip):
+        return self.docmd("RCPT", "TO:" + _quoteaddr(recip))
+
+    def data(self, msg):
+        res = self.docmd("DATA")
+        if res[0] != 354:
+            raise SMTPDataError("DATA command refused: " + str(res[0]))
+        text = msg.decode("utf-8") if isinstance(msg, bytes) else str(msg)
+        self._send(_quotedata(text).encode("utf-8"))
+        return self.getreply()
+
+    def sendmail(self, from_addr, to_addrs, msg):
+        self.ehlo_or_helo_if_needed()
+        res_m = self.mail(from_addr)
+        if res_m[0] != 250:
+            raise SMTPSenderRefused("MAIL FROM refused: " + str(res_m[0]))
+        recips = [to_addrs] if isinstance(to_addrs, str) else list(to_addrs)
+        refused = {}
+        for r in recips:
+            rr = self.rcpt(r)
+            if rr[0] != 250 and rr[0] != 251:
+                refused[r] = rr
+        if len(refused) == len(recips):
+            raise SMTPRecipientsRefused("All recipients refused")
+        dr = self.data(msg)
+        if dr[0] != 250:
+            raise SMTPDataError("DATA rejected: " + str(dr[0]))
+        return refused
+
+    def send_message(self, msg, from_addr=None, to_addrs=None):
+        sender = from_addr if from_addr is not None else msg["From"]
+        if to_addrs is None:
+            to_hdr = msg["To"]
+            recips = [to_hdr] if to_hdr is not None else []
+        elif isinstance(to_addrs, str):
+            recips = [to_addrs]
+        else:
+            recips = list(to_addrs)
+        return self.sendmail(sender, recips, msg.as_string())
+
+    def starttls(self, context=None):
+        res = self.docmd("STARTTLS")
+        if res[0] != 220:
+            raise SMTPResponseException("STARTTLS refused: " + str(res[0]))
+        ctx = context if context is not None else ssl.create_default_context()
+        self.sock = ctx.wrap_socket(self.sock, server_hostname=self.host)
+        self._buf = bytes([])
+        self.ehlo_resp = None
+        self.helo_resp = None
+        self.esmtp_features = {}
+        return res
+
+    def rset(self):
+        return self.docmd("RSET")
+
+    def noop(self):
+        return self.docmd("NOOP")
+
+    def quit(self):
+        res = self.docmd("QUIT")
+        self.close()
+        return res
+
+    def close(self):
+        if self.sock is not None:
+            self.sock.close()
+            self.sock = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self.sock is not None:
+            try:
+                self.quit()
+            except Exception:
+                self.close()
+        return False
+
+
+class SMTP_SSL(SMTP):
+    def __init__(self, host="", port=0, local_hostname=None, timeout=None, context=None):
+        self.host = host
+        self.port = port if port > 0 else SMTP_SSL_PORT
+        self.local_hostname = local_hostname if local_hostname is not None else "localhost"
+        self.timeout = timeout
+        self.sock = None
+        self._buf = bytes([])
+        self.helo_resp = None
+        self.ehlo_resp = None
+        self.esmtp_features = {}
+        self.does_esmtp = False
+        self._has_ctx = context is not None
+        if context is not None:
+            self._context = context
+        if len(host) > 0:
+            self.connect(host, self.port)
+
+    def connect(self, host="localhost", port=0):
+        self.host = host
+        self.port = port if port > 0 else SMTP_SSL_PORT
+        raw = socket.create_connection((self.host, self.port), self.timeout)
+        if self._has_ctx:
+            ctx = self._context
+        else:
+            ctx = ssl.create_default_context()
+        self.sock = ctx.wrap_socket(raw, server_hostname=self.host)
+        self._buf = bytes([])
+        return self.getreply()
+"##;
+
 pub(crate) const VIRTUAL_STDLIB: &[(&str, &str)] = &[
     ("itertools", ITERTOOLS_SRC),
     ("_collections", _COLLECTIONS_SRC),
@@ -9891,6 +12314,16 @@ pub(crate) const VIRTUAL_STDLIB: &[(&str, &str)] = &[
     ("select", SELECT_SRC),
     ("selectors", SELECTORS_SRC),
     ("ssl", SSL_SRC),
+    ("ipaddress", IPADDRESS_SRC),
+    ("http", HTTP_SRC),
+    ("http.client", HTTP_CLIENT_SRC),
+    ("http.server", HTTP_SERVER_SRC),
+    ("urllib.request", URLLIB_REQUEST_SRC),
+    ("email", EMAIL_SRC),
+    ("email.message", EMAIL_MESSAGE_SRC),
+    ("email.parser", EMAIL_PARSER_SRC),
+    ("ftplib", FTPLIB_SRC),
+    ("smtplib", SMTPLIB_SRC),
 ];
 
 pub(crate) fn lookup(name: &str) -> Option<&'static str> {

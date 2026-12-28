@@ -98,3 +98,96 @@ pub(crate) fn emit_local_base<'ctx>(
 ) -> Result<RuntimeValue<'ctx>, String> {
     Err(error_at(instruction, "threading.local is supported as a native class base; direct local() construction is not supported"))
 }
+
+/// Emit the C-to-Python trampoline called by spawned OS threads in
+/// `runtime/stdlib/thread_rt.c`. Reuses `emit_call_function_value` so no new
+/// runtime `TAG_*` switch is introduced.
+pub(crate) fn emit_thread_dispatch<'ctx>(
+    state: &mut CompilerState<'ctx>,
+) -> Result<FunctionValue<'ctx>, String> {
+    let fn_type = state.context.void_type().fn_type(
+        &[
+            state.f64_type.into(),
+            state.i32_type.into(),
+            state.f64_type.into(),
+            state.i32_type.into(),
+        ],
+        false,
+    );
+    let inner = state.module.add_function("pyib_thread_dispatch", fn_type, Some(Linkage::Internal));
+    let entry = state.context.append_basic_block(inner, "entry");
+    let saved_block = state.builder.get_insert_block();
+    state.builder.position_at_end(entry);
+
+    let mut unit = helper_unit_state(state)?;
+    state
+        .builder
+        .build_store(unit.sp_ptr, state.i32_type.const_zero())
+        .map_err(builder_error)?;
+    let fn_val = inner.get_nth_param(0).ok_or("thread dispatch missing fn")?.into_float_value();
+    let fn_tag = inner.get_nth_param(1).ok_or("thread dispatch missing fn tag")?.into_int_value();
+    let args_val = inner.get_nth_param(2).ok_or("thread dispatch missing args")?.into_float_value();
+    let args_tag = inner.get_nth_param(3).ok_or("thread dispatch missing args tag")?.into_int_value();
+
+    let callee = StackValueInfo {
+        runtime: RuntimeValue::new(fn_val, fn_tag),
+        known_tag: None,
+        known_string_id: None,
+        known_argparser_id: None,
+        known_global_name: None,
+    };
+    let args_tuple = RuntimeValue::new(args_val, args_tag);
+    let len = emit_list_length(state, &unit, args_tuple)?;
+
+    let done_bb = state.context.append_basic_block(inner, "thread_done");
+    let bad_bb = state.context.append_basic_block(inner, "thread_bad_arity");
+    let mut cases = Vec::new();
+    for arity in 0u64..=8u64 {
+        let case_bb = state.context.append_basic_block(inner, &format!("thread_arity_{arity}"));
+        cases.push((state.i32_type.const_int(arity, false), case_bb));
+    }
+    state
+        .builder
+        .build_switch(len, bad_bb, &cases)
+        .map_err(builder_error)?;
+
+    for (arity, (_, case_bb)) in cases.iter().enumerate() {
+        state.builder.position_at_end(*case_bb);
+        let mut loaded = Vec::with_capacity(arity);
+        for idx in 0..arity {
+            let elem = emit_list_load_index(
+                state,
+                &unit,
+                args_tuple,
+                state.i32_type.const_int(idx as u64, false),
+            )?;
+            loaded.push(StackValueInfo {
+                runtime: elem,
+                known_tag: None,
+                known_string_id: None,
+                known_argparser_id: None,
+                known_global_name: None,
+            });
+        }
+        let call_instr = placeholder_instruction("CALL", 0);
+        emit_call_callable_value(state, &mut unit, &call_instr, callee, &loaded, None)?;
+        state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
+    }
+
+    state.builder.position_at_end(bad_bb);
+    emit_trap(state, "pyib: _thread.start_new_thread supports at most 8 arguments")?;
+
+    state.builder.position_at_end(done_bb);
+    if state.uses_exceptions {
+        state
+            .builder
+            .build_store(state.exc_type_ptr, state.i32_type.const_zero())
+            .map_err(builder_error)?;
+    }
+    state.builder.build_return(None).map_err(builder_error)?;
+
+    if let Some(bb) = saved_block {
+        state.builder.position_at_end(bb);
+    }
+    Ok(inner)
+}

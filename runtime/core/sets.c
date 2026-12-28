@@ -215,13 +215,16 @@ static void set_alloc_table(int32_t id, int32_t slots) {
 }
 
 double pyib_set_new(void) {
+    pyib_table_lock();
     int32_t id = set_take_row();
     pyib_set_used[id] = 0;
     pyib_set_fill[id] = 0;
     /* A recycled row arrives with whatever its previous occupant was. */
     pyib_set_frozen[id] = 0;
     set_alloc_table(id, PYIB_SET_MINSIZE);
-    return pyib_id_pack((uint32_t)id, pyib_set_gens[id]);
+    double packed = pyib_id_pack((uint32_t)id, pyib_set_gens[id]);
+    pyib_table_unlock();
+    return packed;
 }
 
 double pyib_frozenset_new(void) {

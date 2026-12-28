@@ -2375,6 +2375,17 @@ pub(crate) fn emit_call_function_value<'ctx>(
     emit_call_value(state, unit, instruction, callee, args, kw_names, true)
 }
 
+pub(crate) fn emit_call_callable_value<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    callee: StackValueInfo<'ctx>,
+    args: &[StackValueInfo<'ctx>],
+    kw_names: Option<&[String]>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    emit_call_value(state, unit, instruction, callee, args, kw_names, false)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_call_value<'ctx>(
     state: &mut CompilerState<'ctx>,

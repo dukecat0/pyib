@@ -45,6 +45,7 @@
  */
 
 #include "pyib_rt.h"
+#include "sync.h"
 
 /* For INT32_MAX, the "never fire again" threshold a disabled collector takes. */
 #include <math.h>
@@ -712,6 +713,7 @@ static void mark_roots(PyibMarks *marks) {
         if (pyib_gc_pins[i].live) mark_value(marks, pyib_gc_pins[i].value, pyib_gc_pins[i].tag);
     }
     pyib_local_gc_roots(mark_retained, marks);
+    pyib_thread_gc_roots(mark_retained, marks);
     for (int32_t i = 0; i < pyib_gc_global_count; i++) {
         mark_value(marks, *pyib_gc_global_values[i], *pyib_gc_global_tags[i]);
     }
@@ -1038,12 +1040,22 @@ static void collect(void) {
 }
 
 void pyib_gc_safepoint(void) {
+    if (__builtin_expect(pyib_multithreaded, 0)) {
+        pyib_gc_stw_poll();
+    }
     if (pyib_gc_disabled) {
         pyib_gc_roots_reset();
         return;
     }
     if (pyib_gc_allocated >= pyib_gc_threshold || gc_stress()) {
-        collect();
+        if (__builtin_expect(pyib_multithreaded, 0)) {
+            if (pyib_gc_stw_begin()) {
+                collect();
+                pyib_gc_stw_end();
+            }
+        } else {
+            collect();
+        }
     }
     pyib_gc_roots_reset();
 }

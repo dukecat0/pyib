@@ -5,9 +5,40 @@
 
 #include "pool.h"
 
+#include <pthread.h>
+
 void *pyib_pool_free_lists[PYIB_POOL_CLASSES];
 char *pyib_pool_next = NULL;
 size_t pyib_pool_left = 0;
+
+/* Per-thread free-list arena used once pyib_multithreaded != 0. Uses
+ * pthread_getspecific instead of _Thread_local so ORC JIT can link the runtime
+ * archive without TLS relocations. */
+typedef struct {
+    void *free_lists[PYIB_POOL_CLASSES];
+    char *next;
+    size_t left;
+} PyibPoolArena;
+
+static pthread_once_t pool_tls_once = PTHREAD_ONCE_INIT;
+static pthread_key_t pool_tls_key;
+
+static void pool_tls_init(void) {
+    (void)pthread_key_create(&pool_tls_key, free);
+}
+
+static PyibPoolArena *pool_thread_arena(void) {
+    (void)pthread_once(&pool_tls_once, pool_tls_init);
+    PyibPoolArena *arena = (PyibPoolArena *)pthread_getspecific(pool_tls_key);
+    if (arena == NULL) {
+        arena = (PyibPoolArena *)calloc(1, sizeof(PyibPoolArena));
+        if (arena == NULL) {
+            return NULL;
+        }
+        (void)pthread_setspecific(pool_tls_key, arena);
+    }
+    return arena;
+}
 
 void *pyib_pool_new_chunk(size_t size) {
     /* Whatever is left of the current chunk is abandoned rather than tracked:
@@ -25,6 +56,50 @@ void *pyib_pool_new_chunk(size_t size) {
     pyib_pool_next = chunk + size;
     pyib_pool_left = PYIB_POOL_CHUNK - size;
     return chunk;
+}
+
+void *pyib_pool_alloc_mt(size_t bytes) {
+    int32_t class_index = pyib_pool_class(bytes);
+    if (class_index < 0) {
+        return malloc(bytes);
+    }
+    PyibPoolArena *arena = pool_thread_arena();
+    if (arena == NULL) {
+        return malloc(bytes);
+    }
+    void *block = arena->free_lists[class_index];
+    if (block != NULL) {
+        memcpy(&arena->free_lists[class_index], block, sizeof(void *));
+        return block;
+    }
+    size_t size = ((size_t)class_index + 1) * PYIB_POOL_GRAIN;
+    if (size > arena->left) {
+        char *chunk = (char *)malloc(PYIB_POOL_CHUNK);
+        if (chunk == NULL) {
+            return malloc(size);
+        }
+        arena->next = chunk + size;
+        arena->left = PYIB_POOL_CHUNK - size;
+        return chunk;
+    }
+    block = arena->next;
+    arena->next += size;
+    arena->left -= size;
+    return block;
+}
+
+void pyib_pool_free_mt(void *block, size_t bytes) {
+    int32_t class_index = pyib_pool_class(bytes);
+    if (class_index < 0) {
+        free(block);
+        return;
+    }
+    PyibPoolArena *arena = pool_thread_arena();
+    if (arena == NULL) {
+        return;
+    }
+    memcpy(block, &arena->free_lists[class_index], sizeof(void *));
+    arena->free_lists[class_index] = block;
 }
 
 void *pyib_pool_grow(void *block, size_t bytes, size_t used, size_t next_bytes) {

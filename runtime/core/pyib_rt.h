@@ -1020,6 +1020,20 @@ void pyib_objects_free_all(void);
  * Guards serialize tables, not suspended generated frames/exception state. */
 void pyib_runtime_enter(void);
 void pyib_runtime_leave(void);
+int32_t pyib_runtime_begin_blocking(void);
+void pyib_runtime_end_blocking(int32_t depth);
+double pyib_thread_get_ident(void);
+void pyib_thread_register_dispatch(void *fn);
+double pyib_thread_start_new_thread(double fn_val, int32_t fn_tag, double args_val, int32_t args_tag);
+void pyib_time_sleep(double seconds);
+double pyib_thread_lock_new(void);
+int32_t pyib_thread_lock_acquire(int32_t id, int32_t blocking, double timeout);
+int32_t pyib_thread_lock_release(int32_t id);
+int32_t pyib_thread_lock_locked(int32_t id);
+double pyib_thread_rlock_new(void);
+int32_t pyib_thread_rlock_acquire(int32_t id, int32_t blocking, double timeout);
+int32_t pyib_thread_rlock_release(int32_t id);
+int32_t pyib_thread_rlock_locked(int32_t id);
 typedef int32_t (*PyibLocalInit)(double object, double arguments);
 typedef void (*PyibLocalSlotsVisit)(void *context, double slots);
 typedef void (*PyibLocalRetain)(void *context, double value, int32_t tag);
@@ -1041,6 +1055,7 @@ void pyib_local_thread_clear(void);
  * multiple foreign threads are present. Neither metadata nor idle entries root
  * their owning object. Active initializers do root their own receiver. */
 void pyib_local_gc_roots(PyibLocalRetain retain, void *context);
+void pyib_thread_gc_roots(PyibLocalRetain retain, void *context);
 void pyib_local_gc_trace(double object, PyibLocalSlotsVisit visit, PyibLocalRetain retain, void *context);
 void pyib_local_forget(double object);
 void pyib_locals_free_all(void);

@@ -186,6 +186,7 @@ static int32_t list_take_row(void) {
  * written would be readable, by a collector walking the table if by nothing
  * else, before it held values. */
 static double list_new_with_capacity(int32_t capacity) {
+    pyib_table_lock();
     int32_t id = list_take_row();
 
     pyib_list_lengths[id] = 0;
@@ -198,7 +199,9 @@ static double list_new_with_capacity(int32_t capacity) {
      * contract at the top of pool.h. */
     pyib_list_value_ptrs[id] = pyib_pool_alloc((size_t)capacity * sizeof(double));
     pyib_list_tag_ptrs[id] = pyib_pool_alloc((size_t)capacity * sizeof(int32_t));
-    return pyib_id_pack(id, pyib_list_gens[id]);
+    double packed = pyib_id_pack(id, pyib_list_gens[id]);
+    pyib_table_unlock();
+    return packed;
 }
 
 double pyib_list_new_reserved(int32_t room) {
@@ -380,11 +383,13 @@ void pyib_list_reserve(double id_value, int32_t index) {
 
 void pyib_list_append(double id_value, double value, int32_t tag) {
     int32_t id = pyib_list_index(id_value);
+    pyib_container_lock((uint32_t)id);
     int32_t length = pyib_list_lengths[id];
     pyib_list_reserve(id_value, length);
     pyib_list_value_ptrs[id][length] = value;
     pyib_list_tag_ptrs[id][length] = tag;
     pyib_list_lengths[id] = length + 1;
+    pyib_container_unlock((uint32_t)id);
 }
 
 /* How many elements equal `needle`, as a number payload.
@@ -1641,6 +1646,7 @@ static int32_t dict_take_row(void) {
 }
 
 double pyib_dict_new(void) {
+    pyib_table_lock();
     int32_t id = dict_take_row();
 
     pyib_dict_lengths[id] = 0;
@@ -1664,7 +1670,9 @@ double pyib_dict_new(void) {
     }
     pyib_dict_index_slots[id] = slots;
     pyib_dict_index_masks[id] = PYIB_INITIAL_DICT_SLOTS - 1;
-    return pyib_id_pack(id, pyib_dict_gens[id]);
+    double packed = pyib_id_pack(id, pyib_dict_gens[id]);
+    pyib_table_unlock();
+    return packed;
 }
 
 /* Resize the probe table to hold `entries` at half capacity and refill it.
@@ -1816,13 +1824,18 @@ int32_t pyib_dict_find(double id_value, double key, int32_t key_tag) {
 void pyib_dict_store(double id_value, double key, int32_t key_tag, double value,
                      int32_t value_tag) {
     int32_t id = pyib_dict_index(id_value);
+    pyib_container_lock((uint32_t)id);
     uint32_t hash = pyib_hash_key(key, key_tag);
 
     int32_t found = dict_find_hashed(id, key, key_tag, hash);
-    if (pyib_exception_pending()) return;
+    if (pyib_exception_pending()) {
+        pyib_container_unlock((uint32_t)id);
+        return;
+    }
     if (found >= 0) {
         pyib_dict_values[id][found] = value;
         pyib_dict_value_tags[id][found] = value_tag;
+        pyib_container_unlock((uint32_t)id);
         return;
     }
 
@@ -1837,6 +1850,7 @@ void pyib_dict_store(double id_value, double key, int32_t key_tag, double value,
     pyib_dict_lengths[id] = length + 1;
 
     dict_index_insert(id, length, hash);
+    pyib_container_unlock((uint32_t)id);
 }
 
 /* `update(src)`: merge every entry of `src` into this dict. Each entry goes

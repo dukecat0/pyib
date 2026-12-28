@@ -10,6 +10,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "pyib_rt.h"
+#include "sync.h"
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -44,6 +45,7 @@ static LocalObject *locals;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t execution;
 static pthread_key_t thread_key;
+static pthread_key_t depth_key;
 
 static void thread_exit(void *value);
 
@@ -63,14 +65,54 @@ static void setup(void) {
     checked(pthread_mutex_init(&execution, &attributes));
     checked(pthread_mutexattr_destroy(&attributes));
     checked(pthread_key_create(&thread_key, thread_exit));
+    checked(pthread_key_create(&depth_key, NULL));
+}
+
+static int32_t get_enter_depth(void) {
+    return (int32_t)(intptr_t)pthread_getspecific(depth_key);
+}
+
+static void set_enter_depth(int32_t depth) {
+    checked(pthread_setspecific(depth_key, (void *)(intptr_t)depth));
 }
 
 void pyib_runtime_enter(void) {
     checked(pthread_once(&once, setup));
+    pyib_gc_enter_blocking();
     checked(pthread_mutex_lock(&execution));
+    set_enter_depth(get_enter_depth() + 1);
+    pyib_gc_leave_blocking();
 }
 
-void pyib_runtime_leave(void) { checked(pthread_mutex_unlock(&execution)); }
+void pyib_runtime_leave(void) {
+    int32_t depth = get_enter_depth();
+    if (depth > 0) set_enter_depth(depth - 1);
+    checked(pthread_mutex_unlock(&execution));
+}
+
+int32_t pyib_runtime_begin_blocking(void) {
+    checked(pthread_once(&once, setup));
+    pyib_gc_enter_blocking();
+    int32_t depth = get_enter_depth();
+    if (depth > 0) {
+        set_enter_depth(0);
+        for (int32_t i = 0; i < depth; i++) {
+            checked(pthread_mutex_unlock(&execution));
+        }
+    }
+    return depth;
+}
+
+void pyib_runtime_end_blocking(int32_t depth) {
+    checked(pthread_once(&once, setup));
+    if (depth > 0) {
+        for (int32_t i = 0; i < depth; i++) {
+            checked(pthread_mutex_lock(&execution));
+        }
+        set_enter_depth(depth);
+    }
+    pyib_gc_leave_blocking();
+}
 
 static void *allocate(size_t size) {
     void *value = calloc(1, size);

@@ -611,6 +611,18 @@ runtime_api! {
     // local classes use this ABI; general threaded execution remains separate.
     fn pyib_runtime_enter() -> Void;
     fn pyib_runtime_leave() -> Void;
+    fn pyib_thread_get_ident() -> F64;
+    fn pyib_thread_register_dispatch(dispatch: Ptr) -> Void;
+    fn pyib_thread_start_new_thread(fn_val: F64, fn_tag: I32, args_val: F64, args_tag: I32) -> F64;
+    fn pyib_time_sleep(seconds: F64) -> Void;
+    fn pyib_thread_lock_new() -> F64;
+    fn pyib_thread_lock_acquire(id: I32, blocking: I32, timeout: F64) -> I32;
+    fn pyib_thread_lock_release(id: I32) -> I32;
+    fn pyib_thread_lock_locked(id: I32) -> I32;
+    fn pyib_thread_rlock_new() -> F64;
+    fn pyib_thread_rlock_acquire(id: I32, blocking: I32, timeout: F64) -> I32;
+    fn pyib_thread_rlock_release(id: I32) -> I32;
+    fn pyib_thread_rlock_locked(id: I32) -> I32;
     fn pyib_local_new(class_index: I32, slot_count: I32, initialize: Ptr) -> F64;
     fn pyib_local_attrs(object: F64) -> F64;
     fn pyib_local_construct(object: F64) -> F64;
