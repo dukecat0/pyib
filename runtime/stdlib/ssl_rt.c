@@ -18,6 +18,7 @@
 #endif
 
 #include "pyib_rt.h"
+#include "sync.h"
 
 #include <errno.h>
 #include <stdint.h>
@@ -562,7 +563,11 @@ double pyib_ssl_handshake(double ssl_id_f) {
     PyibSslObj *obj = get_ssl(ssl_id_f);
     if (!obj || !obj->ssl) return make_err(0, EBADF, "SSL object is closed");
     ERR_clear_error();
+    pyib_gc_enter_blocking();
     int rc = SSL_do_handshake(obj->ssl);
+    int saved = errno;
+    pyib_gc_leave_blocking();
+    errno = saved;
     if (rc == 1) return make_ok(0.0, PYIB_TAG_NONE);
     return make_ssl_io_err(obj->ssl, rc, "SSL handshake failed");
 }
@@ -579,7 +584,11 @@ double pyib_ssl_read(double ssl_id_f, double nbytes_f) {
         exit(1);
     }
     ERR_clear_error();
+    pyib_gc_enter_blocking();
     int got = SSL_read(obj->ssl, buf, cap);
+    int saved = errno;
+    pyib_gc_leave_blocking();
+    errno = saved;
     if (got > 0) {
         double out = bytes_from_raw(buf, (size_t)got);
         free(buf);
@@ -606,7 +615,11 @@ double pyib_ssl_write(double ssl_id_f, double data, int32_t data_tag) {
         return make_ok(0.0, PYIB_TAG_INT);
     }
     ERR_clear_error();
+    pyib_gc_enter_blocking();
     int sent = SSL_write(obj->ssl, buf, (int)len);
+    int saved = errno;
+    pyib_gc_leave_blocking();
+    errno = saved;
     free(buf);
     if (sent > 0) return make_ok((double)sent, PYIB_TAG_INT);
     return make_ssl_io_err(obj->ssl, sent, "SSL write failed");
@@ -616,7 +629,11 @@ double pyib_ssl_shutdown(double ssl_id_f) {
     PyibSslObj *obj = get_ssl(ssl_id_f);
     if (!obj || !obj->ssl) return make_ok(0.0, PYIB_TAG_NONE);
     ERR_clear_error();
+    pyib_gc_enter_blocking();
     int rc = SSL_shutdown(obj->ssl);
+    int saved = errno;
+    pyib_gc_leave_blocking();
+    errno = saved;
     if (rc >= 0) return make_ok(0.0, PYIB_TAG_NONE);
     return make_ssl_io_err(obj->ssl, rc, "SSL shutdown failed");
 }

@@ -19,6 +19,7 @@
 #endif
 
 #include "pyib_rt.h"
+#include "sync.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -204,7 +205,9 @@ static int resolve_sockaddr(int family, double addr, int32_t addr_tag,
         hints.ai_family = AF_INET;
         char port_buf[16];
         snprintf(port_buf, sizeof(port_buf), "%d", port);
+        pyib_gc_enter_blocking();
         int rc = getaddrinfo(host, port_buf, &hints, &res);
+        pyib_gc_leave_blocking();
         free(host);
         if (rc != 0 || !res) {
             *out_err = make_err(2, rc, gai_strerror(rc));
@@ -239,7 +242,9 @@ static int resolve_sockaddr(int family, double addr, int32_t addr_tag,
         hints.ai_family = AF_INET6;
         char port_buf[16];
         snprintf(port_buf, sizeof(port_buf), "%d", port);
+        pyib_gc_enter_blocking();
         int rc = getaddrinfo(host, port_buf, &hints, &res);
+        pyib_gc_leave_blocking();
         free(host);
         if (rc != 0 || !res) {
             *out_err = make_err(2, rc, gai_strerror(rc));
@@ -308,11 +313,14 @@ static int wait_fd_poll(int fd, short events, double timeout_f, double *out_err)
     pfd.events = events;
     pfd.revents = 0;
     int rc;
+    pyib_gc_enter_blocking();
     do {
         rc = poll(&pfd, 1, ms);
     } while (rc < 0 && errno == EINTR);
+    int saved = errno;
+    pyib_gc_leave_blocking();
     if (rc < 0) {
-        *out_err = make_errno(errno);
+        *out_err = make_errno(saved);
         return 0;
     }
     if (rc == 0) {
@@ -417,10 +425,13 @@ double pyib_socket_accept(double fd_f, double family_f, double timeout_f) {
     struct sockaddr_storage ss;
     socklen_t slen = (socklen_t)sizeof(ss);
     int cfd;
+    pyib_gc_enter_blocking();
     do {
         cfd = accept(fd, (struct sockaddr *)&ss, &slen);
     } while (cfd < 0 && errno == EINTR);
-    if (cfd < 0) return make_errno(errno);
+    int saved = errno;
+    pyib_gc_leave_blocking();
+    if (cfd < 0) return make_errno(saved);
     int32_t atag = PYIB_TAG_STRING;
     double aval = sockaddr_to_py((const struct sockaddr *)&ss, slen, &atag);
     double pair = pyib_list_new_reserved(2);
@@ -445,10 +456,13 @@ double pyib_socket_connect(double fd_f, double family_f, double addr, int32_t ad
         }
     }
     int rc;
+    pyib_gc_enter_blocking();
     do {
         rc = connect(fd, (const struct sockaddr *)&ss, slen);
     } while (rc < 0 && errno == EINTR);
-    if (rc < 0 && errno == EINPROGRESS && timeout_f >= 0.0) {
+    int conn_errno = errno;
+    pyib_gc_leave_blocking();
+    if (rc < 0 && conn_errno == EINPROGRESS && timeout_f >= 0.0) {
         if (!wait_fd_poll(fd, POLLOUT, timeout_f, &err)) {
             if (orig_flags >= 0 && !(orig_flags & O_NONBLOCK)) {
                 fcntl(fd, F_SETFL, orig_flags);
@@ -470,11 +484,10 @@ double pyib_socket_connect(double fd_f, double family_f, double addr, int32_t ad
         if (so_err != 0) return make_errno(so_err);
         return make_ok(0.0, PYIB_TAG_NONE);
     }
-    int saved = errno;
     if (orig_flags >= 0 && !(orig_flags & O_NONBLOCK)) {
         fcntl(fd, F_SETFL, orig_flags);
     }
-    if (rc != 0) return make_errno(saved);
+    if (rc != 0) return make_errno(conn_errno);
     return make_ok(0.0, PYIB_TAG_NONE);
 }
 
@@ -494,10 +507,12 @@ double pyib_socket_send(double fd_f, double data, int32_t data_tag, double flags
         }
     }
     ssize_t sent;
+    pyib_gc_enter_blocking();
     do {
         sent = send(fd, buf, len, (int)flags_f);
     } while (sent < 0 && errno == EINTR);
     int saved = errno;
+    pyib_gc_leave_blocking();
     free(buf);
     if (sent < 0) return make_errno(saved);
     return make_ok((double)sent, PYIB_TAG_INT);
@@ -526,10 +541,12 @@ double pyib_socket_sendto(double fd_f, double data, int32_t data_tag, double fla
         }
     }
     ssize_t sent;
+    pyib_gc_enter_blocking();
     do {
         sent = sendto(fd, buf, len, (int)flags_f, (const struct sockaddr *)&ss, slen);
     } while (sent < 0 && errno == EINTR);
     int saved = errno;
+    pyib_gc_leave_blocking();
     free(buf);
     if (sent < 0) return make_errno(saved);
     return make_ok((double)sent, PYIB_TAG_INT);
@@ -550,10 +567,12 @@ double pyib_socket_recv(double fd_f, double bufsize_f, double flags_f, double ti
         exit(1);
     }
     ssize_t got;
+    pyib_gc_enter_blocking();
     do {
         got = recv(fd, buf, (size_t)cap, (int)flags_f);
     } while (got < 0 && errno == EINTR);
     int saved = errno;
+    pyib_gc_leave_blocking();
     if (got < 0) {
         free(buf);
         return make_errno(saved);
@@ -581,10 +600,12 @@ double pyib_socket_recvfrom(double fd_f, double bufsize_f, double flags_f, doubl
     socklen_t slen = (socklen_t)sizeof(ss);
     memset(&ss, 0, sizeof(ss));
     ssize_t got;
+    pyib_gc_enter_blocking();
     do {
         got = recvfrom(fd, buf, (size_t)cap, (int)flags_f, (struct sockaddr *)&ss, &slen);
     } while (got < 0 && errno == EINTR);
     int saved = errno;
+    pyib_gc_leave_blocking();
     if (got < 0) {
         free(buf);
         return make_errno(saved);
@@ -677,7 +698,9 @@ double pyib_socket_getaddrinfo(double host, int32_t host_tag, double port, int32
     hints.ai_protocol = (int)proto_f;
     hints.ai_flags = (int)flags_f;
     struct addrinfo *res = NULL;
+    pyib_gc_enter_blocking();
     int rc = getaddrinfo(node, service, &hints, &res);
+    pyib_gc_leave_blocking();
     free(node);
     if (service != port_buf) free(service);
     if (rc != 0) return make_err(2, rc, gai_strerror(rc));

@@ -592,6 +592,63 @@ pub(crate) fn emit_dict_method<'ctx>(
                 .get(1)
                 .map(|arg| arg.runtime)
                 .unwrap_or_else(|| none_value(state));
+            if state.uses_thread_spawn {
+                let value_ptr = entry_alloca(state, state.f64_type, "get_lookup_val")?;
+                let tag_ptr = entry_alloca(state, state.i32_type, "get_lookup_tag")?;
+                let found_i32 = state
+                    .builder
+                    .build_call(
+                        state.rt.get("pyib_dict_lookup"),
+                        &[
+                            receiver.payload().into(),
+                            args[0].runtime.payload().into(),
+                            args[0].runtime.tag().into(),
+                            value_ptr.into(),
+                            tag_ptr.into(),
+                        ],
+                        "dict_lookup",
+                    )
+                    .map_err(builder_error)?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| "pyib_dict_lookup returned void".to_owned())?
+                    .into_int_value();
+                emit_propagation_check(state, unit, instruction)?;
+                let found = state
+                    .builder
+                    .build_int_compare(
+                        inkwell::IntPredicate::NE,
+                        found_i32,
+                        state.i32_type.const_zero(),
+                        "get_found",
+                    )
+                    .map_err(builder_error)?;
+                let value = state
+                    .builder
+                    .build_load(state.f64_type, value_ptr, "get_value")
+                    .map_err(builder_error)?
+                    .into_float_value();
+                let tag = state
+                    .builder
+                    .build_load(state.i32_type, tag_ptr, "get_tag")
+                    .map_err(builder_error)?
+                    .into_int_value();
+                let selected = state
+                    .builder
+                    .build_select(found, value, fallback.payload(), "get_select")
+                    .map_err(builder_error)?
+                    .into_float_value();
+                let selected_tag = state
+                    .builder
+                    .build_select(found, tag, fallback.tag(), "get_select_tag")
+                    .map_err(builder_error)?
+                    .into_int_value();
+                return push_value(
+                    state,
+                    unit,
+                    RuntimeValue::new(selected, selected_tag),
+                );
+            }
             // dict table id
             let id = emit_id_index(state, receiver.payload(), "get_dict_id")?;
             let len = emit_dict_length(state, unit, receiver)?;
@@ -738,6 +795,87 @@ pub(crate) fn emit_dict_method<'ctx>(
                     instruction,
                     format!("dict.pop() takes one or two arguments, got {}", args.len()),
                 ));
+            }
+            if state.uses_thread_spawn {
+                let value_ptr = entry_alloca(state, state.f64_type, "pop_mt_val")?;
+                let tag_ptr = entry_alloca(state, state.i32_type, "pop_mt_tag")?;
+                let found_i32 = state
+                    .builder
+                    .build_call(
+                        state.rt.get("pyib_dict_pop_key"),
+                        &[
+                            receiver.payload().into(),
+                            args[0].runtime.payload().into(),
+                            args[0].runtime.tag().into(),
+                            value_ptr.into(),
+                            tag_ptr.into(),
+                        ],
+                        "dict_pop_key",
+                    )
+                    .map_err(builder_error)?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| "pyib_dict_pop_key returned void".to_owned())?
+                    .into_int_value();
+                emit_propagation_check(state, unit, instruction)?;
+                let found = state
+                    .builder
+                    .build_int_compare(
+                        inkwell::IntPredicate::NE,
+                        found_i32,
+                        state.i32_type.const_zero(),
+                        "pop_mt_found",
+                    )
+                    .map_err(builder_error)?;
+                return match args.get(1) {
+                    Some(default) => {
+                        let value = state
+                            .builder
+                            .build_load(state.f64_type, value_ptr, "pop_mt_value")
+                            .map_err(builder_error)?
+                            .into_float_value();
+                        let tag = state
+                            .builder
+                            .build_load(state.i32_type, tag_ptr, "pop_mt_tag_load")
+                            .map_err(builder_error)?
+                            .into_int_value();
+                        let selected = state
+                            .builder
+                            .build_select(found, value, default.runtime.payload(), "pop_mt_select")
+                            .map_err(builder_error)?
+                            .into_float_value();
+                        let selected_tag = state
+                            .builder
+                            .build_select(found, tag, default.runtime.tag(), "pop_mt_select_tag")
+                            .map_err(builder_error)?
+                            .into_int_value();
+                        push_value(state, unit, RuntimeValue::new(selected, selected_tag))
+                    }
+                    None => {
+                        let idx = state
+                            .builder
+                            .build_select(
+                                found,
+                                state.i32_type.const_zero(),
+                                state.i32_type.const_int(u32::MAX as u64, false),
+                                "pop_mt_idx",
+                            )
+                            .map_err(builder_error)?
+                            .into_int_value();
+                        emit_missing_key_check(state, unit, instruction, idx, args[0].runtime)?;
+                        let value = state
+                            .builder
+                            .build_load(state.f64_type, value_ptr, "pop_mt_value")
+                            .map_err(builder_error)?
+                            .into_float_value();
+                        let tag = state
+                            .builder
+                            .build_load(state.i32_type, tag_ptr, "pop_mt_tag_load")
+                            .map_err(builder_error)?
+                            .into_int_value();
+                        push_value(state, unit, RuntimeValue::new(value, tag))
+                    }
+                };
             }
             // dict table id
             let id = emit_id_index(state, receiver.payload(), "pop_dict_id")?;

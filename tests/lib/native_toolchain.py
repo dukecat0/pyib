@@ -39,6 +39,8 @@ def numpy_runtime_sources(root):
         runtime / "numpy/numpy_blas.c",
         runtime / "numpy/array_format.c",
         runtime / "core/shortest_float.c",
+        runtime / "core/sync.c",
+        runtime / "core/pool.c",
     ]
 
 

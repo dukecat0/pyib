@@ -1977,7 +1977,7 @@ fn compile_units_inner<'ctx>(
     // run, so `sys.argv` builds its list from the real `main`'s `argc`/`argv`.
     // Both globals are runtime-owned (runtime/process.c), so the collector
     // never needs to see them: they are set once and never change.
-    let needs_runtime_guard = uses_thread_spawn || state.classes.values().any(|info| info.native_local);
+    let needs_runtime_guard = state.classes.values().any(|info| info.native_local);
     if uses_thread_spawn {
         state.builder.build_call(state.rt.get("pyib_exec_set_tls_mode"), &[], "").map_err(builder_error)?;
     }
@@ -2449,6 +2449,10 @@ fn compile_units_inner<'ctx>(
     }
     if needs_runtime_guard {
         state.builder.build_call(state.rt.get("pyib_runtime_leave"), &[], "").map_err(builder_error)?;
+    }
+    if state.uses_thread_spawn {
+        state.builder.build_call(state.rt.get("pyib_thread_wait_all"), &[], "")
+            .map_err(builder_error)?;
     }
     // No Python values escape main. Release remaining integer limbs before
     // an in-process JIT module (and its runtime globals) can be unloaded.

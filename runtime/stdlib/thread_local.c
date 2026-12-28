@@ -44,6 +44,7 @@ struct LocalThread { LocalEntry *entries; };
 static LocalObject *locals;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t execution;
+static pthread_mutex_t locals_mutex;
 static pthread_key_t thread_key;
 static pthread_key_t depth_key;
 
@@ -64,6 +65,11 @@ static void setup(void) {
     checked(pthread_mutexattr_settype(&attributes, PTHREAD_MUTEX_RECURSIVE));
     checked(pthread_mutex_init(&execution, &attributes));
     checked(pthread_mutexattr_destroy(&attributes));
+    pthread_mutexattr_t rec_locals;
+    checked(pthread_mutexattr_init(&rec_locals));
+    checked(pthread_mutexattr_settype(&rec_locals, PTHREAD_MUTEX_RECURSIVE));
+    checked(pthread_mutex_init(&locals_mutex, &rec_locals));
+    checked(pthread_mutexattr_destroy(&rec_locals));
     checked(pthread_key_create(&thread_key, thread_exit));
     checked(pthread_key_create(&depth_key, NULL));
 }
@@ -143,10 +149,11 @@ static void unlink_entry(LocalEntry *entry, bool release_slots) {
 
 static void thread_exit(void *value) {
     LocalThread *thread = value;
-    pyib_runtime_enter();
+    checked(pthread_once(&once, setup));
+    checked(pthread_mutex_lock(&locals_mutex));
     while (thread->entries != NULL) unlink_entry(thread->entries, true);
     free(thread);
-    pyib_runtime_leave();
+    checked(pthread_mutex_unlock(&locals_mutex));
 }
 
 void pyib_local_thread_clear(void) {
@@ -167,25 +174,35 @@ static LocalObject *find(double object) {
 
 double pyib_local_new(int32_t class_index, int32_t slot_count, PyibLocalInit initialize) {
     if (slot_count < 0) local_error("negative native thread-local slot count");
+    checked(pthread_once(&once, setup));
     LocalObject *local = allocate(sizeof *local);
-    /* The ordinary object row keeps identity and class metadata. Its zero-slot
-     * storage is distinct from every thread's actual attribute storage. */
     local->object = pyib_object_new(class_index, 0);
     local->slots = slot_count;
     local->initialize = initialize;
+    checked(pthread_mutex_lock(&locals_mutex));
     local->next = locals;
     locals = local;
+    checked(pthread_mutex_unlock(&locals_mutex));
     return local->object;
 }
 
 static double local_attrs(double object, bool constructing) {
+    checked(pthread_once(&once, setup));
+    checked(pthread_mutex_lock(&locals_mutex));
     LocalObject *local = find(object);
-    if (local == NULL) local_error("not a live native thread-local object");
+    if (local == NULL) {
+        checked(pthread_mutex_unlock(&locals_mutex));
+        local_error("not a live native thread-local object");
+    }
     LocalThread *thread = current_thread();
     for (LocalEntry *entry = thread->entries; entry != NULL; entry = entry->next_thread) {
         /* Return an initializing entry as well, so __init__ can read and write
          * its own attributes without recursively invoking itself. */
-        if (entry->owner == local) return entry->attrs;
+        if (entry->owner == local) {
+            double attrs = entry->attrs;
+            checked(pthread_mutex_unlock(&locals_mutex));
+            return attrs;
+        }
     }
     LocalEntry *entry = allocate(sizeof *entry);
     entry->owner = local;
@@ -196,30 +213,45 @@ static double local_attrs(double object, bool constructing) {
     local->entries = entry;
     entry->next_thread = thread->entries;
     thread->entries = entry;
-    /* The GC roots active initializers explicitly. Saving/restoring the root
-     * spill stack here would discard a caller's unpreserved temporary roots. */
-    if (local->initialize != NULL && local->initialize(object, local->arguments) != 0) {
+    double attrs = entry->attrs;
+    PyibLocalInit init = local->initialize;
+    double args = local->arguments;
+    checked(pthread_mutex_unlock(&locals_mutex));
+    if (init != NULL && init(object, args) != 0) {
+        checked(pthread_mutex_lock(&locals_mutex));
         if (constructing) entry->initializing = false;
         else unlink_entry(entry, true);
+        checked(pthread_mutex_unlock(&locals_mutex));
         return NAN;
     }
+    checked(pthread_mutex_lock(&locals_mutex));
     entry->initializing = false;
-    return entry->attrs;
+    checked(pthread_mutex_unlock(&locals_mutex));
+    return attrs;
 }
 
 double pyib_local_attrs(double object) { return local_attrs(object, false); }
 double pyib_local_construct(double object) { return local_attrs(object, true); }
 
 void pyib_local_bind(double object, double arguments) {
+    checked(pthread_once(&once, setup));
+    checked(pthread_mutex_lock(&locals_mutex));
     LocalObject *local = find(object);
-    if (local == NULL || local->bound || local->entries != NULL)
+    if (local == NULL || local->bound || local->entries != NULL) {
+        checked(pthread_mutex_unlock(&locals_mutex));
         local_error("cannot replace native thread-local constructor arguments");
+    }
     local->arguments = arguments;
     local->bound = true;
+    checked(pthread_mutex_unlock(&locals_mutex));
 }
 
 double pyib_object_storage(double object) {
-    if (find(object) != NULL) return pyib_local_attrs(object);
+    checked(pthread_once(&once, setup));
+    checked(pthread_mutex_lock(&locals_mutex));
+    bool is_local = find(object) != NULL;
+    checked(pthread_mutex_unlock(&locals_mutex));
+    if (is_local) return pyib_local_attrs(object);
     int32_t id = pyib_id_index_checked(object, "object", pyib_next_object_id, pyib_object_gens);
     if (pyib_object_class[id] < 0) local_error("not a live native object");
     return pyib_object_attrs[id];
@@ -247,6 +279,8 @@ void pyib_local_gc_trace(double object, PyibLocalSlotsVisit visit, PyibLocalReta
 }
 
 void pyib_local_forget(double object) {
+    checked(pthread_once(&once, setup));
+    checked(pthread_mutex_lock(&locals_mutex));
     LocalObject **at = &locals;
     while (*at != NULL && (*at)->object != object) at = &(*at)->next;
     if (*at != NULL) {
@@ -255,6 +289,7 @@ void pyib_local_forget(double object) {
         *at = local->next;
         free(local);
     }
+    checked(pthread_mutex_unlock(&locals_mutex));
 }
 
 void pyib_locals_free_all(void) {

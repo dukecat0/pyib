@@ -75,6 +75,9 @@ void pyib_pool_free_mt(void *block, size_t bytes);
 /* Move a block into a bigger class, carrying `used` bytes of live prefix. */
 void *pyib_pool_grow(void *block, size_t bytes, size_t used, size_t next_bytes);
 
+/* Copy-on-grow helper safe for lock-free concurrent readers when multithreaded. */
+void *pyib_pool_grow_safe(void *block, size_t bytes, size_t used, size_t next_bytes);
+
 /* The class a request of `bytes` lands in, or -1 for "too big, use malloc". */
 static inline int32_t pyib_pool_class(size_t bytes) {
     if (bytes > PYIB_POOL_MAX) {

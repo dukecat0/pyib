@@ -344,3 +344,62 @@ void pyib_exec_gc_roots(void (*visit_exc)(void *ctx, int32_t exc_id), void *ctx)
     }
     sync_checked(pthread_mutex_unlock(&exec_list_mutex), "exec_list gc unlock");
 }
+
+/* ---- Deferred pool retirement (freed at end of STW GC) ---- */
+
+extern void pyib_pool_free_mt(void *block, size_t bytes);
+
+typedef struct PyibDeferredFree {
+    void *ptr;
+    size_t bytes;
+    struct PyibDeferredFree *next;
+} PyibDeferredFree;
+
+static pthread_once_t defer_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t defer_mutex;
+static PyibDeferredFree *defer_head = NULL;
+
+static void defer_init(void) {
+    sync_checked(pthread_mutex_init(&defer_mutex, NULL), "defer_mutex init");
+}
+
+void pyib_defer_pool_free(void *ptr, size_t bytes) {
+    if (ptr == NULL) {
+        return;
+    }
+    if (!__atomic_load_n(&pyib_multithreaded, __ATOMIC_ACQUIRE)) {
+        pyib_pool_free_mt(ptr, bytes);
+        return;
+    }
+    PyibDeferredFree *node = (PyibDeferredFree *)malloc(sizeof(PyibDeferredFree));
+    if (node == NULL) {
+        /* Leak rather than free under a concurrent reader. */
+        return;
+    }
+    node->ptr = ptr;
+    node->bytes = bytes;
+    sync_checked(pthread_once(&defer_once, defer_init), "defer_once");
+    sync_checked(pthread_mutex_lock(&defer_mutex), "defer_lock");
+    node->next = defer_head;
+    defer_head = node;
+    sync_checked(pthread_mutex_unlock(&defer_mutex), "defer_unlock");
+}
+
+/* Must only be called during STW GC when no other active thread can hold a
+ * pointer to a retired container buffer. */
+void pyib_drain_deferred_frees(void) {
+    if (!__atomic_load_n(&pyib_multithreaded, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    sync_checked(pthread_once(&defer_once, defer_init), "defer_once");
+    sync_checked(pthread_mutex_lock(&defer_mutex), "defer_drain_lock");
+    PyibDeferredFree *list = defer_head;
+    defer_head = NULL;
+    sync_checked(pthread_mutex_unlock(&defer_mutex), "defer_drain_unlock");
+    while (list != NULL) {
+        PyibDeferredFree *next = list->next;
+        pyib_pool_free_mt(list->ptr, list->bytes);
+        free(list);
+        list = next;
+    }
+}

@@ -611,6 +611,7 @@ runtime_api! {
     // local classes use this ABI; general threaded execution remains separate.
     fn pyib_runtime_enter() -> Void;
     fn pyib_runtime_leave() -> Void;
+    fn pyib_thread_wait_all() -> Void;
     fn pyib_thread_get_ident() -> F64;
     fn pyib_thread_register_dispatch(dispatch: Ptr) -> Void;
     fn pyib_thread_start_new_thread(fn_val: F64, fn_tag: I32, args_val: F64, args_tag: I32) -> F64;
@@ -636,6 +637,8 @@ runtime_api! {
     fn pyib_list_find(id: F64, needle: F64, needle_tag: I32) -> F64;
     fn pyib_list_find_range(id: F64, needle: F64, needle_tag: I32, start: F64, stop: F64) -> F64;
     fn pyib_dict_find(id: F64, key: F64, key_tag: I32) -> I32;
+    fn pyib_dict_lookup(id: F64, key: F64, key_tag: I32, out_value: Ptr, out_tag: Ptr) -> I32;
+    fn pyib_dict_pop_key(id: F64, key: F64, key_tag: I32, out_value: Ptr, out_tag: Ptr) -> I32;
     fn pyib_dict_store(id: F64, key: F64, key_tag: I32, value: F64, value_tag: I32) -> Void;
     // `update` merges one dict into another through `pyib_dict_store`, so the
     // insertion-order contract above holds. `setdefault` returns the entry's

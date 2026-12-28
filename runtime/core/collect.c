@@ -293,6 +293,7 @@ static PyibPinnedRoot *pyib_gc_pins;
 static int32_t pyib_gc_pin_count, pyib_gc_pin_capacity, pyib_gc_pin_free = -1;
 
 int32_t pyib_gc_pin(double value, int32_t tag) {
+    pyib_table_lock();
     int32_t slot;
     if (pyib_gc_pin_free >= 0) {
         slot = pyib_gc_pin_free;
@@ -300,27 +301,32 @@ int32_t pyib_gc_pin(double value, int32_t tag) {
     } else {
         if (pyib_gc_pin_count == pyib_gc_pin_capacity) {
             if (pyib_gc_pin_capacity > INT32_MAX / 2) {
+                pyib_table_unlock();
                 fprintf(stderr, "pyib: too many native callback roots\n"); exit(1);
             }
             int32_t capacity = pyib_gc_pin_capacity ? pyib_gc_pin_capacity * 2 : 32;
             PyibPinnedRoot *grown = realloc(pyib_gc_pins, (size_t)capacity * sizeof(*grown));
-            if (!grown) { fprintf(stderr, "pyib: cannot retain native callback root\n"); exit(1); }
+            if (!grown) { pyib_table_unlock(); fprintf(stderr, "pyib: cannot retain native callback root\n"); exit(1); }
             pyib_gc_pins = grown;
             pyib_gc_pin_capacity = capacity;
         }
         slot = pyib_gc_pin_count++;
     }
     pyib_gc_pins[slot] = (PyibPinnedRoot){value, tag, -1, true};
+    pyib_table_unlock();
     return slot;
 }
 
 void pyib_gc_unpin(int32_t slot) {
+    pyib_table_lock();
     if (slot < 0 || slot >= pyib_gc_pin_count || !pyib_gc_pins[slot].live) {
+        pyib_table_unlock();
         fprintf(stderr, "pyib: invalid native callback root\n"); exit(1);
     }
     pyib_gc_pins[slot].live = false;
     pyib_gc_pins[slot].next = pyib_gc_pin_free;
     pyib_gc_pin_free = slot;
+    pyib_table_unlock();
 }
 
 void pyib_gc_root_push(double value, int32_t tag) {
@@ -1127,6 +1133,7 @@ void pyib_gc_safepoint(void) {
         if (__builtin_expect(pyib_multithreaded, 0)) {
             if (pyib_gc_stw_begin()) {
                 collect();
+                pyib_drain_deferred_frees();
                 pyib_gc_stw_end();
             }
         } else {
@@ -1185,11 +1192,13 @@ double pyib_weakref_new(double value, int32_t tag) {
         fprintf(stderr, "pyib: TypeError: cannot create weak reference to this object type\n");
         exit(1);
     }
+    pyib_table_lock();
     if (pyib_weakref_count == pyib_weakref_cap) {
         int32_t next_cap = pyib_weakref_cap ? pyib_weakref_cap * 2 : 32;
         PyibWeakRef *grown = (PyibWeakRef *)realloc(
             pyib_weakrefs, (size_t)next_cap * sizeof(PyibWeakRef));
         if (grown == NULL) {
+            pyib_table_unlock();
             fprintf(stderr, "pyib: out of memory allocating weakref table\n");
             exit(1);
         }
@@ -1200,26 +1209,35 @@ double pyib_weakref_new(double value, int32_t tag) {
     pyib_weakrefs[id].payload = value;
     pyib_weakrefs[id].tag = tag;
     pyib_weakrefs[id].alive = 1;
+    pyib_table_unlock();
     return (double)id;
 }
 
 bool pyib_weakref_alive(double ref_id) {
     int32_t id = (int32_t)ref_id;
-    return id >= 0 && id < pyib_weakref_count && pyib_weakrefs[id].alive != 0;
+    pyib_table_lock();
+    bool alive = id >= 0 && id < pyib_weakref_count && pyib_weakrefs[id].alive != 0;
+    pyib_table_unlock();
+    return alive;
 }
 
 double pyib_weakref_get(double ref_id, int32_t *out_tag) {
     int32_t id = (int32_t)ref_id;
+    pyib_table_lock();
     if (id < 0 || id >= pyib_weakref_count || !pyib_weakrefs[id].alive) {
+        pyib_table_unlock();
         *out_tag = PYIB_TAG_NONE;
         return 0.0;
     }
     *out_tag = pyib_weakrefs[id].tag;
-    return pyib_weakrefs[id].payload;
+    double payload = pyib_weakrefs[id].payload;
+    pyib_table_unlock();
+    return payload;
 }
 
 double pyib_weakref_count_for(double value, int32_t tag) {
     int32_t count = 0;
+    pyib_table_lock();
     for (int32_t i = 0; i < pyib_weakref_count; i++) {
         if (pyib_weakrefs[i].alive
             && pyib_weakrefs[i].tag == tag
@@ -1227,11 +1245,13 @@ double pyib_weakref_count_for(double value, int32_t tag) {
             count++;
         }
     }
+    pyib_table_unlock();
     return (double)count;
 }
 
 double pyib_weakref_ids_for(double value, int32_t tag) {
     double out = pyib_list_new();
+    pyib_table_lock();
     for (int32_t i = 0; i < pyib_weakref_count; i++) {
         if (pyib_weakrefs[i].alive
             && pyib_weakrefs[i].tag == tag
@@ -1239,5 +1259,6 @@ double pyib_weakref_ids_for(double value, int32_t tag) {
             pyib_list_append(out, (double)i, PYIB_TAG_INT);
         }
     }
+    pyib_table_unlock();
     return out;
 }

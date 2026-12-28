@@ -1020,6 +1020,7 @@ void pyib_objects_free_all(void);
  * Guards serialize tables, not suspended generated frames/exception state. */
 void pyib_runtime_enter(void);
 void pyib_runtime_leave(void);
+void pyib_thread_wait_all(void);
 int32_t pyib_runtime_begin_blocking(void);
 void pyib_runtime_end_blocking(int32_t depth);
 double pyib_thread_get_ident(void);
@@ -1074,6 +1075,8 @@ double pyib_list_find_range(double id, double needle, int32_t needle_tag, double
 /* Index of `key`, or -1 -- the same 32 bits as the `u32::MAX` sentinel the
  * emitter compares against. A probe of the dict's index table, not a scan. */
 int32_t pyib_dict_find(double id, double key, int32_t key_tag);
+int32_t pyib_dict_lookup(double id, double key, int32_t key_tag, double *out_value, int32_t *out_tag);
+int32_t pyib_dict_pop_key(double id, double key, int32_t key_tag, double *out_value, int32_t *out_tag);
 
 /* Insert or overwrite `key`. The only way an entry enters a dict, which is what
  * lets the index table and the hash column be maintained in one place -- the

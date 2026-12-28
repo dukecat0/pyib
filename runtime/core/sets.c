@@ -33,6 +33,7 @@
 #include <stdlib.h>
 
 #include "pool.h"
+#include "vm_table.h"
 #include "pyib_id.h"
 
 /* CPython's constants, named as CPython names them so the algorithm below can
@@ -174,15 +175,16 @@ static int64_t set_hash(double value, int32_t tag) {
 __attribute__((noinline)) static int32_t set_fresh_row(void) {
     int32_t id = pyib_next_set_id;
     if (id >= pyib_set_table_capacity) {
-        int32_t capacity = pyib_set_table_capacity == 0 ? 8 : pyib_set_table_capacity * 2;
-        pyib_set_keys = realloc(pyib_set_keys, (size_t)capacity * sizeof(double *));
-        pyib_set_tags = realloc(pyib_set_tags, (size_t)capacity * sizeof(int32_t *));
-        pyib_set_hashes = realloc(pyib_set_hashes, (size_t)capacity * sizeof(int64_t *));
-        pyib_set_masks = realloc(pyib_set_masks, (size_t)capacity * sizeof(int32_t));
-        pyib_set_used = realloc(pyib_set_used, (size_t)capacity * sizeof(int32_t));
-        pyib_set_fill = realloc(pyib_set_fill, (size_t)capacity * sizeof(int32_t));
-        pyib_set_gens = realloc(pyib_set_gens, (size_t)capacity * sizeof(uint32_t));
-        pyib_set_frozen = realloc(pyib_set_frozen, (size_t)capacity * sizeof(int8_t));
+        int32_t old_cap = pyib_set_table_capacity;
+        int32_t capacity = old_cap == 0 ? 8 : old_cap * 2;
+        pyib_vm_col_ensure((void **)&pyib_set_keys, sizeof(double *), old_cap, capacity);
+        pyib_vm_col_ensure((void **)&pyib_set_tags, sizeof(int32_t *), old_cap, capacity);
+        pyib_vm_col_ensure((void **)&pyib_set_hashes, sizeof(int64_t *), old_cap, capacity);
+        pyib_vm_col_ensure((void **)&pyib_set_masks, sizeof(int32_t), old_cap, capacity);
+        pyib_vm_col_ensure((void **)&pyib_set_used, sizeof(int32_t), old_cap, capacity);
+        pyib_vm_col_ensure((void **)&pyib_set_fill, sizeof(int32_t), old_cap, capacity);
+        pyib_vm_col_ensure((void **)&pyib_set_gens, sizeof(uint32_t), old_cap, capacity);
+        pyib_vm_col_ensure((void **)&pyib_set_frozen, sizeof(int8_t), old_cap, capacity);
         pyib_set_table_capacity = capacity;
     }
     pyib_set_gens[id] = 0;
@@ -308,9 +310,9 @@ static void set_resize(int32_t id, int32_t minused) {
      * count -- the one place `fill` and `used` are reconciled. */
     pyib_set_fill[id] = pyib_set_used[id];
 
-    pyib_pool_free(old_keys, (size_t)old_slots * sizeof(double));
-    pyib_pool_free(old_tags, (size_t)old_slots * sizeof(int32_t));
-    pyib_pool_free(old_hashes, (size_t)old_slots * sizeof(int64_t));
+    pyib_defer_pool_free(old_keys, (size_t)old_slots * sizeof(double));
+    pyib_defer_pool_free(old_tags, (size_t)old_slots * sizeof(int32_t));
+    pyib_defer_pool_free(old_hashes, (size_t)old_slots * sizeof(int64_t));
 }
 
 /* The slot `key` occupies, or -1. `*out_free` is left at the first dummy seen,
@@ -376,11 +378,13 @@ bool pyib_set_contains(double id_value, double key, int32_t tag) {
  * ignores and the set operators below use to count. */
 bool pyib_set_add(double id_value, double key, int32_t tag) {
     int32_t id = pyib_set_index(id_value);
+    pyib_container_lock((uint32_t)id);
     int64_t hash = set_hash(key, tag);
     int64_t freeslot = -1;
     int64_t found = set_lookup(id, key, tag, hash, &freeslot);
-    if (pyib_exception_pending()) return false;
+    if (pyib_exception_pending()) { pyib_container_unlock((uint32_t)id); return false; }
     if (!set_missed(found)) {
+        pyib_container_unlock((uint32_t)id);
         return false;
     }
 
@@ -391,6 +395,7 @@ bool pyib_set_add(double id_value, double key, int32_t tag) {
         pyib_set_tags[id][freeslot] = tag;
         pyib_set_hashes[id][freeslot] = hash;
         pyib_set_used[id]++;
+        pyib_container_unlock((uint32_t)id);
         return true;
     }
 
@@ -409,6 +414,7 @@ bool pyib_set_add(double id_value, double key, int32_t tag) {
         int32_t used = pyib_set_used[id];
         set_resize(id, used > 50000 ? used * 2 : used * 4);
     }
+    pyib_container_unlock((uint32_t)id);
     return true;
 }
 
@@ -416,14 +422,17 @@ bool pyib_set_add(double id_value, double key, int32_t tag) {
  * still terminate where they should. Returns whether anything was removed. */
 bool pyib_set_discard(double id_value, double key, int32_t tag) {
     int32_t id = pyib_set_index(id_value);
+    pyib_container_lock((uint32_t)id);
     int64_t hash = set_hash(key, tag);
     int64_t found = set_lookup(id, key, tag, hash, NULL);
-    if (pyib_exception_pending()) return false;
+    if (pyib_exception_pending()) { pyib_container_unlock((uint32_t)id); return false; }
     if (set_missed(found)) {
+        pyib_container_unlock((uint32_t)id);
         return false;
     }
     pyib_set_tags[id][found] = PYIB_SET_DUMMY;
     pyib_set_used[id]--;
+    pyib_container_unlock((uint32_t)id);
     return true;
 }
 
@@ -431,12 +440,14 @@ int32_t pyib_set_length(double id_value) { return pyib_set_used[pyib_set_index(i
 
 void pyib_set_clear(double id_value) {
     int32_t id = pyib_set_index(id_value);
+    pyib_container_lock((uint32_t)id);
     int32_t slots = pyib_set_masks[id] + 1;
     for (int32_t i = 0; i < slots; i++) {
         pyib_set_tags[id][i] = PYIB_SET_EMPTY;
     }
     pyib_set_used[id] = 0;
     pyib_set_fill[id] = 0;
+    pyib_container_unlock((uint32_t)id);
 }
 
 /* ------------------------------------------------------------- as a sequence */
@@ -780,7 +791,9 @@ uint32_t pyib_frozenset_hash(double id_value) {
 
 void pyib_set_release(double packed) {
     int32_t id = pyib_set_index(packed);
+    pyib_table_lock();
     if (pyib_set_keys[id] == NULL) {
+        pyib_table_unlock();
         return;
     }
     int32_t slots = pyib_set_masks[id] + 1;
@@ -797,6 +810,7 @@ void pyib_set_release(double packed) {
     pyib_set_gens[id] = (pyib_set_gens[id] + 1) & (uint32_t)PYIB_ID_GEN_MASK;
     pyib_set_used[id] = pyib_set_free_head;
     pyib_set_free_head = id;
+    pyib_table_unlock();
 }
 
 void pyib_set_free_all(void) {
@@ -812,20 +826,14 @@ void pyib_set_free_all(void) {
         pyib_set_tags[id] = NULL;
         pyib_set_hashes[id] = NULL;
     }
-    free(pyib_set_keys);
-    free(pyib_set_tags);
-    free(pyib_set_hashes);
-    free(pyib_set_masks);
-    free(pyib_set_used);
-    free(pyib_set_fill);
-    free(pyib_set_gens);
-    pyib_set_keys = NULL;
-    pyib_set_tags = NULL;
-    pyib_set_hashes = NULL;
-    pyib_set_masks = NULL;
-    pyib_set_used = NULL;
-    pyib_set_fill = NULL;
-    pyib_set_gens = NULL;
+    pyib_vm_col_release((void **)&pyib_set_keys, sizeof(double *));
+    pyib_vm_col_release((void **)&pyib_set_tags, sizeof(int32_t *));
+    pyib_vm_col_release((void **)&pyib_set_hashes, sizeof(int64_t *));
+    pyib_vm_col_release((void **)&pyib_set_masks, sizeof(int32_t));
+    pyib_vm_col_release((void **)&pyib_set_used, sizeof(int32_t));
+    pyib_vm_col_release((void **)&pyib_set_fill, sizeof(int32_t));
+    pyib_vm_col_release((void **)&pyib_set_gens, sizeof(uint32_t));
+    pyib_vm_col_release((void **)&pyib_set_frozen, sizeof(int8_t));
     pyib_next_set_id = 0;
     pyib_set_table_capacity = 0;
     pyib_set_free_head = -1;

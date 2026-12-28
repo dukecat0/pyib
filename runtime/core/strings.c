@@ -10,6 +10,7 @@
 #include "case_tables.h"
 
 #include "pool.h"
+#include "vm_table.h"
 
 #if defined(__SSE2__)
 #include <emmintrin.h>
@@ -163,16 +164,16 @@ static void str_reserve(int32_t id) {
     if (id < pyib_string_table_capacity) {
         return;
     }
-    int32_t capacity = pyib_string_table_capacity == 0
+    int32_t old_cap = pyib_string_table_capacity;
+    int32_t capacity = old_cap == 0
                            ? PYIB_INITIAL_STRING_TABLE_CAPACITY
-                           : pyib_string_table_capacity * 2;
-    pyib_string_ptrs = realloc(pyib_string_ptrs, (size_t)capacity * sizeof(char *));
-    pyib_string_lengths = realloc(pyib_string_lengths, (size_t)capacity * sizeof(int32_t));
-    pyib_string_char_lengths =
-        realloc(pyib_string_char_lengths, (size_t)capacity * sizeof(int32_t));
-    pyib_string_gens = realloc(pyib_string_gens, (size_t)capacity * sizeof(uint32_t));
-    pyib_string_hashes = realloc(pyib_string_hashes, (size_t)capacity * sizeof(uint32_t));
-    string_classes = realloc(string_classes, (size_t)capacity * sizeof(int32_t));
+                           : old_cap * 2;
+    pyib_vm_col_ensure((void **)&pyib_string_ptrs, sizeof(char *), old_cap, capacity);
+    pyib_vm_col_ensure((void **)&pyib_string_lengths, sizeof(int32_t), old_cap, capacity);
+    pyib_vm_col_ensure((void **)&pyib_string_char_lengths, sizeof(int32_t), old_cap, capacity);
+    pyib_vm_col_ensure((void **)&pyib_string_gens, sizeof(uint32_t), old_cap, capacity);
+    pyib_vm_col_ensure((void **)&pyib_string_hashes, sizeof(uint32_t), old_cap, capacity);
+    pyib_vm_col_ensure((void **)&string_classes, sizeof(int32_t), old_cap, capacity);
     pyib_string_table_capacity = capacity;
 }
 
@@ -210,16 +211,25 @@ static int32_t str_take_row(void) {
 
 void pyib_str_table_init(const char *const *data, const int32_t *lengths, int32_t count) {
     empty_string_id = -1;
+    pyib_vm_col_release((void **)&pyib_string_ptrs, sizeof(char *));
+    pyib_vm_col_release((void **)&pyib_string_lengths, sizeof(int32_t));
+    pyib_vm_col_release((void **)&pyib_string_char_lengths, sizeof(int32_t));
+    pyib_vm_col_release((void **)&pyib_string_gens, sizeof(uint32_t));
+    pyib_vm_col_release((void **)&pyib_string_hashes, sizeof(uint32_t));
+    pyib_vm_col_release((void **)&string_classes, sizeof(int32_t));
+    pyib_string_table_capacity = 0;
+    pyib_next_string_id = 0;
+    pyib_string_free_head = -1;
     if (count <= 0) {
         /* No constants: the tables stay null with capacity 0 and grow lazily. */
         return;
     }
-    pyib_string_ptrs = malloc((size_t)count * sizeof(char *));
-    pyib_string_lengths = malloc((size_t)count * sizeof(int32_t));
-    pyib_string_char_lengths = malloc((size_t)count * sizeof(int32_t));
-    pyib_string_gens = malloc((size_t)count * sizeof(uint32_t));
-    pyib_string_hashes = malloc((size_t)count * sizeof(uint32_t));
-    string_classes = malloc((size_t)count * sizeof(int32_t));
+    pyib_vm_col_ensure((void **)&pyib_string_ptrs, sizeof(char *), 0, count);
+    pyib_vm_col_ensure((void **)&pyib_string_lengths, sizeof(int32_t), 0, count);
+    pyib_vm_col_ensure((void **)&pyib_string_char_lengths, sizeof(int32_t), 0, count);
+    pyib_vm_col_ensure((void **)&pyib_string_gens, sizeof(uint32_t), 0, count);
+    pyib_vm_col_ensure((void **)&pyib_string_hashes, sizeof(uint32_t), 0, count);
+    pyib_vm_col_ensure((void **)&string_classes, sizeof(int32_t), 0, count);
     for (int32_t i = 0; i < count; i++) {
         /* Constants point at static globals in the generated module, so the
          * table borrows them; only runtime strings are owned. */
@@ -324,12 +334,15 @@ static double str_base(double value) {
  */
 void pyib_str_release(double packed) {
     int32_t id = pyib_id_index_of(packed);
+    pyib_table_lock();
     if (id < pyib_string_constant_count || id >= pyib_next_string_id) {
+        pyib_table_unlock();
         return;
     }
     /* Already free. A double release would otherwise put the row on the list
      * twice, and the second hand-out would alias the first. */
     if (pyib_string_ptrs[id] == NULL) {
+        pyib_table_unlock();
         return;
     }
     str_free(pyib_string_ptrs[id]);
@@ -345,6 +358,7 @@ void pyib_str_release(double packed) {
     pyib_string_gens[id] = (pyib_string_gens[id] + 1) & PYIB_ID_GEN_MASK;
     pyib_string_lengths[id] = pyib_string_free_head;
     pyib_string_free_head = id;
+    pyib_table_unlock();
 }
 
 /* `len(s)` and `s[i]`, which Python defines over *characters* where everything

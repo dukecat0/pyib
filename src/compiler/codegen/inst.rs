@@ -2307,7 +2307,7 @@ pub(super) fn emit_inst<'ctx>(
                 )?;
                 // A collections miss leaves `entry` at the miss sentinel even
                 // though the read produced a value, so a store must not reuse it.
-                if !state.uses_collections {
+                if !state.uses_collections && !state.uses_thread_spawn {
                     dict_indices.insert(*dst, entry);
                 }
                 let result = match known_tag_of(tags.tag(*dst)) {

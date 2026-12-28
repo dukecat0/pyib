@@ -178,6 +178,81 @@ pub(crate) fn emit_dict_load_key_index<'ctx>(
     key: RuntimeValue<'ctx>,
     missing: Option<&PyInstruction>,
 ) -> Result<(RuntimeValue<'ctx>, IntValue<'ctx>), String> {
+    if state.uses_thread_spawn {
+        let value_ptr = entry_alloca(state, state.f64_type, "dict_mt_val")?;
+        let tag_ptr = entry_alloca(state, state.i32_type, "dict_mt_tag")?;
+        let found_i32 = state
+            .builder
+            .build_call(
+                state.rt.get("pyib_dict_lookup"),
+                &[
+                    dict.payload().into(),
+                    key.payload().into(),
+                    key.tag().into(),
+                    value_ptr.into(),
+                    tag_ptr.into(),
+                ],
+                "dict_mt_lookup",
+            )
+            .map_err(builder_error)?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| "pyib_dict_lookup returned void".to_owned())?
+            .into_int_value();
+        let miss_sentinel = state.i32_type.const_int(u32::MAX as u64, false);
+        emit_propagation_check(state, unit, missing.unwrap_or(&placeholder_instruction("BINARY_SUBSCR", 0)))?;
+        let is_found = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::NE,
+                found_i32,
+                state.i32_type.const_zero(),
+                "dict_mt_found",
+            )
+            .map_err(builder_error)?;
+        let load_val = |state: &mut CompilerState<'ctx>| -> Result<RuntimeValue<'ctx>, String> {
+            let value = state
+                .builder
+                .build_load(state.f64_type, value_ptr, "dict_mt_value")
+                .map_err(builder_error)?
+                .into_float_value();
+            let tag = state
+                .builder
+                .build_load(state.i32_type, tag_ptr, "dict_mt_value_tag")
+                .map_err(builder_error)?
+                .into_int_value();
+            Ok(RuntimeValue::new(value, tag))
+        };
+        if let (Some(instruction), true) = (missing, state.uses_collections) {
+            let instruction = instruction.clone();
+            let value = emit_branch_value(
+                state,
+                unit,
+                is_found,
+                |state, _unit| load_val(state),
+                |state, unit| {
+                    crate::compiler::builtins::collections::emit_dict_missing(
+                        state,
+                        unit,
+                        &instruction,
+                        dict,
+                        key,
+                        |state, unit| emit_missing_key_check(state, unit, &instruction, miss_sentinel, key),
+                    )
+                },
+            )?;
+            return Ok((value, miss_sentinel));
+        }
+        if let Some(instruction) = missing {
+            let idx = state
+                .builder
+                .build_select(is_found, state.i32_type.const_zero(), miss_sentinel, "dict_mt_idx")
+                .map_err(builder_error)?
+                .into_int_value();
+            emit_missing_key_check(state, unit, instruction, idx, key)?;
+        }
+        return Ok((load_val(state)?, miss_sentinel));
+    }
     // dict table id
     let id = emit_id_index(state, dict.payload(), "dict_load_id")?;
     let index = emit_dict_find_index(state, unit, dict.payload(), key)?;
@@ -245,6 +320,62 @@ pub(crate) fn emit_plain_dict_load_key<'ctx>(
     key: RuntimeValue<'ctx>,
     missing: Option<&PyInstruction>,
 ) -> Result<RuntimeValue<'ctx>, String> {
+    if state.uses_thread_spawn {
+        let value_ptr = entry_alloca(state, state.f64_type, "pdict_mt_val")?;
+        let tag_ptr = entry_alloca(state, state.i32_type, "pdict_mt_tag")?;
+        let found_i32 = state
+            .builder
+            .build_call(
+                state.rt.get("pyib_dict_lookup"),
+                &[
+                    dict.payload().into(),
+                    key.payload().into(),
+                    key.tag().into(),
+                    value_ptr.into(),
+                    tag_ptr.into(),
+                ],
+                "pdict_mt_lookup",
+            )
+            .map_err(builder_error)?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| "pyib_dict_lookup returned void".to_owned())?
+            .into_int_value();
+        emit_propagation_check(state, unit, missing.unwrap_or(&placeholder_instruction("BINARY_SUBSCR", 0)))?;
+        if let Some(instruction) = missing {
+            let is_found = state
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::NE,
+                    found_i32,
+                    state.i32_type.const_zero(),
+                    "pdict_mt_found",
+                )
+                .map_err(builder_error)?;
+            let idx = state
+                .builder
+                .build_select(
+                    is_found,
+                    state.i32_type.const_zero(),
+                    state.i32_type.const_int(u32::MAX as u64, false),
+                    "pdict_mt_idx",
+                )
+                .map_err(builder_error)?
+                .into_int_value();
+            emit_missing_key_check(state, unit, instruction, idx, key)?;
+        }
+        let value = state
+            .builder
+            .build_load(state.f64_type, value_ptr, "pdict_mt_value")
+            .map_err(builder_error)?
+            .into_float_value();
+        let tag = state
+            .builder
+            .build_load(state.i32_type, tag_ptr, "pdict_mt_value_tag")
+            .map_err(builder_error)?
+            .into_int_value();
+        return Ok(RuntimeValue::new(value, tag));
+    }
     let id = emit_id_index(state, dict.payload(), "dict_load_id")?;
     let index = emit_dict_find_index(state, unit, dict.payload(), key)?;
     emit_propagation_check(state, unit, missing.unwrap_or(&placeholder_instruction("BINARY_SUBSCR", 0)))?;

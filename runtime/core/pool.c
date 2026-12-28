@@ -118,3 +118,15 @@ void *pyib_pool_grow(void *block, size_t bytes, size_t used, size_t next_bytes) 
     pyib_pool_free(block, bytes);
     return grown;
 }
+
+void *pyib_pool_grow_safe(void *block, size_t bytes, size_t used, size_t next_bytes) {
+    if (__builtin_expect(!pyib_multithreaded, 1)) {
+        return pyib_pool_grow(block, bytes, used, next_bytes);
+    }
+    void *grown = pyib_pool_alloc(next_bytes);
+    if (grown != NULL && block != NULL && used > 0) {
+        memcpy(grown, block, used);
+    }
+    pyib_defer_pool_free(block, bytes);
+    return grown;
+}

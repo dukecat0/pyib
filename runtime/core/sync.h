@@ -11,6 +11,7 @@
 #ifndef PYIB_SYNC_H
 #define PYIB_SYNC_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #define PYIB_CONTAINER_LOCK_STRIPES 64
@@ -98,5 +99,10 @@ void pyib_gc_leave_blocking(void);
 void pyib_gc_stw_poll(void);
 int32_t pyib_gc_stw_begin(void);
 void pyib_gc_stw_end(void);
+
+/* Deferred buffer retirement: when multithreaded, replaced container buffers
+ * stay valid until the next STW GC cycle drains them in pyib_drain_deferred_frees(). */
+void pyib_defer_pool_free(void *ptr, size_t bytes);
+void pyib_drain_deferred_frees(void);
 
 #endif /* PYIB_SYNC_H */

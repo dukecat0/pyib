@@ -7,6 +7,7 @@
 #endif
 
 #include "pyib_rt.h"
+#include "sync.h"
 
 #include <errno.h>
 #include <poll.h>
@@ -85,21 +86,42 @@ double pyib_select_select(double rlist_id, double wlist_id, double xlist_id, dou
     FD_ZERO(&xfds);
     int maxfd = -1;
 
+    int *r_fds = rlen > 0 ? (int *)malloc((size_t)rlen * sizeof(int)) : NULL;
+    int *w_fds = wlen > 0 ? (int *)malloc((size_t)wlen * sizeof(int)) : NULL;
+    int *x_fds = xlen > 0 ? (int *)malloc((size_t)xlen * sizeof(int)) : NULL;
+    if ((rlen > 0 && !r_fds) || (wlen > 0 && !w_fds) || (xlen > 0 && !x_fds)) {
+        free(r_fds); free(w_fds); free(x_fds);
+        fprintf(stderr, "pyib: out of memory in _select.select\n");
+        exit(1);
+    }
+
     for (int32_t i = 0; i < rlen; i++) {
         int fd = (int)pyib_list_value_ptrs[ridx][i];
-        if (fd < 0 || fd >= FD_SETSIZE) return make_err(3, EINVAL, "file descriptor out of range in select()");
+        if (fd < 0 || fd >= FD_SETSIZE) {
+            free(r_fds); free(w_fds); free(x_fds);
+            return make_err(3, EINVAL, "file descriptor out of range in select()");
+        }
+        r_fds[i] = fd;
         FD_SET(fd, &rfds);
         if (fd > maxfd) maxfd = fd;
     }
     for (int32_t i = 0; i < wlen; i++) {
         int fd = (int)pyib_list_value_ptrs[widx][i];
-        if (fd < 0 || fd >= FD_SETSIZE) return make_err(3, EINVAL, "file descriptor out of range in select()");
+        if (fd < 0 || fd >= FD_SETSIZE) {
+            free(r_fds); free(w_fds); free(x_fds);
+            return make_err(3, EINVAL, "file descriptor out of range in select()");
+        }
+        w_fds[i] = fd;
         FD_SET(fd, &wfds);
         if (fd > maxfd) maxfd = fd;
     }
     for (int32_t i = 0; i < xlen; i++) {
         int fd = (int)pyib_list_value_ptrs[xidx][i];
-        if (fd < 0 || fd >= FD_SETSIZE) return make_err(3, EINVAL, "file descriptor out of range in select()");
+        if (fd < 0 || fd >= FD_SETSIZE) {
+            free(r_fds); free(w_fds); free(x_fds);
+            return make_err(3, EINVAL, "file descriptor out of range in select()");
+        }
+        x_fds[i] = fd;
         FD_SET(fd, &xfds);
         if (fd > maxfd) maxfd = fd;
     }
@@ -117,26 +139,33 @@ double pyib_select_select(double rlist_id, double wlist_id, double xlist_id, dou
     }
 
     int rc;
+    pyib_gc_enter_blocking();
     do {
         rc = select(maxfd + 1, &rfds, &wfds, &xfds, tvp);
     } while (rc < 0 && errno == EINTR);
-    if (rc < 0) return make_errno(errno);
+    int saved = errno;
+    pyib_gc_leave_blocking();
+    if (rc < 0) {
+        free(r_fds); free(w_fds); free(x_fds);
+        return make_errno(saved);
+    }
 
     double r_out = pyib_list_new();
     double w_out = pyib_list_new();
     double x_out = pyib_list_new();
     for (int32_t i = 0; i < rlen; i++) {
-        int fd = (int)pyib_list_value_ptrs[ridx][i];
+        int fd = r_fds[i];
         if (FD_ISSET(fd, &rfds)) pyib_list_append(r_out, (double)fd, PYIB_TAG_INT);
     }
     for (int32_t i = 0; i < wlen; i++) {
-        int fd = (int)pyib_list_value_ptrs[widx][i];
+        int fd = w_fds[i];
         if (FD_ISSET(fd, &wfds)) pyib_list_append(w_out, (double)fd, PYIB_TAG_INT);
     }
     for (int32_t i = 0; i < xlen; i++) {
-        int fd = (int)pyib_list_value_ptrs[xidx][i];
+        int fd = x_fds[i];
         if (FD_ISSET(fd, &xfds)) pyib_list_append(x_out, (double)fd, PYIB_TAG_INT);
     }
+    free(r_fds); free(w_fds); free(x_fds);
 
     double tup = pyib_list_new_reserved(3);
     pyib_list_append(tup, r_out, PYIB_TAG_LIST);
@@ -167,10 +196,12 @@ double pyib_select_poll(double fds_id, double events_id, double timeout_ms_f) {
     }
     int timeout_ms = (timeout_ms_f < 0.0) ? -1 : (int)timeout_ms_f;
     int rc;
+    pyib_gc_enter_blocking();
     do {
         rc = poll(pfds, (nfds_t)n, timeout_ms);
     } while (rc < 0 && errno == EINTR);
     int saved = errno;
+    pyib_gc_leave_blocking();
     if (rc < 0) {
         free(pfds);
         return make_errno(saved);
@@ -216,10 +247,12 @@ double pyib_epoll_wait(double epfd_f, double maxevents_f, double timeout_ms_f) {
     }
     int timeout_ms = (timeout_ms_f < 0.0) ? -1 : (int)timeout_ms_f;
     int rc;
+    pyib_gc_enter_blocking();
     do {
         rc = epoll_wait((int)epfd_f, evs, maxevents, timeout_ms);
     } while (rc < 0 && errno == EINTR);
     int saved = errno;
+    pyib_gc_leave_blocking();
     if (rc < 0) {
         free(evs);
         return make_errno(saved);

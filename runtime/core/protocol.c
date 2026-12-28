@@ -18,6 +18,8 @@
 #include "pyib_rt.h"
 #include "arrays.h"
 #include "builtin_attrs.h"
+#include "sync.h"
+#include "vm_table.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1487,17 +1489,20 @@ int32_t pyib_class_dict_count = 0;
 
 static void ensure_class_dict_slot(int32_t class_index) {
     if (class_index < 0) return;
+    pyib_table_lock();
     if (class_index >= pyib_class_dict_count) {
+        int32_t old_count = pyib_class_dict_count;
         int32_t next = class_index + 1;
-        pyib_class_dict_rows = realloc(pyib_class_dict_rows, (size_t)next * sizeof(double));
-        for (int32_t i = pyib_class_dict_count; i < next; i++) {
+        pyib_vm_col_ensure((void **)&pyib_class_dict_rows, sizeof(double), old_count, next);
+        for (int32_t i = old_count; i < next; i++) {
             pyib_class_dict_rows[i] = NAN;
         }
-        pyib_class_dict_count = next;
+        __atomic_store_n(&pyib_class_dict_count, next, __ATOMIC_RELEASE);
     }
     if (isnan(pyib_class_dict_rows[class_index])) {
         pyib_class_dict_rows[class_index] = pyib_dict_new();
     }
+    pyib_table_unlock();
 }
 
 void pyib_class_dict_merge(int32_t class_index, double dict_id) {
@@ -1514,15 +1519,16 @@ void pyib_class_dict_merge(int32_t class_index, double dict_id) {
 
 double pyib_class_dict_get(int32_t class_index, const char *name, int32_t len, int32_t *out_tag) {
     *out_tag = PYIB_TAG_UNSET;
-    if (class_index < 0 || class_index >= pyib_class_dict_count) return 0.0;
+    int32_t count = __atomic_load_n(&pyib_class_dict_count, __ATOMIC_ACQUIRE);
+    if (class_index < 0 || class_index >= count) return 0.0;
     double dict = pyib_class_dict_rows[class_index];
     if (isnan(dict)) return 0.0;
     double key = pyib_str_new(name, len);
-    int32_t found = pyib_dict_find(dict, key, PYIB_TAG_STRING);
-    if (found < 0) return 0.0;
-    int32_t id = pyib_dict_index(dict);
-    *out_tag = pyib_dict_value_tags[id][found];
-    return pyib_dict_values[id][found];
+    double val = 0.0;
+    int32_t tag = PYIB_TAG_UNSET;
+    if (!pyib_dict_lookup(dict, key, PYIB_TAG_STRING, &val, &tag)) return 0.0;
+    *out_tag = tag;
+    return val;
 }
 
 void pyib_class_dict_set(int32_t class_index, const char *name, int32_t len, double val, int32_t tag) {

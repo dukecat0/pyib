@@ -29,6 +29,8 @@ typedef void (*PyibThreadDispatch)(double fn_val, int32_t fn_tag, double args_va
 static pthread_once_t rt_once = PTHREAD_ONCE_INIT;
 static pthread_key_t tid_key;
 static pthread_mutex_t table_mu;
+static pthread_cond_t workers_done_cv;
+static int32_t live_workers = 0;
 static int64_t next_tid = 2;
 static PyibThreadDispatch thread_dispatch = NULL;
 
@@ -63,6 +65,7 @@ static void rt_checked(int code, const char *what) {
 static void rt_init(void) {
     rt_checked(pthread_key_create(&tid_key, NULL), "tid_key");
     rt_checked(pthread_mutex_init(&table_mu, NULL), "table_mu");
+    rt_checked(pthread_cond_init(&workers_done_cv, NULL), "workers_done_cv");
 }
 
 static int64_t self_tid(void) {
@@ -140,16 +143,31 @@ static void *worker_entry(void *raw) {
     ThreadStartArg *arg = (ThreadStartArg *)raw;
     rt_checked(pthread_setspecific(tid_key, (void *)(intptr_t)arg->tid), "worker setspecific");
     pyib_thread_register();
-    pyib_runtime_enter();
     if (thread_dispatch != NULL) {
         thread_dispatch(arg->fn_val, arg->fn_tag, arg->args_val, arg->args_tag);
     }
     unlink_thread_arg(arg);
     pyib_local_thread_clear();
-    pyib_runtime_leave();
     pyib_thread_unregister();
     free(arg);
+    rt_checked(pthread_mutex_lock(&table_mu), "table_mu worker done lock");
+    live_workers--;
+    if (live_workers == 0) {
+        rt_checked(pthread_cond_broadcast(&workers_done_cv), "workers_done broadcast");
+    }
+    rt_checked(pthread_mutex_unlock(&table_mu), "table_mu worker done unlock");
     return NULL;
+}
+
+void pyib_thread_wait_all(void) {
+    rt_checked(pthread_once(&rt_once, rt_init), "pthread_once");
+    pyib_gc_enter_blocking();
+    rt_checked(pthread_mutex_lock(&table_mu), "table_mu wait_all lock");
+    while (live_workers > 0) {
+        rt_checked(pthread_cond_wait(&workers_done_cv, &table_mu), "workers_done wait");
+    }
+    rt_checked(pthread_mutex_unlock(&table_mu), "table_mu wait_all unlock");
+    pyib_gc_leave_blocking();
 }
 
 double pyib_thread_start_new_thread(double fn_val, int32_t fn_tag, double args_val, int32_t args_tag) {
@@ -175,11 +193,18 @@ double pyib_thread_start_new_thread(double fn_val, int32_t fn_tag, double args_v
     arg->tid = tid;
     arg->next = active_threads;
     active_threads = arg;
+    live_workers++;
     rt_checked(pthread_mutex_unlock(&table_mu), "table_mu unlock");
     pthread_t pt;
     int err = pthread_create(&pt, NULL, worker_entry, arg);
     if (err != 0) {
         unlink_thread_arg(arg);
+        rt_checked(pthread_mutex_lock(&table_mu), "table_mu err lock");
+        live_workers--;
+        if (live_workers == 0) {
+            rt_checked(pthread_cond_broadcast(&workers_done_cv), "workers_done err broadcast");
+        }
+        rt_checked(pthread_mutex_unlock(&table_mu), "table_mu err unlock");
         free(arg);
         fprintf(stderr, "pyib: pthread_create failed (%d)\n", err);
         exit(1);
