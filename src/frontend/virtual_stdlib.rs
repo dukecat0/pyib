@@ -1367,14 +1367,29 @@ class BlockingIOError(OSError):
     pass
 
 
+def _str_replace(text, old, new):
+    parts = []
+    start = 0
+    step = len(old)
+    while True:
+        idx = text.find(old, start)
+        if idx < 0:
+            parts.append(text[start:])
+            break
+        parts.append(text[start:idx])
+        parts.append(new)
+        start = idx + step
+    return "".join(parts)
+
+
 def _translate_newlines(text):
-    return text.replace("\r\n", "\n").replace("\r", "\n")
+    return _str_replace(_str_replace(text, "\r\n", "\n"), "\r", "\n")
 
 
 def _normalize_encoding(encoding):
     if encoding is None:
         return "utf-8"
-    return encoding.lower().replace("_", "-")
+    return _str_replace(encoding.lower(), "_", "-")
 
 
 def _parse_mode(mode):
@@ -2406,7 +2421,7 @@ class TextIOWrapper(_TextIOBase):
 
     def _encode(self, s):
         if self._newline is not None and self._newline != "" and self._newline != "\n":
-            s = s.replace("\n", self._newline)
+            s = _str_replace(s, "\n", self._newline)
         return _codecs.encode(s, self._encoding, self._errors)
 
     def read(self, size=-1):
@@ -5308,6 +5323,1238 @@ def choice(seq):
     return seq[randbelow(len(seq))]
 "#;
 
+const QUOPRI_SRC: &str = r#"
+_HEX = "0123456789ABCDEF"
+
+
+def _hex_val(b):
+    if 48 <= b <= 57:
+        return b - 48
+    if 65 <= b <= 70:
+        return b - 55
+    if 97 <= b <= 102:
+        return b - 87
+    return -1
+
+
+def _needs_quoting(b, quotetabs):
+    if b == 61:
+        return True
+    if b == 9 or b == 32:
+        return quotetabs
+    if 33 <= b <= 126:
+        return False
+    return True
+
+
+def _quote_byte(b, out):
+    out.append(61)
+    out.append(ord(_HEX[(b >> 4) & 0xF]))
+    out.append(ord(_HEX[b & 0xF]))
+
+
+def encodestring(s, quotetabs=False, header=False):
+    data = bytes(s)
+    lines = []
+    cur_line = []
+    for b in data:
+        if b == 10:
+            lines.append(cur_line)
+            cur_line = []
+        else:
+            cur_line.append(b)
+    lines.append(cur_line)
+    out = []
+    for li in range(len(lines)):
+        line = lines[li]
+        n = len(line)
+        cur = []
+        i = 0
+        while i < n:
+            b = line[i]
+            is_last = (i == n - 1)
+            need = _needs_quoting(b, quotetabs)
+            if is_last and (b == 32 or b == 9):
+                need = True
+            if header and b == 32:
+                tok = [95]
+            elif need:
+                tok = [61, ord(_HEX[(b >> 4) & 0xF]), ord(_HEX[b & 0xF])]
+            else:
+                tok = [b]
+            if len(cur) + len(tok) > 75:
+                out.extend(cur)
+                out.append(61)
+                out.append(10)
+                cur = []
+            cur.extend(tok)
+            i += 1
+        out.extend(cur)
+        if li < len(lines) - 1:
+            out.append(10)
+    return bytes(out)
+
+
+def decodestring(s, header=False):
+    data = bytes(s)
+    n = len(data)
+    out = []
+    i = 0
+    while i < n:
+        b = data[i]
+        if header and b == 95:
+            out.append(32)
+            i += 1
+        elif b == 61:
+            if i + 1 < n and data[i + 1] == 10:
+                i += 2
+            elif i + 2 < n and data[i + 1] == 13 and data[i + 2] == 10:
+                i += 3
+            elif i + 2 < n:
+                hi = _hex_val(data[i + 1])
+                lo = _hex_val(data[i + 2])
+                if hi >= 0 and lo >= 0:
+                    out.append((hi << 4) | lo)
+                    i += 3
+                else:
+                    out.append(b)
+                    i += 1
+            else:
+                i += 1
+        else:
+            out.append(b)
+            i += 1
+    return bytes(out)
+
+
+def encode(input_file, output_file, quotetabs, header=False):
+    raw = input_file.read()
+    output_file.write(encodestring(raw, quotetabs=quotetabs, header=header))
+
+
+def decode(input_file, output_file, header=False):
+    raw = input_file.read()
+    output_file.write(decodestring(raw, header=header))
+"#;
+
+const GLOB_SRC: &str = r#"
+import os
+import posix
+
+
+def has_magic(s):
+    for ch in s:
+        if ch == "*" or ch == "?" or ch == "[":
+            return True
+    return False
+
+
+def escape(pathname):
+    out = []
+    for ch in pathname:
+        if ch == "*" or ch == "?" or ch == "[":
+            out.append("[")
+            out.append(ch)
+            out.append("]")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _match_char_class(pattern, idx, ch):
+    n = len(pattern)
+    j = idx + 1
+    neg = False
+    if j < n and (pattern[j] == "!" or pattern[j] == "^"):
+        neg = True
+        j += 1
+    matched = False
+    first = True
+    while j < n:
+        if pattern[j] == "]" and not first:
+            if neg:
+                return (not matched, j + 1)
+            return (matched, j + 1)
+        first = False
+        c = pattern[j]
+        if j + 2 < n and pattern[j + 1] == "-" and pattern[j + 2] != "]":
+            if ord(c) <= ord(ch) <= ord(pattern[j + 2]):
+                matched = True
+            j += 3
+        else:
+            if c == ch:
+                matched = True
+            j += 1
+    return (pattern[idx] == ch, idx + 1)
+
+
+def _match(name, pattern):
+    ni = 0
+    pi = 0
+    nlen = len(name)
+    plen = len(pattern)
+    star_p = -1
+    star_n = 0
+    while ni < nlen:
+        if pi < plen and (pattern[pi] == "?" or pattern[pi] == name[ni]):
+            pi += 1
+            ni += 1
+        elif pi < plen and pattern[pi] == "[":
+            ok, next_p = _match_char_class(pattern, pi, name[ni])
+            if ok:
+                pi = next_p
+                ni += 1
+            elif star_p >= 0:
+                pi = star_p + 1
+                star_n += 1
+                ni = star_n
+            else:
+                return False
+        elif pi < plen and pattern[pi] == "*":
+            star_p = pi
+            star_n = ni
+            pi += 1
+        elif star_p >= 0:
+            pi = star_p + 1
+            star_n += 1
+            ni = star_n
+        else:
+            return False
+    while pi < plen and pattern[pi] == "*":
+        pi += 1
+    return pi == plen
+
+
+def _is_dir(path):
+    try:
+        st = posix.stat(path)
+        return (st[0] & 0o170000) == 0o040000
+    except OSError:
+        return False
+
+
+def _exists(path):
+    try:
+        posix.lstat(path)
+        return True
+    except OSError:
+        return False
+
+
+def _listdir_safe(directory):
+    try:
+        return sorted(os.listdir(directory))
+    except OSError:
+        return []
+
+
+def _walk_recursive(base, include_hidden):
+    results = []
+    if base == "":
+        scan = "."
+    else:
+        scan = base
+    entries = _listdir_safe(scan)
+    for name in entries:
+        if not include_hidden and name.startswith("."):
+            continue
+        if base == "":
+            full = name
+        elif base.endswith("/"):
+            full = base + name
+        else:
+            full = base + "/" + name
+        if _is_dir(full):
+            results.append(full)
+            for sub in _walk_recursive(full, include_hidden):
+                results.append(sub)
+    return results
+
+
+def _glob_parts(base, parts, include_hidden):
+    if len(parts) == 0:
+        return [base]
+    head = parts[0]
+    tail = parts[1:]
+    if head == "":
+        if base == "":
+            return _glob_parts("/", tail, include_hidden)
+        return _glob_parts(base, tail, include_hidden)
+    if head == "**":
+        results = []
+        candidates = [base]
+        for d in _walk_recursive(base, include_hidden):
+            candidates.append(d)
+        for cand in candidates:
+            for item in _glob_parts(cand, tail, include_hidden):
+                if item not in results:
+                    results.append(item)
+        return results
+    if not has_magic(head):
+        if base == "":
+            nxt = head
+        elif base == "/":
+            nxt = "/" + head
+        else:
+            nxt = base + "/" + head
+        if len(tail) == 0:
+            if _exists(nxt):
+                return [nxt]
+            return []
+        if _is_dir(nxt):
+            return _glob_parts(nxt, tail, include_hidden)
+        return []
+    scan = "." if base == "" else base
+    match_hidden = include_hidden or head.startswith(".")
+    out = []
+    for name in _listdir_safe(scan):
+        if not match_hidden and name.startswith("."):
+            continue
+        if _match(name, head):
+            if base == "":
+                nxt = name
+            elif base == "/":
+                nxt = "/" + name
+            else:
+                nxt = base + "/" + name
+            if len(tail) == 0:
+                out.append(nxt)
+            elif _is_dir(nxt):
+                for item in _glob_parts(nxt, tail, include_hidden):
+                    out.append(item)
+    return out
+
+
+def glob(pathname, recursive=False, include_hidden=False):
+    if not has_magic(pathname):
+        if _exists(pathname):
+            return [pathname]
+        return []
+    parts = pathname.split("/")
+    if not recursive:
+        new_parts = []
+        for p in parts:
+            if p == "**":
+                new_parts.append("*")
+            else:
+                new_parts.append(p)
+        parts = new_parts
+    return _glob_parts("", parts, include_hidden)
+
+
+def iglob(pathname, recursive=False, include_hidden=False):
+    return iter(glob(pathname, recursive=recursive, include_hidden=include_hidden))
+"#;
+
+const TEMPFILE_SRC: &str = r#"
+import os
+import posix
+import io
+import secrets
+
+_DEFAULT_TMP = "/tmp"
+
+
+def gettempdir():
+    for var in ("TMPDIR", "TEMP", "TMP"):
+        val = os.getenv(var)
+        if val is not None and len(val) > 0:
+            return val
+    return _DEFAULT_TMP
+
+
+def _rand_name():
+    return secrets.token_hex(4)
+
+
+def mkstemp(suffix="", prefix="tmp", dir=None, text=False):
+    if dir is None:
+        base = gettempdir()
+    else:
+        base = dir
+    flags = posix.O_RDWR | posix.O_CREAT | posix.O_EXCL
+    for _ in range(100):
+        name = prefix + _rand_name() + suffix
+        path = os.path.join(base, name)
+        try:
+            fd = posix.open(path, flags, 0o600)
+            return (fd, path)
+        except OSError:
+            continue
+    raise OSError("No usable temporary file name found")
+
+
+def mkdtemp(suffix="", prefix="tmp", dir=None):
+    if dir is None:
+        base = gettempdir()
+    else:
+        base = dir
+    for _ in range(100):
+        name = prefix + _rand_name() + suffix
+        path = os.path.join(base, name)
+        try:
+            os.mkdir(path, 0o700)
+            return path
+        except OSError:
+            continue
+    raise OSError("No usable temporary directory name found")
+
+
+def _remove_tree(path):
+    try:
+        st = posix.lstat(path)
+    except OSError:
+        return
+    if (st[0] & 0o170000) == 0o040000:
+        for entry in os.listdir(path):
+            _remove_tree(os.path.join(path, entry))
+        os.rmdir(path)
+    else:
+        os.remove(path)
+
+
+class TemporaryDirectory:
+    def __init__(self, suffix="", prefix="tmp", dir=None):
+        self.name = mkdtemp(suffix=suffix, prefix=prefix, dir=dir)
+        self._closed = False
+
+    def cleanup(self):
+        if not self._closed:
+            self._closed = True
+            _remove_tree(self.name)
+
+    def __enter__(self):
+        return self.name
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.cleanup()
+        return False
+
+
+class _TempFileWrapper:
+    def __init__(self, name, fileobj, delete=True):
+        self.name = name
+        self._file = fileobj
+        self._delete = delete
+        self._closed = False
+
+    def read(self, size=-1):
+        return self._file.read(size)
+
+    def write(self, data):
+        return self._file.write(data)
+
+    def flush(self):
+        self._file.flush()
+
+    def seek(self, offset, whence=0):
+        return self._file.seek(offset, whence)
+
+    def tell(self):
+        return self._file.tell()
+
+    def close(self):
+        if not self._closed:
+            self._closed = True
+            self._file.close()
+            if self._delete:
+                try:
+                    os.remove(self.name)
+                except OSError:
+                    pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+
+def NamedTemporaryFile(mode="w+b", buffering=-1, encoding=None, suffix="", prefix="tmp", dir=None, delete=True):
+    fd, path = mkstemp(suffix=suffix, prefix=prefix, dir=dir)
+    posix.close(fd)
+    f = io.open(path, mode=mode, buffering=buffering, encoding=encoding)
+    return _TempFileWrapper(path, f, delete=delete)
+"#;
+
+const SHUTIL_SRC: &str = r#"
+import io
+import os
+import posix
+
+_BUF_SIZE = 65536
+
+
+def _is_dir(path):
+    try:
+        st = posix.stat(path)
+        return (st[0] & 0o170000) == 0o040000
+    except OSError:
+        return False
+
+
+def _is_symlink(path):
+    try:
+        st = posix.lstat(path)
+        return (st[0] & 0o170000) == 0o120000
+    except OSError:
+        return False
+
+
+def copyfile(src, dst):
+    with io.open(src, "rb") as fsrc:
+        with io.open(dst, "wb") as fdst:
+            while True:
+                buf = fsrc.read(_BUF_SIZE)
+                if len(buf) == 0:
+                    break
+                fdst.write(buf)
+    return dst
+
+
+def copy(src, dst):
+    if _is_dir(dst):
+        dst = os.path.join(dst, os.path.basename(src))
+    copyfile(src, dst)
+    try:
+        mode = posix.stat(src)[0] & 0o7777
+        os.chmod(dst, mode)
+    except OSError:
+        pass
+    return dst
+
+
+def copy2(src, dst):
+    return copy(src, dst)
+
+
+def copytree(src, dst, dirs_exist_ok=False):
+    if not dirs_exist_ok or not _is_dir(dst):
+        os.mkdir(dst)
+    for name in os.listdir(src):
+        srcname = os.path.join(src, name)
+        dstname = os.path.join(dst, name)
+        if _is_dir(srcname):
+            copytree(srcname, dstname, dirs_exist_ok=dirs_exist_ok)
+        else:
+            copy2(srcname, dstname)
+    return dst
+
+
+def rmtree(path, ignore_errors=False):
+    try:
+        if _is_symlink(path) or not _is_dir(path):
+            os.remove(path)
+            return
+        for name in os.listdir(path):
+            rmtree(os.path.join(path, name), ignore_errors=ignore_errors)
+        os.rmdir(path)
+    except OSError:
+        if not ignore_errors:
+            raise
+
+
+def move(src, dst):
+    if _is_dir(dst):
+        dst = os.path.join(dst, os.path.basename(src))
+    try:
+        os.rename(src, dst)
+        return dst
+    except OSError:
+        if _is_dir(src):
+            copytree(src, dst)
+            rmtree(src)
+        else:
+            copy2(src, dst)
+            os.remove(src)
+        return dst
+
+
+def which(cmd, mode=None, path=None):
+    if mode is None:
+        mode = os.F_OK | os.X_OK
+    dirname = os.path.dirname(cmd)
+    if len(dirname) > 0:
+        if not _is_dir(cmd) and os.access(cmd, mode):
+            return cmd
+        return None
+    if path is None:
+        path = os.getenv("PATH")
+        if path is None:
+            path = os.defpath
+    if len(path) == 0:
+        return None
+    for d in path.split(os.pathsep):
+        if len(d) == 0:
+            d = "."
+        candidate = os.path.join(d, cmd)
+        if not _is_dir(candidate) and os.access(candidate, mode):
+            return candidate
+    return None
+"#;
+
+const CONFIGPARSER_SRC: &str = r##"
+import io
+
+DEFAULTSECT = "DEFAULT"
+
+
+class Error(Exception):
+    pass
+
+
+class NoSectionError(Error):
+    pass
+
+
+class DuplicateSectionError(Error):
+    pass
+
+
+class DuplicateOptionError(Error):
+    pass
+
+
+class NoOptionError(Error):
+    pass
+
+
+class ParsingError(Error):
+    pass
+
+
+_BOOL_STATES = {
+    "1": True, "yes": True, "true": True, "on": True,
+    "0": False, "no": False, "false": False, "off": False,
+}
+
+
+class SectionProxy:
+    def __init__(self, parser, name):
+        self._parser = parser
+        self._name = name
+
+    def __getitem__(self, key):
+        return self._parser.get(self._name, key)
+
+    def __setitem__(self, key, value):
+        self._parser.set(self._name, key, value)
+
+    def __contains__(self, key):
+        return self._parser.has_option(self._name, key)
+
+    def get(self, option, fallback=None):
+        return self._parser.get(self._name, option, fallback=fallback)
+
+    def getint(self, option, fallback=None):
+        return self._parser.getint(self._name, option, fallback=fallback)
+
+    def getfloat(self, option, fallback=None):
+        return self._parser.getfloat(self._name, option, fallback=fallback)
+
+    def getboolean(self, option, fallback=None):
+        return self._parser.getboolean(self._name, option, fallback=fallback)
+
+    def keys(self):
+        return self._parser.options(self._name)
+
+
+class ConfigParser:
+    def __init__(self, defaults=None):
+        self._defaults = {}
+        self._sections = {}
+        if defaults is not None:
+            for k in defaults:
+                self._defaults[k.lower()] = str(defaults[k])
+
+    def sections(self):
+        return list(self._sections)
+
+    def has_section(self, section):
+        return section in self._sections
+
+    def add_section(self, section):
+        if section == DEFAULTSECT:
+            raise ValueError("Invalid section name: DEFAULT")
+        if section in self._sections:
+            raise DuplicateSectionError("Section already exists: " + section)
+        self._sections[section] = {}
+
+    def remove_section(self, section):
+        if section in self._sections:
+            del self._sections[section]
+            return True
+        return False
+
+    def options(self, section):
+        if section == DEFAULTSECT:
+            return list(self._defaults)
+        if section not in self._sections:
+            raise NoSectionError("No section: " + section)
+        opts = list(self._sections[section])
+        for k in self._defaults:
+            if k not in opts:
+                opts.append(k)
+        return opts
+
+    def has_option(self, section, option):
+        key = option.lower()
+        if section == DEFAULTSECT:
+            return key in self._defaults
+        if section not in self._sections:
+            return False
+        return (key in self._sections[section]) or (key in self._defaults)
+
+    def set(self, section, option, value=None):
+        key = option.lower()
+        val = "" if value is None else str(value)
+        if section == DEFAULTSECT:
+            self._defaults[key] = val
+            return
+        if section not in self._sections:
+            raise NoSectionError("No section: " + section)
+        self._sections[section][key] = val
+
+    def remove_option(self, section, option):
+        key = option.lower()
+        if section == DEFAULTSECT:
+            if key in self._defaults:
+                del self._defaults[key]
+                return True
+            return False
+        if section not in self._sections:
+            raise NoSectionError("No section: " + section)
+        sec = self._sections[section]
+        if key in sec:
+            del sec[key]
+            return True
+        return False
+
+    def get(self, section, option, fallback=None):
+        key = option.lower()
+        if section == DEFAULTSECT:
+            if key in self._defaults:
+                return self._defaults[key]
+            if fallback is not None:
+                return fallback
+            raise NoOptionError("No option: " + option)
+        if section not in self._sections:
+            if fallback is not None:
+                return fallback
+            raise NoSectionError("No section: " + section)
+        sec = self._sections[section]
+        if key in sec:
+            return sec[key]
+        if key in self._defaults:
+            return self._defaults[key]
+        if fallback is not None:
+            return fallback
+        raise NoOptionError("No option: " + option)
+
+    def getint(self, section, option, fallback=None):
+        raw = self.get(section, option, fallback=fallback)
+        if isinstance(raw, str):
+            return int(raw)
+        return raw
+
+    def getfloat(self, section, option, fallback=None):
+        raw = self.get(section, option, fallback=fallback)
+        if isinstance(raw, str):
+            return float(raw)
+        return raw
+
+    def getboolean(self, section, option, fallback=None):
+        raw = self.get(section, option, fallback=fallback)
+        if isinstance(raw, str):
+            low = raw.lower()
+            if low in _BOOL_STATES:
+                return _BOOL_STATES[low]
+            raise ValueError("Not a boolean: " + raw)
+        return raw
+
+    def items(self, section):
+        if section == DEFAULTSECT:
+            out = []
+            for k in self._defaults:
+                out.append((k, self._defaults[k]))
+            return out
+        if section not in self._sections:
+            raise NoSectionError("No section: " + section)
+        out = []
+        for k in self.options(section):
+            out.append((k, self.get(section, k)))
+        return out
+
+    def __getitem__(self, key):
+        if key != DEFAULTSECT and key not in self._sections:
+            raise KeyError(key)
+        return SectionProxy(self, key)
+
+    def __contains__(self, key):
+        return key == DEFAULTSECT or key in self._sections
+
+    def read_string(self, string, source="<string>"):
+        cur_section = None
+        cur_key = None
+        for raw_line in string.splitlines():
+            stripped = raw_line.strip()
+            if len(stripped) == 0 or stripped.startswith("#") or stripped.startswith(";"):
+                continue
+            if (raw_line.startswith(" ") or raw_line.startswith("\t")) and cur_section is not None and cur_key is not None:
+                if cur_section == DEFAULTSECT:
+                    self._defaults[cur_key] = self._defaults[cur_key] + "\n" + stripped
+                else:
+                    self._sections[cur_section][cur_key] = self._sections[cur_section][cur_key] + "\n" + stripped
+                continue
+            if stripped.startswith("[") and stripped.endswith("]"):
+                sec_name = stripped[1:-1].strip()
+                if len(sec_name) == 0:
+                    raise ParsingError("Empty section header")
+                cur_section = sec_name
+                cur_key = None
+                if sec_name != DEFAULTSECT and sec_name not in self._sections:
+                    self._sections[sec_name] = {}
+                continue
+            if cur_section is None:
+                raise ParsingError("Option before section header in " + source)
+            eq_pos = stripped.find("=")
+            col_pos = stripped.find(":")
+            if eq_pos < 0:
+                sep_pos = col_pos
+            elif col_pos < 0:
+                sep_pos = eq_pos
+            elif eq_pos < col_pos:
+                sep_pos = eq_pos
+            else:
+                sep_pos = col_pos
+            if sep_pos < 0:
+                raise ParsingError("Invalid line in " + source)
+            key = stripped[:sep_pos].strip().lower()
+            val = stripped[sep_pos + 1:].strip()
+            cur_key = key
+            if cur_section == DEFAULTSECT:
+                self._defaults[key] = val
+            else:
+                self._sections[cur_section][key] = val
+
+    def read(self, filenames, encoding="utf-8"):
+        if isinstance(filenames, str):
+            paths = [filenames]
+        else:
+            paths = list(filenames)
+        read_ok = []
+        for path in paths:
+            try:
+                with io.open(path, "r", encoding=encoding) as f:
+                    self.read_string(f.read(), source=path)
+                read_ok.append(path)
+            except OSError:
+                continue
+        return read_ok
+
+    def write(self, fp):
+        if len(self._defaults) > 0:
+            fp.write("[" + DEFAULTSECT + "]\n")
+            for k in self._defaults:
+                fp.write(k + " = " + self._defaults[k] + "\n")
+            fp.write("\n")
+        for sec in self._sections:
+            fp.write("[" + sec + "]\n")
+            d = self._sections[sec]
+            for k in d:
+                fp.write(k + " = " + d[k] + "\n")
+            fp.write("\n")
+"##;
+
+const TOMLLIB_SRC: &str = r##"
+import datetime
+
+
+class TOMLDecodeError(ValueError):
+    pass
+
+
+def _is_ws(ch):
+    return ch == " " or ch == "\t"
+
+
+def _is_bare_key_char(ch):
+    c = ord(ch)
+    return (48 <= c <= 57) or (65 <= c <= 90) or (97 <= c <= 122) or ch == "_" or ch == "-"
+
+
+def _is_digit(ch):
+    return 48 <= ord(ch) <= 57
+
+
+class _Parser:
+    def __init__(self, text):
+        self.s = text
+        self.n = len(text)
+        self.pos = 0
+
+    def skip_ws(self):
+        while self.pos < self.n and _is_ws(self.s[self.pos]):
+            self.pos += 1
+
+    def skip_ws_and_comments(self):
+        while self.pos < self.n:
+            ch = self.s[self.pos]
+            if ch == " " or ch == "\t" or ch == "\n" or ch == "\r":
+                self.pos += 1
+            elif ch == "#":
+                while self.pos < self.n and self.s[self.pos] != "\n":
+                    self.pos += 1
+            else:
+                break
+
+    def skip_to_eol(self):
+        self.skip_ws()
+        if self.pos < self.n and self.s[self.pos] == "#":
+            while self.pos < self.n and self.s[self.pos] != "\n":
+                self.pos += 1
+        if self.pos < self.n:
+            if self.s[self.pos] == "\r":
+                self.pos += 1
+            if self.pos < self.n and self.s[self.pos] == "\n":
+                self.pos += 1
+                return
+            raise TOMLDecodeError("Expected newline")
+
+    def parse_escape(self):
+        if self.pos >= self.n:
+            raise TOMLDecodeError("Unterminated escape")
+        ch = self.s[self.pos]
+        self.pos += 1
+        if ch == "b":
+            return "\b"
+        if ch == "t":
+            return "\t"
+        if ch == "n":
+            return "\n"
+        if ch == "f":
+            return "\f"
+        if ch == "r":
+            return "\r"
+        if ch == '"':
+            return '"'
+        if ch == "\\":
+            return "\\"
+        if ch == "u":
+            if self.pos + 4 > self.n:
+                raise TOMLDecodeError("Invalid \\u escape")
+            code = int(self.s[self.pos:self.pos + 4], 16)
+            self.pos += 4
+            return chr(code)
+        if ch == "U":
+            if self.pos + 8 > self.n:
+                raise TOMLDecodeError("Invalid \\U escape")
+            code = int(self.s[self.pos:self.pos + 8], 16)
+            self.pos += 8
+            return chr(code)
+        raise TOMLDecodeError("Invalid escape character")
+
+    def parse_basic_string(self):
+        if self.s[self.pos:self.pos + 3] == '"""':
+            self.pos += 3
+            if self.pos < self.n and self.s[self.pos] == "\r":
+                self.pos += 1
+            if self.pos < self.n and self.s[self.pos] == "\n":
+                self.pos += 1
+            out = []
+            while self.pos < self.n:
+                if self.s[self.pos:self.pos + 3] == '"""':
+                    self.pos += 3
+                    return "".join(out)
+                ch = self.s[self.pos]
+                if ch == "\\":
+                    self.pos += 1
+                    if self.pos < self.n and (self.s[self.pos] == "\n" or self.s[self.pos] == "\r" or _is_ws(self.s[self.pos])):
+                        while self.pos < self.n and (self.s[self.pos] == "\n" or self.s[self.pos] == "\r" or _is_ws(self.s[self.pos])):
+                            self.pos += 1
+                        continue
+                    out.append(self.parse_escape())
+                else:
+                    out.append(ch)
+                    self.pos += 1
+            raise TOMLDecodeError("Unterminated multiline basic string")
+        self.pos += 1
+        out = []
+        while self.pos < self.n:
+            ch = self.s[self.pos]
+            if ch == '"':
+                self.pos += 1
+                return "".join(out)
+            if ch == "\n":
+                raise TOMLDecodeError("Newline in basic string")
+            if ch == "\\":
+                self.pos += 1
+                out.append(self.parse_escape())
+            else:
+                out.append(ch)
+                self.pos += 1
+        raise TOMLDecodeError("Unterminated basic string")
+
+    def parse_literal_string(self):
+        if self.s[self.pos:self.pos + 3] == "'''":
+            self.pos += 3
+            if self.pos < self.n and self.s[self.pos] == "\r":
+                self.pos += 1
+            if self.pos < self.n and self.s[self.pos] == "\n":
+                self.pos += 1
+            end = self.s.find("'''", self.pos)
+            if end < 0:
+                raise TOMLDecodeError("Unterminated multiline literal string")
+            val = self.s[self.pos:end]
+            self.pos = end + 3
+            return val
+        self.pos += 1
+        end = self.s.find("'", self.pos)
+        if end < 0:
+            raise TOMLDecodeError("Unterminated literal string")
+        val = self.s[self.pos:end]
+        if "\n" in val:
+            raise TOMLDecodeError("Newline in literal string")
+        self.pos = end + 1
+        return val
+
+    def parse_single_key(self):
+        self.skip_ws()
+        if self.pos >= self.n:
+            raise TOMLDecodeError("Expected key")
+        ch = self.s[self.pos]
+        if ch == '"':
+            return self.parse_basic_string()
+        if ch == "'":
+            return self.parse_literal_string()
+        start = self.pos
+        while self.pos < self.n and _is_bare_key_char(self.s[self.pos]):
+            self.pos += 1
+        if self.pos == start:
+            raise TOMLDecodeError("Invalid key character")
+        return self.s[start:self.pos]
+
+    def parse_key_path(self):
+        keys = [self.parse_single_key()]
+        while True:
+            self.skip_ws()
+            if self.pos < self.n and self.s[self.pos] == ".":
+                self.pos += 1
+                keys.append(self.parse_single_key())
+            else:
+                break
+        return keys
+
+    def parse_array(self):
+        self.pos += 1
+        arr = []
+        while True:
+            self.skip_ws_and_comments()
+            if self.pos >= self.n:
+                raise TOMLDecodeError("Unterminated array")
+            if self.s[self.pos] == "]":
+                self.pos += 1
+                return arr
+            arr.append(self.parse_value())
+            self.skip_ws_and_comments()
+            if self.pos < self.n and self.s[self.pos] == ",":
+                self.pos += 1
+            elif self.pos < self.n and self.s[self.pos] == "]":
+                self.pos += 1
+                return arr
+            else:
+                raise TOMLDecodeError("Expected ',' or ']' in array")
+
+    def parse_inline_table(self):
+        self.pos += 1
+        tbl = {}
+        self.skip_ws()
+        if self.pos < self.n and self.s[self.pos] == "}":
+            self.pos += 1
+            return tbl
+        while True:
+            self.skip_ws()
+            keys = self.parse_key_path()
+            self.skip_ws()
+            if self.pos >= self.n or self.s[self.pos] != "=":
+                raise TOMLDecodeError("Expected '=' in inline table")
+            self.pos += 1
+            val = self.parse_value()
+            _assign_path(tbl, keys, val)
+            self.skip_ws()
+            if self.pos < self.n and self.s[self.pos] == ",":
+                self.pos += 1
+            elif self.pos < self.n and self.s[self.pos] == "}":
+                self.pos += 1
+                return tbl
+            else:
+                raise TOMLDecodeError("Expected ',' or '}' in inline table")
+
+    def parse_scalar(self):
+        start = self.pos
+        while self.pos < self.n:
+            ch = self.s[self.pos]
+            if ch == "," or ch == "]" or ch == "}" or ch == "#" or ch == "\n" or ch == "\r":
+                break
+            if ch == " " or ch == "\t":
+                if self.pos - start == 10 and len(self.s[start:self.pos]) == 10 and self.s[start + 4] == "-" and self.s[start + 7] == "-":
+                    if self.pos + 1 < self.n and _is_digit(self.s[self.pos + 1]):
+                        self.pos += 1
+                        continue
+                break
+            self.pos += 1
+        tok = self.s[start:self.pos].strip()
+        if len(tok) == 0:
+            raise TOMLDecodeError("Expected value")
+        if tok == "true":
+            return True
+        if tok == "false":
+            return False
+        if tok == "inf" or tok == "+inf":
+            return float("inf")
+        if tok == "-inf":
+            return float("-inf")
+        if tok == "nan" or tok == "+nan" or tok == "-nan":
+            return float("nan")
+        if len(tok) == 10 and tok[4] == "-" and tok[7] == "-":
+            return datetime.date.fromisoformat(tok)
+        if len(tok) >= 8 and tok[2] == ":" and tok[5] == ":":
+            h = int(tok[0:2])
+            m = int(tok[3:5])
+            sec = int(tok[6:8])
+            us = 0
+            if len(tok) > 9 and tok[8] == ".":
+                frac = tok[9:15]
+                while len(frac) < 6:
+                    frac = frac + "0"
+                us = int(frac)
+            return datetime.time(h, m, sec, us)
+        if len(tok) >= 19 and tok[4] == "-" and tok[7] == "-" and (tok[10] == "T" or tok[10] == "t" or tok[10] == " "):
+            norm = tok
+            if norm.endswith("Z") or norm.endswith("z"):
+                norm = norm[:-1] + "+00:00"
+            return datetime.datetime.fromisoformat(norm)
+        _chars = []
+        for _ch in tok:
+            if _ch != "_":
+                _chars.append(_ch)
+        cleaned = "".join(_chars)
+        if len(cleaned) >= 2 and (cleaned[:2] == "0x" or cleaned[:2] == "0X"):
+            return int(cleaned, 16)
+        if len(cleaned) >= 2 and (cleaned[:2] == "0o" or cleaned[:2] == "0O"):
+            return int(cleaned, 8)
+        if len(cleaned) >= 2 and (cleaned[:2] == "0b" or cleaned[:2] == "0B"):
+            return int(cleaned, 2)
+        if ("." in cleaned) or ("e" in cleaned) or ("E" in cleaned):
+            return float(cleaned)
+        return int(cleaned)
+
+    def parse_value(self):
+        self.skip_ws()
+        if self.pos >= self.n:
+            raise TOMLDecodeError("Expected value")
+        ch = self.s[self.pos]
+        if ch == '"':
+            return self.parse_basic_string()
+        if ch == "'":
+            return self.parse_literal_string()
+        if ch == "[":
+            return self.parse_array()
+        if ch == "{":
+            return self.parse_inline_table()
+        return self.parse_scalar()
+
+
+def _ensure_table(root, keys):
+    cur = root
+    for k in keys:
+        if k not in cur:
+            cur[k] = {}
+        target = cur[k]
+        if isinstance(target, list):
+            cur = target[-1]
+        elif isinstance(target, dict):
+            cur = target
+        else:
+            raise TOMLDecodeError("Cannot reopen non-table key: " + k)
+    return cur
+
+
+def _ensure_array_table(root, keys):
+    cur = _ensure_table(root, keys[:-1])
+    last = keys[-1]
+    if last not in cur:
+        cur[last] = []
+    if not isinstance(cur[last], list):
+        raise TOMLDecodeError("Key is not an array of tables: " + last)
+    entry = {}
+    cur[last].append(entry)
+    return entry
+
+
+def _assign_path(table, keys, value):
+    cur = table
+    for k in keys[:-1]:
+        if k not in cur:
+            cur[k] = {}
+        cur = cur[k]
+        if not isinstance(cur, dict):
+            raise TOMLDecodeError("Cannot index non-table key: " + k)
+    last = keys[-1]
+    if last in cur:
+        raise TOMLDecodeError("Duplicate key: " + last)
+    cur[last] = value
+
+
+def loads(s):
+    if not isinstance(s, str):
+        raise TypeError("Expected str object")
+    p = _Parser(s)
+    root = {}
+    cur = root
+    while True:
+        p.skip_ws_and_comments()
+        if p.pos >= p.n:
+            break
+        if p.s[p.pos] == "[":
+            if p.pos + 1 < p.n and p.s[p.pos + 1] == "[":
+                p.pos += 2
+                keys = p.parse_key_path()
+                p.skip_ws()
+                if p.s[p.pos:p.pos + 2] != "]]":
+                    raise TOMLDecodeError("Expected ']]'")
+                p.pos += 2
+                p.skip_to_eol()
+                cur = _ensure_array_table(root, keys)
+            else:
+                p.pos += 1
+                keys = p.parse_key_path()
+                p.skip_ws()
+                if p.pos >= p.n or p.s[p.pos] != "]":
+                    raise TOMLDecodeError("Expected ']'")
+                p.pos += 1
+                p.skip_to_eol()
+                cur = _ensure_table(root, keys)
+        else:
+            keys = p.parse_key_path()
+            p.skip_ws()
+            if p.pos >= p.n or p.s[p.pos] != "=":
+                raise TOMLDecodeError("Expected '='")
+            p.pos += 1
+            val = p.parse_value()
+            p.skip_to_eol()
+            _assign_path(cur, keys, val)
+    return root
+
+
+def load(fp):
+    data = fp.read()
+    if not isinstance(data, str):
+        data = data.decode("utf-8")
+    return loads(data)
+"##;
+
 pub(crate) const VIRTUAL_STDLIB: &[(&str, &str)] = &[
     ("itertools", ITERTOOLS_SRC),
     ("_collections", _COLLECTIONS_SRC),
@@ -5333,6 +6580,12 @@ pub(crate) const VIRTUAL_STDLIB: &[(&str, &str)] = &[
     ("gzip", GZIP_SRC),
     ("calendar", CALENDAR_SRC),
     ("secrets", SECRETS_SRC),
+    ("quopri", QUOPRI_SRC),
+    ("glob", GLOB_SRC),
+    ("tempfile", TEMPFILE_SRC),
+    ("shutil", SHUTIL_SRC),
+    ("configparser", CONFIGPARSER_SRC),
+    ("tomllib", TOMLLIB_SRC),
 ];
 
 pub(crate) fn lookup(name: &str) -> Option<&'static str> {
