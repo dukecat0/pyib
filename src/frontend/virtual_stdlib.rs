@@ -12275,6 +12275,1213 @@ class SMTP_SSL(SMTP):
         return self.getreply()
 "##;
 
+const THREADING_SRC: &str = r##"
+import _thread
+import time
+
+TIMEOUT_MAX = _thread.TIMEOUT_MAX
+
+class BrokenBarrierError(RuntimeError):
+    pass
+
+def local():
+    raise TypeError("threading.local is supported as a native class base; direct local() construction is not supported")
+
+def get_ident():
+    return _thread.get_ident()
+
+def _invoke_with_args(target, args):
+    n = len(args)
+    if n == 0:
+        return target()
+    if n == 1:
+        return target(args[0])
+    if n == 2:
+        return target(args[0], args[1])
+    if n == 3:
+        return target(args[0], args[1], args[2])
+    if n == 4:
+        return target(args[0], args[1], args[2], args[3])
+    if n == 5:
+        return target(args[0], args[1], args[2], args[3], args[4])
+    if n == 6:
+        return target(args[0], args[1], args[2], args[3], args[4], args[5])
+    if n == 7:
+        return target(args[0], args[1], args[2], args[3], args[4], args[5], args[6])
+    if n == 8:
+        return target(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7])
+    raise RuntimeError("threading supports at most 8 positional arguments")
+
+class Lock:
+    def __init__(self):
+        self._id = _thread._lock_new()
+
+    def acquire(self, blocking=True, timeout=-1):
+        b = 1 if blocking else 0
+        t = -1.0 if timeout is None else float(timeout)
+        if not blocking and t >= 0.0:
+            raise ValueError("can't specify a timeout for a non-blocking call")
+        return _thread._lock_acquire(self._id, b, t)
+
+    def release(self):
+        _thread._lock_release(self._id)
+
+    def locked(self):
+        return _thread._lock_locked(self._id)
+
+    def __enter__(self):
+        self.acquire()
+        return True
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.release()
+        return False
+
+class RLock:
+    def __init__(self):
+        self._id = _thread._rlock_new()
+
+    def acquire(self, blocking=True, timeout=-1):
+        b = 1 if blocking else 0
+        t = -1.0 if timeout is None else float(timeout)
+        if not blocking and t >= 0.0:
+            raise ValueError("can't specify a timeout for a non-blocking call")
+        return _thread._rlock_acquire(self._id, b, t)
+
+    def release(self):
+        _thread._rlock_release(self._id)
+
+    def _is_owned(self):
+        return _thread._rlock_locked(self._id)
+
+    def __enter__(self):
+        self.acquire()
+        return True
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.release()
+        return False
+
+class Condition:
+    def __init__(self, lock=None):
+        if lock is None:
+            self._lock = RLock()
+        else:
+            self._lock = lock
+        self._waiters_lock = _thread._lock_new()
+        self._waiters = []
+
+    def acquire(self, blocking=True, timeout=-1):
+        return self._lock.acquire(blocking, timeout)
+
+    def release(self):
+        self._lock.release()
+
+    def __enter__(self):
+        return self._lock.__enter__()
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        return self._lock.__exit__(exc_type, exc_val, exc_tb)
+
+    def wait(self, timeout=None):
+        waiter = _thread._lock_new()
+        _thread._lock_acquire(waiter, 1, -1.0)
+        _thread._lock_acquire(self._waiters_lock, 1, -1.0)
+        self._waiters.append(waiter)
+        _thread._lock_release(self._waiters_lock)
+        self._lock.release()
+        gotit = False
+        try:
+            if timeout is None:
+                _thread._lock_acquire(waiter, 1, -1.0)
+                gotit = True
+            else:
+                if timeout > 0:
+                    gotit = _thread._lock_acquire(waiter, 1, float(timeout))
+                else:
+                    gotit = _thread._lock_acquire(waiter, 0, -1.0)
+            return gotit
+        finally:
+            self._lock.acquire()
+            if not gotit:
+                _thread._lock_acquire(self._waiters_lock, 1, -1.0)
+                if waiter in self._waiters:
+                    self._waiters.remove(waiter)
+                _thread._lock_release(self._waiters_lock)
+
+    def wait_for(self, predicate, timeout=None):
+        endtime = None
+        waittime = timeout
+        result = predicate()
+        while not result:
+            if waittime is not None:
+                if endtime is None:
+                    endtime = time.monotonic() + waittime
+                else:
+                    waittime = endtime - time.monotonic()
+                    if waittime <= 0:
+                        break
+            self.wait(waittime)
+            result = predicate()
+        return result
+
+    def notify(self, n=1):
+        _thread._lock_acquire(self._waiters_lock, 1, -1.0)
+        count = 0
+        while count < n and len(self._waiters) > 0:
+            waiter = self._waiters.pop(0)
+            if _thread._lock_locked(waiter):
+                _thread._lock_release(waiter)
+            count += 1
+        _thread._lock_release(self._waiters_lock)
+
+    def notify_all(self):
+        _thread._lock_acquire(self._waiters_lock, 1, -1.0)
+        while len(self._waiters) > 0:
+            waiter = self._waiters.pop(0)
+            if _thread._lock_locked(waiter):
+                _thread._lock_release(waiter)
+        _thread._lock_release(self._waiters_lock)
+
+class Event:
+    def __init__(self):
+        self._cond = Condition(Lock())
+        self._flag = False
+
+    def is_set(self):
+        return self._flag
+
+    def set(self):
+        self._cond.acquire()
+        try:
+            self._flag = True
+            self._cond.notify_all()
+        finally:
+            self._cond.release()
+
+    def clear(self):
+        self._cond.acquire()
+        try:
+            self._flag = False
+        finally:
+            self._cond.release()
+
+    def wait(self, timeout=None):
+        self._cond.acquire()
+        try:
+            signaled = self._flag
+            if not signaled:
+                signaled = self._cond.wait(timeout)
+            return self._flag
+        finally:
+            self._cond.release()
+
+class Semaphore:
+    def __init__(self, value=1):
+        if value < 0:
+            raise ValueError("semaphore initial value must be >= 0")
+        self._cond = Condition(Lock())
+        self._value = value
+
+    def acquire(self, blocking=True, timeout=None):
+        if not blocking and timeout is not None:
+            raise ValueError("can't specify a timeout for a non-blocking call")
+        rc = False
+        endtime = None
+        self._cond.acquire()
+        try:
+            while self._value == 0:
+                if not blocking:
+                    break
+                if timeout is not None:
+                    if endtime is None:
+                        endtime = time.monotonic() + timeout
+                    else:
+                        timeout = endtime - time.monotonic()
+                        if timeout <= 0:
+                            break
+                self._cond.wait(timeout)
+            else:
+                self._value -= 1
+                rc = True
+        finally:
+            self._cond.release()
+        return rc
+
+    def release(self, n=1):
+        if n < 1:
+            raise ValueError("n must be one or more")
+        self._cond.acquire()
+        try:
+            self._value += n
+            self._cond.notify(n)
+        finally:
+            self._cond.release()
+
+    def __enter__(self):
+        self.acquire()
+        return True
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.release()
+        return False
+
+class BoundedSemaphore:
+    def __init__(self, value=1):
+        if value < 0:
+            raise ValueError("semaphore initial value must be >= 0")
+        self._cond = Condition(Lock())
+        self._value = value
+        self._initial_value = value
+
+    def acquire(self, blocking=True, timeout=None):
+        if not blocking and timeout is not None:
+            raise ValueError("can't specify a timeout for a non-blocking call")
+        rc = False
+        endtime = None
+        self._cond.acquire()
+        try:
+            while self._value == 0:
+                if not blocking:
+                    break
+                if timeout is not None:
+                    if endtime is None:
+                        endtime = time.monotonic() + timeout
+                    else:
+                        timeout = endtime - time.monotonic()
+                        if timeout <= 0:
+                            break
+                self._cond.wait(timeout)
+            else:
+                self._value -= 1
+                rc = True
+        finally:
+            self._cond.release()
+        return rc
+
+    def release(self, n=1):
+        if n < 1:
+            raise ValueError("n must be one or more")
+        self._cond.acquire()
+        try:
+            if self._value + n > self._initial_value:
+                raise ValueError("Semaphore released too many times")
+            self._value += n
+            self._cond.notify(n)
+        finally:
+            self._cond.release()
+
+    def __enter__(self):
+        self.acquire()
+        return True
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.release()
+        return False
+
+class Barrier:
+    def __init__(self, parties, timeout=None):
+        self._cond = Condition(Lock())
+        self._parties = parties
+        self._timeout = timeout
+        self._state = 0
+        self._count = 0
+
+    def parties(self):
+        return self._parties
+
+    def wait(self, timeout=None):
+        if timeout is None:
+            timeout = self._timeout
+        self._cond.acquire()
+        try:
+            if self._state == -1:
+                raise BrokenBarrierError("Barrier broken")
+            index = self._count
+            self._count += 1
+            if index + 1 == self._parties:
+                self._state = 1
+                self._count = 0
+                self._cond.notify_all()
+                return index
+            gen = self._state
+            endtime = None
+            if timeout is not None:
+                endtime = time.monotonic() + timeout
+            while self._state == gen:
+                rem = None
+                if endtime is not None:
+                    rem = endtime - time.monotonic()
+                    if rem <= 0:
+                        self._state = -1
+                        self._cond.notify_all()
+                        raise BrokenBarrierError("Barrier timed out")
+                self._cond.wait(rem)
+            if self._state == -1:
+                raise BrokenBarrierError("Barrier broken")
+            return index
+        finally:
+            self._cond.release()
+
+    def reset(self):
+        self._cond.acquire()
+        try:
+            self._state = 0
+            self._count = 0
+            self._cond.notify_all()
+        finally:
+            self._cond.release()
+
+    def abort(self):
+        self._cond.acquire()
+        try:
+            self._state = -1
+            self._cond.notify_all()
+        finally:
+            self._cond.release()
+
+    def broken(self):
+        return self._state == -1
+
+_counter_lock = _thread._lock_new()
+_counter = [0]
+_active_threads = {}
+_active_lock = _thread._lock_new()
+
+def _next_name():
+    _thread._lock_acquire(_counter_lock, 1, -1.0)
+    _counter[0] += 1
+    n = _counter[0]
+    _thread._lock_release(_counter_lock)
+    return "Thread-" + str(n)
+
+def _register_thread(ident, thr):
+    _thread._lock_acquire(_active_lock, 1, -1.0)
+    _active_threads[ident] = thr
+    _thread._lock_release(_active_lock)
+
+def _unregister_thread(ident):
+    _thread._lock_acquire(_active_lock, 1, -1.0)
+    if ident in _active_threads:
+        _active_threads.pop(ident)
+    _thread._lock_release(_active_lock)
+
+class Thread:
+    def __init__(self, group=None, target=None, name=None, args=(), daemon=False):
+        if group is not None:
+            raise ValueError("group argument must be None for now")
+        self._target = target
+        self._args = tuple(args)
+        if name is None:
+            self.name = _next_name()
+        else:
+            self.name = name
+        self.daemon = daemon
+        self._ident = None
+        self._started = False
+        self._done = Event()
+        self._is_alive = False
+
+    def _bootstrap(self):
+        self._ident = _thread.get_ident()
+        _register_thread(self._ident, self)
+        try:
+            self.run()
+        finally:
+            self._is_alive = False
+            _unregister_thread(self._ident)
+            self._done.set()
+
+    def start(self):
+        if self._started:
+            raise RuntimeError("threads can only be started once")
+        self._started = True
+        self._is_alive = True
+        _thread.start_new_thread(self._bootstrap, ())
+
+    def run(self):
+        if self._target is not None:
+            _invoke_with_args(self._target, self._args)
+
+    def join(self, timeout=None):
+        if not self._started:
+            raise RuntimeError("cannot join thread before it is started")
+        self._done.wait(timeout)
+
+    def is_alive(self):
+        return self._is_alive
+
+    def ident(self):
+        return self._ident
+
+class _MainThread:
+    def __init__(self):
+        self.name = "MainThread"
+        self.daemon = False
+        self._ident = _thread.get_ident()
+
+    def is_alive(self):
+        return True
+
+    def ident(self):
+        return self._ident
+
+_main_thread = _MainThread()
+
+def main_thread():
+    return _main_thread
+
+def current_thread():
+    tid = _thread.get_ident()
+    _thread._lock_acquire(_active_lock, 1, -1.0)
+    t = _active_threads.get(tid, None)
+    _thread._lock_release(_active_lock)
+    if t is None:
+        return _main_thread
+    return t
+
+def active_count():
+    _thread._lock_acquire(_active_lock, 1, -1.0)
+    n = len(_active_threads) + 1
+    _thread._lock_release(_active_lock)
+    return n
+
+class Timer:
+    def __init__(self, interval, function, args=()):
+        self._interval = interval
+        self._function = function
+        self._args = tuple(args)
+        self.name = _next_name()
+        self.daemon = False
+        self._ident = None
+        self._started = False
+        self._done = Event()
+        self._is_alive = False
+        self.finished = Event()
+
+    def cancel(self):
+        self.finished.set()
+
+    def _bootstrap(self):
+        self._ident = _thread.get_ident()
+        _register_thread(self._ident, self)
+        try:
+            self.run()
+        finally:
+            self._is_alive = False
+            _unregister_thread(self._ident)
+            self._done.set()
+
+    def start(self):
+        if self._started:
+            raise RuntimeError("threads can only be started once")
+        self._started = True
+        self._is_alive = True
+        _thread.start_new_thread(self._bootstrap, ())
+
+    def run(self):
+        self.finished.wait(self._interval)
+        if not self.finished.is_set():
+            _invoke_with_args(self._function, self._args)
+        self.finished.set()
+
+    def join(self, timeout=None):
+        if not self._started:
+            raise RuntimeError("cannot join thread before it is started")
+        self._done.wait(timeout)
+
+    def is_alive(self):
+        return self._is_alive
+"##;
+
+const QUEUE_SRC: &str = r##"
+import threading
+import time
+
+class Empty(Exception):
+    pass
+
+class Full(Exception):
+    pass
+
+def _heap_push(heap, item):
+    heap.append(item)
+    pos = len(heap) - 1
+    while pos > 0:
+        parent = (pos - 1) // 2
+        if heap[pos] < heap[parent]:
+            tmp = heap[pos]
+            heap[pos] = heap[parent]
+            heap[parent] = tmp
+            pos = parent
+        else:
+            break
+
+def _heap_pop(heap):
+    last = heap.pop()
+    if len(heap) == 0:
+        return last
+    top = heap[0]
+    heap[0] = last
+    n = len(heap)
+    pos = 0
+    while True:
+        left = 2 * pos + 1
+        if left >= n:
+            break
+        child = left
+        right = left + 1
+        if right < n and heap[right] < heap[left]:
+            child = right
+        if heap[child] < heap[pos]:
+            tmp = heap[pos]
+            heap[pos] = heap[child]
+            heap[child] = tmp
+            pos = child
+        else:
+            break
+    return top
+
+class Queue:
+    def __init__(self, maxsize=0):
+        self.maxsize = maxsize
+        self._items = []
+        self._mutex = threading.Lock()
+        self._not_empty = threading.Condition(self._mutex)
+        self._not_full = threading.Condition(self._mutex)
+        self._all_tasks_done = threading.Condition(self._mutex)
+        self._unfinished_tasks = 0
+
+    def qsize(self):
+        self._mutex.acquire()
+        try:
+            return len(self._items)
+        finally:
+            self._mutex.release()
+
+    def empty(self):
+        self._mutex.acquire()
+        try:
+            return len(self._items) == 0
+        finally:
+            self._mutex.release()
+
+    def full(self):
+        self._mutex.acquire()
+        try:
+            return self.maxsize > 0 and len(self._items) >= self.maxsize
+        finally:
+            self._mutex.release()
+
+    def put(self, item, block=True, timeout=None):
+        self._not_full.acquire()
+        try:
+            if self.maxsize > 0:
+                if not block:
+                    if len(self._items) >= self.maxsize:
+                        raise Full("queue full")
+                elif timeout is None:
+                    while len(self._items) >= self.maxsize:
+                        self._not_full.wait()
+                elif timeout < 0:
+                    raise ValueError("'timeout' must be a non-negative number")
+                else:
+                    endtime = time.monotonic() + timeout
+                    while len(self._items) >= self.maxsize:
+                        remaining = endtime - time.monotonic()
+                        if remaining <= 0.0:
+                            raise Full("queue full")
+                        self._not_full.wait(remaining)
+            self._items.append(item)
+            self._unfinished_tasks += 1
+            self._not_empty.notify()
+        finally:
+            self._not_full.release()
+
+    def put_nowait(self, item):
+        return self.put(item, False, None)
+
+    def get(self, block=True, timeout=None):
+        self._not_empty.acquire()
+        try:
+            if not block:
+                if len(self._items) == 0:
+                    raise Empty("queue empty")
+            elif timeout is None:
+                while len(self._items) == 0:
+                    self._not_empty.wait()
+            elif timeout < 0:
+                raise ValueError("'timeout' must be a non-negative number")
+            else:
+                endtime = time.monotonic() + timeout
+                while len(self._items) == 0:
+                    remaining = endtime - time.monotonic()
+                    if remaining <= 0.0:
+                        raise Empty("queue empty")
+                    self._not_empty.wait(remaining)
+            item = self._items.pop(0)
+            self._not_full.notify()
+            return item
+        finally:
+            self._not_empty.release()
+
+    def get_nowait(self):
+        return self.get(False, None)
+
+    def task_done(self):
+        self._all_tasks_done.acquire()
+        try:
+            unfinished = self._unfinished_tasks - 1
+            if unfinished <= 0:
+                if unfinished < 0:
+                    raise ValueError("task_done() called too many times")
+                self._all_tasks_done.notify_all()
+            self._unfinished_tasks = unfinished
+        finally:
+            self._all_tasks_done.release()
+
+    def join(self):
+        self._all_tasks_done.acquire()
+        try:
+            while self._unfinished_tasks > 0:
+                self._all_tasks_done.wait()
+        finally:
+            self._all_tasks_done.release()
+
+class LifoQueue:
+    def __init__(self, maxsize=0):
+        self.maxsize = maxsize
+        self._items = []
+        self._mutex = threading.Lock()
+        self._not_empty = threading.Condition(self._mutex)
+        self._not_full = threading.Condition(self._mutex)
+        self._all_tasks_done = threading.Condition(self._mutex)
+        self._unfinished_tasks = 0
+
+    def qsize(self):
+        self._mutex.acquire()
+        try:
+            return len(self._items)
+        finally:
+            self._mutex.release()
+
+    def empty(self):
+        self._mutex.acquire()
+        try:
+            return len(self._items) == 0
+        finally:
+            self._mutex.release()
+
+    def full(self):
+        self._mutex.acquire()
+        try:
+            return self.maxsize > 0 and len(self._items) >= self.maxsize
+        finally:
+            self._mutex.release()
+
+    def put(self, item, block=True, timeout=None):
+        self._not_full.acquire()
+        try:
+            if self.maxsize > 0:
+                if not block:
+                    if len(self._items) >= self.maxsize:
+                        raise Full("queue full")
+                elif timeout is None:
+                    while len(self._items) >= self.maxsize:
+                        self._not_full.wait()
+                elif timeout < 0:
+                    raise ValueError("'timeout' must be a non-negative number")
+                else:
+                    endtime = time.monotonic() + timeout
+                    while len(self._items) >= self.maxsize:
+                        remaining = endtime - time.monotonic()
+                        if remaining <= 0.0:
+                            raise Full("queue full")
+                        self._not_full.wait(remaining)
+            self._items.append(item)
+            self._unfinished_tasks += 1
+            self._not_empty.notify()
+        finally:
+            self._not_full.release()
+
+    def put_nowait(self, item):
+        return self.put(item, False, None)
+
+    def get(self, block=True, timeout=None):
+        self._not_empty.acquire()
+        try:
+            if not block:
+                if len(self._items) == 0:
+                    raise Empty("queue empty")
+            elif timeout is None:
+                while len(self._items) == 0:
+                    self._not_empty.wait()
+            elif timeout < 0:
+                raise ValueError("'timeout' must be a non-negative number")
+            else:
+                endtime = time.monotonic() + timeout
+                while len(self._items) == 0:
+                    remaining = endtime - time.monotonic()
+                    if remaining <= 0.0:
+                        raise Empty("queue empty")
+                    self._not_empty.wait(remaining)
+            item = self._items.pop()
+            self._not_full.notify()
+            return item
+        finally:
+            self._not_empty.release()
+
+    def get_nowait(self):
+        return self.get(False, None)
+
+    def task_done(self):
+        self._all_tasks_done.acquire()
+        try:
+            unfinished = self._unfinished_tasks - 1
+            if unfinished <= 0:
+                if unfinished < 0:
+                    raise ValueError("task_done() called too many times")
+                self._all_tasks_done.notify_all()
+            self._unfinished_tasks = unfinished
+        finally:
+            self._all_tasks_done.release()
+
+    def join(self):
+        self._all_tasks_done.acquire()
+        try:
+            while self._unfinished_tasks > 0:
+                self._all_tasks_done.wait()
+        finally:
+            self._all_tasks_done.release()
+
+class PriorityQueue:
+    def __init__(self, maxsize=0):
+        self.maxsize = maxsize
+        self._items = []
+        self._mutex = threading.Lock()
+        self._not_empty = threading.Condition(self._mutex)
+        self._not_full = threading.Condition(self._mutex)
+        self._all_tasks_done = threading.Condition(self._mutex)
+        self._unfinished_tasks = 0
+
+    def qsize(self):
+        self._mutex.acquire()
+        try:
+            return len(self._items)
+        finally:
+            self._mutex.release()
+
+    def empty(self):
+        self._mutex.acquire()
+        try:
+            return len(self._items) == 0
+        finally:
+            self._mutex.release()
+
+    def full(self):
+        self._mutex.acquire()
+        try:
+            return self.maxsize > 0 and len(self._items) >= self.maxsize
+        finally:
+            self._mutex.release()
+
+    def put(self, item, block=True, timeout=None):
+        self._not_full.acquire()
+        try:
+            if self.maxsize > 0:
+                if not block:
+                    if len(self._items) >= self.maxsize:
+                        raise Full("queue full")
+                elif timeout is None:
+                    while len(self._items) >= self.maxsize:
+                        self._not_full.wait()
+                elif timeout < 0:
+                    raise ValueError("'timeout' must be a non-negative number")
+                else:
+                    endtime = time.monotonic() + timeout
+                    while len(self._items) >= self.maxsize:
+                        remaining = endtime - time.monotonic()
+                        if remaining <= 0.0:
+                            raise Full("queue full")
+                        self._not_full.wait(remaining)
+            _heap_push(self._items, item)
+            self._unfinished_tasks += 1
+            self._not_empty.notify()
+        finally:
+            self._not_full.release()
+
+    def put_nowait(self, item):
+        return self.put(item, False, None)
+
+    def get(self, block=True, timeout=None):
+        self._not_empty.acquire()
+        try:
+            if not block:
+                if len(self._items) == 0:
+                    raise Empty("queue empty")
+            elif timeout is None:
+                while len(self._items) == 0:
+                    self._not_empty.wait()
+            elif timeout < 0:
+                raise ValueError("'timeout' must be a non-negative number")
+            else:
+                endtime = time.monotonic() + timeout
+                while len(self._items) == 0:
+                    remaining = endtime - time.monotonic()
+                    if remaining <= 0.0:
+                        raise Empty("queue empty")
+                    self._not_empty.wait(remaining)
+            item = _heap_pop(self._items)
+            self._not_full.notify()
+            return item
+        finally:
+            self._not_empty.release()
+
+    def get_nowait(self):
+        return self.get(False, None)
+
+    def task_done(self):
+        self._all_tasks_done.acquire()
+        try:
+            unfinished = self._unfinished_tasks - 1
+            if unfinished <= 0:
+                if unfinished < 0:
+                    raise ValueError("task_done() called too many times")
+                self._all_tasks_done.notify_all()
+            self._unfinished_tasks = unfinished
+        finally:
+            self._all_tasks_done.release()
+
+    def join(self):
+        self._all_tasks_done.acquire()
+        try:
+            while self._unfinished_tasks > 0:
+                self._all_tasks_done.wait()
+        finally:
+            self._all_tasks_done.release()
+"##;
+
+const CONCURRENT_SRC: &str = r##"
+# Minimal concurrent package root (no circular imports).
+"##;
+
+const CONCURRENT_FUTURES_SRC: &str = r##"
+import queue
+import threading
+import time
+
+_PENDING = 0
+_RUNNING = 1
+_CANCELLED = 2
+_FINISHED = 3
+
+class CancelledError(Exception):
+    pass
+
+class TimeoutError(Exception):
+    pass
+
+class BrokenExecutor(RuntimeError):
+    pass
+
+class Future:
+    def __init__(self):
+        self._cond = threading.Condition(threading.Lock())
+        self._state = _PENDING
+        self._result = None
+        self._exception = None
+        self._has_exception = False
+        self._callbacks = []
+
+    def _invoke_callbacks(self):
+        cbs = list(self._callbacks)
+        self._callbacks = []
+        for cb in cbs:
+            cb(self)
+
+    def cancel(self):
+        self._cond.acquire()
+        try:
+            if self._state == _RUNNING or self._state == _FINISHED:
+                return False
+            if self._state == _CANCELLED:
+                return True
+            self._state = _CANCELLED
+            self._cond.notify_all()
+        finally:
+            self._cond.release()
+        self._invoke_callbacks()
+        return True
+
+    def cancelled(self):
+        self._cond.acquire()
+        try:
+            return self._state == _CANCELLED
+        finally:
+            self._cond.release()
+
+    def running(self):
+        self._cond.acquire()
+        try:
+            return self._state == _RUNNING
+        finally:
+            self._cond.release()
+
+    def done(self):
+        self._cond.acquire()
+        try:
+            return self._state == _CANCELLED or self._state == _FINISHED
+        finally:
+            self._cond.release()
+
+    def _set_running_or_notify_cancel(self):
+        self._cond.acquire()
+        try:
+            if self._state == _CANCELLED:
+                return False
+            self._state = _RUNNING
+            return True
+        finally:
+            self._cond.release()
+
+    def set_result(self, result):
+        self._cond.acquire()
+        try:
+            if self._state == _CANCELLED or self._state == _FINISHED:
+                raise RuntimeError("invalid future state")
+            self._result = result
+            self._state = _FINISHED
+            self._cond.notify_all()
+        finally:
+            self._cond.release()
+        self._invoke_callbacks()
+
+    def set_exception(self, exception):
+        self._cond.acquire()
+        try:
+            if self._state == _CANCELLED or self._state == _FINISHED:
+                raise RuntimeError("invalid future state")
+            self._exception = exception
+            self._has_exception = True
+            self._state = _FINISHED
+            self._cond.notify_all()
+        finally:
+            self._cond.release()
+        self._invoke_callbacks()
+
+    def result(self, timeout=None):
+        self._cond.acquire()
+        try:
+            if self._state == _CANCELLED:
+                raise CancelledError("future cancelled")
+            if self._state == _FINISHED:
+                if self._has_exception:
+                    raise self._exception
+                return self._result
+            self._cond.wait(timeout)
+            if self._state == _CANCELLED:
+                raise CancelledError("future cancelled")
+            if self._state == _FINISHED:
+                if self._has_exception:
+                    raise self._exception
+                return self._result
+            raise TimeoutError("future timed out")
+        finally:
+            self._cond.release()
+
+    def exception(self, timeout=None):
+        self._cond.acquire()
+        try:
+            if self._state == _CANCELLED:
+                raise CancelledError("future cancelled")
+            if self._state == _FINISHED:
+                if self._has_exception:
+                    return self._exception
+                return None
+            self._cond.wait(timeout)
+            if self._state == _CANCELLED:
+                raise CancelledError("future cancelled")
+            if self._state == _FINISHED:
+                if self._has_exception:
+                    return self._exception
+                return None
+            raise TimeoutError("future timed out")
+        finally:
+            self._cond.release()
+
+    def add_done_callback(self, fn):
+        call_now = False
+        self._cond.acquire()
+        try:
+            if self._state == _CANCELLED or self._state == _FINISHED:
+                call_now = True
+            else:
+                self._callbacks.append(fn)
+        finally:
+            self._cond.release()
+        if call_now:
+            fn(self)
+
+class _WorkItem:
+    def __init__(self, future, fn, args):
+        self.future = future
+        self.fn = fn
+        self._args = args
+
+    def run(self):
+        if not self.future._set_running_or_notify_cancel():
+            return
+        try:
+            res = threading._invoke_with_args(self.fn, self._args)
+            self.future.set_result(res)
+        except Exception as exc:
+            self.future.set_exception(exc)
+
+class ThreadPoolExecutor:
+    def __init__(self, max_workers=4):
+        if max_workers is None or max_workers <= 0:
+            max_workers = 4
+        self._max_workers = max_workers
+        self._work_queue = queue.Queue()
+        self._threads = []
+        self._shutdown = False
+        self._shutdown_lock = threading.Lock()
+
+    def _worker(self):
+        while True:
+            item = self._work_queue.get()
+            if item is None:
+                return
+            item.run()
+
+    def _adjust_thread_count(self):
+        if len(self._threads) < self._max_workers:
+            q = self._work_queue
+            def _run_worker():
+                while True:
+                    item = q.get()
+                    if item is None:
+                        return
+                    item.run()
+            t = threading.Thread(None, _run_worker, None, (), True)
+            t.start()
+            self._threads.append(t)
+
+    def submit(self, fn, *args):
+        self._shutdown_lock.acquire()
+        try:
+            if self._shutdown:
+                raise RuntimeError("cannot schedule new futures after shutdown")
+            f = Future()
+            item = _WorkItem(f, fn, args)
+            self._work_queue.put(item)
+            self._adjust_thread_count()
+            return f
+        finally:
+            self._shutdown_lock.release()
+
+    def map(self, fn, iterable):
+        fs = []
+        for item in iterable:
+            fs.append(self.submit(fn, item))
+        out = []
+        for f in fs:
+            out.append(f.result())
+        return out
+
+    def shutdown(self, wait=True):
+        self._shutdown_lock.acquire()
+        try:
+            if not self._shutdown:
+                self._shutdown = True
+                for _ in self._threads:
+                    self._work_queue.put(None)
+        finally:
+            self._shutdown_lock.release()
+        if wait:
+            for t in self._threads:
+                t.join()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.shutdown(True)
+        return False
+
+def as_completed(fs, timeout=None):
+    pending = list(fs)
+    completed = []
+    if len(pending) == 0:
+        return completed
+    lock = threading.Lock()
+    cond = threading.Condition(lock)
+    finished = []
+
+    def _on_done(fut):
+        cond.acquire()
+        try:
+            finished.append(fut)
+            cond.notify()
+        finally:
+            cond.release()
+
+    for f in pending:
+        f.add_done_callback(_on_done)
+
+    total = len(pending)
+    endtime = None
+    if timeout is not None:
+        endtime = time.monotonic() + timeout
+
+    cond.acquire()
+    try:
+        while len(completed) < total:
+            while len(finished) == 0:
+                if endtime is not None:
+                    rem = endtime - time.monotonic()
+                    if rem <= 0.0:
+                        raise TimeoutError("futures unfinished")
+                    cond.wait(rem)
+                else:
+                    cond.wait()
+            while len(finished) > 0:
+                completed.append(finished.pop(0))
+    finally:
+        cond.release()
+    return completed
+
+def wait(fs, timeout=None):
+    items = list(fs)
+    endtime = None
+    if timeout is not None:
+        endtime = time.monotonic() + timeout
+    done = []
+    not_done = []
+    for f in items:
+        if f.done():
+            done.append(f)
+        elif endtime is None:
+            try:
+                f.result()
+            except Exception:
+                pass
+            done.append(f)
+        else:
+            rem = endtime - time.monotonic()
+            if rem <= 0.0:
+                not_done.append(f)
+            else:
+                try:
+                    f.result(rem)
+                    done.append(f)
+                except TimeoutError:
+                    not_done.append(f)
+                except Exception:
+                    done.append(f)
+    return (set(done), set(not_done))
+"##;
+
 pub(crate) const VIRTUAL_STDLIB: &[(&str, &str)] = &[
     ("itertools", ITERTOOLS_SRC),
     ("_collections", _COLLECTIONS_SRC),
@@ -12324,6 +13531,10 @@ pub(crate) const VIRTUAL_STDLIB: &[(&str, &str)] = &[
     ("email.parser", EMAIL_PARSER_SRC),
     ("ftplib", FTPLIB_SRC),
     ("smtplib", SMTPLIB_SRC),
+    ("threading", THREADING_SRC),
+    ("queue", QUEUE_SRC),
+    ("concurrent", CONCURRENT_SRC),
+    ("concurrent.futures", CONCURRENT_FUTURES_SRC),
 ];
 
 pub(crate) fn lookup(name: &str) -> Option<&'static str> {

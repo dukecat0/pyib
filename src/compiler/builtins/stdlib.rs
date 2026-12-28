@@ -664,7 +664,6 @@ fn build_registry() -> Vec<StdlibModule> {
                 function("sleep", Arity::Exactly(1), TAG_NONE, call_time_sleep).posix(),
             ],
         ),
-        module("threading", vec![untagged_function("local", Arity::AtLeast(0), emit_local_base).posix()]),
         module(
             "_thread",
             vec![

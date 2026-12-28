@@ -55,7 +55,6 @@ class State(local):
             "class C(local):\n def __getattribute__(self,name): return 1\nC()\n",
             "class Plain: pass\nclass C(local, Plain): pass\nC()\n",
             "local()\n",
-            "import threading\nthreading.Thread()\n",
         ]
         for source in programs:
             with self.subTest(source=source), temporary_directory() as directory:
