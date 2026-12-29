@@ -2501,9 +2501,17 @@ pub(super) fn lower_inst(
                 Callee::AsyncContextExit => {
                     let self_slot = lowering.pop(instruction)?;
                     let manager = lowering.pop(instruction)?;
-                    let mut call_args = Vec::with_capacity(args.len() + 1);
-                    call_args.push(self_slot);
-                    call_args.extend(args);
+                    // 3.12/3.13 emit CALL 2 with the first None in self_slot;
+                    // 3.14/3.15 emit CALL 3 with the duplicated manager copy
+                    // in self_slot and all three arguments in `args`.
+                    let call_args = if args.len() == 2 {
+                        let mut call_args = Vec::with_capacity(3);
+                        call_args.push(self_slot);
+                        call_args.extend(args);
+                        call_args
+                    } else {
+                        args
+                    };
                     Inst::CallMethod {
                         dst,
                         obj: manager,

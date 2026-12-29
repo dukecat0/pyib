@@ -206,6 +206,14 @@ def normalized_instructions(code, convert):
             result[-1]["opname"] = "KW_NAMES"
             item["opname"] = "CALL"
             result.append(item)
+        elif (op == "PUSH_NULL" and index > 0
+              and raw[index - 1].opname in {"GET_AWAITABLE", "GET_ANEXT"}
+              and dis.stack_effect(dis.opmap["END_SEND"]) == -2):
+            # 3.15 pushes NULL after GET_AWAITABLE/GET_ANEXT so SEND and
+            # END_SEND share GET_ITER's two-slot layout. Place a None slot
+            # underneath the awaitable to match GET_ITER's normalization.
+            emit("LOAD_CONST", value=None, representation="None")
+            emit("SWAP", 2, 2)
         elif op == "PUSH_NULL" and sys.version_info >= (3, 14) and index + 1 < len(raw) and raw[index + 1].opname == "CALL_FUNCTION_EX":
             emit("NOP")
         elif op == "PUSH_NULL" and result and result[-1]["opname"] == "LOAD_ATTR":
@@ -286,11 +294,16 @@ def normalized_instructions(code, convert):
             emit("NOP")
         elif op == "COPY" and instruction.arg == 1 and [i.opname for i in raw[index:index + 6]] == [
                 "COPY", "LOAD_SPECIAL", "SWAP", "SWAP", "LOAD_SPECIAL", "CALL"]:
-            # The 3.14 context-manager prologue retains both __exit__ and its
-            # receiver. BEFORE_WITH plus a copy gives the lowerer those slots.
-            if [i.arg for i in raw[index:index + 6]] != [1, 1, 2, 3, 0, 0]:
+            # The 3.14 context-manager prologue retains both __exit__/__aexit__
+            # and its receiver. BEFORE_WITH/BEFORE_ASYNC_WITH plus a copy gives
+            # the lowerer those slots.
+            args = [i.arg for i in raw[index:index + 6]]
+            if args == [1, 1, 2, 3, 0, 0]:
+                emit("BEFORE_WITH")
+            elif args == [1, 3, 2, 3, 2, 0]:
+                emit("BEFORE_ASYNC_WITH")
+            else:
                 raise ValueError("unsupported context-manager prologue")
-            emit("BEFORE_WITH")
             emit("COPY", 1, 1)
             for following in raw[index + 1:index + 6]:
                 result.append(dict(opname="NOP", arg=None, argval=None,
