@@ -480,6 +480,73 @@ pub(crate) fn emit_dunder_iter_list<'ctx>(
     .map(Some)
 }
 
+/// `await obj` when some class defines `__await__`: a class instance calls its
+/// `__await__()` method (returning an iterator/generator), while a coroutine
+/// (`TAG_GENERATOR`) passes through untouched. Any other value raises
+/// `TypeError`.
+pub(crate) fn emit_await_protocol<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    receiver: StackValueInfo<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let instruction = placeholder_instruction("GET_AWAITABLE", 0);
+    if known_tag_of(receiver) == Some(TAG_GENERATOR) {
+        return Ok(receiver.runtime);
+    }
+    let passthrough = |state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>| -> Result<RuntimeValue<'ctx>, String> {
+        let is_gen = emit_tag_in(state, receiver.runtime.tag(), &[TAG_GENERATOR])?;
+        let not_gen = state.builder.build_not(is_gen, "await_not_gen").map_err(builder_error)?;
+        let status = state.builder.build_int_z_extend(not_gen, state.i32_type, "await_status").map_err(builder_error)?;
+        emit_runtime_status_check(
+            state,
+            unit,
+            &instruction,
+            status,
+            1,
+            EXC_CODE_TYPE,
+            "object can't be used in 'await' expression",
+        )?;
+        Ok(receiver.runtime)
+    };
+    emit_instance_dunder(
+        state,
+        unit,
+        &instruction,
+        receiver,
+        "__await__",
+        &[],
+        "object can't be used in 'await' expression",
+        passthrough,
+    )
+}
+
+/// Read an attribute claimed by `Exception` (`args`, `value`, `__cause__`) on
+/// an unsettled receiver: dispatch `TAG_EXCEPTION` to `emit_exception_attribute`
+/// and anything else to instance attribute lookup.
+pub(crate) fn emit_exception_or_object_attr<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    name: &str,
+    receiver: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let is_exc = emit_tag_in(state, receiver.tag(), &[TAG_EXCEPTION])?;
+    emit_branch_value(
+        state,
+        unit,
+        is_exc,
+        |state, unit| emit_exception_attribute(state, unit, instruction, name, receiver),
+        |state, unit| {
+            if state.uses_objects() {
+                emit_object_load_attr(state, unit, name, receiver)
+            } else {
+                emit_trap(state, &format!("pyib: '{name}' read on a value that is not an exception"))?;
+                Ok(none_value(state))
+            }
+        },
+    )
+}
+
 /// `[obj[0], obj[1], ..., obj[len(obj) - 1]]` through the class's
 /// `__len__` and `__getitem__`.
 fn emit_sequence_protocol_list<'ctx>(

@@ -140,6 +140,7 @@ enum Callee {
     /// The `__exit__` call a `with` block ends with. The manager sits on the
     /// value stack under the three `None`s CPython passes it.
     ContextExit,
+    AsyncContextExit,
     /// An exception class already pushed as a value: the callee sits on the
     /// value stack beneath the arguments, which is where the emitter leaves it
     /// too. `ValueError("x")` reaches its `CALL` this way.
@@ -180,7 +181,7 @@ impl Callee {
         match self {
             Callee::Unresolved => 1,
             Callee::ExcClassValue => 1,
-            Callee::ContextExit | Callee::AssertionError => 0,
+            Callee::ContextExit | Callee::AsyncContextExit | Callee::AssertionError => 0,
             _ => 2,
         }
     }

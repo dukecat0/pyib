@@ -562,7 +562,7 @@ pub(super) fn untyped_array_collision(state: &CompilerState<'_>, tag: ir::tags::
 /// dynamic helper would send it to the attribute storage and trap. Better tags are
 /// the fix there, not a wider dispatch.
 pub(super) fn dynamic_attr_covers(claimed: ir::tags::Tag) -> bool {
-    matches!(claimed, ir::tags::Tag::Path)
+    matches!(claimed, ir::tags::Tag::Path | ir::tags::Tag::Exception)
 }
 
 pub(super) fn builtin_method_kind(tag: ir::tags::Tag, name: &str) -> Option<BuiltinMethod> {

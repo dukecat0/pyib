@@ -732,10 +732,14 @@ pub(super) fn emit_inst<'ctx>(
                 values.insert(*dst, result);
                 return Ok(());
             }
-            if ambiguous_builtin_member(state, name).is_some() {
+            if let Some(claimed) = ambiguous_builtin_member(state, name) {
                 let instruction = placeholder_instruction("LOAD_ATTR", 0);
-                emit_dynamic_load_attr(state, scratch, &instruction, name, receiver)?;
-                let result = pop_value(state, scratch)?;
+                let result = if claimed == ir::tags::Tag::Exception {
+                    emit_exception_or_object_attr(state, scratch, &instruction, name, receiver)?
+                } else {
+                    emit_dynamic_load_attr(state, scratch, &instruction, name, receiver)?;
+                    pop_value(state, scratch)?
+                };
                 values.insert(*dst, result);
                 return Ok(());
             }
@@ -2901,6 +2905,13 @@ pub(super) fn emit_inst<'ctx>(
                 .map(|arg| lookup(values, *arg, &func.name).map(|value| tagged_by(value, tags, *arg)))
                 .collect::<Result<Vec<_>, _>>()?;
             let result = emit_context_protocol(state, scratch, name, receiver, &bound)?;
+            values.insert(*dst, result);
+        }
+        ir::Inst::CallMethod { dst, obj, name, args, kwnames, .. }
+            if name == "__await__" && args.is_empty() && kwnames.is_empty() =>
+        {
+            let receiver = tagged_by(lookup(values, *obj, &func.name)?, tags, *obj);
+            let result = emit_await_protocol(state, scratch, receiver)?;
             values.insert(*dst, result);
         }
         ir::Inst::CallMethod { dst, obj, name, args, kwnames, .. }

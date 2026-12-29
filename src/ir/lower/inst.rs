@@ -652,7 +652,8 @@ pub(super) fn lower_inst(
             // Otherwise the path rejoins the normal exit with one pending call
             // more than it has.
             if lowering.callees.last().is_some_and(|pending| {
-                pending.callee == Callee::ContextExit && pending.value_height == lowering.stack.len()
+                matches!(pending.callee, Callee::ContextExit | Callee::AsyncContextExit)
+                    && pending.value_height == lowering.stack.len()
             }) {
                 lowering.callees.pop();
             }
@@ -770,7 +771,11 @@ pub(super) fn lower_inst(
             let manager = lowering.pop(instruction)?;
             let exc = *lowering.stack.last().ok_or_else(|| lowering.refuse(Some(instruction),
                 "a `with` exception path with no exception on the stack"))?;
-            let dst = exit_context(lowering, block, manager, exc);
+            let dst = if instruction.arg == Some(1) {
+                exit_async_context(lowering, block, manager, exc)
+            } else {
+                exit_context(lowering, block, manager, exc)
+            };
             lowering.push(dst);
         }
         "BEFORE_WITH" => {
@@ -778,6 +783,21 @@ pub(super) fn lower_inst(
             lowering.push_callee(Callee::ContextExit);
             lowering.push(manager);
             let entered = enter_context(lowering, block, manager);
+            lowering.push(entered);
+        }
+        "BEFORE_ASYNC_WITH" => {
+            let manager = lowering.pop(instruction)?;
+            lowering.push_callee(Callee::AsyncContextExit);
+            lowering.push(manager);
+            let entered = lowering.func.new_value();
+            lowering.func.block_mut(block).insts.push(Inst::CallMethod {
+                dst: entered,
+                obj: manager,
+                name: "__aenter__".to_owned(),
+                args: Vec::new(),
+                kwnames: Vec::new(),
+                generator: false,
+            });
             lowering.push(entered);
         }
         // The exception path's `__exit__`: it pushes without consuming the
@@ -1699,7 +1719,7 @@ pub(super) fn lower_inst(
         // its own iterator and passes through, which is what the lattice says
         // about `GetIter` too, so `yield from` sets its sub-iterator up exactly
         // the way a `for` loop does.
-        "GET_ITER" | "GET_YIELD_FROM_ITER" | "GET_AWAITABLE" => {
+        "GET_ITER" | "GET_YIELD_FROM_ITER" => {
             let iterable = lowering.pop(instruction)?;
             let dst = lowering.func.new_value();
             lowering
@@ -1707,6 +1727,88 @@ pub(super) fn lower_inst(
                 .block_mut(block)
                 .insts
                 .push(Inst::GetIter { dst, iterable });
+            lowering.iter_values.insert(dst);
+            lowering.push(dst);
+        }
+        "GET_AWAITABLE" => {
+            let awaitable = lowering.pop(instruction)?;
+            let src = if lowering.symbols.is_class_member("__await__") {
+                let awaited = lowering.func.new_value();
+                lowering.func.block_mut(block).insts.push(Inst::CallMethod {
+                    dst: awaited,
+                    obj: awaitable,
+                    name: "__await__".to_owned(),
+                    args: Vec::new(),
+                    kwnames: Vec::new(),
+                    generator: false,
+                });
+                awaited
+            } else {
+                awaitable
+            };
+            let dst = lowering.func.new_value();
+            lowering
+                .func
+                .block_mut(block)
+                .insts
+                .push(Inst::GetIter { dst, iterable: src });
+            lowering.iter_values.insert(dst);
+            lowering.push(dst);
+        }
+        "GET_AITER" => {
+            let iterable = lowering.pop(instruction)?;
+            let dst = lowering.func.new_value();
+            lowering
+                .func
+                .block_mut(block)
+                .insts
+                .push(Inst::CallMethod {
+                    dst,
+                    obj: iterable,
+                    name: "__aiter__".to_owned(),
+                    args: Vec::new(),
+                    kwnames: Vec::new(),
+                    generator: false,
+                });
+            lowering.push(dst);
+        }
+        "GET_ANEXT" => {
+            let aiter = *lowering.stack.last().ok_or_else(|| {
+                lowering.refuse(Some(instruction), "GET_ANEXT with empty stack")
+            })?;
+            let next_val = lowering.func.new_value();
+            lowering
+                .func
+                .block_mut(block)
+                .insts
+                .push(Inst::CallMethod {
+                    dst: next_val,
+                    obj: aiter,
+                    name: "__anext__".to_owned(),
+                    args: Vec::new(),
+                    kwnames: Vec::new(),
+                    generator: false,
+                });
+            let src = if lowering.symbols.is_class_member("__await__") {
+                let awaited = lowering.func.new_value();
+                lowering.func.block_mut(block).insts.push(Inst::CallMethod {
+                    dst: awaited,
+                    obj: next_val,
+                    name: "__await__".to_owned(),
+                    args: Vec::new(),
+                    kwnames: Vec::new(),
+                    generator: false,
+                });
+                awaited
+            } else {
+                next_val
+            };
+            let dst = lowering.func.new_value();
+            lowering
+                .func
+                .block_mut(block)
+                .insts
+                .push(Inst::GetIter { dst, iterable: src });
             lowering.iter_values.insert(dst);
             lowering.push(dst);
         }
@@ -2396,6 +2498,21 @@ pub(super) fn lower_inst(
                     let manager = lowering.pop(instruction)?;
                     Inst::ContextExit { dst, manager }
                 }
+                Callee::AsyncContextExit => {
+                    let self_slot = lowering.pop(instruction)?;
+                    let manager = lowering.pop(instruction)?;
+                    let mut call_args = Vec::with_capacity(args.len() + 1);
+                    call_args.push(self_slot);
+                    call_args.extend(args);
+                    Inst::CallMethod {
+                        dst,
+                        obj: manager,
+                        name: "__aexit__".to_owned(),
+                        args: call_args,
+                        kwnames,
+                        generator: false,
+                    }
+                }
                 // The class was pushed as a value, so it comes back off the
                 // stack beneath the arguments that were just taken.
                 Callee::ExcClassValue => {
@@ -2760,6 +2877,35 @@ pub(super) fn exit_context(lowering: &mut Lowering<'_>, block: BlockId, manager:
         dst,
         obj: manager,
         name: "__exit__".to_owned(),
+        args: vec![cls, exc, none],
+        kwnames: Vec::new(),
+        generator: false,
+    });
+    dst
+}
+
+/// `manager.__aexit__(type(exc), exc, None)` on an `async with` block's
+/// exception path. The caller awaits the returned awaitable and checks its
+/// truth to decide whether `exc` is swallowed.
+pub(super) fn exit_async_context(lowering: &mut Lowering<'_>, block: BlockId, manager: ValueId, exc: ValueId) -> ValueId {
+    let dst = lowering.func.new_value();
+    let cls = lowering.func.new_value();
+    let none = lowering.func.new_value();
+    let insts = &mut lowering.func.block_mut(block).insts;
+    insts.push(Inst::CallBuiltin {
+        dst: cls,
+        builtin: Builtin::Type,
+        args: vec![exc],
+        key: None,
+        reverse: None,
+        sep: None,
+        end: None,
+    });
+    insts.push(Inst::Const { dst: none, value: Const::None });
+    insts.push(Inst::CallMethod {
+        dst,
+        obj: manager,
+        name: "__aexit__".to_owned(),
         args: vec![cls, exc, none],
         kwnames: Vec::new(),
         generator: false,

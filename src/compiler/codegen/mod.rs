@@ -1350,7 +1350,8 @@ fn emit_terminator<'ctx>(
                     .map_err(builder_error)?;
 
                 state.builder.position_at_end(gen_bb);
-                let stepped = emit_generator_step(state, receiver, StepSent::NoValue)?;
+                let sent_mode = if exhausted.is_some() { StepSent::Preset } else { StepSent::NoValue };
+                let stepped = emit_generator_step(state, receiver, sent_mode)?;
                 emit_propagation_check(state, scratch, &placeholder_instruction("CALL", 0))?;
                 let finished = emit_generator_done(state)?;
                 state

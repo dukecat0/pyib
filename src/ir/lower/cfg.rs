@@ -226,7 +226,7 @@ pub(super) fn set_handler(
 pub(super) fn lower_block(
     lowering: &mut Lowering<'_>,
     run: &[PyInstruction],
-    block: BlockId,
+    mut block: BlockId,
     offset_to_block: &HashMap<usize, BlockId>,
     next_run: Option<&Vec<PyInstruction>>,
 ) -> Result<(), LowerError> {
@@ -260,8 +260,8 @@ pub(super) fn lower_block(
     // Where a raise in this block lands, and what it hands over. The arguments
     // are read at the first instruction that can raise, because the edge can be
     // taken there -- anything defined later is not available at the transfer.
-    let covering = covering_entry(&lowering.unit.exception_table, run[0].offset).cloned();
-    let initial = lowering.stack.clone();
+    let mut covering = covering_entry(&lowering.unit.exception_table, run[0].offset).cloned();
+    let mut initial = lowering.stack.clone();
 
     for (index, instruction) in run.iter().enumerate() {
         let opname = instruction.opname.as_str();
@@ -303,6 +303,102 @@ pub(super) fn lower_block(
                 else_block: propagate, else_args: vec![exc],
             };
             return Ok(());
+        }
+
+        if opname == "END_ASYNC_FOR" {
+            // Async-for exception handler: swallow StopAsyncIteration and exit
+            // the loop (popping aiter); reraise every other exception.
+            let exc = lowering.pop(instruction)?;
+            let _aiter = lowering.pop(instruction)?;
+            let cls = lowering.func.new_value();
+            let matched = lowering.func.new_value();
+            lowering.func.block_mut(block).insts.extend([
+                Inst::ExcClass { dst: cls, name: "$builtins:StopAsyncIteration".into() },
+                Inst::ExcMatches { dst: matched, exc, cls },
+            ]);
+            let done_bb = lowering.func.new_block(instruction.offset);
+            let propagate_bb = lowering.func.new_block(instruction.offset);
+            let ordinary = lowering.func.new_value();
+            lowering.func.block_mut(propagate_bb).params.push(ordinary);
+            lowering.func.block_mut(propagate_bb).insts.push(Inst::Raise { exc: ordinary });
+            let mut then_args = Vec::with_capacity(lowering.stack.len());
+            let mut done_stack = Vec::with_capacity(lowering.stack.len());
+            for &val in &lowering.stack {
+                let param = lowering.func.new_value();
+                lowering.func.block_mut(done_bb).params.push(param);
+                then_args.push(val);
+                done_stack.push(param);
+            }
+            let mut else_args = vec![exc];
+            if let Some(entry) = &covering {
+                let pending: usize = lowering
+                    .callees
+                    .iter()
+                    .map(|pending| pending.callee.cpython_slots())
+                    .sum();
+                if lowering.stack.len() + pending < entry.depth {
+                    return Err(lowering.refuse(Some(instruction), "END_ASYNC_FOR leaves fewer values than the handler inherits"));
+                }
+                let Some(target) = offset_to_block.get(&entry.target).copied() else {
+                    return Err(lowering.refuse(Some(instruction), "an exception handler target is not a block leader"));
+                };
+                let Some(k) = ir_index_for_depth(lowering.stack.len(), &lowering.callees, entry.depth) else {
+                    return Err(lowering.refuse(
+                        Some(instruction),
+                        "END_ASYNC_FOR transfers to a handler whose depth falls inside a pending call",
+                    ));
+                };
+                let args = lowering.stack[..k].to_vec();
+                let mut prop_args = Vec::with_capacity(args.len());
+                for &val in &args {
+                    let param = lowering.func.new_value();
+                    lowering.func.block_mut(propagate_bb).params.push(param);
+                    else_args.push(val);
+                    prop_args.push(param);
+                }
+                let saved = lowering.callees.clone();
+                lowering.callees.retain(|callee| callee.value_height < k);
+                let result = lowering.edge(target, &prop_args, Some(instruction));
+                lowering.callees = saved;
+                result?;
+                lowering.func.block_mut(propagate_bb).term = Terminator::Jump { target, args: prop_args };
+            } else {
+                lowering.func.block_mut(propagate_bb).term = Terminator::Propagate;
+            }
+            lowering.func.block_mut(block).term = Terminator::Branch {
+                cond: matched,
+                then_block: done_bb,
+                then_args,
+                else_block: propagate_bb,
+                else_args,
+            };
+            block = done_bb;
+            lowering.stack = done_stack;
+            covering = run
+                .get(index + 1)
+                .and_then(|next| covering_entry(&lowering.unit.exception_table, next.offset).cloned());
+            initial = lowering.stack.clone();
+            continue;
+        }
+
+        if opname == "WITH_EXCEPT_START"
+            && run.get(index + 1).is_some_and(|next| next.opname == "GET_AWAITABLE")
+        {
+            let depth = lowering.stack.len();
+            let below = instruction.arg.filter(|&arg| arg > 0).map_or(4, |arg| arg as usize);
+            let dst = if depth >= below {
+                let (manager, exc) = (lowering.stack[depth - below], lowering.stack[depth - 1]);
+                exit_async_context(lowering, block, manager, exc)
+            } else {
+                let dst = lowering.func.new_value();
+                lowering.func.block_mut(block).insts.push(Inst::Const {
+                    dst,
+                    value: Const::Bool(false),
+                });
+                dst
+            };
+            lowering.push(dst);
+            continue;
         }
 
         // A trap does not fall through, so the remaining run is unreachable.

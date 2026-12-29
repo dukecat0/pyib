@@ -112,6 +112,8 @@ ir::Inst::GetIter { iterable, .. } => {
                         return Err(format!("`with` on a {:?}, which has no {name}", tags.tag(*obj)));
                     }
                 }
+                ir::Inst::CallMethod { name, args, kwnames, .. }
+                    if name == "__await__" && args.is_empty() && kwnames.is_empty() => {}
                 ir::Inst::CallMethod { obj, name, args, kwnames, .. } => {
                     if matches!(tags.tag(*obj), ir::tags::Tag::Tuple | ir::tags::Tag::Top | ir::tags::Tag::Bottom)
                         && ((matches!(name.as_str(), "count" | "index") && has_namedtuple_field(state, name))

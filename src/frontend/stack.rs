@@ -670,7 +670,7 @@ enum Cleanup {
     Region(usize),
     Loop { iterator: bool },
     Handler,
-    With(String),
+    With { manager: String, is_async: bool },
     Finally(Vec<ast::Stmt>),
 }
 
@@ -1019,9 +1019,13 @@ impl<'a> Emitter<'a> {
                     self.op("POP_EXCEPT");
                     self.handlers -= 1;
                 }
-                Cleanup::With(manager) => {
+                Cleanup::With { manager, is_async } => {
                     self.with_loops.pop().unwrap();
-                    self.context_exit(&manager);
+                    if is_async {
+                        self.async_context_exit(&manager);
+                    } else {
+                        self.context_exit(&manager);
+                    }
                 }
                 Cleanup::Finally(body) => self.body(&body)?,
             }
@@ -1251,7 +1255,42 @@ impl<'a> Emitter<'a> {
             }
             ast::Stmt::For(s) => {
                 if s.is_async {
-                    return self.error(s, "async for is unsupported");
+                    if !self.unit.is_generator {
+                        return self.error(s, "async for outside an async function");
+                    }
+                    let depth = self.operand_depth();
+                    self.expr(&s.iter)?;
+                    self.op("GET_AITER");
+                    let head = self.unit.instructions.len();
+                    let protected = self.region_start();
+                    self.op("GET_ANEXT");
+                    self.constant(Value::Null);
+                    let send_head = self.unit.instructions.len();
+                    let done = self.jump("SEND");
+                    self.number("YIELD_VALUE", 3);
+                    self.number("RESUME", 3);
+                    self.back(send_head);
+                    self.patch(done);
+                    self.op("END_SEND");
+                    self.region_leave(protected);
+                    self.store(&s.target)?;
+                    self.loops.push(Loop {
+                        head,
+                        cleanups: self.cleanups.len(),
+                    });
+                    self.cleanups.push(Cleanup::Loop { iterator: true });
+                    self.body(&s.body)?;
+                    self.back(head);
+                    let end_async = self.unit.instructions.len();
+                    self.region_finish(protected, end_async, depth + 1, false);
+                    self.op("END_ASYNC_FOR");
+                    self.cleanups.pop();
+                    let loop_ = self.loops.pop().unwrap();
+                    self.body(&s.orelse)?;
+                    for j in self.breaks.remove(&loop_.head).unwrap_or_default() {
+                        self.patch(j);
+                    }
+                    return Ok(());
                 }
                 self.expr(&s.iter)?;
                 self.op("GET_ITER");
@@ -1378,10 +1417,10 @@ impl<'a> Emitter<'a> {
             }
             ast::Stmt::Try(s) => self.try_stmt(s)?,
             ast::Stmt::With(s) => {
-                if s.is_async {
-                    return self.error(s, "source async with is unsupported");
+                if s.is_async && !self.unit.is_generator {
+                    return self.error(s, "async with outside an async function");
                 }
-                self.with_items(&s.items, 0, &s.body)?;
+                self.with_items(&s.items, 0, &s.body, s.is_async)?;
             }
             // `del c[k]` and `del c[a:b]`, as CPython compiles them: the
             // container, the key (a slice builds one), DELETE_SUBSCR.
@@ -3257,6 +3296,29 @@ impl<'a> Emitter<'a> {
     /// normally or through `return`/`break`. `BEFORE_WITH 1` is this
     /// frontend's exit-only form: the manager stands in for the bound
     /// `__exit__`, and the lowering never calls `__enter__` for it.
+    fn await_top(&mut self) {
+        self.number("GET_AWAITABLE", 0);
+        self.constant(Value::Null);
+        let head = self.unit.instructions.len();
+        let done = self.jump("SEND");
+        self.number("YIELD_VALUE", 2);
+        self.number("RESUME", 2);
+        self.back(head);
+        self.patch(done);
+        self.op("END_SEND");
+    }
+
+    fn async_context_exit(&mut self, manager: &str) {
+        self.load_name(manager);
+        self.emit("LOAD_METHOD", Some(1), json!("__aexit__"), "");
+        for _ in 0..3 {
+            self.constant(Value::Null);
+        }
+        self.number("CALL", 3);
+        self.await_top();
+        self.op("POP_TOP");
+    }
+
     fn context_exit(&mut self, manager: &str) {
         self.load_name(manager);
         self.number("BEFORE_WITH", WITH_EXIT_ONLY);
@@ -3280,6 +3342,7 @@ impl<'a> Emitter<'a> {
         items: &[ast::WithItem],
         index: usize,
         body: &[ast::Stmt],
+        is_async: bool,
     ) -> Result<()> {
         if index == items.len() {
             return self.body(body);
@@ -3292,20 +3355,33 @@ impl<'a> Emitter<'a> {
         // `__enter__` runs whether or not anything is bound (`BEFORE_WITH 2`,
         // the enter-only form; a file is its own).
         self.load_name(&manager);
-        self.number("BEFORE_WITH", WITH_ENTER_ONLY);
+        if is_async {
+            self.emit("LOAD_METHOD", Some(1), json!("__aenter__"), "");
+            self.number("CALL", 0);
+            self.await_top();
+        } else {
+            self.number("BEFORE_WITH", WITH_ENTER_ONLY);
+        }
         match &item.optional_vars {
             Some(target) => self.store(target)?,
             None => self.op("POP_TOP"),
         }
-        self.cleanups.push(Cleanup::With(manager.clone()));
+        self.cleanups.push(Cleanup::With {
+            manager: manager.clone(),
+            is_async,
+        });
         let protected = self.region_start();
         self.op("NOP");
         self.with_loops.push(self.loops.len());
-        self.with_items(items, index + 1, body)?;
+        self.with_items(items, index + 1, body, is_async)?;
         self.with_loops.pop();
         self.region_leave(protected);
         self.cleanups.pop();
-        self.context_exit(&manager);
+        if is_async {
+            self.async_context_exit(&manager);
+        } else {
+            self.context_exit(&manager);
+        }
         let mut exits = vec![self.jump("JUMP_FORWARD")];
         // The exception path is an `except` clause whose test is
         // `manager.__exit__(type(e), e, None)`: a true answer swallows the
@@ -3319,7 +3395,12 @@ impl<'a> Emitter<'a> {
         self.cleanups.push(Cleanup::Handler);
         let handler_region = self.region_start();
         self.load_name(&manager);
-        self.op("WITH_EXCEPT_EXIT");
+        if is_async {
+            self.number("WITH_EXCEPT_EXIT", 1);
+            self.await_top();
+        } else {
+            self.op("WITH_EXCEPT_EXIT");
+        }
         let reraise = self.jump("POP_JUMP_IF_FALSE");
         self.op("POP_TOP");
         self.region_close(handler_region);

@@ -75,6 +75,7 @@ static BUILTIN_EXCEPTIONS: &[(&str, u64)] = &[
     // A NameError, so `except NameError` catches it as CPython's does.
     ("UnboundLocalError", 10),
     ("BaseException", 0),
+    ("StopAsyncIteration", EXC_CODE_EXCEPTION),
 ];
 
 /// The names a program can write for a builtin exception class.
@@ -115,6 +116,7 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
         "object is not subscriptable",
         "unsupported operand type(s) for @",
         "object does not support the context manager protocol",
+        "object can't be used in 'await' expression",
         "'<' not supported between these operands",
         "'<=' not supported between these operands",
         "'>' not supported between these operands",
