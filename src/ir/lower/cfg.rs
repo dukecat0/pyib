@@ -66,10 +66,17 @@ pub(super) fn lower_module_member(
         let in_call = method_form || lowering.pending_call_here();
         if !in_call {
             let dst = lowering.func.new_value();
-            lowering.func.block_mut(block).insts.push(Inst::ClassRef {
-                dst,
-                name: qualified,
-            });
+            if lowering.symbols.is_exception_class(source, name) {
+                lowering.func.block_mut(block).insts.push(Inst::ExcClass {
+                    dst,
+                    name: qualified,
+                });
+            } else {
+                lowering.func.block_mut(block).insts.push(Inst::ClassRef {
+                    dst,
+                    name: qualified,
+                });
+            }
             lowering.push(dst);
             return Ok(());
         }

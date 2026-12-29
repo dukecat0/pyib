@@ -595,29 +595,68 @@ pub(crate) fn emit_func_from_ir<'ctx>(
         }
         _ => None,
     };
+    let mut pending_throw_blocks: Vec<(BasicBlock<'ctx>, Option<(ir::BlockId, Vec<ir::types::LocalId>)>)> = Vec::new();
     match (&generator, degen) {
-        (Some((_, frame)), Some(degen)) if degen.resume_blocks.len() > 1 => {
-            let resume = state
-                .builder
-                .build_load(state.i32_type, frame.state_ptr, "ir_gen_resume")
-                .map_err(builder_error)?
-                .into_int_value();
-            let cases: Vec<(IntValue<'ctx>, BasicBlock<'ctx>)> = degen
-                .resume_blocks
-                .iter()
-                .enumerate()
-                .map(|(index, block)| {
+        (Some((_, _)), Some(degen)) => {
+            let entry_bb = state.builder.get_insert_block().ok_or("no generator entry block")?;
+            let mut make_check = |index: usize, block: ir::BlockId, normal: BasicBlock<'ctx>| -> Result<BasicBlock<'ctx>, String> {
+                let check_bb = state.context.append_basic_block(function, &format!("ir_gen_check{index}"));
+                let throw_bb = state.context.append_basic_block(function, &format!("ir_gen_throw{index}"));
+                state.builder.position_at_end(check_bb);
+                let exc_code = state
+                    .builder
+                    .build_load(state.i32_type, emit_exec_field_ptr(state, ExecField::ExcType)?, "gen_resume_exc")
+                    .map_err(builder_error)?
+                    .into_int_value();
+                let is_throw = state
+                    .builder
+                    .build_int_compare(inkwell::IntPredicate::NE, exc_code, state.i32_type.const_zero(), "gen_is_throw")
+                    .map_err(builder_error)?;
+                state
+                    .builder
+                    .build_conditional_branch(is_throw, throw_bb, normal)
+                    .map_err(builder_error)?;
+                let handler = if index == 0 {
+                    None
+                } else {
+                    degen.throw_handlers.get(&block).cloned()
+                };
+                pending_throw_blocks.push((throw_bb, handler));
+                Ok(check_bb)
+            };
+            if degen.resume_blocks.len() > 1 {
+                let resume = state
+                    .builder
+                    .build_load(
+                        state.i32_type,
+                        generator.as_ref().unwrap().1.state_ptr,
+                        "ir_gen_resume",
+                    )
+                    .map_err(builder_error)?
+                    .into_int_value();
+                let mut cases: Vec<(IntValue<'ctx>, BasicBlock<'ctx>)> = Vec::with_capacity(degen.resume_blocks.len());
+                for (index, block) in degen.resume_blocks.iter().enumerate() {
                     let target = match (index, first_step) {
                         (0, Some(init)) => init,
                         _ => blocks[block.0 as usize],
                     };
-                    (state.i32_type.const_int(index as u64, false), target)
-                })
-                .collect();
-            state
-                .builder
-                .build_switch(resume, blocks[0], &cases)
-                .map_err(builder_error)?;
+                    let check_bb = make_check(index, *block, target)?;
+                    cases.push((state.i32_type.const_int(index as u64, false), check_bb));
+                }
+                state.builder.position_at_end(entry_bb);
+                state
+                    .builder
+                    .build_switch(resume, blocks[0], &cases)
+                    .map_err(builder_error)?;
+            } else {
+                let normal = first_step.unwrap_or(blocks[0]);
+                let check_bb = make_check(0, degen.resume_blocks[0], normal)?;
+                state.builder.position_at_end(entry_bb);
+                state
+                    .builder
+                    .build_unconditional_branch(check_bb)
+                    .map_err(builder_error)?;
+            }
         }
         // A generator with no suspension at all -- `if False: yield 1` is one --
         // has a single resume point, and a switch of one case is a branch.
@@ -660,6 +699,44 @@ pub(crate) fn emit_func_from_ir<'ctx>(
                 .build_phi(state.context.bool_type(), &format!("ir_bb{index}_entered"))
                 .map_err(builder_error)?;
             int_entered.insert(ir::BlockId(index as u32), entered);
+        }
+    }
+
+    for (throw_bb, handler) in pending_throw_blocks {
+        state.builder.position_at_end(throw_bb);
+        match handler {
+            Some((hblock, hlocals)) => {
+                let target_phis = &phis[hblock.0 as usize];
+                for (local, (phi_v, phi_t)) in hlocals.iter().zip(target_phis.iter()) {
+                    let slot = &slots[local.0 as usize];
+                    let v = state
+                        .builder
+                        .build_load(state.f64_type, slot.value, "throw_arg_v")
+                        .map_err(builder_error)?
+                        .into_float_value();
+                    let t = state
+                        .builder
+                        .build_load(state.i32_type, slot.tag, "throw_arg_t")
+                        .map_err(builder_error)?
+                        .into_int_value();
+                    phi_v.add_incoming(&[(&v, throw_bb)]);
+                    phi_t.add_incoming(&[(&t, throw_bb)]);
+                }
+                state
+                    .builder
+                    .build_unconditional_branch(blocks[hblock.0 as usize])
+                    .map_err(builder_error)?;
+            }
+            None => {
+                state
+                    .builder
+                    .build_store(
+                        emit_exec_field_ptr(state, ExecField::GenDone)?,
+                        state.i32_type.const_int(1, false),
+                    )
+                    .map_err(builder_error)?;
+                emit_exc_return(state)?;
+            }
         }
     }
 

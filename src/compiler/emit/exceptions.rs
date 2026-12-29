@@ -76,6 +76,8 @@ static BUILTIN_EXCEPTIONS: &[(&str, u64)] = &[
     ("UnboundLocalError", 10),
     ("BaseException", 0),
     ("StopAsyncIteration", EXC_CODE_EXCEPTION),
+    ("TimeoutError", 17),
+    ("GeneratorExit", EXC_CODE_BASE_EXCEPTION),
 ];
 
 /// The names a program can write for a builtin exception class.
@@ -117,6 +119,8 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
         "unsupported operand type(s) for @",
         "object does not support the context manager protocol",
         "object can't be used in 'await' expression",
+        "generator ignored GeneratorExit",
+        "generator exit",
         "'<' not supported between these operands",
         "'<=' not supported between these operands",
         "'>' not supported between these operands",
@@ -2028,6 +2032,9 @@ pub(crate) fn exception_class_code(
 ) -> Option<u64> {
     if let Some(builtin) = name.strip_prefix("$builtins:") {
         return state.exc_classes.builtin_code(builtin);
+    }
+    if name.contains(':') {
+        return state.exc_classes.custom_code(name);
     }
     let resolved = state.resolve_symbol(module, name);
     state

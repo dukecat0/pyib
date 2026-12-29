@@ -50,6 +50,10 @@ pub struct Degen {
     /// The three locals holding each iterator's current/end/step, keyed by the
     /// `GetIter` that produced it.
     pub iter_locals: BTreeMap<ValueId, [LocalId; 3]>,
+    /// For each resume block covered by an exception handler whose arguments
+    /// are all frame-backed locals, `(handler_block, arg_locals)` so `.throw()`
+    /// and `.close()` can enter the enclosing `try`/`with`/`finally` directly.
+    pub throw_handlers: BTreeMap<BlockId, (BlockId, Vec<LocalId>)>,
 }
 
 /// Why a generator body was left alone. Like a lowering refusal, this is
@@ -170,6 +174,7 @@ pub fn degen(func: &mut Func) -> Result<Degen, DegenError> {
     }
 
     let mut spills = 0usize;
+    let mut throw_handlers: BTreeMap<BlockId, (BlockId, Vec<LocalId>)> = BTreeMap::new();
     for (yielded_in, resume) in &suspensions {
         // Read the live edge arguments from the terminator rather than a
         // pre-loop snapshot: an earlier suspension that resumed into
@@ -218,6 +223,7 @@ pub fn degen(func: &mut Func) -> Result<Degen, DegenError> {
             .collect();
         let mut renames: BTreeMap<ValueId, ValueId> = BTreeMap::new();
         let mut reloads: Vec<Inst> = Vec::new();
+        let mut reload_locals: BTreeMap<ValueId, LocalId> = BTreeMap::new();
         for (param, arg) in params.iter().zip(&resume_args) {
             if !used.contains(param) {
                 continue;
@@ -232,6 +238,7 @@ pub fn degen(func: &mut Func) -> Result<Degen, DegenError> {
                     .insts
                     .push(Inst::StoreLocal { local, val: *arg });
                 reloads.push(Inst::LoadLocal { dst: restored, local });
+                reload_locals.insert(restored, local);
             }
             renames.insert(*param, restored);
         }
@@ -243,6 +250,22 @@ pub fn degen(func: &mut Func) -> Result<Degen, DegenError> {
         let block = func.block_mut(*resume);
         block.params.clear();
         block.insts.splice(0..0, reloads);
+
+        if let Some(handler) = &block.handler {
+            let mut hlocals = Vec::with_capacity(handler.args.len());
+            let mut all_backed = true;
+            for arg in &handler.args {
+                if let Some(&local) = reload_locals.get(arg) {
+                    hlocals.push(local);
+                } else {
+                    all_backed = false;
+                    break;
+                }
+            }
+            if all_backed {
+                throw_handlers.insert(*resume, (handler.block, hlocals));
+            }
+        }
 
         let Terminator::Yield { value, .. } = func.block(*yielded_in).term else {
             unreachable!("a suspension was collected from a Yield");
@@ -283,6 +306,7 @@ pub fn degen(func: &mut Func) -> Result<Degen, DegenError> {
     Ok(Degen {
         resume_blocks,
         iter_locals,
+        throw_handlers,
     })
 }
 

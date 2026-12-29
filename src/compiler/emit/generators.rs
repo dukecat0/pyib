@@ -57,45 +57,11 @@ pub(crate) fn collect_generators(units: &[CodeUnit]) -> HashMap<String, Generato
                 // sizing the frame to it rather than to STACK_DEPTH keeps each
                 // suspended generator to a few hundred bytes.
                 stack_size: unit.stack_size.max(4),
-                has_handlers: has_real_handler(unit),
                 closure_slot: None,
             },
         );
     }
     generators
-}
-
-
-/// Whether a generator body carries a handler the program wrote.
-///
-/// Not `!exception_table.is_empty()`: CPython gives every generator handlers
-/// the program did not write, and there are two of them.
-///
-/// One covers the whole body and lands on
-/// `CALL_INTRINSIC_1 INTRINSIC_STOPITERATION_ERROR; RERAISE`, the converter
-/// that turns a `StopIteration` escaping the body into a `RuntimeError`.
-/// Counting it made `close()` refuse on every generator there is, including a
-/// three-line one with no `try` in it. The other covers the `YIELD_VALUE`
-/// inside a `yield from` and lands on `CLEANUP_THROW`, which forwards a
-/// `throw()` into the sub-generator; counting *that* one refused every
-/// delegating generator.
-///
-/// So the test is on the *target*: an entry landing anywhere but those two is
-/// a `try`, a `with`, or a `finally` the program wrote, and that is the thing
-/// `close()` and `throw()` cannot honour.
-fn has_real_handler(unit: &CodeUnit) -> bool {
-    unit.exception_table.iter().any(|entry| {
-        !unit.instructions.iter().any(|instruction| {
-            instruction.offset == entry.target
-                && match instruction.opname.as_str() {
-                    "CLEANUP_THROW" => true,
-                    "CALL_INTRINSIC_1" => {
-                        instruction.argrepr.trim() == "INTRINSIC_STOPITERATION_ERROR"
-                    }
-                    _ => false,
-                }
-        })
-    })
 }
 
 /// `pyib_gen_*[id]` for one of the i32 tables.
@@ -1146,24 +1112,31 @@ pub(crate) fn emit_generator_method<'ctx>(
                 None,
             )
         }
-        "close" | "throw" => {
-            if let Some(reason) = generator_handler_refusal(state, name) {
-                return Err(error_at(instruction, reason));
-            }
-            let expected = usize::from(name == "throw");
-            if args.len() != expected {
+        "throw" => {
+            if args.len() != 1 {
                 return Err(error_at(
                     instruction,
-                    format!(
-                        "{name}() takes exactly {expected} argument(s) here, got {}",
-                        args.len()
-                    ),
+                    format!("throw() takes exactly 1 argument here, got {}", args.len()),
                 ));
             }
-            emit_generator_finish(state, receiver)?;
-            if name == "throw" {
-                emit_raise_value(state, unit, args[0])?;
+            emit_raise_value(state, unit, args[0])?;
+            emit_generator_step_checked(
+                state,
+                unit,
+                instruction,
+                receiver,
+                StepSent::NoValue,
+                None,
+            )
+        }
+        "close" => {
+            if !args.is_empty() {
+                return Err(error_at(
+                    instruction,
+                    format!("close() takes no arguments, got {}", args.len()),
+                ));
             }
+            emit_generator_close(state, unit, instruction, receiver)?;
             Ok(none_value(state))
         }
         other => Err(error_at(
@@ -1173,24 +1146,164 @@ pub(crate) fn emit_generator_method<'ctx>(
     }
 }
 
-/// Why `close()`/`throw()` cannot be emitted in this program, if they cannot.
-///
-/// Asked of every generator rather than of the receiver's, because the receiver
-/// is a runtime id: one call site serves every generator the value could hold,
-/// so one body with a handler is enough to make the answer unknowable.
-pub(crate) fn generator_handler_refusal(
-    state: &CompilerState<'_>,
-    name: &str,
-) -> Option<String> {
-    let culprit = state
-        .generators
-        .iter()
-        .find(|(_, info)| info.has_handlers)
-        .map(|(qualname, _)| qualname.clone())?;
-    Some(format!(
-        "'{name}' would raise inside a generator, and '{culprit}' has a handler \
-(a try, with, or finally) that CPython would run and pyib cannot"
-    ))
+/// Close a generator/coroutine by throwing `GeneratorExit` into its suspended
+/// frame when alive: swallows `GeneratorExit`/`StopIteration` and normal
+/// return, raises `RuntimeError` if it ignores `GeneratorExit` and yields, and
+/// propagates any other exception.
+fn emit_generator_close<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    generator: RuntimeValue<'ctx>,
+) -> Result<(), String> {
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| "missing function while closing a generator".to_owned())?;
+    let id = emit_id_index(state, generator.payload(), "gen_close_id")?;
+    let generation = emit_id_generation(state, generator.payload(), "gen_close_generation")?;
+    let row_generation_slot =
+        gen_i32_slot(state, state.gen_generation_ptr, id, "gen_close_generation_slot")?;
+    let row_generation = state
+        .builder
+        .build_load(state.i32_type, row_generation_slot, "gen_close_row_generation")
+        .map_err(builder_error)?
+        .into_int_value();
+    let same_occupant = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            generation,
+            row_generation,
+            "gen_close_same_occupant",
+        )
+        .map_err(builder_error)?;
+    let done_flag_slot = gen_i32_slot(state, state.gen_done_flags_ptr, id, "gen_close_done_slot")?;
+    let done_flag = state
+        .builder
+        .build_load(state.i32_type, done_flag_slot, "gen_close_done_flag")
+        .map_err(builder_error)?
+        .into_int_value();
+    let still_running = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            done_flag,
+            state.i32_type.const_zero(),
+            "gen_close_still_running",
+        )
+        .map_err(builder_error)?;
+    let alive = state
+        .builder
+        .build_and(same_occupant, still_running, "gen_close_alive")
+        .map_err(builder_error)?;
+
+    let live_bb = state.context.append_basic_block(function, "gen_close_live");
+    let exc_bb = state.context.append_basic_block(function, "gen_close_exc");
+    let swallow_bb = state.context.append_basic_block(function, "gen_close_swallow");
+    let ok_bb = state.context.append_basic_block(function, "gen_close_ok");
+    let ignored_bb = state.context.append_basic_block(function, "gen_close_ignored");
+    let after_bb = state.context.append_basic_block(function, "gen_close_after");
+    state
+        .builder
+        .build_conditional_branch(alive, live_bb, after_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(live_bb);
+    let gen_exit_code = state
+        .exc_classes
+        .builtin_code("GeneratorExit")
+        .ok_or_else(|| "GeneratorExit missing from builtin exceptions".to_owned())?;
+    let exit_msg = state
+        .f64_type
+        .const_float(string_id(state, "generator exit")? as f64);
+    emit_raise_builtin_in_flight(
+        state,
+        state.i32_type.const_int(gen_exit_code, false),
+        exit_msg,
+    )?;
+    let _ = emit_generator_step(state, generator, StepSent::NoValue)?;
+    let exc_code = state
+        .builder
+        .build_load(state.i32_type, emit_exec_field_ptr(state, ExecField::ExcType)?, "gen_close_exc_code")
+        .map_err(builder_error)?
+        .into_int_value();
+    let raised = state
+        .builder
+        .build_int_compare(inkwell::IntPredicate::NE, exc_code, state.i32_type.const_zero(), "gen_close_raised")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(raised, exc_bb, ok_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(exc_bb);
+    let is_gen_exit = state
+        .builder
+        .build_call(
+            state.exc_matches_fn,
+            &[exc_code.into(), state.i32_type.const_int(gen_exit_code, false).into()],
+            "gen_close_is_exit",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_exc_matches returned void".to_owned())?
+        .into_int_value();
+    let is_stop = state
+        .builder
+        .build_call(
+            state.exc_matches_fn,
+            &[exc_code.into(), state.i32_type.const_int(EXC_CODE_STOPITERATION, false).into()],
+            "gen_close_is_stop",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_exc_matches returned void".to_owned())?
+        .into_int_value();
+    let swallow = state
+        .builder
+        .build_or(is_gen_exit, is_stop, "gen_close_do_swallow")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(swallow, swallow_bb, after_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(swallow_bb);
+    store_exc_type(state, state.i32_type.const_zero())?;
+    state
+        .builder
+        .build_unconditional_branch(after_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(ok_bb);
+    let done = emit_generator_done(state)?;
+    state
+        .builder
+        .build_conditional_branch(done, after_bb, ignored_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(ignored_bb);
+    emit_generator_finish(state, generator)?;
+    let ignored_msg = state
+        .f64_type
+        .const_float(string_id(state, "generator ignored GeneratorExit")? as f64);
+    emit_raise_builtin_in_flight(
+        state,
+        state.i32_type.const_int(EXC_CODE_RUNTIME, false),
+        ignored_msg,
+    )?;
+    state
+        .builder
+        .build_unconditional_branch(after_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(after_bb);
+    let _ = (unit, instruction);
+    Ok(())
 }
 
 /// End a generator without resuming it: mark the row done and hand it back.

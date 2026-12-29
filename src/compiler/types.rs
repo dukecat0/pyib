@@ -307,17 +307,6 @@ pub(crate) struct GeneratorInfo {
     pub(crate) local_count: usize,
     pub(crate) iter_count: usize,
     pub(crate) stack_size: usize,
-    /// Whether the body has any exception handler at all -- a `try`, a `with`,
-    /// or a `finally`.
-    ///
-    /// What `close()` and `throw()` need to know. Both raise *inside* the
-    /// generator, at the suspension, and pyib resumes a generator only at a
-    /// resume point with nothing in flight -- so a body with a handler would
-    /// have its `finally` skipped and its `except` never entered. That is a
-    /// silently different answer, so both are refused when any generator in the
-    /// program has one; a body with no handlers cannot tell the difference
-    /// between CPython's raise-at-the-yield and simply not resuming.
-    pub(crate) has_handlers: bool,
     /// Local slot holding `.closure` for a named generator function that closes
     /// over enclosing cells. Populated at generator construction time from
     /// `current_closure_ptr` so later closure calls cannot overwrite it before
