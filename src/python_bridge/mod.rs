@@ -195,6 +195,7 @@ def exception_table(code_obj):
 CO_VARARGS = 0x04
 CO_VARKEYWORDS = 0x08
 CO_GENERATOR = 0x20
+CO_COROUTINE = 0x80
 
 
 def vararg_name(code_obj):
@@ -268,7 +269,7 @@ def convert_code(code_obj, module, is_package, seen, rename_from="", rename_to="
             "kwarg_name": kwarg_name(code_obj),
             # A generator suspends and resumes, so its frame outlives each call
             # and cannot live in allocas like every other unit's.
-            "is_generator": bool(code_obj.co_flags & CO_GENERATOR),
+            "is_generator": bool(code_obj.co_flags & (CO_GENERATOR | CO_COROUTINE)),
             "stack_size": code_obj.co_stacksize,
             "varnames": list(code_obj.co_varnames),
             # The names this unit closes *over*, in the order the enclosing

@@ -1137,7 +1137,14 @@ pub(crate) fn emit_generator_method<'ctx>(
                     format!("send() takes exactly one value, got {}", args.len()),
                 ));
             }
-            emit_generator_step(state, receiver, StepSent::Value(args[0].runtime))
+            emit_generator_step_checked(
+                state,
+                unit,
+                instruction,
+                receiver,
+                StepSent::Value(args[0].runtime),
+                None,
+            )
         }
         "close" | "throw" => {
             if let Some(reason) = generator_handler_refusal(state, name) {
@@ -1289,6 +1296,17 @@ pub(crate) fn emit_next<'ctx>(
     }
     let generator = args[0].runtime;
     let default = if args.len() == 2 { Some(args[1]) } else { None };
+    emit_generator_step_checked(state, unit, instruction, generator, StepSent::NoValue, default)
+}
+
+fn emit_generator_step_checked<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    generator: RuntimeValue<'ctx>,
+    sent: StepSent<'ctx>,
+    default: Option<StackValueInfo<'ctx>>,
+) -> Result<RuntimeValue<'ctx>, String> {
 
     let function = state
         .builder
@@ -1313,7 +1331,7 @@ pub(crate) fn emit_next<'ctx>(
         (vp, tp)
     };
 
-    let stepped = emit_generator_step(state, generator, StepSent::NoValue)?;
+    let stepped = emit_generator_step(state, generator, sent)?;
     emit_propagation_check(state, unit, instruction)?;
     let done = emit_generator_done(state)?;
     let exhausted_bb = state.context.append_basic_block(function, "next_exhausted");

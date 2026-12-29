@@ -1007,6 +1007,12 @@ pub(super) fn builtin_method_kind_by_name(state: &CompilerState<'_>, name: &str)
             return Some(kind);
         }
     }
+    if !state.generators.is_empty()
+        && !state.is_method_name(name)
+        && ir::builtins::has_method(ir::tags::Tag::Generator, name)
+    {
+        return Some(BuiltinMethod::Generator);
+    }
     None
 }
 

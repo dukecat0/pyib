@@ -131,7 +131,7 @@ TAG_SWITCHES = {
     'emit/exceptions.rs::emit_release_handled_exception': 1,
     'emit/exceptions.rs::emit_restore_exception': 1,
     'emit/generators.rs::emit_dynamic_iterable': 1,
-    'emit/generators.rs::emit_next': 1,
+    'emit/generators.rs::emit_generator_step_checked': 1,
     'emit/iteration.rs::emit_dict_iteration_check': 1,
     'emit/lists.rs::emit_iter_item': 3,  # default arm calls the protocol
     'emit/lists.rs::emit_list_index_value': 1,

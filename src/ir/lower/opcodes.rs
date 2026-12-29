@@ -312,6 +312,7 @@ pub(super) fn is_supported_opcode(opname: &str) -> bool {
             | "DELETE_ATTR"
             | "GET_ITER"
             | "GET_YIELD_FROM_ITER"
+            | "GET_AWAITABLE"
             | "END_FOR"
             | "FOR_ITER"
             | "SEND"

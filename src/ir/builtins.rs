@@ -332,7 +332,7 @@ static ARGPARSER: BuiltinType = BuiltinType {
 static EXCEPTION: BuiltinType = BuiltinType {
     tag: Tag::Exception,
     methods: &[],
-    attributes: &[("args", Tag::Tuple), ("__cause__", Tag::Top)],
+    attributes: &[("args", Tag::Tuple), ("__cause__", Tag::Top), ("value", Tag::Top)],
 };
 
 /// `numpy.ndarray`, the v0 subset. DESIGN.md *Arrays* has the scope.

@@ -1699,7 +1699,7 @@ pub(super) fn lower_inst(
         // its own iterator and passes through, which is what the lattice says
         // about `GetIter` too, so `yield from` sets its sub-iterator up exactly
         // the way a `for` loop does.
-        "GET_ITER" | "GET_YIELD_FROM_ITER" => {
+        "GET_ITER" | "GET_YIELD_FROM_ITER" | "GET_AWAITABLE" => {
             let iterable = lowering.pop(instruction)?;
             let dst = lowering.func.new_value();
             lowering

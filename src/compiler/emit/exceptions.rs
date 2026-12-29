@@ -1065,6 +1065,7 @@ pub(crate) fn emit_exception_instance<'ctx>(
 /// instance is, and `__cause__` is `None` until `raise ... from` fills it in.
 pub(crate) fn emit_exception_attribute<'ctx>(
     state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
     instruction: &PyInstruction,
     name: &str,
     receiver: RuntimeValue<'ctx>,
@@ -1075,6 +1076,63 @@ pub(crate) fn emit_exception_attribute<'ctx>(
         "args" => {
             let args = emit_exc_value_field(state, state.exc_args_ptr, id, "exc_attr_args")?;
             Ok(RuntimeValue::new(args, tag_const(state, TAG_TUPLE)))
+        }
+        "value" => {
+            let args = emit_exc_value_field(state, state.exc_args_ptr, id, "exc_attr_val_args")?;
+            let tuple_id = emit_id_index(state, args, "exc_attr_val_tid")?;
+            let len_ptr = emit_list_length_ptr(state, unit, tuple_id)?;
+            let len = state
+                .builder
+                .build_load(state.i32_type, len_ptr, "exc_attr_val_len")
+                .map_err(builder_error)?
+                .into_int_value();
+            let has_val = state
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::SGT,
+                    len,
+                    state.i32_type.const_zero(),
+                    "exc_attr_has_val",
+                )
+                .map_err(builder_error)?;
+            let function = state
+                .builder
+                .get_insert_block()
+                .and_then(|block| block.get_parent())
+                .ok_or_else(|| "missing function for exception.value".to_owned())?;
+            let some_bb = state.context.append_basic_block(function, "exc_val_some");
+            let none_bb = state.context.append_basic_block(function, "exc_val_none");
+            let after_bb = state.context.append_basic_block(function, "exc_val_after");
+            state
+                .builder
+                .build_conditional_branch(has_val, some_bb, none_bb)
+                .map_err(builder_error)?;
+            state.builder.position_at_end(some_bb);
+            let zero = state.i32_type.const_zero();
+            let val_ptr = emit_list_value_ptr(state, unit, tuple_id, zero)?;
+            let tag_ptr = emit_list_tag_ptr(state, unit, tuple_id, zero)?;
+            let item_val = state
+                .builder
+                .build_load(state.f64_type, val_ptr, "exc_val_payload")
+                .map_err(builder_error)?
+                .into_float_value();
+            let item_tag = state
+                .builder
+                .build_load(state.i32_type, tag_ptr, "exc_val_tag")
+                .map_err(builder_error)?
+                .into_int_value();
+            state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+            state.builder.position_at_end(none_bb);
+            state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+            state.builder.position_at_end(after_bb);
+            let phi_val = state.builder.build_phi(state.f64_type, "exc_val_res").map_err(builder_error)?;
+            phi_val.add_incoming(&[(&item_val, some_bb), (&state.f64_type.const_float(0.0), none_bb)]);
+            let phi_tag = state.builder.build_phi(state.i32_type, "exc_val_res_tag").map_err(builder_error)?;
+            phi_tag.add_incoming(&[(&item_tag, some_bb), (&tag_const(state, TAG_NONE), none_bb)]);
+            Ok(RuntimeValue::new(
+                phi_val.as_basic_value().into_float_value(),
+                phi_tag.as_basic_value().into_int_value(),
+            ))
         }
         "__cause__" => {
             let cause = emit_exc_field(state, state.exc_causes_ptr, id, "exc_attr_cause")?;

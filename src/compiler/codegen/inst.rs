@@ -381,7 +381,7 @@ pub(super) fn emit_inst<'ctx>(
             // before this arm existed.
             if tags.tag(*obj) == ir::tags::Tag::Exception {
                 let instruction = placeholder_instruction("LOAD_ATTR", 0);
-                let value = emit_exception_attribute(state, &instruction, name, receiver)?;
+                let value = emit_exception_attribute(state, scratch, &instruction, name, receiver)?;
                 values.insert(*dst, value);
                 return Ok(());
             }
@@ -3366,6 +3366,7 @@ pub(super) fn emit_inst<'ctx>(
                 }
                 Some(BuiltinMethod::Generator) => {
                     let receiver = pop_value(state, scratch)?;
+                    emit_receiver_tag_guard(state, scratch, &instruction, receiver, TAG_GENERATOR)?;
                     let value = emit_generator_method(
                         state,
                         scratch,

@@ -1583,6 +1583,7 @@ impl<'a> Emitter<'a> {
         }
         let mut facts = FunctionFacts::default();
         facts.visit_body(&s.body);
+        facts.generator |= s.is_async;
         let lexical = LexicalFacts::function(s);
         child.globals = lexical.globals.clone();
         for name in lexical.free() {
@@ -2670,6 +2671,21 @@ impl<'a> Emitter<'a> {
         match expr {
             ast::Expr::Lambda(s) => self.lambda_expression(s)?,
             ast::Expr::Generator(s) => self.generator_expression(s)?,
+            ast::Expr::Await(s) => {
+                if !self.unit.is_generator {
+                    return self.error(s, "await outside an async function");
+                }
+                self.expr(&s.value)?;
+                self.number("GET_AWAITABLE", 0);
+                self.constant(Value::Null);
+                let head = self.unit.instructions.len();
+                let done = self.jump("SEND");
+                self.number("YIELD_VALUE", 2);
+                self.number("RESUME", 2);
+                self.back(head);
+                self.patch(done);
+                self.op("END_SEND");
+            }
             ast::Expr::YieldFrom(s) => {
                 if !self.unit.is_generator {
                     return self.error(s, "yield from outside a generator function");
@@ -3225,7 +3241,6 @@ impl<'a> Emitter<'a> {
                     ast::Expr::Lambda(_) => "lambda expressions",
                     ast::Expr::Starred(_) => "starred expressions",
                     ast::Expr::Named(_) => "assignment expressions",
-                    ast::Expr::Await(_) => "await expressions",
                     ast::Expr::NumberLiteral(_) => "complex or out-of-domain numeric literals",
                     ast::Expr::BytesLiteral(_) => "bytes literals",
                     _ => "this expression",
