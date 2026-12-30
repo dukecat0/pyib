@@ -3,8 +3,8 @@
 
 Examples:
     python3 tools/verify_slice.py --quick
-    python3 tools/verify_slice.py --case tests/cases/wave0_bigint_ops.py
-    python3 tools/verify_slice.py --case tests/cases/wave0_bigint_ops.py --strict
+    python3 tools/verify_slice.py --case tests/cases/bigint_ops.py
+    python3 tools/verify_slice.py --case tests/cases/bigint_ops.py --strict
     python3 tools/verify_slice.py --full
 """
 from __future__ import annotations

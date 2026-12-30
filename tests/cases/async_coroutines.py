@@ -1,4 +1,4 @@
-# Wave 4 Slice 1: core coroutine state machines (async def, await, .send())
+# Core coroutine state machines (async def, await, .send())
 
 def run_coro(coro):
     try:

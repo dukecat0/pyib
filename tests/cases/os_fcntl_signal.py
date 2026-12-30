@@ -71,7 +71,7 @@ def main():
     os.close(rfd)
     os.close(wfd)
 
-    td = "/tmp/pyib_wave2_ofs_" + str(os.getpid())
+    td = "/tmp/pyib_ofs_" + str(os.getpid())
     os.mkdir(td)
     fpath = os.path.join(td, "lock.txt")
     fd = os.open(fpath, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)

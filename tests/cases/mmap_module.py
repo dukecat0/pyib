@@ -39,7 +39,7 @@ def main():
         print("closed_err: ValueError")
 
     # File-backed mmap (shared + copy-on-write)
-    td = "/tmp/pyib_wave2_mmap_" + str(os.getpid())
+    td = "/tmp/pyib_mmap_" + str(os.getpid())
     os.mkdir(td)
     fpath = os.path.join(td, "data.bin")
     fd = os.open(fpath, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)

@@ -106,7 +106,7 @@ SHAPES = [
         "negative shift count",
     ),
     # Left shifts exceeding 2**53 now promote to exact BigInt (covered in
-    # cases/wave0_bigint_ops.py); only negative and oversized counts trap.
+    # cases/bigint_ops.py); only negative and oversized counts trap.
     (
         "left_shift_too_large",
         "def f(n):\n    return 1 << n\nprint(f(100000001))\n",

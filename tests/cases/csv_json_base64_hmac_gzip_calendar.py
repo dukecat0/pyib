@@ -44,7 +44,7 @@ print("hmac_cmp:", hmac.compare_digest(b"abc", b"abc"), hmac.compare_digest(b"ab
 payload = b"compress me! " * 30
 gz = gzip.compress(payload)
 print("gzip_mem:", len(gz) < len(payload), gzip.decompress(gz) == payload)
-path = "/tmp/pyib_wave2_bullet4_test.gz"
+path = "/tmp/pyib_gzip_test.gz"
 with gzip.open(path, "wb") as f:
     f.write(payload)
 with gzip.open(path, "rb") as f:
