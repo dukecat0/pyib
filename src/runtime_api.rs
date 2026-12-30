@@ -120,6 +120,7 @@ pub(crate) const COLUMNS: &[Column] = &[
     Column { name: "pyib_exc_codes", elem: Elem::I32, shape: Shape::Pointer },
     Column { name: "pyib_exc_messages", elem: Elem::F64, shape: Shape::Pointer },
     Column { name: "pyib_exc_args", elem: Elem::F64, shape: Shape::Pointer },
+    Column { name: "pyib_exc_objects", elem: Elem::F64, shape: Shape::Pointer },
     Column { name: "pyib_exc_causes", elem: Elem::I32, shape: Shape::Pointer },
     // The two columns a recycling table needs. `pyib_exc_links` is internal to
     // the generated module -- the collector is handed its address rather than
@@ -397,6 +398,8 @@ runtime_api! {
     // because which class implements `__str__` is a compile-time fact, and
     // `print([a, b])` renders its elements inside the runtime.
     fn pyib_register_object_text(dispatch: Ptr) -> Void;
+    fn pyib_register_exception_text(dispatch: Ptr) -> Void;
+    fn pyib_exc_text_of(value: F64, repr: I32) -> F64;
     fn pyib_register_tuple_text(dispatch: Ptr) -> Void;
     fn pyib_register_tuple_truth(dispatch: Ptr) -> Void;
     fn pyib_tuple_text_of(value: F64) -> F64;
@@ -447,6 +450,7 @@ runtime_api! {
         links: Ptr,
         free_head: Ptr,
     ) -> Void;
+    fn pyib_gc_register_exception_objects(objects: Ptr) -> Void;
     fn pyib_gc_register_environ(env_dict_index: Ptr) -> Void;
     // The function-defaults table, one packed tuple id per function index.
     fn pyib_gc_register_defaults(defaults: Ptr, count: I32) -> Void;
@@ -1298,6 +1302,7 @@ runtime_tables! {
     pyib_exc_codes: *mut i32 = std::ptr::null_mut();
     pyib_exc_messages: *mut i32 = std::ptr::null_mut();
     pyib_exc_args: *mut i32 = std::ptr::null_mut();
+    pyib_exc_objects: *mut i32 = std::ptr::null_mut();
     // The generation column, added when the exception table started recycling
     // its rows: `pyib_exc_index` in the header checks against it, so the
     // runtime references it and pyib's own link needs a definition.

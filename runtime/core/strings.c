@@ -2888,9 +2888,9 @@ double pyib_str_of(double value, int32_t tag) {
         return pyib_object_text_of(value, 0);
 
     case PYIB_TAG_EXCEPTION:
-        /* Already a packed string id, so it travels whole -- casting it through
-         * `uint32_t` would drop the generation the string table checks. */
-        return pyib_exc_messages[pyib_exc_index(value)];
+        /* Dispatches to __str__/__repr__ when a member exception class defines
+         * one, otherwise returns the stored packed message string id. */
+        return pyib_exc_text_of(value, 0);
 
     /* An enum member: `Color.RED`, through the printer's registry. */
     case PYIB_TAG_ENUM:

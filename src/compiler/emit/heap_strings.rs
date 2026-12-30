@@ -260,6 +260,14 @@ pub(crate) fn emit_gc_init<'ctx>(
                 "gc_exceptions",
             )
             .map_err(builder_error)?;
+        state
+            .builder
+            .build_call(
+                state.rt.get("pyib_gc_register_exception_objects"),
+                &[state.exc_objects_ptr.into()],
+                "",
+            )
+            .map_err(builder_error)?;
     }
 
     // A suspended generator's locals live in the frame buffers, which are the
@@ -603,10 +611,26 @@ pub(crate) fn emit_to_string<'ctx>(
         // in CPython, which needs a list to format: those keep an empty
         // message here, and only `print(e)` shows them.
         Some(TAG_EXCEPTION) => {
-            // exception table id
-            let id = emit_id_index(state, value.runtime.payload(), "str_exc_id")?;
-            let message = emit_exc_value_field(state, state.exc_messages_ptr, id, "str_exc_message")?;
-            Ok(RuntimeValue::new(message, tag_const(state, TAG_STRING)))
+            if state.module.get_function("pyib_exc_text_dispatch").is_some() {
+                let text = state
+                    .builder
+                    .build_call(
+                        state.rt.get("pyib_exc_text_of"),
+                        &[value.runtime.payload().into(), state.i32_type.const_zero().into()],
+                        "str_exc_text",
+                    )
+                    .map_err(builder_error)?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| "pyib_exc_text_of returned void".to_owned())?
+                    .into_float_value();
+                Ok(RuntimeValue::new(text, tag_const(state, TAG_STRING)))
+            } else {
+                // exception table id
+                let id = emit_id_index(state, value.runtime.payload(), "str_exc_id")?;
+                let message = emit_exc_value_field(state, state.exc_messages_ptr, id, "str_exc_message")?;
+                Ok(RuntimeValue::new(message, tag_const(state, TAG_STRING)))
+            }
         }
         // An instance renders through `__str__`, falling back to `__repr__`,
         // which is the same dispatch function the printer holds -- so `str(a)`,

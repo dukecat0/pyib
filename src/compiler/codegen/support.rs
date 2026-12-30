@@ -104,6 +104,8 @@ ir::Inst::GetIter { iterable, .. } => {
                     if name == "__new__" && tags.tag(*obj) == ir::tags::Tag::BuiltinType && !args.is_empty() => {}
                 ir::Inst::CallMethod { obj, name, args, .. }
                     if name == "register" && tags.tag(*obj) == ir::tags::Tag::Class && args.len() == 1 => {}
+                ir::Inst::CallMethod { obj, name, args, .. }
+                    if name == "__init__" && tags.tag(*obj) == ir::tags::Tag::ExcClass && !args.is_empty() => {}
                 ir::Inst::CallMethod { obj, name, args, kwnames, .. }
                     if is_context_call(name, args.len(), kwnames.len()) && tags.tag(*obj) != ir::tags::Tag::Object => {
                     if !matches!(tags.tag(*obj), ir::tags::Tag::File | ir::tags::Tag::WFile
@@ -242,7 +244,12 @@ ir::Inst::GetIter { iterable, .. } => {
                             tags.tag(*obj)
                         ));
                     }
-                    if !class_receiver && !tags.tag(*obj).could_be_object() && tags.tag(*obj) != ir::tags::Tag::Tuple {
+                    if !class_receiver
+                        && !tags.tag(*obj).could_be_object()
+                        && tags.tag(*obj) != ir::tags::Tag::Tuple
+                        && !(tags.tag(*obj) == ir::tags::Tag::Exception
+                            && state.exc_classes.has_member_classes())
+                    {
                         return Err(format!(
                             "'{name}' on a receiver inferred as {:?}",
                             tags.tag(*obj)
@@ -392,7 +399,10 @@ ir::Inst::GetIter { iterable, .. } => {
                     // keyword names at their concrete dispatch arm.
                     if !kwnames.is_empty() && !matches!(tags.tag(*callee), ir::tags::Tag::Class
                         | ir::tags::Tag::Function | ir::tags::Tag::Closure | ir::tags::Tag::Object
-                        | ir::tags::Tag::Top | ir::tags::Tag::Bottom) {
+                        | ir::tags::Tag::Top | ir::tags::Tag::Bottom)
+                        && !(tags.tag(*callee) == ir::tags::Tag::ExcClass
+                            && state.exc_classes.has_member_classes())
+                    {
                         return Err("keywords on a value callee that is not a class".to_owned());
                     }
                 }
@@ -462,6 +472,14 @@ ir::Inst::GetIter { iterable, .. } => {
                             continue;
                         }
                         return Err(format!("'{name}' on a {receiver:?} cannot be assigned"));
+                    }
+                    if receiver == ir::tags::Tag::Exception
+                        && ((is_read && name == "__class__")
+                            || (state.exc_classes.has_member_classes()
+                                && (!state.is_property_name(name) || is_read)
+                                && state.unsupported_member(name).is_none()))
+                    {
+                        continue;
                     }
                     // A settled builtin receiver that has no such member at all.
                     if ir::builtins::type_of(receiver).is_some() {

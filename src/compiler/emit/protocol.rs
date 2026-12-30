@@ -547,6 +547,174 @@ pub(crate) fn emit_exception_or_object_attr<'ctx>(
     )
 }
 
+/// If `value` is a `TAG_EXCEPTION` whose class has a backing object stored in
+/// `pyib_exc_objects`, return that backing `TAG_OBJECT`; otherwise return
+/// `value` unchanged. Zero-cost when no exception class defines members.
+pub(crate) fn emit_exc_backing_or_self<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    value: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    if !state.exc_classes.has_member_classes() {
+        return Ok(value);
+    }
+    if value
+        .tag()
+        .get_zero_extended_constant()
+        .is_some_and(|tag| tag != TAG_EXCEPTION)
+    {
+        return Ok(value);
+    }
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| "missing function while unwrapping exception backing object".to_owned())?;
+    let is_exc = emit_tag_in(state, value.tag(), &[TAG_EXCEPTION])?;
+    let exc_bb = state.context.append_basic_block(function, "exc_unwrap_yes");
+    let other_bb = state.context.append_basic_block(function, "exc_unwrap_no");
+    let join_bb = state.context.append_basic_block(function, "exc_unwrap_join");
+    state
+        .builder
+        .build_conditional_branch(is_exc, exc_bb, other_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(exc_bb);
+    let id = emit_id_index(state, value.payload(), "exc_backing_id")?;
+    let backing = emit_exc_value_field(state, state.exc_objects_ptr, id, "exc_backing_obj")?;
+    let has_backing = state
+        .builder
+        .build_float_compare(
+            inkwell::FloatPredicate::OGE,
+            backing,
+            state.f64_type.const_float(0.0),
+            "exc_has_backing",
+        )
+        .map_err(builder_error)?;
+    let exc_payload = state
+        .builder
+        .build_select(
+            has_backing,
+            backing,
+            value.payload(),
+            "exc_backing_payload",
+        )
+        .map_err(builder_error)?
+        .into_float_value();
+    let exc_tag = state
+        .builder
+        .build_select(
+            has_backing,
+            tag_const(state, TAG_OBJECT),
+            value.tag(),
+            "exc_backing_tag",
+        )
+        .map_err(builder_error)?
+        .into_int_value();
+    let exc_end = state
+        .builder
+        .get_insert_block()
+        .ok_or_else(|| "missing block after unwrapping exception".to_owned())?;
+    state
+        .builder
+        .build_unconditional_branch(join_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(other_bb);
+    state
+        .builder
+        .build_unconditional_branch(join_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(join_bb);
+    let payload_phi = state
+        .builder
+        .build_phi(state.f64_type, "exc_unwrap_payload")
+        .map_err(builder_error)?;
+    payload_phi.add_incoming(&[(&exc_payload, exc_end), (&value.payload(), other_bb)]);
+    let tag_phi = state
+        .builder
+        .build_phi(state.i32_type, "exc_unwrap_tag")
+        .map_err(builder_error)?;
+    tag_phi.add_incoming(&[(&exc_tag, exc_end), (&value.tag(), other_bb)]);
+    Ok(RuntimeValue::new(
+        payload_phi.as_basic_value().into_float_value(),
+        tag_phi.as_basic_value().into_int_value(),
+    ))
+}
+
+/// Normalize an attribute-store receiver: when a member-bearing exception class
+/// is present, unwrap a `TAG_EXCEPTION` to its backing `TAG_OBJECT` (clearing
+/// `known_tag` so `emit_store_plain_attr` uses its runtime `TAG_OBJECT` check).
+pub(crate) fn emit_store_receiver<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    object: StackValueInfo<'ctx>,
+) -> Result<StackValueInfo<'ctx>, String> {
+    if !state.exc_classes.has_member_classes() {
+        return Ok(object);
+    }
+    let known = object
+        .known_tag
+        .or_else(|| object.runtime.tag().get_zero_extended_constant());
+    if known.is_some_and(|tag| tag != TAG_EXCEPTION) {
+        return Ok(object);
+    }
+    let unwrapped = emit_exc_backing_or_self(state, object.runtime)?;
+    Ok(StackValueInfo {
+        runtime: unwrapped,
+        known_tag: None,
+        ..object
+    })
+}
+
+/// Return `receiver.__class__`, routing `TAG_EXCEPTION` to `TAG_EXC_CLASS`
+/// with its exception code and everything else to `pyib_instance_class`.
+pub(crate) fn emit_class_or_exception_class<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    receiver: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let instance_class = |state: &mut CompilerState<'ctx>,
+                          _unit: &mut UnitState<'ctx>|
+     -> Result<RuntimeValue<'ctx>, String> {
+        let payload = state
+            .builder
+            .build_call(
+                state.rt.get("pyib_instance_class"),
+                &[receiver.payload().into(), receiver.tag().into()],
+                "instance_class",
+            )
+            .map_err(builder_error)?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| "pyib_instance_class returned void".to_owned())?
+            .into_float_value();
+        Ok(RuntimeValue::new(payload, tag_const(state, TAG_CLASS)))
+    };
+    if !state.uses_exceptions
+        || receiver
+            .tag()
+            .get_zero_extended_constant()
+            .is_some_and(|tag| tag != TAG_EXCEPTION)
+    {
+        return instance_class(state, unit);
+    }
+    let is_exc = emit_tag_in(state, receiver.tag(), &[TAG_EXCEPTION])?;
+    emit_branch_value(
+        state,
+        unit,
+        is_exc,
+        |state, _unit| {
+            let code = emit_exception_code(state, receiver.payload())?;
+            let payload = state
+                .builder
+                .build_unsigned_int_to_float(code, state.f64_type, "exc_class_of_value")
+                .map_err(builder_error)?;
+            Ok(RuntimeValue::new(payload, tag_const(state, TAG_EXC_CLASS)))
+        },
+        instance_class,
+    )
+}
+
 /// `[obj[0], obj[1], ..., obj[len(obj) - 1]]` through the class's
 /// `__len__` and `__getitem__`.
 fn emit_sequence_protocol_list<'ctx>(

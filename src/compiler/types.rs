@@ -829,6 +829,7 @@ pub(crate) struct CompilerState<'ctx> {
     pub(crate) exc_codes_ptr: PointerValue<'ctx>,
     pub(crate) exc_messages_ptr: PointerValue<'ctx>,
     pub(crate) exc_args_ptr: PointerValue<'ctx>,
+    pub(crate) exc_objects_ptr: PointerValue<'ctx>,
     pub(crate) exc_causes_ptr: PointerValue<'ctx>,
     /// The two columns a recycling table needs beside its data: the generation
     /// an id was issued against, and the free-list link. A free row's `codes`

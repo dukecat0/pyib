@@ -604,6 +604,8 @@ fn compile_units_inner<'ctx>(
     let exc_messages_ptr =
         shared_global!(&module, column_ptr_type(&context, "pyib_exc_messages"), "pyib_exc_messages");
     let exc_args_ptr = shared_global!(&module, column_ptr_type(&context, "pyib_exc_args"), "pyib_exc_args");
+    let exc_objects_ptr =
+        shared_global!(&module, column_ptr_type(&context, "pyib_exc_objects"), "pyib_exc_objects");
     let exc_causes_ptr =
         internal_global!(&module, column_ptr_type(&context, "pyib_exc_causes"), "pyib_exc_causes");
     // The generation column is *shared*: `pyib_exc_index` in runtime/pyib_rt.h
@@ -1471,6 +1473,7 @@ fn compile_units_inner<'ctx>(
         exc_codes_ptr,
         exc_messages_ptr,
         exc_args_ptr,
+        exc_objects_ptr,
         exc_causes_ptr,
         exc_gens_ptr,
         exc_links_ptr,
@@ -1496,6 +1499,7 @@ fn compile_units_inner<'ctx>(
     // `__repr__`, in which case nothing is registered and the runtime keeps its
     // own default.
     let object_text_dispatch = emit_object_text_function(&mut state)?;
+    let exc_text_dispatch = emit_exception_text_function(&mut state)?;
     let tuple_text_dispatch = emit_tuple_protocol_function(&mut state, "__repr__")?;
     let tuple_truth_dispatch = emit_tuple_protocol_function(&mut state, "__bool__")?;
     let object_eq_dispatch = emit_object_eq_function(&mut state)?;
@@ -2026,6 +2030,7 @@ fn compile_units_inner<'ctx>(
     // src/compiler/dunder.rs.
     for (dispatch, register) in [
         (object_text_dispatch, "pyib_register_object_text"),
+        (exc_text_dispatch, "pyib_register_exception_text"),
         (tuple_text_dispatch, "pyib_register_tuple_text"),
         (tuple_truth_dispatch, "pyib_register_tuple_truth"),
         (object_eq_dispatch, "pyib_register_object_eq"),

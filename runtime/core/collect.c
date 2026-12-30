@@ -76,6 +76,7 @@ static int32_t pyib_gc_global_count = 0;
  * columns. */
 static double *const *pyib_gc_exc_messages = NULL;
 static double *const *pyib_gc_exc_args = NULL;
+static double *const *pyib_gc_exc_objects = NULL;
 static const int32_t *const *pyib_gc_exc_causes = NULL;
 static int32_t *const *pyib_gc_exc_codes = NULL;
 static uint32_t *const *pyib_gc_exc_gens = NULL;
@@ -248,6 +249,10 @@ void pyib_gc_register_exceptions(double *const *messages, double *const *args,
     pyib_gc_exc_gens = gens;
     pyib_gc_exc_links = links;
     pyib_gc_exc_free_head = free_head;
+}
+
+void pyib_gc_register_exception_objects(double *const *objects) {
+    pyib_gc_exc_objects = objects;
 }
 
 void pyib_gc_register_environ(const int32_t *env_dict_index) {
@@ -554,6 +559,12 @@ static void mark_exception(PyibMarks *marks, int32_t instance) {
     }
     if (pyib_gc_exc_args != NULL && *pyib_gc_exc_args != NULL) {
         mark_value(marks, (*pyib_gc_exc_args)[instance], PYIB_TAG_TUPLE);
+    }
+    if (pyib_gc_exc_objects != NULL && *pyib_gc_exc_objects != NULL) {
+        double obj = (*pyib_gc_exc_objects)[instance];
+        if (obj >= 0.0) {
+            mark_value(marks, obj, PYIB_TAG_OBJECT);
+        }
     }
     if (pyib_gc_exc_causes != NULL && *pyib_gc_exc_causes != NULL) {
         mark_exception(marks, (*pyib_gc_exc_causes)[instance]);

@@ -357,6 +357,11 @@ fn emit_method_receiver_class<'ctx>(
 pub(crate) fn emit_instance_dispatch_class<'ctx>(
     state: &mut CompilerState<'ctx>, unit: &UnitState<'ctx>, receiver: RuntimeValue<'ctx>,
 ) -> Result<IntValue<'ctx>, String> {
+    let receiver = if state.exc_classes.has_member_classes() {
+        emit_exc_backing_or_self(state, receiver)?
+    } else {
+        receiver
+    };
     if !state.classes.values().any(|info| info.native_tuple_fields.is_some()) {
         return emit_object_class(state, unit, receiver);
     }
@@ -2946,6 +2951,11 @@ pub(crate) fn emit_object_load_attr<'ctx>(
     name: &str,
     object: RuntimeValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
+    let object = if state.exc_classes.has_member_classes() {
+        emit_exc_backing_or_self(state, object)?
+    } else {
+        object
+    };
     // `obj.__dict__`: a fresh dict of the instance's attributes.
     if name == "__dict__" {
         let dict = emit_attribute_call(state, unit, "pyib_object_dict", &[object.payload().into(), object.tag().into()])?;
@@ -3501,6 +3511,7 @@ fn emit_store_plain_attr<'ctx>(
             "attribute assignment requires a class instance",
         ));
     }
+    let object = emit_store_receiver(state, object)?;
     if let Some(tag) = object
         .known_tag
         .or_else(|| object.runtime.tag().get_zero_extended_constant())
@@ -3601,14 +3612,19 @@ pub(crate) fn emit_property_modify<'ctx>(
     receiver: RuntimeValue<'ctx>,
     value: Option<StackValueInfo<'ctx>>,
 ) -> Result<(), String> {
+    let target = if state.exc_classes.has_member_classes() {
+        emit_exc_backing_or_self(state, receiver)?
+    } else {
+        receiver
+    };
     let bad = state.builder.build_int_compare(
-        inkwell::IntPredicate::NE, receiver.tag(), tag_const(state, TAG_OBJECT), "property_bad_receiver",
+        inkwell::IntPredicate::NE, target.tag(), tag_const(state, TAG_OBJECT), "property_bad_receiver",
     ).map_err(builder_error)?;
     emit_condition_error_check(state, unit, instruction, bad, EXC_CODE_ATTRIBUTE, "property requires an object")?;
-    let descr_done = emit_descriptor_try_modify(state, unit, instruction, receiver, name, value.map(|v| v.runtime))?;
+    let descr_done = emit_descriptor_try_modify(state, unit, instruction, target, name, value.map(|v| v.runtime))?;
     let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
         .ok_or_else(|| error_at(instruction, "no function for property assignment"))?;
-    let class_id = emit_object_class(state, unit, receiver)?;
+    let class_id = emit_object_class(state, unit, target)?;
     let after = state.context.append_basic_block(function, "property_store_after");
     let mut classes: Vec<_> = state.classes.iter().map(|(name, info)| (name.clone(), info.index)).collect();
     classes.sort_by_key(|(_, index)| *index);
@@ -3624,7 +3640,7 @@ pub(crate) fn emit_property_modify<'ctx>(
         state.builder.position_at_end(hit);
         if state.resolve_member(&class, name, true).is_some() {
             if let Some(setter) = state.resolve_property_accessor(&class, name, operation) {
-                let object = StackValueInfo { runtime: receiver, known_tag: Some(TAG_OBJECT),
+                let object = StackValueInfo { runtime: receiver, known_tag: receiver.tag().get_zero_extended_constant(),
                     known_string_id: None, known_argparser_id: None, known_global_name: None };
                 let mut args = vec![object];
                 args.extend(value);
@@ -3636,12 +3652,12 @@ pub(crate) fn emit_property_modify<'ctx>(
                 emit_trap(state, &format!("pyib: {missing}"))?;
             }
         } else if let Some(slot) = state.classes[&class].attr_slots.iter().position(|attribute| attribute == name) {
-            let object = StackValueInfo { runtime: receiver, known_tag: Some(TAG_OBJECT),
+            let object = StackValueInfo { runtime: target, known_tag: Some(TAG_OBJECT),
                 known_string_id: None, known_argparser_id: None, known_global_name: None };
             if let Some(value) = value {
                 emit_store_plain_attr(state, unit, instruction, name, object, value.runtime)?;
             } else {
-                let slots = emit_object_slots(state, unit, receiver)?;
+                let slots = emit_object_slots(state, unit, target)?;
                 let slots_id = emit_id_index(state, slots, "delete_slots")?;
                 let slot = state.i32_type.const_int(slot as u64, false);
                 let tag_ptr = emit_slot_tag_ptr(state, slots_id, slot)?;

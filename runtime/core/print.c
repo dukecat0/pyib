@@ -294,10 +294,36 @@ double pyib_exc_class_name_value(int32_t code) {
     return pyib_str_new(name, (int32_t)strlen(name));
 }
 
+static double (*pyib_exc_text)(double, int32_t) = NULL;
+
+void pyib_register_exception_text(double (*fn)(double, int32_t)) {
+    pyib_exc_text = fn;
+}
+
+double pyib_exc_text_of(double value, int32_t repr) {
+    if (pyib_exc_text != NULL) {
+        double rendered = pyib_exc_text(value, repr);
+        if (rendered >= 0.0) {
+            return rendered;
+        }
+    }
+    if (repr) {
+        return -1.0;
+    }
+    return pyib_exc_messages[pyib_exc_index(value)];
+}
+
 /* str() shows the message CPython would -- nothing for no arguments, the single
  * argument for one, the args tuple for several -- while repr(), which container
  * elements get, shows `ClassName(args...)`. */
 static void print_exception(pyib_render *r, double id_value, int32_t repr) {
+    if (pyib_exc_text != NULL) {
+        double rendered = pyib_exc_text(id_value, repr);
+        if (rendered >= 0.0) {
+            render_bytes(r, pyib_str_buffer(rendered), pyib_str_length(rendered));
+            return;
+        }
+    }
     int32_t id = pyib_exc_index(id_value);
     int32_t code = pyib_exc_codes[id];
     /* Ids, not indices: both columns hold a packed id whose generation lives

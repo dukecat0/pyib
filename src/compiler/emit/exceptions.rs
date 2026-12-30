@@ -270,6 +270,11 @@ pub(crate) struct ExceptionClasses {
     pub(crate) parents: Vec<u64>,
     /// Qualified name -> code, for user-defined subclasses only.
     pub(crate) custom: HashMap<String, u64>,
+    /// Code -> qualified class name for custom exception classes that define
+    /// members (methods, properties, or attribute slots) or inherit from one
+    /// that does. Instances of these classes carry a backing `TAG_OBJECT` in
+    /// `pyib_exc_objects`.
+    pub(crate) member_classes: HashMap<u64, String>,
 }
 
 impl ExceptionClasses {
@@ -284,6 +289,14 @@ impl ExceptionClasses {
     /// Code for a user-defined subclass, by qualified name.
     pub(crate) fn custom_code(&self, qualified: &str) -> Option<u64> {
         self.custom.get(qualified).copied()
+    }
+
+    pub(crate) fn member_class(&self, code: u64) -> Option<&str> {
+        self.member_classes.get(&code).map(String::as_str)
+    }
+
+    pub(crate) fn has_member_classes(&self) -> bool {
+        !self.member_classes.is_empty()
     }
 
     pub(crate) fn name(&self, code: u64) -> &str {
@@ -311,9 +324,8 @@ fn simple_class_name(qualified: &str) -> &str {
 /// Build the class table: the builtins, then every user class that inherits
 /// (directly or transitively) from one of them.
 ///
-/// A subclass that defines members is rejected rather than quietly reduced to a
-/// bare type code: pyib models an exception as `(class, message, args)`, so a
-/// custom `__init__` or method would silently not run.
+/// Subclasses that define methods, properties, or instance attributes get a
+/// backing `TAG_OBJECT` stored in `pyib_exc_objects`.
 pub(crate) fn collect_exception_classes(
     classes: &HashMap<String, ClassInfo>,
 ) -> Result<ExceptionClasses, String> {
@@ -321,6 +333,7 @@ pub(crate) fn collect_exception_classes(
         names: vec!["BaseException".to_owned()],
         parents: vec![0],
         custom: HashMap::new(),
+        member_classes: HashMap::new(),
     };
     for (name, parent) in BUILTIN_EXCEPTIONS {
         table.names.push((*name).to_owned());
@@ -349,10 +362,7 @@ pub(crate) fn collect_exception_classes(
             }) else {
                 continue;
             };
-            if !info.methods.is_empty()
-                || !info.properties.is_empty()
-                || !info.unsupported.is_empty()
-            {
+            if !info.unsupported.is_empty() {
                 return Err(format!(
                     "exception class '{name}' defines members, which pyib cannot model \
                      (an exception carries only its class, message, and args)"
@@ -362,6 +372,13 @@ pub(crate) fn collect_exception_classes(
             table.names.push(simple_class_name(name).to_owned());
             table.parents.push(parent);
             table.custom.insert((*name).clone(), code);
+            if !info.methods.is_empty()
+                || !info.properties.is_empty()
+                || !info.attr_slots.is_empty()
+                || table.member_classes.contains_key(&parent)
+            {
+                table.member_classes.insert(code, (*name).clone());
+            }
             progressed = true;
         }
         if !progressed {
@@ -580,7 +597,7 @@ pub(crate) fn emit_new_exception_function<'ctx>(
         state,
         fresh_id,
         state.exc_table_capacity_ptr,
-        &[state.exc_messages_ptr, state.exc_args_ptr],
+        &[state.exc_messages_ptr, state.exc_args_ptr, state.exc_objects_ptr],
         &[
             state.exc_codes_ptr,
             state.exc_causes_ptr,
@@ -644,6 +661,11 @@ pub(crate) fn emit_new_exception_function<'ctx>(
     for (table, value, name) in [
         (state.exc_messages_ptr, message, "exc_new_message"),
         (state.exc_args_ptr, args, "exc_new_args"),
+        (
+            state.exc_objects_ptr,
+            state.f64_type.const_float(-1.0),
+            "exc_new_object",
+        ),
     ] {
         let slot = emit_id_table_slot(state, table, state.f64_type.into(), id, name)?;
         state
@@ -846,14 +868,257 @@ pub(crate) fn emit_construct_exception<'ctx>(
     }
     let message = emit_exception_message(state, code, args)?;
     let instance = emit_new_exception_call(state, code, message, args_tuple.payload())?;
-    // The row's generation travels in the value: the table recycles now, so an
-    // id issued against a row's previous occupant has to be distinguishable
-    // from one issued against this occupant.
     let generation = emit_exc_generation(state, instance)?;
     Ok(RuntimeValue::new(
         emit_pack_id(state, instance, generation, "exc_instance_f64")?,
         tag_const(state, TAG_EXCEPTION),
     ))
+}
+
+pub(crate) fn emit_construct_exception_kw<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    code: IntValue<'ctx>,
+    args: &[StackValueInfo<'ctx>],
+    kw_names: Option<&[String]>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let args_id = allocate_list(state, unit)?;
+    let args_tuple = RuntimeValue::new(args_id, tag_const(state, TAG_TUPLE));
+    for arg in args {
+        emit_list_append_value(state, unit, args_tuple, arg.runtime)?;
+    }
+    let message = emit_exception_message(state, code, args)?;
+    let instance = emit_new_exception_call(state, code, message, args_tuple.payload())?;
+    // The row's generation travels in the value: the table recycles now, so an
+    // id issued against a row's previous occupant has to be distinguishable
+    // from one issued against this occupant.
+    let generation = emit_exc_generation(state, instance)?;
+    let exc_value = RuntimeValue::new(
+        emit_pack_id(state, instance, generation, "exc_instance_f64")?,
+        tag_const(state, TAG_EXCEPTION),
+    );
+    if state.exc_classes.has_member_classes() {
+        let mut member_classes: Vec<(u64, String)> = state
+            .exc_classes
+            .member_classes
+            .iter()
+            .map(|(&c, n)| (c, n.clone()))
+            .collect();
+        member_classes.sort_by_key(|(c, _)| *c);
+        if let Some(const_code) = code.get_zero_extended_constant() {
+            if let Some(class_name) = state.exc_classes.member_class(const_code).map(str::to_owned) {
+                emit_init_member_exception(state, unit, instance, exc_value, &class_name, args, kw_names)?;
+            } else if kw_names.is_some_and(|kws| !kws.is_empty()) {
+                return Err("keyword arguments on a builtin exception class are not supported".to_owned());
+            }
+        } else {
+            let function = state
+                .builder
+                .get_insert_block()
+                .and_then(|block| block.get_parent())
+                .ok_or_else(|| "missing function while constructing exception".to_owned())?;
+            let after_bb = state.context.append_basic_block(function, "exc_member_after");
+            for (member_code, class_name) in member_classes {
+                let hit_bb = state.context.append_basic_block(function, "exc_member_hit");
+                let next_bb = state.context.append_basic_block(function, "exc_member_next");
+                let matches = state
+                    .builder
+                    .build_int_compare(
+                        inkwell::IntPredicate::EQ,
+                        code,
+                        state.i32_type.const_int(member_code, false),
+                        "exc_member_match",
+                    )
+                    .map_err(builder_error)?;
+                state
+                    .builder
+                    .build_conditional_branch(matches, hit_bb, next_bb)
+                    .map_err(builder_error)?;
+                state.builder.position_at_end(hit_bb);
+                emit_init_member_exception(state, unit, instance, exc_value, &class_name, args, kw_names)?;
+                if !block_has_terminator(state) {
+                    state
+                        .builder
+                        .build_unconditional_branch(after_bb)
+                        .map_err(builder_error)?;
+                }
+                state.builder.position_at_end(next_bb);
+            }
+            state
+                .builder
+                .build_unconditional_branch(after_bb)
+                .map_err(builder_error)?;
+            state.builder.position_at_end(after_bb);
+        }
+    }
+    Ok(exc_value)
+}
+
+fn emit_init_member_exception<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instance: IntValue<'ctx>,
+    exc_value: RuntimeValue<'ctx>,
+    class_name: &str,
+    args: &[StackValueInfo<'ctx>],
+    kw_names: Option<&[String]>,
+) -> Result<(), String> {
+    let class_index = state
+        .classes
+        .get(class_name)
+        .ok_or_else(|| format!("missing class layout for exception class '{class_name}'"))?
+        .index;
+    let backing = allocate_object(state, class_index)?;
+    let slot = emit_id_table_slot(
+        state,
+        state.exc_objects_ptr,
+        state.f64_type.into(),
+        instance,
+        "exc_init_object_slot",
+    )?;
+    state
+        .builder
+        .build_store(slot, backing)
+        .map_err(builder_error)?;
+    if let Some(init_qualname) = state.resolve_member(class_name, "__init__", false) {
+        let instruction = placeholder_instruction("CALL", args.len());
+        let mut call_args = Vec::with_capacity(args.len() + 1);
+        call_args.push(StackValueInfo {
+            runtime: exc_value,
+            known_tag: Some(TAG_EXCEPTION),
+            known_string_id: None,
+            known_argparser_id: None,
+            known_global_name: None,
+        });
+        call_args.extend_from_slice(args);
+        emit_direct_call(state, unit, &instruction, &init_qualname, &call_args, kw_names)?;
+        emit_propagation_check(state, unit, &instruction)?;
+    }
+    Ok(())
+}
+
+/// Handle `ExcClass.__init__(self, *args)` (e.g., `ValueError.__init__(self, errmsg)`
+/// inside `JSONDecodeError.__init__`). Dispatches to the class's own `__init__`
+/// when it is a member-bearing exception class defining one, and otherwise
+/// updates `self`'s message and `args` tuple in place.
+pub(crate) fn emit_exception_init_call<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    cls_value: RuntimeValue<'ctx>,
+    bound: &[StackValueInfo<'ctx>],
+    kw_names: Option<&[String]>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let cls_code = exception_code_value(state, cls_value.payload(), "exc_init_cls_code")?;
+    let self_info = bound[0];
+    let init_args = &bound[1..];
+    let update_base = |state: &mut CompilerState<'ctx>,
+                       unit: &mut UnitState<'ctx>|
+     -> Result<(), String> {
+        let id = emit_id_index(state, self_info.runtime.payload(), "exc_base_init_id")?;
+        let args_id = allocate_list(state, unit)?;
+        let args_tuple = RuntimeValue::new(args_id, tag_const(state, TAG_TUPLE));
+        for arg in init_args {
+            emit_list_append_value(state, unit, args_tuple, arg.runtime)?;
+        }
+        let exc_code = emit_exc_field(state, state.exc_codes_ptr, id, "exc_base_init_code")?;
+        let message = emit_exception_message(state, exc_code, init_args)?;
+        let msg_slot = emit_id_table_slot(
+            state,
+            state.exc_messages_ptr,
+            state.f64_type.into(),
+            id,
+            "exc_base_init_msg_slot",
+        )?;
+        state
+            .builder
+            .build_store(msg_slot, message)
+            .map_err(builder_error)?;
+        let args_slot = emit_id_table_slot(
+            state,
+            state.exc_args_ptr,
+            state.f64_type.into(),
+            id,
+            "exc_base_init_args_slot",
+        )?;
+        state
+            .builder
+            .build_store(args_slot, args_tuple.payload())
+            .map_err(builder_error)?;
+        Ok(())
+    };
+    if let Some(const_code) = cls_code.get_zero_extended_constant() {
+        if let Some(init_qualname) = state
+            .exc_classes
+            .member_class(const_code)
+            .and_then(|class_name| state.classes.get(class_name))
+            .and_then(|info| info.methods.get("__init__"))
+            .cloned()
+        {
+            emit_direct_call(state, unit, instruction, &init_qualname, bound, kw_names)?;
+            emit_propagation_check(state, unit, instruction)?;
+        } else {
+            update_base(state, unit)?;
+        }
+        return Ok(none_value(state));
+    }
+    let mut custom_inits: Vec<(u64, String)> = state
+        .exc_classes
+        .member_classes
+        .iter()
+        .filter_map(|(&code, class_name)| {
+            state
+                .classes
+                .get(class_name)
+                .and_then(|info| info.methods.get("__init__"))
+                .map(|init| (code, init.clone()))
+        })
+        .collect();
+    custom_inits.sort_by_key(|(code, _)| *code);
+    if custom_inits.is_empty() {
+        update_base(state, unit)?;
+        return Ok(none_value(state));
+    }
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| "missing function for exception __init__".to_owned())?;
+    let after_bb = state.context.append_basic_block(function, "exc_init_after");
+    for (member_code, init_qualname) in custom_inits {
+        let hit_bb = state.context.append_basic_block(function, "exc_init_hit");
+        let next_bb = state.context.append_basic_block(function, "exc_init_next");
+        let matches = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                cls_code,
+                state.i32_type.const_int(member_code, false),
+                "exc_init_match",
+            )
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_conditional_branch(matches, hit_bb, next_bb)
+            .map_err(builder_error)?;
+        state.builder.position_at_end(hit_bb);
+        emit_direct_call(state, unit, instruction, &init_qualname, bound, kw_names)?;
+        emit_propagation_check(state, unit, instruction)?;
+        if !block_has_terminator(state) {
+            state
+                .builder
+                .build_unconditional_branch(after_bb)
+                .map_err(builder_error)?;
+        }
+        state.builder.position_at_end(next_bb);
+    }
+    update_base(state, unit)?;
+    state
+        .builder
+        .build_unconditional_branch(after_bb)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(after_bb);
+    Ok(none_value(state))
 }
 
 /// The string id `str(e)` should yield. CPython renders a single argument with
@@ -991,7 +1256,7 @@ fn emit_exception_message<'ctx>(
 /// runtime (`raise e` inside a handler, where `e` came off the stack).
 pub(crate) fn emit_exception_instance<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
+    unit: &mut UnitState<'ctx>,
     value: StackValueInfo<'ctx>,
 ) -> Result<IntValue<'ctx>, String> {
     let known = value
@@ -1002,7 +1267,7 @@ pub(crate) fn emit_exception_instance<'ctx>(
         Some(TAG_EXCEPTION) => emit_id_index(state, value.runtime.payload(), "raise_instance"),
         Some(TAG_EXC_CLASS) => {
             let code = exception_code_value(state, value.runtime.payload(), "raise_class_code")?;
-            let instance = emit_construct_exception(state, unit, code, &[])?;
+            let instance = emit_construct_exception_kw(state, unit, code, &[], None)?;
             // exception table id
             emit_id_index(state, instance.payload(), "raise_constructed")
         }
@@ -1032,7 +1297,7 @@ pub(crate) fn emit_exception_instance<'ctx>(
 
             state.builder.position_at_end(class_bb);
             let code = exception_code_value(state, value.runtime.payload(), "raise_dyn_class_code")?;
-            let constructed = emit_construct_exception(state, unit, code, &[])?;
+            let constructed = emit_construct_exception_kw(state, unit, code, &[], None)?;
             // exception table id
             let constructed_id = emit_id_index(state, constructed.payload(), "raise_dyn_constructed")?;
             state
@@ -1071,7 +1336,7 @@ pub(crate) fn emit_exception_instance<'ctx>(
 /// instance is, and `__cause__` is `None` until `raise ... from` fills it in.
 pub(crate) fn emit_exception_attribute<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
+    unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
     name: &str,
     receiver: RuntimeValue<'ctx>,
@@ -1079,6 +1344,14 @@ pub(crate) fn emit_exception_attribute<'ctx>(
     // exception table id
     let id = emit_id_index(state, receiver.payload(), "exc_attr_id")?;
     match name {
+        "__class__" => {
+            let code = emit_exc_field(state, state.exc_codes_ptr, id, "exc_attr_class")?;
+            let payload = state
+                .builder
+                .build_unsigned_int_to_float(code, state.f64_type, "exc_attr_class_f64")
+                .map_err(builder_error)?;
+            Ok(RuntimeValue::new(payload, tag_const(state, TAG_EXC_CLASS)))
+        }
         "args" => {
             let args = emit_exc_value_field(state, state.exc_args_ptr, id, "exc_attr_args")?;
             Ok(RuntimeValue::new(args, tag_const(state, TAG_TUPLE)))
@@ -1194,10 +1467,21 @@ pub(crate) fn emit_exception_attribute<'ctx>(
                 .into_int_value();
             Ok(RuntimeValue::new(value, tag))
         }
-        other => Err(error_at(
-            instruction,
-            format!("an exception has no attribute '{other}' that pyib models"),
-        )),
+        other => {
+            if state.exc_classes.has_member_classes() {
+                if state.is_property_name(other) {
+                    emit_property_load(state, unit, instruction, other, receiver)?;
+                    pop_value(state, unit)
+                } else {
+                    emit_object_load_attr(state, unit, other, receiver)
+                }
+            } else {
+                Err(error_at(
+                    instruction,
+                    format!("an exception has no attribute '{other}' that pyib models"),
+                ))
+            }
+        }
     }
 }
 
@@ -1610,7 +1894,7 @@ pub(crate) fn emit_raise_transfer<'ctx>(
 /// them because there the transfer is the block's terminator.
 pub(crate) fn emit_raise_value<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
+    unit: &mut UnitState<'ctx>,
     raised: StackValueInfo<'ctx>,
 ) -> Result<(), String> {
     let instance = emit_exception_instance(state, unit, raised)?;
@@ -1621,7 +1905,7 @@ pub(crate) fn emit_raise_value<'ctx>(
 /// `raise X from Y`: record `cause` as `X.__cause__`.
 pub(crate) fn emit_set_cause<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
+    unit: &mut UnitState<'ctx>,
     raised: StackValueInfo<'ctx>,
     cause: StackValueInfo<'ctx>,
 ) -> Result<(), String> {
@@ -2047,7 +2331,7 @@ pub(crate) fn exception_class_code(
 /// which is exactly the sentinel a plain `raise X` starts with.
 fn emit_cause_id<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
+    unit: &mut UnitState<'ctx>,
     cause: StackValueInfo<'ctx>,
 ) -> Result<IntValue<'ctx>, String> {
     let known = cause

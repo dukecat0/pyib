@@ -2451,6 +2451,7 @@ pub(super) fn lower_inst(
                     callee,
                     Callee::Static(_)
                         | Callee::Class(_)
+                        | Callee::ExcClassValue
                         | Callee::BuildClass
                         | Callee::Method(_)
                         | Callee::Super(_)
@@ -2525,7 +2526,16 @@ pub(super) fn lower_inst(
                 // stack beneath the arguments that were just taken.
                 Callee::ExcClassValue => {
                     let cls = lowering.pop(instruction)?;
-                    Inst::MakeExc { dst, cls, args }
+                    if kwnames.is_empty() {
+                        Inst::MakeExc { dst, cls, args }
+                    } else {
+                        Inst::CallValue {
+                            dst,
+                            callee: cls,
+                            args,
+                            kwnames,
+                        }
+                    }
                 }
                 // `assert cond, msg`: the message rides in the self slot -- on
                 // the stack above the class -- and is never counted as an

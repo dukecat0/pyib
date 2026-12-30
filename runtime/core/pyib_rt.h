@@ -630,6 +630,7 @@ extern int32_t pyib_mv_table_capacity;
 extern int32_t *pyib_exc_codes;
 extern double *pyib_exc_messages;
 extern double *pyib_exc_args;
+extern double *pyib_exc_objects;
 
 /* The generated module writes these columns, and the spelling here is checked
  * against `COLUMNS` in `src/runtime_api.rs` by `columns_match_the_runtime_header`
@@ -850,6 +851,7 @@ void pyib_gc_register_exceptions(double *const *messages, double *const *args,
                                  const int32_t *in_flight, const int32_t *current,
                                  int32_t *const *codes, uint32_t *const *gens,
                                  int32_t *const *links, int32_t *free_head);
+void pyib_gc_register_exception_objects(double *const *objects);
 /* `os.environ`: the generated module keeps its dict under an internal global,
  * so it is registered by pointer to that index rather than through the module
  * globals table. */
@@ -933,6 +935,7 @@ void pyib_release_value(double id, int32_t tag);
  * file cannot, because which class implements which is a compile-time fact.
  * Registered before any module body runs. See print.c. */
 void pyib_register_object_text(double (*fn)(double, int32_t));
+void pyib_register_exception_text(double (*fn)(double, int32_t));
 void pyib_register_tuple_text(double (*fn)(double));
 void pyib_register_tuple_truth(double (*fn)(double));
 double pyib_tuple_text_of(double tuple);
@@ -947,6 +950,7 @@ void pyib_register_object_eq(int32_t (*fn)(double, double, int32_t));
 /* The rendered text of an instance, as a string id. Shared by the printer and
  * by , so both render an instance the same way. */
 double pyib_object_text_of(double object, int32_t repr);
+double pyib_exc_text_of(double exc, int32_t repr);
 
 /* An enum class's member tables, registered before any module body runs.
  * `class_index` is the `ClassInfo.index` a member packs into its payload's

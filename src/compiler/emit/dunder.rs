@@ -78,6 +78,7 @@ pub(crate) fn emit_object_text_function<'ctx>(
     let mut classes: Vec<(u64, Option<String>, Option<String>)> = Vec::new();
     for (index, name) in state.classes.iter().map(|(name, info)| (info.index, name.clone())) {
         if state.classes[&name].native_tuple_fields.is_some() { continue; }
+        if state.exc_classes.member_classes.values().any(|member| member == &name) { continue; }
         let str_impl = state.resolve_member(&name, "__str__", false);
         let repr_impl = state.resolve_member(&name, "__repr__", false);
         if str_impl.is_some() || repr_impl.is_some() {
@@ -183,6 +184,179 @@ pub(crate) fn emit_object_text_function<'ctx>(
     state
         .builder
         .build_return(Some(&value))
+        .map_err(builder_error)?;
+    Ok(Some(function))
+}
+
+/// Emit `pyib_exc_text_dispatch(exc_value, repr) -> string_id | -1.0` when any
+/// member-bearing exception class defines `__str__` or `__repr__`. Passes the
+/// `TAG_EXCEPTION` value itself as `self` so `__str__` can read `self.args`,
+/// `self.__class__`, and backing-object attributes alike.
+pub(crate) fn emit_exception_text_function<'ctx>(
+    state: &mut CompilerState<'ctx>,
+) -> Result<Option<FunctionValue<'ctx>>, String> {
+    if !state.exc_classes.has_member_classes() {
+        return Ok(None);
+    }
+    let mut classes: Vec<(u64, Option<String>, Option<String>)> = Vec::new();
+    for (&code, class_name) in &state.exc_classes.member_classes {
+        let str_impl = state.resolve_member(class_name, "__str__", false);
+        let repr_impl = state.resolve_member(class_name, "__repr__", false);
+        if str_impl.is_some() || repr_impl.is_some() {
+            classes.push((code, str_impl, repr_impl));
+        }
+    }
+    if classes.is_empty() {
+        return Ok(None);
+    }
+    classes.sort_by_key(|(code, _, _)| *code);
+
+    let function = state.module.add_function(
+        "pyib_exc_text_dispatch",
+        state
+            .f64_type
+            .fn_type(&[state.f64_type.into(), state.i32_type.into()], false),
+        None,
+    );
+    function.set_linkage(Linkage::Internal);
+    let entry_bb = state.context.append_basic_block(function, "entry");
+    state.builder.position_at_end(entry_bb);
+
+    let exc_payload = function
+        .get_nth_param(0)
+        .ok_or("exception text dispatch is missing its exception")?
+        .into_float_value();
+    let repr = function
+        .get_nth_param(1)
+        .ok_or("exception text dispatch is missing its repr flag")?
+        .into_int_value();
+    let receiver = RuntimeValue::new(exc_payload, tag_const(state, TAG_EXCEPTION));
+    let mut unit = helper_unit_state(state)?;
+    let instruction = placeholder_instruction("CALL", 0);
+    let exc_code = emit_exception_code(state, exc_payload)?;
+    let want_repr = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::NE,
+            repr,
+            state.i32_type.const_zero(),
+            "exc_want_repr",
+        )
+        .map_err(builder_error)?;
+
+    let default_bb = state.context.append_basic_block(function, "exc_text_default");
+    for (code, str_impl, repr_impl) in &classes {
+        let hit_bb = state.context.append_basic_block(function, "exc_text_hit");
+        let next_bb = state.context.append_basic_block(function, "exc_text_next");
+        let matches = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                exc_code,
+                state.i32_type.const_int(*code, false),
+                "exc_text_code_eq",
+            )
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_conditional_branch(matches, hit_bb, next_bb)
+            .map_err(builder_error)?;
+
+        state.builder.position_at_end(hit_bb);
+        let rendered = match (str_impl, repr_impl) {
+            (Some(as_str), None) => {
+                let repr_bb = state.context.append_basic_block(function, "exc_text_no_repr");
+                let str_bb = state.context.append_basic_block(function, "exc_text_str_only");
+                state
+                    .builder
+                    .build_conditional_branch(want_repr, repr_bb, str_bb)
+                    .map_err(builder_error)?;
+                state.builder.position_at_end(repr_bb);
+                state
+                    .builder
+                    .build_return(Some(&state.f64_type.const_float(-1.0)))
+                    .map_err(builder_error)?;
+                state.builder.position_at_end(str_bb);
+                emit_dunder_result_with_tag(
+                    state,
+                    &mut unit,
+                    &instruction,
+                    as_str,
+                    receiver,
+                    TAG_EXCEPTION,
+                )?
+            }
+            (None, Some(as_repr)) => emit_dunder_result_with_tag(
+                state,
+                &mut unit,
+                &instruction,
+                as_repr,
+                receiver,
+                TAG_EXCEPTION,
+            )?,
+            (Some(as_str), Some(as_repr)) => {
+                let repr_bb = state.context.append_basic_block(function, "exc_text_repr");
+                let str_bb = state.context.append_basic_block(function, "exc_text_str");
+                let join_bb = state.context.append_basic_block(function, "exc_text_join");
+                state
+                    .builder
+                    .build_conditional_branch(want_repr, repr_bb, str_bb)
+                    .map_err(builder_error)?;
+
+                state.builder.position_at_end(repr_bb);
+                let from_repr = emit_dunder_result_with_tag(
+                    state,
+                    &mut unit,
+                    &instruction,
+                    as_repr,
+                    receiver,
+                    TAG_EXCEPTION,
+                )?;
+                let repr_from = state.builder.get_insert_block().unwrap();
+                state
+                    .builder
+                    .build_unconditional_branch(join_bb)
+                    .map_err(builder_error)?;
+
+                state.builder.position_at_end(str_bb);
+                let from_str = emit_dunder_result_with_tag(
+                    state,
+                    &mut unit,
+                    &instruction,
+                    as_str,
+                    receiver,
+                    TAG_EXCEPTION,
+                )?;
+                let str_from = state.builder.get_insert_block().unwrap();
+                state
+                    .builder
+                    .build_unconditional_branch(join_bb)
+                    .map_err(builder_error)?;
+
+                state.builder.position_at_end(join_bb);
+                let phi = state
+                    .builder
+                    .build_phi(state.f64_type, "exc_text_choice")
+                    .map_err(builder_error)?;
+                phi.add_incoming(&[(&from_repr, repr_from), (&from_str, str_from)]);
+                phi.as_basic_value().into_float_value()
+            }
+            (None, None) => unreachable!("only classes defining one are in the list"),
+        };
+        state
+            .builder
+            .build_return(Some(&rendered))
+            .map_err(builder_error)?;
+        state.builder.position_at_end(next_bb);
+    }
+    state
+        .builder
+        .build_unconditional_branch(default_bb)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(default_bb);
+    state
+        .builder
+        .build_return(Some(&state.f64_type.const_float(-1.0)))
         .map_err(builder_error)?;
     Ok(Some(function))
 }
@@ -669,12 +843,23 @@ fn emit_dunder_result<'ctx>(
     qualname: &str,
     receiver: RuntimeValue<'ctx>,
 ) -> Result<FloatValue<'ctx>, String> {
+    emit_dunder_result_with_tag(state, unit, instruction, qualname, receiver, TAG_OBJECT)
+}
+
+fn emit_dunder_result_with_tag<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    qualname: &str,
+    receiver: RuntimeValue<'ctx>,
+    self_tag: u64,
+) -> Result<FloatValue<'ctx>, String> {
     let args = [StackValueInfo {
         runtime: receiver,
         known_string_id: None,
-        known_tag: Some(TAG_OBJECT),
+        known_tag: Some(self_tag),
         known_argparser_id: None,
-            known_global_name: None,
+        known_global_name: None,
     }];
     let result = emit_direct_call(state, unit, instruction, qualname, &args, None)?;
     Ok(state

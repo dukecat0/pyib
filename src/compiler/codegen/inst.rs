@@ -339,10 +339,8 @@ pub(super) fn emit_inst<'ctx>(
             }
             if native_class_attribute(state, tags.tag(*obj), name) {
                 emit_ensure_local_receiver(state, scratch, receiver)?;
-                let payload = state.builder.build_call(state.rt.get("pyib_instance_class"),
-                    &[receiver.payload().into(), receiver.tag().into()], "instance_class").map_err(builder_error)?
-                    .try_as_basic_value().basic().ok_or_else(|| "pyib_instance_class returned void".to_owned())?.into_float_value();
-                values.insert(*dst, RuntimeValue::new(payload, tag_const(state, TAG_CLASS)));
+                let class = emit_class_or_exception_class(state, scratch, receiver)?;
+                values.insert(*dst, class);
                 return Ok(());
             }
             if tags.tag(*obj) == ir::tags::Tag::Class {
@@ -3039,6 +3037,26 @@ pub(super) fn emit_inst<'ctx>(
                 values.insert(*dst, result);
                 return Ok(());
             }
+            // `ValueError.__init__(self, errmsg)` or `CustomExc.__init__(self, ...)`.
+            if tags.tag(*obj) == ir::tags::Tag::ExcClass && name == "__init__" && !args.is_empty() {
+                let bound: Vec<StackValueInfo<'ctx>> = args
+                    .iter()
+                    .map(|arg| {
+                        lookup(values, *arg, &func.name).map(|value| tagged_by(value, tags, *arg))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let instruction = placeholder_instruction("CALL", bound.len());
+                let result = emit_exception_init_call(
+                    state,
+                    scratch,
+                    &instruction,
+                    receiver,
+                    &bound,
+                    keywords(kwnames),
+                )?;
+                values.insert(*dst, result);
+                return Ok(());
+            }
             // `del c[k]` (lowered as `c.__delitem__(k)`): the runtime protocol
             // for every builtin container and builtin-based instance, unless
             // a class here defines `__delitem__` and the receiver may be one
@@ -4177,7 +4195,7 @@ pub(super) fn emit_inst<'ctx>(
                         callee_info.runtime.payload(),
                         "exc_class_code",
                     )?;
-                    let instance = emit_construct_exception(state, scratch, code, &bound)?;
+                    let instance = emit_construct_exception_kw(state, scratch, code, &bound, keywords(kwnames))?;
                     values.insert(*dst, instance);
                 }
                 ir::tags::Tag::BuiltinType => {
@@ -6601,7 +6619,7 @@ pub(super) fn emit_inst<'ctx>(
                 .iter()
                 .map(|arg| lookup(values, *arg, &func.name).map(|v| tagged_by(v, tags, *arg)))
                 .collect::<Result<Vec<_>, _>>()?;
-            let instance = emit_construct_exception(state, scratch, code, &bound)?;
+            let instance = emit_construct_exception_kw(state, scratch, code, &bound, None)?;
             values.insert(*dst, instance);
         }
         ir::Inst::SetCause { exc, cause } => {
