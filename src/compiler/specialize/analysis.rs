@@ -1039,6 +1039,15 @@ pub(crate) fn check_import_shadowing(
             if is_the_import {
                 continue;
             }
+            // A module docstring (`__doc__ = "..."`) followed by `from _mod import __doc__`
+            // is benign in CPython stdlib wrappers (e.g. csv.py).
+            if name == "__doc__"
+                && significant.get(index.wrapping_sub(1)).is_some_and(|prev| {
+                    prev.opname == "LOAD_CONST" && prev.argval.is_string()
+                })
+            {
+                continue;
+            }
             let kind = if function_names.contains(&key) {
                 "a function"
             } else if classes.contains_key(&key) {

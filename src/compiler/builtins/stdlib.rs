@@ -3287,6 +3287,49 @@ pub(crate) fn builtin_module_names() -> Vec<&'static str> {
     registry().iter().map(|module| module.name).collect()
 }
 
+/// Native C/POSIX acceleration modules whose registered member list in
+/// `stdlib.rs` is authoritative for `try: from <mod> import <name> except ImportError:`.
+/// Excludes language-special modules (`typing`, `abc`, `enum`, `__future__`)
+/// and package roots (`collections`, `urllib`, `tkinter`, `numpy`, `safetensors`).
+pub(crate) fn is_authoritative_native_module(name: &str) -> bool {
+    matches!(
+        name,
+        "_json"
+            | "_csv"
+            | "_random"
+            | "_socket"
+            | "_select"
+            | "_ssl"
+            | "_struct"
+            | "_zlib"
+            | "_hashlib"
+            | "_sqlite3"
+            | "_mmap"
+            | "posix"
+            | "fcntl"
+            | "signal"
+            | "errno"
+    )
+}
+
+/// Map from each authoritative native module name to all of its available
+/// member names (including underscore-prefixed names).
+pub(crate) fn authoritative_native_members() -> HashMap<String, Vec<String>> {
+    registry()
+        .iter()
+        .filter(|module| is_authoritative_native_module(module.name))
+        .map(|module| {
+            let names = module
+                .members
+                .iter()
+                .filter(|member| member.is_available())
+                .map(|member| member.name.to_owned())
+                .collect();
+            (module.name.to_owned(), names)
+        })
+        .collect()
+}
+
 /// Public (non-underscore) available member names of a native builtin module,
 /// used for static `from mod import *` expansion.
 pub(crate) fn builtin_module_exports(name: &str) -> Option<Vec<&'static str>> {

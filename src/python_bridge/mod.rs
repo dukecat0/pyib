@@ -899,7 +899,8 @@ root = os.path.dirname(path)
 main_module = "__main__"
 builtin_exports = json.loads(sys.argv[3]) if len(sys.argv) > 3 else {}
 virtual_stdlib = globals().get("_PYIB_VIRTUAL_STDLIB", {})
-resolver = PackageResolver(root, json.loads(sys.argv[2]))
+native_members = globals().get("_PYIB_NATIVE_MEMBERS", {})
+resolver = PackageResolver(root, json.loads(sys.argv[2]), native_members)
 
 
 def _extract_star_exports(tree):
@@ -1214,10 +1215,18 @@ pub fn extract_code_units(script_path: &Path) -> Result<Vec<CodeUnit>, Box<dyn E
             }
             let vmap_json = serde_json::to_string(&vmap)?;
             let vmap_literal = serde_json::to_string(&vmap_json)?;
-            let payload = EXTRACT_SCRIPT.replace(
-                "globals().get(\"_PYIB_VIRTUAL_STDLIB\", {})",
-                &format!("json.loads({vmap_literal})"),
-            );
+            let nmem_json =
+                serde_json::to_string(&crate::compiler::authoritative_native_members())?;
+            let nmem_literal = serde_json::to_string(&nmem_json)?;
+            let payload = EXTRACT_SCRIPT
+                .replace(
+                    "globals().get(\"_PYIB_VIRTUAL_STDLIB\", {})",
+                    &format!("json.loads({vmap_literal})"),
+                )
+                .replace(
+                    "globals().get(\"_PYIB_NATIVE_MEMBERS\", {})",
+                    &format!("json.loads({nmem_literal})"),
+                );
             let mut stdin = child.stdin.take().ok_or("python stdin was not captured")?;
             if let Err(err) = stdin.write_all(payload.as_bytes()) {
                 if err.kind() != io::ErrorKind::BrokenPipe {

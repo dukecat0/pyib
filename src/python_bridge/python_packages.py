@@ -101,9 +101,12 @@ def package_search_paths():
 
 
 class PackageResolver:
-    def __init__(self, root, native_modules):
+    def __init__(self, root, native_modules, native_members=None):
         self.root = root
         self.native_modules = set(native_modules)
+        self.native_members = {
+            mod: set(members) for mod, members in (native_members or {}).items()
+        }
         self.specs = {}
         self.local_specs = {}
         self.search_paths = None
@@ -352,12 +355,39 @@ def _import_fails(stmt, module, is_package, resolver):
             base = prefix + "." + stmt.module if stmt.module else prefix
             if not ancestors_available(base):
                 return True
+        base_is_native = resolver.classify(base) == "native"
         for alias in stmt.names:
             if alias.name == "*":
                 continue
+            if (
+                base_is_native
+                and base in resolver.native_members
+                and alias.name not in resolver.native_members[base]
+            ):
+                return True
             if resolver.classify(base + "." + alias.name) == "binary":
                 return True
         return False
+    return False
+
+
+def _import_succeeds_statically(stmt, resolver):
+    if isinstance(stmt, ast.Import):
+        return all(
+            resolver.classify(alias.name) == "native"
+            and alias.name in resolver.native_members
+            for alias in stmt.names
+        )
+    if isinstance(stmt, ast.ImportFrom) and stmt.level == 0:
+        base = stmt.module or ""
+        if (
+            not base
+            or resolver.classify(base) != "native"
+            or base not in resolver.native_members
+        ):
+            return False
+        members = resolver.native_members[base]
+        return all(alias.name != "*" and alias.name in members for alias in stmt.names)
     return False
 
 
@@ -404,6 +434,14 @@ def fold_import_errors(tree, module, is_package, resolver):
                     failing_index = index
                     break
             if failing_index is None:
+                if node.body and all(
+                    _import_succeeds_statically(stmt, resolver) for stmt in node.body
+                ):
+                    combined = list(node.body) + list(node.orelse)
+                    for stmt in node.finalbody:
+                        visited = self.visit(stmt)
+                        combined.extend(visited if isinstance(visited, list) else [visited])
+                    return combined
                 return self.generic_visit(node)
 
             prefix = node.body[:failing_index]

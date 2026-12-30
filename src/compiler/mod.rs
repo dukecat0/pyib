@@ -32,7 +32,9 @@ pub(crate) mod testing;
 mod types;
 
 pub(crate) use builtins::stdlib::builtin_module_names;
+pub(crate) use builtins::stdlib::authoritative_native_members;
 pub(crate) use builtins::stdlib::builtin_module_exports;
+pub(crate) use builtins::stdlib::is_authoritative_native_module;
 pub(crate) use builtins::stdlib::member_shapes as builtin_member_shapes;
 pub(crate) use entry::compile;
 pub(crate) use entry::SandboxConfig;

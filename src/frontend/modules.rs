@@ -1093,14 +1093,22 @@ fn import_fails(
                 }
                 base
             };
+            let base_is_native = resolver.classify(&base)? == ModuleKind::Native;
             for alias in &s.names {
                 if alias.name.as_str() == "*" {
                     continue;
                 }
                 let sub = format!("{base}.{}", alias.name.as_str());
-                if resolver.is_known_builtin_member(&sub)
-                    || resolver.is_native_single_file_module(&base)
+                if resolver.is_known_builtin_member(&sub) {
+                    continue;
+                }
+                if base_is_native
+                    && crate::compiler::is_authoritative_native_module(&base)
+                    && resolver.is_native_single_file_module(&base)
                 {
+                    return Ok(true);
+                }
+                if resolver.is_native_single_file_module(&base) {
                     continue;
                 }
                 if resolver.classify(&sub)? == ModuleKind::Binary {
@@ -1108,6 +1116,46 @@ fn import_fails(
                 }
             }
             Ok(false)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn import_succeeds_statically(
+    stmt: &ast::Stmt,
+    resolver: &mut ModuleResolver,
+) -> Result<bool, String> {
+    match stmt {
+        ast::Stmt::Import(s) => {
+            for alias in &s.names {
+                let name = alias.name.as_str();
+                if resolver.classify(name)? != ModuleKind::Native
+                    || !crate::compiler::is_authoritative_native_module(name)
+                {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        ast::Stmt::ImportFrom(s) if s.level == 0 => {
+            let Some(base) = s.module.as_ref().map(|m| m.as_str()) else {
+                return Ok(false);
+            };
+            if resolver.classify(base)? != ModuleKind::Native
+                || !crate::compiler::is_authoritative_native_module(base)
+            {
+                return Ok(false);
+            }
+            for alias in &s.names {
+                if alias.name.as_str() == "*" {
+                    return Ok(false);
+                }
+                let sub = format!("{base}.{}", alias.name.as_str());
+                if !resolver.is_known_builtin_member(&sub) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         }
         _ => Ok(false),
     }
@@ -1172,6 +1220,28 @@ fn fold_try_stmts(
                             failing_index = Some(idx);
                             break;
                         }
+                    }
+                }
+                if failing_index.is_none() && matching_index.is_some() && !s.body.is_empty() {
+                    let mut all_succeed = true;
+                    for inner in &s.body {
+                        if !import_succeeds_statically(inner, resolver)? {
+                            all_succeed = false;
+                            break;
+                        }
+                    }
+                    if all_succeed {
+                        let mut combined = s.body;
+                        combined.extend(s.orelse);
+                        combined.extend(fold_try_stmts(
+                            s.finalbody,
+                            module,
+                            is_package,
+                            shadowed,
+                            resolver,
+                        )?);
+                        out.extend(combined);
+                        continue;
                     }
                 }
 
