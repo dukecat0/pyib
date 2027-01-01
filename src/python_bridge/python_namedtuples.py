@@ -136,7 +136,7 @@ def lower_namedtuples(tree, resolve_module=None):
                 elif isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     if isinstance(statement, ast.AsyncFunctionDef) or statement.name in seen_methods:
                         fail("async or repeated method declarations")
-                    protocol = statement.name in {"__repr__", "__bool__"}
+                    protocol = statement.name in {"__repr__", "__str__", "__bool__"}
                     if (statement.name in NAMEDTUPLE_RUNTIME_HOOKS and not protocol or
                             statement.name in {"count", "index", "_make", "_replace", "_asdict", "_fields", "_field_defaults", "_source"}):
                         fail("custom special or tuple method " + node.name + "." + statement.name)

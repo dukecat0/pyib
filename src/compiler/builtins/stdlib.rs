@@ -261,6 +261,16 @@ fn module(name: &'static str, members: Vec<StdlibMember>) -> StdlibModule {
     StdlibModule { name, members }
 }
 
+fn emit_typing_cast<'ctx>(
+    _state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _inst: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    Ok(args[1].runtime)
+}
+
 /// `sys.platform` for the target, matching CPython's spelling.
 pub(crate) const fn target_platform() -> &'static str {
     if cfg!(target_os = "windows") {
@@ -962,7 +972,13 @@ fn build_registry() -> Vec<StdlibModule> {
         // body still has to *compile*, and what it holds is imports that exist
         // purely for annotations. Baking in `False` is what makes that block
         // dead rather than a fabrication.
-        module("typing", vec![boolean("TYPE_CHECKING", false)]),
+        module(
+            "typing",
+            vec![
+                boolean("TYPE_CHECKING", false),
+                untagged_function("cast", Arity::Exactly(2), emit_typing_cast),
+            ],
+        ),
         module(
             "argparse",
             vec![

@@ -267,14 +267,19 @@ typedef struct {
 static NamedTupleLayout *namedtuple_layouts;
 static int32_t namedtuple_layout_count;
 static double (*tuple_text)(double);
+static double (*tuple_str)(double);
 static double (*tuple_truth)(double);
 
 void pyib_register_tuple_text(double (*fn)(double)) { tuple_text = fn; }
+void pyib_register_tuple_str(double (*fn)(double)) { tuple_str = fn; }
 void pyib_register_tuple_truth(double (*fn)(double)) { tuple_truth = fn; }
 /* A negative text id means the class uses its generated field representation.
  * Exceptions travel in the registered exception state, never in a string id. */
 double pyib_tuple_text_of(double value) {
     return tuple_text ? tuple_text(value) : -1.0;
+}
+double pyib_tuple_str_of(double value) {
+    return tuple_str ? tuple_str(value) : -1.0;
 }
 double pyib_tuple_truth_of(double value) {
     return tuple_truth ? tuple_truth(value) : pyib_list_lengths[pyib_list_index(value)] != 0;
@@ -1661,6 +1666,7 @@ void pyib_list_free_all(void) {
     namedtuple_layouts = NULL;
     namedtuple_layout_count = 0;
     tuple_text = NULL;
+    tuple_str = NULL;
     tuple_truth = NULL;
 }
 

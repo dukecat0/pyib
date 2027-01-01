@@ -103,6 +103,19 @@ pub(super) fn lower_module_member(
     match lowering.symbols.builtin_member(&nested) {
         // A callable resolves at its load site, exactly as `print` does.
         Some(MemberShape::Callable(_)) => {
+            let in_call = method_form || lowering.pending_call_here();
+            let identity = match nested.as_str() {
+                "collections.OrderedDict" => Some(crate::ir::builtin_types::BuiltinType::OrderedDict),
+                "collections.defaultdict" => Some(crate::ir::builtin_types::BuiltinType::DefaultDict),
+                "collections.Counter" => Some(crate::ir::builtin_types::BuiltinType::Counter),
+                _ => None,
+            };
+            if let (false, Some(ty)) = (in_call, identity) {
+                let dst = lowering.func.new_value();
+                lowering.func.block_mut(block).insts.push(Inst::ClassRef { dst, name: ty.reference() });
+                lowering.push(dst);
+                return Ok(());
+            }
             take_marker(lowering);
             lowering.push_callee(Callee::Stdlib(nested));
             Ok(())

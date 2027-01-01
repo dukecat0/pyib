@@ -595,12 +595,22 @@ static int32_t *abc_reg_subs = NULL;
 static int32_t abc_reg_count = 0;
 static int32_t abc_reg_cap = 0;
 
+static bool builtin_matches_base(int32_t actual, int32_t sub) {
+    if (actual == sub) return true;
+    if (actual == PYIB_TYPE_BOOL && sub == PYIB_TYPE_INT) return true;
+    if ((actual == PYIB_TYPE_DEFAULTDICT || actual == PYIB_TYPE_COUNTER ||
+         actual == PYIB_TYPE_ORDEREDDICT) && sub == PYIB_TYPE_DICT) {
+        return true;
+    }
+    return false;
+}
+
 static bool abc_is_virtual_subclass(int32_t actual, int32_t want) {
     for (int32_t i = 0; i < abc_reg_count; i++) {
         int32_t abc = abc_reg_abcs[i];
         int32_t sub = abc_reg_subs[i];
         if ((abc == want || class_has_base(abc, want))
-            && (actual == sub || class_has_base(actual, sub))) {
+            && (builtin_matches_base(actual, sub) || class_has_base(actual, sub))) {
             return true;
         }
     }
@@ -670,20 +680,53 @@ double pyib_class_is(double value, int32_t tag, double class_payload) {
     if (tag == PYIB_TAG_STRING) {
         int32_t actual = pyib_str_type_id(value);
         int32_t want = (int32_t)class_payload;
-        return actual == want || class_has_base(actual, want);
+        return actual == want || class_has_base(actual, want)
+               || abc_is_virtual_subclass(actual, want)
+               || abc_is_virtual_subclass(PYIB_TYPE_STR, want);
     }
     if (tag == PYIB_TAG_TUPLE) {
         int32_t actual = pyib_tuple_type_id(value);
         int32_t want = (int32_t)class_payload;
-        return actual >= 0 && (actual == want || class_has_base(actual, want));
+        if (actual >= 0 && (actual == want || class_has_base(actual, want)
+                            || abc_is_virtual_subclass(actual, want))) {
+            return 1.0;
+        }
+        return abc_is_virtual_subclass(PYIB_TYPE_TUPLE, want) ? 1.0 : 0.0;
     }
     if (tag == PYIB_TAG_ENUM) {
         int32_t actual = (int32_t)((uint32_t)(int64_t)value >> 16);
         int32_t want = (int32_t)class_payload;
-        return actual == want || class_has_base(actual, want);
+        return actual == want || class_has_base(actual, want)
+               || abc_is_virtual_subclass(actual, want);
     }
     if (tag != PYIB_TAG_OBJECT) {
-        return 0.0;
+        if (abc_reg_count == 0) return 0.0;
+        int32_t bid = -1;
+        switch (tag) {
+        case PYIB_TAG_LIST: bid = PYIB_TYPE_LIST; break;
+        case PYIB_TAG_DICT: {
+            double cls = pyib_dict_class(value);
+            bid = cls >= PYIB_BUILTIN_TYPE_BASE ? (int32_t)cls : PYIB_TYPE_DICT;
+            break;
+        }
+        case PYIB_TAG_BYTES: bid = PYIB_TYPE_BYTES; break;
+        case PYIB_TAG_BYTEARRAY: bid = PYIB_TYPE_BYTEARRAY; break;
+        case PYIB_TAG_MEMORYVIEW: bid = PYIB_TYPE_MEMORYVIEW; break;
+        case PYIB_TAG_RANGE: bid = PYIB_TYPE_RANGE; break;
+        case PYIB_TAG_SET: bid = pyib_set_is_frozen(value) ? PYIB_TYPE_FROZENSET : PYIB_TYPE_SET; break;
+        case PYIB_TAG_INT:
+        case PYIB_TAG_BIGINT: bid = PYIB_TYPE_INT; break;
+        case PYIB_TAG_BOOL: bid = PYIB_TYPE_BOOL; break;
+        case PYIB_TAG_FLOAT: bid = PYIB_TYPE_FLOAT; break;
+        case PYIB_TAG_COMPLEX: bid = PYIB_TYPE_COMPLEX; break;
+        case PYIB_TAG_NONE: bid = PYIB_TYPE_NONE; break;
+        case PYIB_TAG_SLICE: bid = PYIB_TYPE_SLICE; break;
+        case PYIB_TAG_FUNCTION:
+        case PYIB_TAG_CLOSURE: bid = PYIB_TYPE_FUNCTION; break;
+        case PYIB_TAG_ARRAY: bid = pyib_array_is_scalar(value) ? PYIB_TYPE_FLOAT : PYIB_TYPE_NDARRAY; break;
+        default: break;
+        }
+        return (bid >= 0 && abc_is_virtual_subclass(bid, (int32_t)class_payload)) ? 1.0 : 0.0;
     }
     /* A dead instance: the row is on the object free list, so its class is
      * negative -- "no such instance", and not this class. */
@@ -981,7 +1024,7 @@ static bool subclass_of(double cls, double base) {
     if (have == want) return true;
     if (want == PYIB_TYPE_OBJECT) return true;
     if (have == PYIB_TYPE_BOOL && want == PYIB_TYPE_INT) return true;
-    if (have >= PYIB_BUILTIN_TYPE_BASE) return false;
+    if (have >= PYIB_BUILTIN_TYPE_BASE) return abc_is_virtual_subclass(have, want);
     return class_has_base(have, want) || abc_is_virtual_subclass(have, want);
 }
 

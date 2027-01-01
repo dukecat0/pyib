@@ -1346,6 +1346,18 @@ class Buffer(metaclass=ABCMeta):
     @abstractmethod
     def __buffer__(self, flags):
         raise NotImplementedError
+
+Set.register(frozenset)
+MutableSet.register(set)
+MutableMapping.register(dict)
+Sequence.register(tuple)
+Sequence.register(str)
+Sequence.register(range)
+Sequence.register(memoryview)
+ByteString.register(bytes)
+ByteString.register(bytearray)
+MutableSequence.register(list)
+MutableSequence.register(bytearray)
 "#;
 
 pub(crate) const _IO_SRC: &str = r#"

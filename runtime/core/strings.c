@@ -2896,9 +2896,15 @@ double pyib_str_of(double value, int32_t tag) {
     case PYIB_TAG_ENUM:
         return pyib_enum_text_of(value, 0);
 
+    case PYIB_TAG_TUPLE: {
+        double text = pyib_tuple_str_of(value);
+        if (pyib_exception_pending()) return 0;
+        if (text >= 0) return text;
+        return pyib_repr_of(value, tag);
+    }
+
     /* These types share str() and repr(); children always use repr(). */
     case PYIB_TAG_LIST:
-    case PYIB_TAG_TUPLE:
     case PYIB_TAG_DICT:
     case PYIB_TAG_SET:
     case PYIB_TAG_RANGE:

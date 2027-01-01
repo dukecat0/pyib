@@ -1405,7 +1405,7 @@ pub(super) fn lower_namedtuples(
                     if seen_methods.contains(&mname) {
                         return Err("native NamedTuple: async or repeated method declarations (not supported)".to_owned());
                     }
-                    let protocol = matches!(mname.as_str(), "__repr__" | "__bool__");
+                    let protocol = matches!(mname.as_str(), "__repr__" | "__str__" | "__bool__");
                     if (NAMEDTUPLE_RUNTIME_HOOKS.contains(&mname.as_str()) && !protocol)
                         || NAMEDTUPLE_TUPLE_METHODS.contains(&mname.as_str())
                     {

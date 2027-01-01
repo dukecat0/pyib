@@ -954,7 +954,20 @@ fn compile_units_inner<'ctx>(
     }
     if classes.values().any(|info| info.native_tuple_fields.is_some()) {
         intern_string(&mut string_ids, &mut string_values, "__repr__ returned non-string");
+        intern_string(&mut string_ids, &mut string_values, "__str__ returned non-string");
         intern_string(&mut string_ids, &mut string_values, "__bool__ should return bool");
+    }
+    for (class_name, info) in &classes {
+        if let Some(missing) = info.abstract_methods.as_ref().filter(|m| !m.is_empty()) {
+            let short = class_name.rsplit(&[':', '.'][..]).next().unwrap_or(class_name);
+            let noun = if missing.len() == 1 { "method" } else { "methods" };
+            let quoted: Vec<String> = missing.iter().map(|n| format!("'{n}'")).collect();
+            let message = format!(
+                "Can't instantiate abstract class {short} without an implementation for abstract {noun} {}",
+                quoted.join(", ")
+            );
+            intern_string(&mut string_ids, &mut string_values, &message);
+        }
     }
     if classes.values().any(|info| info.native_local) {
         intern_string(&mut string_ids, &mut string_values, "__init__() should return None");
@@ -1501,6 +1514,7 @@ fn compile_units_inner<'ctx>(
     let object_text_dispatch = emit_object_text_function(&mut state)?;
     let exc_text_dispatch = emit_exception_text_function(&mut state)?;
     let tuple_text_dispatch = emit_tuple_protocol_function(&mut state, "__repr__")?;
+    let tuple_str_dispatch = emit_tuple_protocol_function(&mut state, "__str__")?;
     let tuple_truth_dispatch = emit_tuple_protocol_function(&mut state, "__bool__")?;
     let object_eq_dispatch = emit_object_eq_function(&mut state)?;
     let object_hash_check = emit_object_hash_check_function(&mut state)?;
@@ -2032,6 +2046,7 @@ fn compile_units_inner<'ctx>(
         (object_text_dispatch, "pyib_register_object_text"),
         (exc_text_dispatch, "pyib_register_exception_text"),
         (tuple_text_dispatch, "pyib_register_tuple_text"),
+        (tuple_str_dispatch, "pyib_register_tuple_str"),
         (tuple_truth_dispatch, "pyib_register_tuple_truth"),
         (object_eq_dispatch, "pyib_register_object_eq"),
         (object_hash_check, "pyib_register_object_hash_check"),

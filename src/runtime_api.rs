@@ -401,8 +401,10 @@ runtime_api! {
     fn pyib_register_exception_text(dispatch: Ptr) -> Void;
     fn pyib_exc_text_of(value: F64, repr: I32) -> F64;
     fn pyib_register_tuple_text(dispatch: Ptr) -> Void;
+    fn pyib_register_tuple_str(dispatch: Ptr) -> Void;
     fn pyib_register_tuple_truth(dispatch: Ptr) -> Void;
     fn pyib_tuple_text_of(value: F64) -> F64;
+    fn pyib_tuple_str_of(value: F64) -> F64;
     fn pyib_tuple_truth_of(value: F64) -> F64;
     fn pyib_register_object_eq(dispatch: Ptr) -> Void;
     fn pyib_register_object_hash_check(dispatch: Ptr) -> Void;

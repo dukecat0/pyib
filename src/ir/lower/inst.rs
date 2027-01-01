@@ -248,8 +248,6 @@ pub(super) fn lower_inst(
                 // was the one builtin a `LOAD_FAST` did not resolve to for
                 // exactly this reason.
                 None
-            } else if name == "range" {
-                Some(Callee::Range)
             } else {
                 let in_call = lowering.pending_call_here()
                     || (instruction.opname == "LOAD_GLOBAL"
@@ -265,7 +263,11 @@ pub(super) fn lower_inst(
                         return Ok(());
                     }
                 }
-                Builtin::from_name(&name).map(Callee::Builtin)
+                if name == "range" {
+                    Some(Callee::Range)
+                } else {
+                    Builtin::from_name(&name).map(Callee::Builtin)
+                }
             };
             if let Some(callee) = callee {
                 // Replace the marker `PUSH_NULL` (or the NULL bit on this very

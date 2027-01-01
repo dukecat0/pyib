@@ -741,8 +741,14 @@ pub(crate) fn emit_tuple_protocol_function<'ctx>(
         .collect();
     if implementations.is_empty() { return Ok(None); }
     implementations.sort_by_key(|(index, _)| *index);
+    let is_text = name == "__repr__" || name == "__str__";
+    let fn_name = match name {
+        "__repr__" => "pyib_tuple_text_dispatch",
+        "__str__" => "pyib_tuple_str_dispatch",
+        _ => "pyib_tuple_truth_dispatch",
+    };
     let function = state.module.add_function(
-        if name == "__repr__" { "pyib_tuple_text_dispatch" } else { "pyib_tuple_truth_dispatch" },
+        fn_name,
         state.f64_type.fn_type(&[state.f64_type.into()], false), None);
     function.set_linkage(Linkage::Internal);
     let entry = state.context.append_basic_block(function, "entry");
@@ -764,15 +770,19 @@ pub(crate) fn emit_tuple_protocol_function<'ctx>(
             known_argparser_id: None, known_global_name: None }];
         let result = emit_direct_call(state, &mut unit, &instruction, &method, &args, None)?;
         emit_propagation_check(state, &unit, &instruction)?;
-        let expected = if name == "__repr__" { TAG_STRING } else { TAG_BOOL };
+        let expected = if is_text { TAG_STRING } else { TAG_BOOL };
         let invalid = state.builder.build_int_compare(inkwell::IntPredicate::NE, result.tag(),
             tag_const(state, expected), "tuple_protocol_bad_return").map_err(builder_error)?;
-        emit_condition_error_check(state, &unit, &instruction, invalid, EXC_CODE_TYPE,
-            if name == "__repr__" { "__repr__ returned non-string" } else { "__bool__ should return bool" })?;
+        let err_msg = match name {
+            "__repr__" => "__repr__ returned non-string",
+            "__str__" => "__str__ returned non-string",
+            _ => "__bool__ should return bool",
+        };
+        emit_condition_error_check(state, &unit, &instruction, invalid, EXC_CODE_TYPE, err_msg)?;
         state.builder.build_return(Some(&result.payload())).map_err(builder_error)?;
         state.builder.position_at_end(next);
     }
-    let fallback = if name == "__repr__" { state.f64_type.const_float(-1.0) } else {
+    let fallback = if is_text { state.f64_type.const_float(-1.0) } else {
         let length = emit_list_length(state, &unit, receiver)?;
         let nonempty = state.builder.build_int_compare(inkwell::IntPredicate::NE, length,
             state.i32_type.const_zero(), "tuple_nonempty").map_err(builder_error)?;

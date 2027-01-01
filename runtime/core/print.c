@@ -145,10 +145,14 @@ static void print_element(pyib_render *r, double value, int32_t tag) {
     render_value(r, value, tag, 1);
 }
 
-static void print_sequence(pyib_render *r, double id_value, bool as_tuple) {
+static void print_sequence(pyib_render *r, double id_value, bool as_tuple, bool as_repr) {
     if (as_tuple) {
-        double text = pyib_tuple_text_of(id_value);
+        double text = as_repr ? pyib_tuple_text_of(id_value) : pyib_tuple_str_of(id_value);
         if (pyib_exception_pending()) return;
+        if (text < 0 && !as_repr) {
+            text = pyib_tuple_text_of(id_value);
+            if (pyib_exception_pending()) return;
+        }
         if (text >= 0) { print_string_id(r, text, 0); return; }
     }
     int32_t id = pyib_list_index(id_value);
@@ -352,7 +356,7 @@ static void print_exception(pyib_render *r, double id_value, int32_t repr) {
     }
 
     if (arg_count > 1) {
-        print_sequence(r, args, true);
+        print_sequence(r, args, true, true);
         return;
     }
     /* The message was rendered when the instance was built, where the
@@ -721,11 +725,11 @@ static void render_value_inner(pyib_render *r, double value, int32_t tag, int32_
         render_text(r, "'>");
         return;
     case PYIB_TAG_LIST:
-        print_sequence(r, value, false);
+        print_sequence(r, value, false, repr != 0);
         return;
 
     case PYIB_TAG_TUPLE:
-        print_sequence(r, value, true);
+        print_sequence(r, value, true, repr != 0);
         return;
 
     /* `slice(1, 3, None)`: start, stop and step, each as its repr. */
